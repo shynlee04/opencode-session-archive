@@ -2,9 +2,13 @@
 
 Primary local tracker: `.planning/phases/<slug>/TICKET-INDEX.md` and
 `.planning/phases/<slug>/tickets/<ID>.md`.
-Upstream coordinator tracker: `shynlee04/hivemind-steward-oc-devin-dev` (GitHub)
-until a dedicated `shynlee04/hivemind-substrate` remote is authorized by the
-owner.
+Git remote `origin` currently points at `shynlee04/opencode-session-archive`
+(0 issues, default GitHub labels only). Historical coordinator reference:
+`shynlee04/hivemind-steward-oc-devin-dev` (0 substrate issues). Local ticket
+files remain sole active source of truth (`github_issue: null`) until the owner
+authorizes the target GitHub remote (rename `opencode-session-archive`, create
+`shynlee04/hivemind-substrate`, or sync to coordinator) and creates `ticket` +
+`phase:<slug>` labels.
 
 **The ticket file is canonical.** The tracked issue is the pushed handle for the
 same ticket. Every ticket carries `github_issue` in frontmatter (`null` until

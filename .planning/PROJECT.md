@@ -26,7 +26,7 @@ Human operators coordinate multi-harness agents effortlessly without deciphering
 
 ## Constraints
 
-- **Host & runtime:** OpenCode V2 (`@opencode/plugin@2.4.x`, `@opentui/solid@0.9.x`, Bun `1.4.5+`, `bun:sqlite`). Thin OpenCode server plugin keeps zero native addons; `substrate-daemon` isolates `Database.setCustomSQLite()` (`sqlite-vec`), `web-tree-sitter`, `@ast-grep/napi`, and `tsgo`/LSP (`ADR-004`, `ADR-006`).
+- **Host & runtime:** OpenCode V2 (`@opencode/{plugin,client,theme}@2.4.4`, `@opentui/{core,solid}@0.9.12`, `solid-js@1.9.17`, `Bun 1.4.5` / `bun-types@1.4.5`, `TypeScript 5.9.3`, `bun:sqlite`). Thin OpenCode server plugin keeps zero native addons; `substrate-daemon` isolates `Database.setCustomSQLite()` (`sqlite-vec`), `web-tree-sitter`, `@ast-grep/napi`, and `tsgo`/LSP (`ADR-004`, `ADR-006`).
 - **Strict read-only host sources:** `~/.local/share/opencode/opencode.db` (`session_part`, `kv`, `session_v2`), `snapshot/`, `tool-output/`, `shell/`, `~/.t3/userdata/statev2.sqlite`, and `~/.local/share/opencode/repos/**` are strictly `{ readonly: true }`. Never couple to `UNKNOWN / UNVERIFIED` private stores (`~/.claude/.../*.jsonl`, Cursor `state.vscdb`, `~/.codex/*.sqlite`).
 - **Single-writer SQLite WAL:** Only `CommandHandler` / `EffectWorker` opens `index.sqlite` / `substrate.sqlite` read-write (`PRAGMA journal_mode = WAL; busy_timeout = 5000`); all read tools, CLI queries, and UI snapshots open `{ readonly: true }`.
 - **Steward boundary:** `hivemind-steward-oc-devin-dev` remains a separate co-plugin owning `Harness-as-Model` ACP execution (`REQ-HM-01..24`, zero Settings UI). Substrate skips Steward-owned providers in `context`, yields `compaction` on `event.result`, and reads Steward `kv` read-only.

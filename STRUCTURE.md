@@ -3,27 +3,27 @@ id: STRUCTURE
 kind: structure
 uri: hm://coding-projects/hivemind-substrate/structure
 title: "Structure — hivemind-substrate"
-status: transition_frozen_E1_to_E2
+status: aligned_244_ready_for_e2_implementation
 updated: 2026-12-04
 ---
 
 # Structure — `hivemind-substrate`
 
-Maps both the **frozen `E1` baseline** (`24,420` LOC across `34` source files — untouched during Wave 1–3) and the **target `E2` deep-module layout** (`< 600` LOC per module, `< 1,000` hard ceiling) specified in [`.planning/SPEC.md`](./.planning/SPEC.md) and [`.planning/architecture/CONTROL-PLANE-BLUEPRINT.md`](./.planning/architecture/CONTROL-PLANE-BLUEPRINT.md).
+Maps both the **pre-E2.0 source baseline** (`24,420` LOC across `34` source files, now aligned on `@opencode/*@2.4.4`, `@opentui/*@0.9.12`, `bun-types@1.4.5`, and `typescript@5.9.3` with legacy `scratch/prototypes/`, stale `.opencode/` copies, and the 80 MB `v2.0.18` XML dump purged) and the **target `E2` deep-module layout** (`< 600` LOC per module, `< 1,000` hard ceiling) specified in [`.planning/SPEC.md`](./.planning/SPEC.md) and [`.planning/architecture/CONTROL-PLANE-BLUEPRINT.md`](./.planning/architecture/CONTROL-PLANE-BLUEPRINT.md).
 
-## 1. Current Frozen Baseline (`src/`, `tui.tsx`, `index.ts`)
+## 1. Current Pre-E2.0 Source Baseline (`src/`, `tui.tsx`, `index.ts`)
 
 - `index.ts` (`11` LOC) — package entrypoint re-exporting `src/plugin.ts`.
-- `tui.tsx` (`373` LOC) + `src/tui/{commands,panel,sidebar,status,view}.tsx` (`1,526` LOC) — `E1` OpenTUI `@0.5.17` surface (to be replaced by the `E2.1` Human Coordination Cockpit on `@opentui/solid@0.9.x`).
-- `src/plugin.ts` (`1,754` LOC, **monolith**) — OpenCode V2 server plugin (`@opencode/plugin@2.0.32`).
-- `src/rpc.ts` (`195` LOC) — Portable RPC contract between plugin server and TUI.
-- `src/cli.ts` (`1,230` LOC, **monolith**) — CLI runner and `buildSubstrateSnapshot`.
+- `tui.tsx` (`373` LOC) + `src/tui/{commands,panel,sidebar,status,view}.tsx` (`1,526` LOC) — `E1` OpenTUI surface compiled on `@opentui/solid@0.9.12` (replaced by the `E2.1` Human Coordination Cockpit in `CTL1-02`).
+- `src/plugin.ts` (`1,753` LOC, **monolith**) — OpenCode V2 server plugin (`@opencode/plugin@2.4.4`, V2 `AsyncIterable` event subscription fixed; split `< 250` LOC in `CTL0-06`).
+- `src/rpc.ts` (`195` LOC) — Portable RPC contract between plugin server and TUI (evolved to `CockpitSnapshot` / `CockpitAction` in `CTL1-01`).
+- `src/cli.ts` (`1,230` LOC, **monolith**) — CLI runner and `buildSubstrateSnapshot` (split in `CTL0-06`).
 - `src/archive/` — `index.ts` (`964`), `index-db.ts` (`1,299`, **monolith**), `layout.ts` (`17`), `normalize.ts` (`1,464`, **monolith**), `primitives.ts` (`439`), `snapshots.ts` (`181`), `source.ts` (`374`), `spills.ts` (`119`), `types.ts` (`545`), `valve.ts` (`1,955`, **monolith**).
 - `src/changes/` (`3,360` LOC) — `model.ts` (`1,254`, **monolith**), `host-ledger.ts` (`864`), `git.ts` (`740`), `store.ts` (`287`), `trace.ts` (`215`).
 - `src/honeycomb/` — `index.ts` (`4`), `ast-skeleton.ts` (`1,915`, **monolith**), `cochange.ts` (`973`), `pagerank.ts` (`913`).
 - `src/spine/` — `index.ts` (`35`).
 - `src/viewports/` — `index.ts` (`88`), `brief.ts` (`558`), `continuity.ts` (`2,267`, **monolith**), `semantic-digest.ts` (`1,861`, **monolith**).
-- *(Note: `.opencode/plugins/` is empty on disk; stale prototype notes in `AGENTS.md` are historical.)*
+- *(Purged `2026-12-04`: legacy `scratch/prototypes/wf-sub-01..07`, stale `.opencode/` copies/broken symlinks, and `80 MB` `v2.0.18` XML dump.)*
 
 ## 2. Validated Wave 2 Evidential Prototypes (`prototype/`)
 
