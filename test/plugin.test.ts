@@ -20,7 +20,18 @@ const setup = async (options: Record<string, unknown>, projectRoot: string, seed
   const added: AddedTool[] = []
   const sessionHooks = new Map<string, (event: any) => Promise<void> | void>()
   const toolHooks = new Map<string, (event: any) => Promise<void> | void>()
-  const eventListeners: Array<(event: any) => Promise<void> | void> = []
+  const subscribedEventOptions: Array<{ types?: readonly string[] } | undefined> = []
+  const pendingEventResolvers: Array<(res: IteratorResult<any>) => void> = []
+  const bufferedEvents: any[] = []
+  const emitEvent = async (event: any) => {
+    const resolver = pendingEventResolvers.shift()
+    if (resolver) {
+      resolver({ value: event, done: false })
+    } else {
+      bufferedEvents.push(event)
+    }
+    await new Promise((r) => setTimeout(r, 20))
+  }
   let registeredRpc: { def: any; handlers: any } | null = null
 
   const ctx = {
@@ -35,9 +46,22 @@ const setup = async (options: Record<string, unknown>, projectRoot: string, seed
       get: async (sessionID: string) => ({ id: sessionID, parentID: null }),
     },
     event: {
-      subscribe: async (fn: (event: any) => Promise<void> | void) => {
-        eventListeners.push(fn)
-        return { dispose: async () => {} }
+      subscribe: async (opts?: { types?: readonly string[] }) => {
+        subscribedEventOptions.push(opts)
+        return {
+          [Symbol.asyncIterator]() {
+            return {
+              next(): Promise<IteratorResult<any>> {
+                if (bufferedEvents.length > 0) {
+                  return Promise.resolve({ value: bufferedEvents.shift(), done: false })
+                }
+                return new Promise((resolve) => {
+                  pendingEventResolvers.push(resolve)
+                })
+              },
+            }
+          },
+        }
       },
     },
     rpc: {
@@ -75,7 +99,7 @@ const setup = async (options: Record<string, unknown>, projectRoot: string, seed
     if (!found) throw new Error(`Tool not found: ${qualifiedOrName}`)
     return found
   }
-  return { namespaces, added, findTool, sessionHooks, toolHooks, eventListeners, registeredRpc }
+  return { namespaces, added, findTool, sessionHooks, toolHooks, subscribedEventOptions, emitEvent, registeredRpc }
 }
 
 const toolContext = (sessionID: string) =>
@@ -403,7 +427,7 @@ describe("plugin shell & VSC-04 / VSC-R2 unified surface (REQ-SUB-17, A1..A4)", 
 
   test("compaction hook pushes CompactionContinuationPacket onto event.system and event.subscribe wires idle/compacted sync", async () => {
     const projectRoot = makeTmpDir()
-    const { sessionHooks, eventListeners } = await setup({ dbPath: seedDb(projectRoot) }, projectRoot)
+    const { sessionHooks, subscribedEventOptions, emitEvent } = await setup({ dbPath: seedDb(projectRoot) }, projectRoot)
 
     const compactionHook = sessionHooks.get("compaction")
     expect(typeof compactionHook).toBe("function")
@@ -424,8 +448,9 @@ describe("plugin shell & VSC-04 / VSC-R2 unified surface (REQ-SUB-17, A1..A4)", 
     expect(compactionEvent.system[0]!.text).toContain("Headline & Gate")
     expect(compactionEvent.system[0]!.text).toContain("Working-Memory Manifest")
 
-    expect(eventListeners.length).toBeGreaterThan(0)
-    await eventListeners[0]!({
+    expect(subscribedEventOptions.length).toBeGreaterThan(0)
+    expect(subscribedEventOptions[0]?.types).toEqual(["session.status", "session.idle"])
+    await emitEvent({
       type: "session.status",
       properties: { sessionID: "ses_root", status: { type: "idle" } },
     })

@@ -12,6 +12,9 @@
 // `build` never reads the host config; `check` and `list` never write.
 // Completeness scans static literals only: import/export-from, import(),
 // require(), and new URL(x, import.meta.url) in shipped code files.
+// LOCAL_BUILD_STAGE_DELAY_MS (test seam): extra per-file delay inside the
+// staged-payload verify pass, seeding a slow in-flight stage for concurrency
+// reproductions. Unset/0/invalid = normal speed.
 
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -29,6 +32,7 @@ import {
   statSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs"
 import { createRequire } from "node:module"
@@ -43,6 +47,10 @@ const MODE_RE = /^[0-7]{3}$/
 const STAGING_MARKER = ".local-build-staging"
 const COMMIT_WAIT_MS = 3000
 const POLL_MS = 40
+const STAGE_DELAY_MS = (() => {
+  const n = Number(process.env.LOCAL_BUILD_STAGE_DELAY_MS ?? "0")
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), 60_000) : 0
+})()
 
 class Blocked extends Error {}
 
@@ -128,9 +136,17 @@ function manifestInputs(checkout, { missing = null, buildRoot = null } = {}) {
   } catch (e) {
     throw new Blocked(`unparseable package.json: ${e.message}`)
   }
-  const declared = ["package.json", ...(pkg.files ?? [])]
+  const declared = ["package.json"]
+  const excluded = []
+  for (const entry of pkg.files ?? []) {
+    if (typeof entry === "string" && entry.startsWith("!")) excluded.push(entry.slice(1))
+    else declared.push(entry)
+  }
+  const forced = ["package.json"]
   collectStrings(pkg.exports ?? {}, declared)
+  collectStrings(pkg.exports ?? {}, forced)
   collectStrings(pkg.bin ?? {}, declared)
+  collectStrings(pkg.bin ?? {}, forced)
 
   const baselineRel = "scripts/development-baseline.json"
   try {
@@ -186,6 +202,27 @@ function manifestInputs(checkout, { missing = null, buildRoot = null } = {}) {
       throw new Blocked(`declared input ${entry} would capture build root: ${rel}`)
     }
     visit(rel, abs)
+  }
+  // npm `files` negations are the same boundary as `npm pack`: a `!entry`
+  // removes that path and its tracked descendants from the payload. A
+  // negation that matches nothing or would remove an always-shipped entry is
+  // a declaration defect, never a silent no-op.
+  const forcedSet = new Set(forced.map((entry) => normalizeDeclared(checkout, entry).rel))
+  for (const raw of excluded) {
+    const { rel } = normalizeDeclared(checkout, raw.replace(/\/+$/, ""))
+    const prefix = `${rel}/`
+    const forcedHit = [...forcedSet].find((entry) => entry === rel || entry.startsWith(prefix))
+    if (forcedHit !== undefined) {
+      throw new Blocked(`declared exclusion removes a forced runtime entry: !${rel} -> ${forcedHit}`)
+    }
+    let removed = 0
+    for (const key of [...map.keys()]) {
+      if (key === rel || key.startsWith(prefix)) {
+        map.delete(key)
+        removed++
+      }
+    }
+    if (removed === 0) throw new Blocked(`declared exclusion matches nothing: !${rel}`)
   }
   const files = [...map.values()].sort((a, b) => (a.path < b.path ? -1 : 1))
   return { files, map }
@@ -395,11 +432,13 @@ function payloadProblems(target, manifest) {
     const nmAbs = path.join(target, "node_modules")
     const lst = lstatSoft(nmAbs)
     if (lst?.isSymbolicLink()) {
-      // Compare real-to-real: the recorded target is a realpath, and the dir
-      // may be reached through a symlinked alias.
+      // Compare real-to-real: the recorded target is a realpath, and both the
+      // snapshot dir and the dependency alias may themselves be symlinks. A
+      // dangling or cyclic current target has no real identity, so it can
+      // never match a recorded target.
       const base = realpathSoft(target) ?? target
-      const resolved = path.resolve(base, readlinkSync(nmAbs))
-      if (resolved !== manifest.external.node_modules.target) {
+      const resolved = realpathSoft(path.resolve(base, readlinkSync(nmAbs)))
+      if (resolved === null || resolved !== manifest.external.node_modules.target) {
         problems.push("node_modules: symlink target mismatch")
       }
     }
@@ -428,23 +467,62 @@ function existingDigestStatus(target, files) {
   )
 }
 
-// Existing target at publish time: wait briefly for an in-flight same-generator
-// stage to commit (concurrent same-digest builds converge), then verify.
+// In-flight stage probe: marker mtime plus recursive file count/bytes over the
+// staged tree. Any change means the reserving peer is alive and staging is
+// still progressing; a static signature is an abandoned stage.
+function stagingSignature(target, marker) {
+  let count = 0
+  let bytes = 0
+  const walk = (abs) => {
+    let names
+    try {
+      names = readdirSync(abs)
+    } catch {
+      return
+    }
+    for (const name of names) {
+      const st = lstatSoft(path.join(abs, name))
+      if (!st) continue
+      count += 1
+      if (st.isDirectory()) walk(path.join(abs, name))
+      else if (st.isFile()) bytes += st.size
+    }
+  }
+  walk(target)
+  return `${marker ? marker.mtimeMs : "none"}:${count}:${bytes}`
+}
+
+// Existing target at publish time: converge on the peer's MANIFEST while its
+// stage keeps making progress — tree growth or marker heartbeat. Block only
+// after COMMIT_WAIT_MS of no observed change: an abandoned stage, never a
+// healthy-but-slow peer.
 function publishExisting(target, files) {
-  const deadline = Date.now() + COMMIT_WAIT_MS
+  let deadline = Date.now() + COMMIT_WAIT_MS
+  let signature = ""
   while (Date.now() < deadline) {
     const manifest = loadManifest(target)
     if (manifest) {
       return { status: existingDigestStatus(target, files) }
     }
-    const lst = lstatSoft(path.join(target, STAGING_MARKER))
-    const entries = lstatSoft(target)?.isDirectory() ? readdirSync(target) : []
-    if (lst || entries.length === 0) {
-      // In-flight staging or a just-reserved empty dir: keep waiting.
-      sleepSync(POLL_MS)
-      continue
+    const dir = lstatSoft(target)
+    let entries = []
+    if (dir?.isDirectory()) {
+      try {
+        entries = readdirSync(target)
+      } catch {
+        // dir vanished mid-poll (peer aborted) — the signature below records it.
+      }
     }
-    break // non-empty, no marker, no manifest: foreign — no point waiting
+    const marker = lstatSoft(path.join(target, STAGING_MARKER))
+    if (!marker && entries.length > 0) {
+      break // non-empty, no marker, no manifest: foreign — no point waiting
+    }
+    const sig = dir ? stagingSignature(target, marker) : "absent"
+    if (sig !== signature) {
+      signature = sig
+      deadline = Date.now() + COMMIT_WAIT_MS
+    }
+    sleepSync(POLL_MS)
   }
   const manifest = loadManifest(target)
   if (manifest) return { status: existingDigestStatus(target, files) }
@@ -477,10 +555,17 @@ function cmdBuild(checkout, root) {
 
   // We reserved it: this process owns the dir until commit or cleanup.
   try {
+    const markerPath = path.join(target, STAGING_MARKER)
     writeFileSync(
-      path.join(target, STAGING_MARKER),
+      markerPath,
       JSON.stringify({ generator: GENERATOR, pid: process.pid, createdUtc: new Date().toISOString() }),
     )
+    // Liveness heartbeat: waiting siblings block only after COMMIT_WAIT_MS of
+    // no observed staging change; keep the marker fresh through the no-write
+    // phases so a healthy-but-slow stage is never mistaken for abandoned.
+    const touch = () => {
+      utimesSync(markerPath, new Date(), new Date())
+    }
     for (const f of files) {
       const dst = path.join(target, f.path)
       mkdirSync(path.dirname(dst), { recursive: true })
@@ -497,11 +582,13 @@ function cmdBuild(checkout, root) {
     // Staged payload hash: copies must equal the captured manifest before
     // commit — corruption or wrong-mode copies publish nothing.
     for (const f of files) {
+      if (STAGE_DELAY_MS) sleepSync(STAGE_DELAY_MS)
       const staged = path.join(target, f.path)
       const lst = lstatSync(staged)
       if (sha256File(staged) !== f.sha256 || fileMode(lst) !== f.mode) {
         throw new Blocked(`staged copy mismatch: ${f.path}`)
       }
+      touch()
     }
     // Source re-verify: every declared input plus the lock identity must be
     // unchanged since capture; mutation (incl. ABA) aborts publication.
@@ -516,10 +603,12 @@ function cmdBuild(checkout, root) {
       if (sha256File(abs) !== f.sha256 || fileMode(st) !== f.mode) {
         throw new Blocked(`source mutated during capture: ${f.path}`)
       }
+      touch()
     }
     if (lockIdentity(checkout) !== bunLock) {
       throw new Blocked("source mutated during capture: bun.lock")
     }
+    touch()
     const manifest = {
       schema: SCHEMA,
       generator: GENERATOR,
@@ -534,7 +623,7 @@ function cmdBuild(checkout, root) {
     // MANIFEST.json is the commit marker: written last, staging marker removed
     // only after. A dir with marker-but-no-manifest is an uncommitted stage.
     writeFileSync(path.join(target, "MANIFEST.json"), JSON.stringify(manifest, null, 2) + "\n")
-    unlinkSync(path.join(target, STAGING_MARKER))
+    unlinkSync(markerPath)
     return { code: 0, out: { digest, path: target, status: "created" } }
   } catch (e) {
     rmSync(target, { recursive: true, force: true }) // our own reservation only

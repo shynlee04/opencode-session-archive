@@ -19,7 +19,18 @@ interface AddedTool {
 const setup = async (options: Record<string, unknown>, projectRoot: string) => {
   const added: AddedTool[] = []
   const sessionHooks = new Map<string, (event: any) => Promise<void> | void>()
-  const eventListeners: Array<(event: any) => Promise<void> | void> = []
+  const subscribedEventOptions: Array<{ types?: readonly string[] } | undefined> = []
+  const pendingEventResolvers: Array<(res: IteratorResult<any>) => void> = []
+  const bufferedEvents: any[] = []
+  const emitEvent = async (event: any) => {
+    const resolver = pendingEventResolvers.shift()
+    if (resolver) {
+      resolver({ value: event, done: false })
+    } else {
+      bufferedEvents.push(event)
+    }
+    await new Promise((r) => setTimeout(r, 30))
+  }
   const ctx = {
     options,
     location: { project: { id: PROJECT_ID, canonical: projectRoot } },
@@ -32,9 +43,22 @@ const setup = async (options: Record<string, unknown>, projectRoot: string) => {
       get: async (sessionID: string) => ({ id: sessionID, parentID: null }),
     },
     event: {
-      subscribe: async (fn: (event: any) => Promise<void> | void) => {
-        eventListeners.push(fn)
-        return { dispose: async () => {} }
+      subscribe: async (opts?: { types?: readonly string[] }) => {
+        subscribedEventOptions.push(opts)
+        return {
+          [Symbol.asyncIterator]() {
+            return {
+              next(): Promise<IteratorResult<any>> {
+                if (bufferedEvents.length > 0) {
+                  return Promise.resolve({ value: bufferedEvents.shift(), done: false })
+                }
+                return new Promise((resolve) => {
+                  pendingEventResolvers.push(resolve)
+                })
+              },
+            }
+          },
+        }
       },
     },
     rpc: { register: async () => ({ emit: () => {}, dispose: async () => {} }) },
@@ -64,7 +88,7 @@ const setup = async (options: Record<string, unknown>, projectRoot: string) => {
     if (!found) throw new Error(`Tool not found: ${qualifiedOrName}`)
     return found
   }
-  return { added, findTool, sessionHooks, eventListeners }
+  return { added, findTool, sessionHooks, subscribedEventOptions, emitEvent }
 }
 
 const toolContext = (sessionID: string) =>
@@ -402,9 +426,9 @@ describe("change-set trace action (Iteration 2 — project-agnostic git + host l
     })
     db.close()
 
-    const { findTool, sessionHooks, eventListeners } = await setup({ dbPath }, root)
-    expect(eventListeners.length).toBeGreaterThan(0)
-    await eventListeners[0]!({
+    const { findTool, sessionHooks, subscribedEventOptions, emitEvent } = await setup({ dbPath }, root)
+    expect(subscribedEventOptions.length).toBeGreaterThan(0)
+    await emitEvent({
       type: "session.status",
       properties: { sessionID: "ses_root", status: { type: "idle" } },
     })
@@ -427,7 +451,7 @@ describe("change-set trace action (Iteration 2 — project-agnostic git + host l
     expect(injectedAgain.length).toBe(0)
 
     // A subsequent idle on the same unchanged change.id must NOT re-arm the already-consumed signal.
-    await eventListeners[0]!({
+    await emitEvent({
       type: "session.status",
       properties: { sessionID: "ses_root", status: { type: "idle" } },
     })

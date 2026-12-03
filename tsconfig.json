@@ -11,7 +11,7 @@
     "jsxImportSource": "@opentui/solid",
     "skipLibCheck": true,
     "types": [
-      "bun"
+      "bun-types"
     ]
   },
   "include": [

@@ -282,7 +282,7 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
       expect(frame).toContain("Pruned: 4200 tok")
       expect(frame).not.toContain("Saved: -")
     } finally {
-      screen.renderer.destroy()
+      await screen.dispose()
     }
   })
 
@@ -547,7 +547,7 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
       await new Promise((resolve) => setTimeout(resolve, 30))
       expect(navigatedDestinations.at(-1)).toEqual({ type: "session", sessionID: TEST_SESSION_ID })
     } finally {
-      viewScreen.renderer.destroy()
+      await viewScreen.dispose()
     }
 
     const panelCmd = globalLayer.commands.find((c: any) => c.id === "substrate.panel")
@@ -584,7 +584,7 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
       await new Promise((r) => setTimeout(r, 20))
       expect(actionCalls.length).toBe(countBeforeUnfocused)
     } finally {
-      unfocusedScreen.renderer.destroy()
+      await unfocusedScreen.dispose()
     }
 
     // Verify sidebar and footer status show Gate, Files: <fresh>F <slice>P <stale>S, Mudball alerts, and Saved tokens
@@ -606,7 +606,7 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
       expect(statusFrame).toContain("Mudball alerts:")
       expect(statusFrame).toContain("AST est.")
     } finally {
-      statusAndSidebarScreen.renderer.destroy()
+      await statusAndSidebarScreen.dispose()
     }
   })
 

@@ -1,7 +1,7 @@
 {
   "name": "hivemind-substrate",
   "version": "0.2.0-beta.1",
-  "description": "OpenCode V2 Context & Working-Memory Substrate plugin: unifies session/delegation archival, step-watermark working-set pruning, compaction continuity, and AST/PageRank/co-change codebase viewports.",
+  "description": "Cross-agent-harness, four-layer context-management and trajectory orchestration control plane (OpenCode V2 plugin, Human Coordination Cockpit, and hybrid local daemon).",
   "license": "MIT",
   "author": "shynlee04",
   "type": "module",
@@ -15,8 +15,7 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "hivemind-substrate": "bin/install.mjs",
-    "hivemind-session-archive": "bin/install.mjs"
+    "hivemind-substrate": "bin/install.mjs"
   },
   "files": [
     "index.ts",
@@ -31,8 +30,9 @@
   "scripts": {
     "local-build": "node scripts/local-build.mjs",
     "test": "bun test test/",
+    "test:prototypes": "bun test prototype/human-cockpit/ prototype/agent-intel-daemon/verify.test.ts",
     "test:external": "SUBSTRATE_EXTERNAL=1 bun test test/",
-    "test:all": "bun test",
+    "test:all": "bun test test/ prototype/human-cockpit/ prototype/agent-intel-daemon/verify.test.ts",
     "typecheck": "tsc --noEmit",
     "build": "bun scripts/build.ts",
     "substrate": "bun src/cli.ts",
@@ -56,24 +56,28 @@
     "jsonc-parser": "^3.3.1"
   },
   "peerDependencies": {
-    "@opencode/plugin": ">=2.0.28 <3",
-    "@opencode/theme": ">=2.0.28 <3",
-    "@opentui/core": ">=0.5.17",
-    "@opentui/solid": ">=0.5.17",
+    "@opencode/plugin": ">=2.4.0 <3",
+    "@opencode/theme": ">=2.4.0 <3",
+    "@opentui/core": ">=0.9.0",
+    "@opentui/solid": ">=0.9.0",
     "solid-js": ">=1.9.0"
   },
   "devDependencies": {
-    "@opencode/plugin": "2.0.32",
-    "@opencode/theme": "2.0.32",
-    "@opentui/core": "0.5.17",
-    "@opentui/solid": "0.5.17",
-    "@types/bun": "latest",
-    "solid-js": "1.9.15",
-    "typescript": "latest"
+    "@opencode/client": "2.4.4",
+    "@opencode/plugin": "2.4.4",
+    "@opencode/theme": "2.4.4",
+    "@opentui/core": "0.9.12",
+    "@opentui/solid": "0.9.12",
+    "bun-types": "1.4.5",
+    "solid-js": "1.9.17",
+    "typescript": "5.9.3"
   },
   "overrides": {
     "@opencode/theme": {
-      "@opentui/core": "0.5.17"
+      "@opentui/core": "0.9.12"
+    },
+    "@opentui/solid": {
+      "solid-js": "1.9.17"
     }
   }
 }

@@ -338,7 +338,7 @@ describe("VSC-R3: Portable RPC Contract, Native OpenTUI Solid Surface & CLI", ()
       expect(frame2).toContain("Active Viewport Output (provenance")
       expect(frame2).toContain("SLICE L1-L3 of 7 — FRESH SLICE")
     } finally {
-      screen.renderer.destroy()
+      await screen.dispose()
     }
   })
 

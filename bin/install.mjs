@@ -8,7 +8,7 @@
 //
 // Adds a { "package": "hivemind-substrate" } entry to the config's
 // "plugins" array, preserving JSONC comments. Idempotent. After the next
-// OpenCode reload, agents in that scope see the `substrate` tool.
+// OpenCode reload, the `hivemind-substrate` tools and `/substrate` UI load.
 //
 // Exit codes: 0 ok · 1 usage/io error
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
@@ -89,4 +89,4 @@ const after =
 mkdirSync(path.dirname(configPath), { recursive: true })
 writeFileSync(configPath, after)
 console.log(`${PKG}: added plugin entry to ${configPath}`)
-console.log(`Reload OpenCode (or restart it), then ask the agent: "persist this session".`)
+console.log(`Reload OpenCode (or restart it), then open /substrate or use the substrate tools.`)

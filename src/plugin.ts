@@ -1602,10 +1602,9 @@ export default {
         }
       }
     if (typeof ctx.event?.subscribe === "function") {
-      const subscribeFn = ctx.event.subscribe as unknown as (
-        arg?: ((event: unknown) => void) | Record<string, unknown>,
-      ) => unknown
-      const subResult = await subscribeFn(handleSubscribedEvent)
+      const subResult = await ctx.event.subscribe({
+        types: ["session.status", "session.idle"],
+      })
       if (subResult && typeof (subResult as AsyncIterable<unknown>)[Symbol.asyncIterator] === "function") {
         void (async () => {
           try {

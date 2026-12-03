@@ -278,7 +278,7 @@ export async function setup(context: Plugin.Context): Promise<() => void> {
     if (typeof router?.register === "function") {
       cleanups.push(
         context.ui.slot({
-          append: "app" as any,
+          append: "app",
           render: () => <SubstrateCommands context={context} callbacks={commandCallbacks} />,
         }),
       )
