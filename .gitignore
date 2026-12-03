@@ -3,4 +3,7 @@ dist/
 /.local-builds/
 .env
 .session-archive/
-scratch/prototypes/data/
+.DS_Store
+**/.DS_Store
+*.code-workspace
+.agents/.deep-init-scratch/
