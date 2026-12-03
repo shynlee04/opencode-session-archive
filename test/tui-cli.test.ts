@@ -610,7 +610,7 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
     }
   })
 
-  test("4. scripts/build.ts builds dist artifacts and local-build check validates opencode.json snapshot", () => {
+  test("4. scripts/build.ts builds dist artifacts, local-build list succeeds, and opencode.json inherits parent plugins cleanly", () => {
     const repoRoot = resolve(import.meta.dir, "..")
     const proc = Bun.spawnSync(["bun", "run", "build"], {
       cwd: repoRoot,
@@ -637,10 +637,20 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
     expect(existsSync(join(repoRoot, ".opencode/plugins/session-archive.ts"))).toBe(false)
     expect(existsSync(join(repoRoot, ".opencode/plugins/hivemind-substrate"))).toBe(false)
 
+    const listProc = Bun.spawnSync(["node", "scripts/local-build.mjs", "list"], {
+      cwd: repoRoot,
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    expect(listProc.exitCode).toBe(0)
+
     const opencodeConfigPath = join(repoRoot, "opencode.json")
     expect(existsSync(opencodeConfigPath)).toBe(true)
     const opencodeConfig = JSON.parse(readFileSync(opencodeConfigPath, "utf8"))
-    const selectedPkg = opencodeConfig.plugins?.[0]?.package ?? ""
-    expect(selectedPkg.includes("/.local-builds/")).toBe(true)
+    expect(opencodeConfig.plugins).toBeUndefined()
+    expect(opencodeConfig.references?.["opencode-v2"]).toBeDefined()
+    expect(opencodeConfig.references?.["opentui-solid"]).toBeDefined()
+    expect(opencodeConfig.references?.["acp-registry"]).toBeDefined()
+    expect(opencodeConfig.references?.["hivemind-steward"]?.path).toBe("../hivemind-steward-oc-devin-dev")
   })
 })
