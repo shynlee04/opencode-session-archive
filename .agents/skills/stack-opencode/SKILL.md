@@ -1,42 +1,38 @@
 ---
 name: stack-opencode
-description: Walk tree for this plugin's OpenCode V2 Promise, TUI and host contracts. Use before trusting plugin, client, config or host-source evidence; distinguishes installed dist files from exact-tag source and the moving reference cache.
+description: Walk tree for hivemind-substrate's OpenCode V2 Promise, TUI and host contracts. Use before trusting plugin, client, config or host-source evidence; distinguishes installed dist files from exact-tag source and the moving reference cache.
 ---
 
-# OpenCode V2
+# OpenCode V2 (`hivemind-substrate`)
 
 ## Pin
 
-**Pin:** `stack:@opencode/plugin` `version:2.0.32` `source:node_modules/@opencode/plugin+anomalyco/opencode@v2.0.32` `checked:2026-10-18`
+**Pin:** `stack:@opencode/plugin` `version:2.4.4` `source:node_modules/@opencode/plugin+anomalyco/opencode@v2.4.4` `checked:2026-12-04`
 **Schema:** 2
 **Generator:** stack-synthesis
 
-REFRESH rungs 0-2 (2026-10-18) cover the 2.0.31 to 2.0.32 patch: every
-`Where`/`Verify` re-verified against installed 2.0.32 `dist/` and v2.0.32 raw
-source; all traps re-read and unchanged (earlier 2026-10-17 refresh fixed the
-`repository-cache.ts` Verify dead `lastAttempt` branch to `attemptedAt`).
-Earlier rung 2 refresh supersedes the 2.0.18/other-machine map. Installed
-plugin/client/schema/theme manifests report 2.0.32. The observed host baseline is 2.0.32; source/manifest agreement is not runtime equivalence.
+Verified directly against installed `node_modules/@opencode/{plugin,client,theme}@2.4.4/dist/` and live `opencode v2.4.4` (`5b84793faccfc258d866080ae3d9bdc3586c6ae9`), paired with `@opentui/{core,solid}@0.9.12` and `solid-js@1.9.17`. Declared types and `>=2.4.0 <3` peers are not host runtime equivalence.
 
-Run installed-file commands from the repository root. They address npm `dist/`,
-not the upstream `src/` tree. Resolve without importing plugin side effects:
+Run installed-file checks from the repository root (`dist/`, not upstream `src/`):
 
 ```sh
 bun -e 'for (const s of ["@opencode/plugin", "@opencode/plugin/tui", "@opencode/client"]) console.log(s, import.meta.resolve(s))'
 ```
 
-For host implementation, set the exact source base before the linked commands:
+For exact-tag host source verification, bind `$OC`:
 
 ```sh
-OC=https://raw.githubusercontent.com/anomalyco/opencode/843a6c514e606b436a7fe713422ace0a93ad3d61
+OC=https://raw.githubusercontent.com/anomalyco/opencode/5b84793faccfc258d866080ae3d9bdc3586c6ae9
 ```
 
-Official `v2.0.32` raw files were fetched and checked. The shared cached checkout
-at `/Users/MAC/.local/share/opencode/repos/github.com/anomalyco/opencode@v2`
-is orientation only: its tag alignment is not established. Keep `branch: v2` in
-references; the default `dev` branch is V1. Never edit/reset/fetch that shared cache
-to satisfy this bundle. No source pack was regenerated; stale XML is not evidence.
-The full stack-synthesis pack/runtime exit gates therefore remain unproved.
+The shared cached checkout at `/Users/MAC/.local/share/opencode/repos/github.com/anomalyco/opencode@v2` lags `v2.4.4` (`HEAD 4617210822`, newest cached tag `v2.4.2`). Treat it as read-only orientation; verify load-bearing contracts against installed `node_modules/@opencode/*@2.4.4/dist/` and `$OC`.
+
+## Verified `2.4.4` Seams & Traps
+
+- **Event subscriptions (`ctx.event.subscribe`):** Accepts `options?: { types?, signal?, onActivity? }` returning `AsyncIterable<SelectedEvent<...>>` (never pass a callback function). Valid session lifecycle event types include `"session.status"` and `"session.idle"` (there is no `"session.compacted"` event type; compaction uses `ctx.session.hook("compaction", ...)`).
+- **Async keyed onboarding (`ctx.session.instructions.entry.put`):** Async `Promise<void>` taking `{ sessionID, key, value }`. Run on task/prompt/idle transitions before the next turn's synchronous `< 2 ms` `context` hook; never mutate `event.system[0]` mid-turn.
+- **Compaction yield:** `SessionCompactionResult.native` replaces legacy `providerState`; yield immediately when `event.result !== undefined`.
+- **TUI context & permissions:** `SlotMap` includes `"app"`, `"session.panel"`, `"sidebar.content"`, `"prompt.footer.status"`; `Data` includes `session.permission.list` and `job.list`; `ctx.client.permission.reply({ sessionID, requestID, decision })` handles approvals; `KeymapLayer` uses `enabled` / `target` focus predicates.
 
 ## Reading order
 
@@ -46,11 +42,10 @@ The full stack-synthesis pack/runtime exit gates therefore remain unproved.
 
 ### Documentation generations
 
-**Where:** `$OC/services/www/src/docs/content/build/index.mdx`
-**Verify:** `curl -fsSL "$OC/services/www/src/docs/content/build/index.mdx" | rg -n 'title|plugin'`
-**Trap:** use only `services/www/src/docs/content/**` and https://opencode.ai/v2/docs; the co-resident `packages/web/src/content/docs/**` is V1. The V2 discriminator is `services/www/src/docs/content/migrate-v1.mdx:2`.
+**Where:** `$OC/services/site/src/docs/content/build/index.mdx`
+**Verify:** `curl -fsSL "$OC/services/site/src/docs/content/build/index.mdx" | rg -n 'title|plugin'`
+**Trap:** V2 docs live under `services/site/src/docs/content/**` at `v2.4.4` (pre-2.4 checkouts used `services/www/src/docs/content/**`).
 
 ## Pointers
 
-`opencode`, `stack-synthesis`, `stack-opentui`, `stack-bun`, `stack-zod`,
-`principle-boundary-discipline`, `principle-prove-it-works`.
+`opencode-v2-build-and-plugin-sdk`, `opencode-v2-client-platform`, `stack-opentui`, `stack-bun`, `stack-typescript`, `principle-boundary-discipline`, `principle-prove-it-works`.

@@ -4,7 +4,7 @@
 
 **Where:** `node_modules/@opencode/plugin/dist/tui/context.d.ts`
 **Verify:** `rg -n 'readonly (dialog|router|tabs|slot|location|keymap)' node_modules/@opencode/plugin/dist/tui/context.d.ts`
-**Trap:** installed type presence is not proof that a running host handed this setup a usable claim. Keep runtime evidence separate; location may be absent (`context.d.ts:481`).
+**Trap:** installed type presence is not proof that a running host handed this setup a usable claim. Keep runtime evidence separate; location may be absent (`dist/tui/context.d.ts:485`, form `:65`).
 
 ### Storage tiers
 

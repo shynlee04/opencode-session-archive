@@ -10,4 +10,4 @@
 
 **Where:** `node_modules/@opencode/schema/dist/config.js`
 **Verify:** `rg -n 'plugins:' node_modules/@opencode/schema/dist/config.js`
-**Trap:** the published `https://opencode.ai/config.json` may describe V1; use the installed V2 schema or exact release source, not that URL to infer fields. See the V2-only policy in the `opencode` skill.
+**Trap:** `https://opencode.ai/config.json` may reflect V1; use installed V2 schema (`config.js:107`) or exact-tag source. See V2-only policy in `opencode-v2-client-platform`.

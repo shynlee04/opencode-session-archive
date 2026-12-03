@@ -12,10 +12,10 @@ Set `OC` using the exact commit in [../../SKILL.md](../../SKILL.md).
 
 **Where:** `$OC/packages/core/src/repository-cache.ts`
 **Verify:** `curl -fsSL "$OC/packages/core/src/repository-cache.ts" | rg -n 'refreshInterval|attemptedAt|reset'`
-**Trap:** a reference attachment is not release evidence: shared asynchronous refresh can leave attachment contents older than a subsequent read. The exact-tag `services/www/src/docs/content/references.mdx`, Refresh section, documents the 24-hour attempt cadence and shared resets. Never mutate this cache.
+**Trap:** a reference attachment is not release evidence: shared asynchronous refresh can leave attachment contents older than a subsequent read. See the exact-tag `services/site/src/docs/content/references.mdx` for refresh cadence. Never mutate this cache.
 
 ### Attachment limits
 
 **Where:** `$OC/packages/core/src/session/prompt.ts`
 **Verify:** `curl -fsSL "$OC/packages/core/src/session/prompt.ts" | rg -n 'MAX_ATTACHMENT_BYTES'`
-**Trap:** the limit owner is the session prompt path, not reference configuration (`session/prompt.ts:107-110`); do not diagnose a large-file refusal by searching only reference code.
+**Trap:** the limit owner is the session prompt path, not reference configuration (`session/prompt.ts:121-125,214-225`); do not diagnose a large-file refusal by searching only reference code.

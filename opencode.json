@@ -1,0 +1,89 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "references": {
+    "hivemind-steward": {
+      "path": "../hivemind-steward-oc-devin-dev",
+      "description": "Sibling OpenCode V2 co-plugin owning Harness-as-Model execution for Devin and Antigravity ACP sessions (DEC-02 Option A; strictly read-only from substrate). Inspect src/core/native-binding.ts, src/delegation/native-registration.ts, src/protocol/**, and .planning/SPEC.md (REQ-HM-10, REQ-HM-21) for typed kv schemas, NATIVE_CONSUMED_KEY invariants, and ACP v1/v2 wire dialects."
+    },
+    "opencode-v2": {
+      "repository": "anomalyco/opencode",
+      "branch": "v2",
+      "description": "OpenCode V2 host source. Installed CLI and package pins: 2.4.4, exact release tag commit 5b84793faccfc258d866080ae3d9bdc3586c6ae9. Moving @v2 cache lags (HEAD 4617210822, newest cached tag v2.4.2 at fc31a48531); verify load-bearing APIs against installed node_modules/@opencode/*@2.4.4 and exact release raw files."
+    },
+    "opencode-v2-docs": {
+      "repository": "anomalyco/opencode",
+      "branch": "v2",
+      "description": "Official V2 documentation source at services/site/src/docs/content/** (pre-v2.4 checkouts used services/www/src/docs/content/**). Live guidance: https://opencode.ai/docs/."
+    },
+    "opencode-plugins-docs": {
+      "repository": "anomalyco/opencode",
+      "branch": "v2",
+      "description": "V2 plugin docs at services/site/src/docs/content/build/plugins/** (live at https://opencode.ai/docs/build/plugins/). Verify Promise server, TUI, and GUI contracts against installed @opencode/plugin@2.4.4 exports."
+    },
+    "sdk-types": {
+      "repository": "anomalyco/opencode",
+      "branch": "v2",
+      "description": "Canonical V2 type surface: packages/schema/src/**, packages/client/src/promise/**, and packages/plugin/src/promise/**. Match installed @opencode/{plugin,client,schema}@2.4.4 before updating fixtures or hooks."
+    },
+    "opentui-solid": {
+      "repository": "anomalyco/opentui",
+      "branch": "main",
+      "description": "Solid bindings for OpenTUI in packages/solid. Pinned to @opentui/solid 0.9.12 and solid-js 1.9.17 (exact tag v0.9.12 at 7c3f682, cache HEAD 81983f3 at v0.9.13). Note testRender defaults nativeSceneVerify: true and exposes async dispose()."
+    },
+    "opentui": {
+      "repository": "anomalyco/opentui",
+      "branch": "main",
+      "description": "OpenTUI renderer internals in packages/core: buffers, native scene verification, text measurement, and lifecycle. Pinned to @opentui/core 0.9.12."
+    },
+    "acp-registry": {
+      "repository": "agentclientprotocol/registry",
+      "branch": "main",
+      "description": "Official ACP Agents Registry catalog (main observed at 127ea139e7db33235068970792b9ccc041b7fc32, 46 agents). Always merge quarantine.json explicitly (build_registry.py retains quarantined rows), label .protocol-matrix/latest.json as v1-verified (PROTOCOL_VERSION=1 hardcoded), and enforce 3-state ArtifactIntegrityVerdict because sha256 is optional."
+    },
+    "acp-protocol": {
+      "repository": "agentclientprotocol/agent-client-protocol",
+      "branch": "main",
+      "description": "Official ACP v1 and v2 Preview protocol docs and schemas (main observed at 2c5a7601e8). Key security invariant at docs/protocol/v2/security.mdx:13: key security, quarantine, and dialect rules off client-resolved RegistryHarnessId, never wire initialize.info."
+    },
+    "acp-ts-sdk": {
+      "repository": "agentclientprotocol/typescript-sdk",
+      "branch": "main",
+      "description": "Official @agentclientprotocol/sdk TypeScript reference (main observed at 89a878b231). Root export covers stable ACP v1; ./experimental/v2 covers the stable ACP v2 Preview subset."
+    },
+    "t3code": {
+      "repository": "pingdotgg/t3code",
+      "branch": "main",
+      "description": "Comparative architecture reference only (MIT, main at 7b7ca65f9a; clean-room study — do not import Effect or copy verbatim). Reference for Orchestrator -> EventSink -> EffectOutbox single-writer SQLite WAL architecture, provider-acp-registry, and read-only statev2.sqlite schema."
+    },
+    "antigravity-cli": {
+      "repository": "google-antigravity/antigravity-cli",
+      "branch": "main",
+      "description": "Official Antigravity CLI docs and changelog (main at 184beb31c4, installed 1.5.23). Ground truth for HarnessProfile local-override precedence over registry antigravity-acp 1.5.2 (.par)."
+    },
+    "opencode-host-log": {
+      "path": "~/.local/share/opencode/log",
+      "hidden": true,
+      "description": "OpenCode host log directory. Diagnostic only — grep or tail it, never attach whole."
+    },
+    "opencode-host-storage": {
+      "path": "~/.local/share/opencode",
+      "hidden": true,
+      "description": "OpenCode host data root — strictly read-only forensic access to opencode.db (session_part, session_v2, kv), snapshot/, shell/, and tool-output/. Never write or VACUUM."
+    },
+    "opencode-host-tool-output": {
+      "path": "~/.local/share/opencode/tool-output",
+      "hidden": true,
+      "description": "Full text of host-truncated tool outputs (>2000 lines or >50 KiB), one file per result named tool_<id>."
+    },
+    "opencode-host-repos": {
+      "path": "~/.local/share/opencode/repos",
+      "hidden": true,
+      "description": "Root of shared read-only git checkouts backing opencode.json references (github.com/<owner>/<repo>[@branch])."
+    },
+    "t3code-local-storage": {
+      "path": "~/.t3",
+      "hidden": true,
+      "description": "Local T3 Code runtime and read-only SQLite store (~/.t3/userdata/statev2.sqlite; query strictly via readonly with WAL sidecars in place; never write, VACUUM, or read userdata/secrets/** or userdata/clerk/**)."
+    }
+  }
+}

@@ -16,7 +16,13 @@
 
 **Where:** `node_modules/@opencode/plugin/dist/promise/provider.d.ts`
 **Verify:** `rg -n 'ProviderEditor|readonly models|reload' node_modules/@opencode/plugin/dist/promise/provider.d.ts`
-**Trap:** declarations establish the client contract, not host resolution order. Follow `$OC/packages/core/src/model-resolver.ts` and `$OC/packages/core/src/tool/plugin/subagent.ts` for release-specific behavior; do not reuse the earlier 2.0.25 witness as 2.0.32 proof.
+**Trap:** declarations establish the client contract, not host resolution order. Follow `$OC/packages/core/src/model-resolver.ts` and `$OC/packages/core/src/tool/plugin/subagent.ts` for release-specific behavior; do not reuse an earlier witness as 2.4.3 runtime proof.
+
+### Host-substituted runtime modules
+
+**Where:** `node_modules/@opencode/plugin/dist/runtime-modules.js`
+**Verify:** `rg -n 'runtimePackages|gui/' node_modules/@opencode/plugin/dist/runtime-modules.js`
+**Trap:** loader substitutes only `effect` and `@opencode/plugin` (`runtime-modules.js:4`); other imports resolve from plugin `node_modules` and `gui/` is skipped (`:32-38`). Do not infer the 2.4.3 optional `vite`/`electron`/`vite-plugin-solid` peers (`package.json:92-95,107-118`) load in these lanes.
 
 ### VCS
 
