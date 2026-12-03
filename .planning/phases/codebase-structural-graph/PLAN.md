@@ -1,7 +1,9 @@
 # Remediation Plan: Phase E1.2 Codebase Structural Graph (`codebase-structural-graph`)
 
+> **Superseded (2026-12-04, DEC-06 Option C):** Folded into Epic E2 ([`.planning/SPEC.md`](../../SPEC.md) `SPEC-CTL-01`, `CTL0..CTL5`). Preserved as historical E1 audit record.
+
 **Date:** 2026-10-18
-**Status:** approved (`decisions.tsv` #6 / `/grill-with-docs` `A1..A4`)
+**Status:** superseded (`DEC-06` Option C -> Epic E2; historically approved `decisions.tsv` #6 / `/grill-with-docs` `A1..A4`)
 **Owning Phase:** `E1.2 codebase-structural-graph` (`REQ-SUB-09` .. `REQ-SUB-12`)
 **Audit Inputs:** `.audit/2026-10-18-uat-runtime-observation/{EVIDENCE.md,REPORT-product-design-gaps.md,REPORT-technical-smells.md}`
 

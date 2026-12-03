@@ -1,7 +1,9 @@
 # Remediation Plan: Phase E1.1 Trajectory & Working Memory (`trajectory-working-memory`)
 
+> **Superseded (2026-12-04, DEC-06 Option C):** Folded into Epic E2 ([`.planning/SPEC.md`](../../SPEC.md) `SPEC-CTL-01`, `CTL0..CTL5`). Preserved as historical E1 audit record.
+
 **Date:** 2026-10-18
-**Status:** approved (`decisions.tsv` #6 / `/grill-with-docs` `A1..A4`)
+**Status:** superseded (`DEC-06` Option C -> Epic E2; historically approved `decisions.tsv` #6 / `/grill-with-docs` `A1..A4`)
 **Owning Phase:** `E1.1 trajectory-working-memory` (`REQ-SUB-01` .. `REQ-SUB-08`)
 **Audit Inputs:** `.audit/2026-10-18-uat-runtime-observation/{EVIDENCE.md,REPORT-product-design-gaps.md,REPORT-technical-smells.md}`
 

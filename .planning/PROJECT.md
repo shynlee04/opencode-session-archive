@@ -1,40 +1,50 @@
+---
+id: PROJECT
+kind: project
+uri: hm://coding-projects/hivemind-substrate/project
+title: "Hivemind Substrate (`hivemind-substrate`)"
+status: active
+updated: 2026-12-04
+---
+
 # Hivemind Substrate (`hivemind-substrate`)
 
 <!-- Stable facts only. Volatile status belongs in STATE.md. -->
 
 ## What it is
 
-`hivemind-substrate` is the local-first Context and Working-Memory Substrate plugin for OpenCode V2. It unifies **The Spine** (append-only session transcripts, content-addressed `blobs/<sha256>.txt`, external `tool-output`/`shell` spills, OpenCode shadow worktree snapshot trees, and Git commits), **The Honeycomb** (`.session-archive/index.sqlite` indexing session/delegation lineage, `kv` native bindings, trajectory milestones, file touches, snapshot artifacts, verification receipts, AST code skeletons, PageRank repo maps, and Git temporal co-change matrices), and **Artifacts & Viewports** (step-watermark working-set pruning, 4-tier progressive disclosure recall for Strategist and Implementor viewports, and deterministic compaction continuity).
+`hivemind-substrate` is a **cross-agent-harness, four-layer context-management and trajectory orchestration control plane** (`FF3`: Hybrid Local Daemon + Thin OpenCode Plugin + Standalone Inspector UI, Phased Path A). It pairs a plain-English **Human Coordination Cockpit** (active agents/subagents in charge, plain-language timeline, interactive approvals & workflow nudges, NL steering/handoff routing, and ACP Registry catalog) with **agent-centric expert tooling** across **Layer 1** (Code & Test Intelligence: `intel.*`, `src/changes/` attribution), **Layer 2** (Living Core Governance & gated closeout), **Layer 3** (Project Synthesis KB & `kb_error_pattern`), and **Layer 4** (Cross-Harness Trajectory Control Plane & 3-way RRF hybrid recall).
 
 ## Core value
 
-After any number of tool turns, child delegations (`subagent`, `delegate-devin`, `hivemind-delegate`), or context compactions, both the Strategist (Orchestrator) and Implementor (Specialist) can prune active context noise without losing working-memory provenance and recover exact historical findings, prompts, uncommitted file drafts, diffs, and structural code skeletons with zero panic re-reading.
+Human operators coordinate multi-harness agents effortlessly without deciphering raw PageRank floats, AST symbol outlines, `[GOD FILE]` alerts, or token-math dumps — while AI agents and subagents receive surgical, cache-prefix-safe, token-budgeted code, governance, and trajectory memory across OpenCode, Steward-hosted Devin/Antigravity, generic ACP Registry peers, Claude Code, Codex, Cursor, and T3 Code.
 
-## Users and journeys
+## Dual personas & journeys
 
-- **Human operator (Vibe Coder / Engineer):** Runs multi-hour, multi-harness OpenCode sessions without manual `archive.persist` choreography, context-window thrashing, or post-compaction amnesia.
-- **Orchestrator agent (Strategist Viewport):** Reconciles 10 to 40+ delegated child trajectories across compactions by querying `TrajectoryMilestone` and `ProvenanceChain` records (`Finding -> Decision -> ProposedRepair -> FileTouch/Commit -> VerificationReceipt`) via `substrate.viewport`, distinguishing host `succeeded` claims from `semantic_status` (`mcp_init_failure`, `pre_prompt_refusal`) and `verified_status` (`verified_current`, `verified_stale_by_later_touch`).
-- **Specialist agent (Implementor Viewport):** Prunes intra-turn tool noise during 45+ step autonomous runs via `substrate.valve` assistant step watermarks (`anchorMessageID` + `blob:<sha256>` `FactBreadcrumb`s + Do-Not-Reread `WorkingMemoryManifest`) and inspects codebase structure via 4-tier progressive disclosure (`RepoMap`, Depth-2 `AstSkeleton`, `SymbolSlice`, `CoChangeCoupling`).
+- **Human operator (End-User Cockpit):** Sees active agents in charge, honest verified vs. claimed outcomes, plain-English timeline milestones, pending permission/drift actions, and routes natural-language steering or cross-harness handoffs in 1–2 keystrokes or 1 sentence (`VS-1`, `VS-2`, `VS-4`, `VS-5`).
+- **Session agent & subagents (Expert Tooling):** Receives `< 2 ms` provider-scoped `context` hook & `<= 600`-tok keyed `ctx.session.instructions.entry` onboarding (zero `event.system[0]` cache busting), `<= 180`-tok `execute.after` JIT skeleton footers, `<= 600–800`-tok `intel.{overview,impact,similar,drift}`, 2-call `src/changes/` `trace`, 3-way RRF `recall` + hard-capped `resolve`, and non-colliding `valve`/`compaction` (`VS-1..VS-5`).
 
 ## Constraints
 
-- Host runtime: OpenCode V2 (`@opencode/plugin` `2.0.32` Promise API, Bun v1.4.3 runtime, `bun:sqlite`).
-- Single-file bundle gate (`scripts/build.ts`): Compiles to a single self-contained `.ts` bundle (`external: ["bun:*", "node:*"]`). Uses `Bun.Transpiler` + pure-TS Depth-2 skeletonizer/PageRank (`+9.7 KB` total) with zero native C++ addons or sidecar `.wasm` files.
-- Read-only host DB: `~/.local/share/opencode/opencode.db` (`2.15 GB` WAL DB), `~/.local/share/opencode/snapshot/`, `~/.local/share/opencode/tool-output/`, and `~/.local/share/opencode/shell/` are strictly read-only sources.
-- Hook latency budget: `ctx.session.hook("context", ...)` runs on the synchronous critical path of every primary model turn and stays strictly in-memory (`< 2 ms`). Incremental SQLite persistence runs on explicit tool calls, `compaction` hooks, and background `session.status` (`idle`) / `session.compacted` events.
-- Archive locality: `.session-archive/` at the canonical project root (never inside `.opencode/` to avoid triggering host plugin hot-reload loops).
+- **Host & runtime:** OpenCode V2 (`@opencode/plugin@2.4.x`, `@opentui/solid@0.9.x`, Bun `1.4.5+`, `bun:sqlite`). Thin OpenCode server plugin keeps zero native addons; `substrate-daemon` isolates `Database.setCustomSQLite()` (`sqlite-vec`), `web-tree-sitter`, `@ast-grep/napi`, and `tsgo`/LSP (`ADR-004`, `ADR-006`).
+- **Strict read-only host sources:** `~/.local/share/opencode/opencode.db` (`session_part`, `kv`, `session_v2`), `snapshot/`, `tool-output/`, `shell/`, `~/.t3/userdata/statev2.sqlite`, and `~/.local/share/opencode/repos/**` are strictly `{ readonly: true }`. Never couple to `UNKNOWN / UNVERIFIED` private stores (`~/.claude/.../*.jsonl`, Cursor `state.vscdb`, `~/.codex/*.sqlite`).
+- **Single-writer SQLite WAL:** Only `CommandHandler` / `EffectWorker` opens `index.sqlite` / `substrate.sqlite` read-write (`PRAGMA journal_mode = WAL; busy_timeout = 5000`); all read tools, CLI queries, and UI snapshots open `{ readonly: true }`.
+- **Steward boundary:** `hivemind-steward-oc-devin-dev` remains a separate co-plugin owning `Harness-as-Model` ACP execution (`REQ-HM-01..24`, zero Settings UI). Substrate skips Steward-owned providers in `context`, yields `compaction` on `event.result`, and reads Steward `kv` read-only.
+- **Hook latency & archive locality:** `context` hook stays strictly in-memory (`< 2 ms`); `.session-archive/` stays at `<canonicalRoot>/.session-archive/` (never inside `.opencode/`).
 
 ## Non-goals
 
-- Replacing native Harness continuation state (continuing a foreign Devin or Antigravity session remains owned by `hivemind-steward-oc-devin-dev`'s ACP delegation driver).
-- Cloud-hosted vector indexing or external LLM calls during ingestion (100% local-first deterministic execution).
+- Rebuilding a full Electron desktop IDE, chat composer, or PTY multiplexer (`FF2` rejected).
+- Replacing `hivemind-steward`'s ACP `Harness-as-Model` execution, `WireDialect`, or `OAuth/authEpoch` custody.
+- Exposing raw PageRank, AST outlines, `[GOD FILE]`, or token-compression telemetry on human UI surfaces.
+- External LLM API spend during ingestion or indexing.
 
 ## Decisions and terms
 
-Glossary: `GLOSSARY.md` · Decision log / ADRs: `.planning/decisions.tsv` and `.planning/architecture/` · Live specs: see `.planning/ROADMAP.md`.
+Glossary: [`GLOSSARY.md`](../GLOSSARY.md) · Structure: [`STRUCTURE.md`](../STRUCTURE.md) · Spec: [`.planning/SPEC.md`](./SPEC.md) · Blueprint: [`.planning/architecture/CONTROL-PLANE-BLUEPRINT.md`](./architecture/CONTROL-PLANE-BLUEPRINT.md) · Decisions & ADRs: [`.planning/decisions.tsv`](./decisions.tsv) and [`.planning/architecture/`](./architecture/).
 
 ## Gates
 
-- Agent gate: `bun test` + `bun run typecheck`
-- Build for install: `bun run build`
-- Runtime proof: dogfooding in live OpenCode V2 sessions + owner UAT
+- Agent gate: `bun test` + `bun run typecheck` + structural boundary gate (`< 600` LOC target, `0` files `>= 1,000` LOC)
+- Build for install: `bun run build` / `bun run local-build`
+- Runtime proof: Wave 2 prototype verification (`prototype/human-cockpit/` + `prototype/agent-intel-daemon/`), live OpenCode + Steward co-load dogfooding, and owner UAT (`UAT_PENDING` -> `DONE` only on human acceptance).

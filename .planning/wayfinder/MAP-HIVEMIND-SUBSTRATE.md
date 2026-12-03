@@ -1,26 +1,42 @@
+---
+id: MAP-HIVEMIND-SUBSTRATE
+kind: wayfinder
+uri: hm://coding-projects/hivemind-substrate/wayfinder/MAP-HIVEMIND-SUBSTRATE
+title: "Wayfinder Map — hivemind-substrate"
+status: redirected_to_E2_spec_ready
+date: 2026-12-04
+---
+
 # Wayfinder Map — `hivemind-substrate`
 
-- **Status:** `resolved` (all prototype spikes `WF-SUB-01..07` and owner grill gate `WF-SUB-08` completed; transitioned to `to-spec` for Phases `E1.1..E1.3`)
-- **Updated:** 2026-10-18
+- **Status:** `redirected_to_E2_spec_ready` (Wave 1 `RF-SUB-04..09`, Wave 2 `prototype/human-cockpit/` & `prototype/agent-intel-daemon/`, `DEC-01..DEC-06` settled, `.planning/SPEC.md` `SPEC-CTL-01` & `ADR-004..006` drafted)
+- **Updated:** 2026-12-04
 
 ## Destination
 
-Build `hivemind-substrate` as the deterministic, programmatic context glue across **Agent Trajectory Memory** (sessions, multi-harness delegations across OpenCode/Devin/Antigravity, user intent pivots, decisions, verified vs reported outcomes) and **Codebase Structural Memory** (Depth-2 AST skeletons, PageRank RepoMap, Git commits, uncommitted shadow snapshots, and temporal co-change couplings). Enable vibe coders and orchestrators to switch harnesses or resume any session using high-level natural language without blind re-reading, opaque `ses_id` hunting, or ad-hoc shell scraping.
+Build `hivemind-substrate` as a **dual-persona, cross-agent-harness, four-layer context-management and trajectory orchestration control plane** (`Epic E2`, `FF3` Hybrid Local Daemon + Thin OpenCode Plugin + Standalone Inspector UI) integrated cleanly with `hivemind-steward-oc-devin-dev` and `agentclientprotocol/registry`. Human operators coordinate agents, steer in plain English, approve/unblock actions, and trigger automated cross-harness handoffs without raw compiler/graph telemetry leaks, while AI agents/subagents consume bounded `intel.*`, `trace`, `recall`, `valve`, and cache-safe `instructions.entry` tooling across all 8 harnesses.
 
 ## Notes
 
-- **Why we are in `/wayfinder` (and NOT yet in `to-spec`):** All three existing artifacts in this repo ([`src/plugin.ts`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/src/plugin.ts), [`.opencode/plugins/context-prune.ts`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.opencode/plugins/context-prune.ts), and [`.opencode/plugins/compaction-continuity.ts`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.opencode/plugins/compaction-continuity.ts)) are living prototypes. We have completed the forensic postmortem and benchmark research (`WF-SUB-R01..R04`), and must now run focused prototype spikes (`WF-SUB-01..07`) against the real exported sessions (`session-bcad339b`, `session-a35adea6`) and manifested `.session-archive/index.sqlite` before locking ADRs (`WF-SUB-08`) or writing a formal phase `SPEC.md`.
+- **Historical `E1` Note (superseded by `Epic E2` / `SPEC-CTL-01`):** Prior to the `2026-12-04` redirection (`REDIRECTION-DECISION-MAP.md`, `WF-SUB-12`), `WF-SUB-01..08` unified [`src/plugin.ts`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/src/plugin.ts), `.opencode/plugins/context-prune.ts`, and `.opencode/plugins/compaction-continuity.ts` into the `E1.1..E1.3` plugin baseline. Those legacy `E1` specs and `WF-SUB-10` are now folded into [`.planning/SPEC.md`](../SPEC.md) (`REQ-CTL-01..11`).
 - **Research Records Completed:**
   - [`WF-SUB-R01-forensic-dual-plugin-collision.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/wayfinder/research/WF-SUB-R01-forensic-dual-plugin-collision.md)
   - [`WF-SUB-R02-host-storage-kv-snapshots-spills.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/wayfinder/research/WF-SUB-R02-host-storage-kv-snapshots-spills.md)
   - [`WF-SUB-R03-codebase-memory-ast-pagerank-cochange.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/wayfinder/research/WF-SUB-R03-codebase-memory-ast-pagerank-cochange.md)
   - [`WF-SUB-R04-domain-model-and-viewport-matrix.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/wayfinder/research/WF-SUB-R04-domain-model-and-viewport-matrix.md)
-- **Accepted ADRs (Verified by `WF-SUB-01..07` & Approved in `WF-SUB-08`):**
-  - [`ADR-001-three-layer-context-substrate.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/architecture/ADR-001-three-layer-context-substrate.md) (`accepted`)
-  - [`ADR-002-step-watermark-valve-and-breadcrumb-handles.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/architecture/ADR-002-step-watermark-valve-and-breadcrumb-handles.md) (`accepted`)
-  - [`ADR-003-bun-native-codebase-structural-graph.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/architecture/ADR-003-bun-native-codebase-structural-graph.md) (`accepted`)
+- **Historical `E1` ADRs (Verified by `WF-SUB-01..07` & Approved in `WF-SUB-08`; extended/amended for `E2` by `ADR-004..006`):**
+  - [`ADR-001-three-layer-context-substrate.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/architecture/ADR-001-three-layer-context-substrate.md) (`historical E1 — extended by ADR-004`)
+  - [`ADR-002-step-watermark-valve-and-breadcrumb-handles.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/architecture/ADR-002-step-watermark-valve-and-breadcrumb-handles.md) (`historical E1 — amended by ADR-006`)
+  - [`ADR-003-bun-native-codebase-structural-graph.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/architecture/ADR-003-bun-native-codebase-structural-graph.md) (`historical E1 — extended by ADR-006`)
 
-## Decisions so far
+## Redirection & Settled Wave 1–3 Records (2026-12-04)
+
+- **Decision Map & Directives:** [`REDIRECTION-DECISION-MAP.md`](./REDIRECTION-DECISION-MAP.md) (`DEC-01..DEC-06` settled), [`WF-SUB-12-redirection-directives.md`](./WF-SUB-12-redirection-directives.md) (`active_spec_ready`)
+- **Research & Prototypes:** [`research/INDEX.md`](../research/INDEX.md) (`RF-SUB-01..09`, `prototype/human-cockpit/`, `prototype/agent-intel-daemon/`)
+- **Authoritative Spec & Blueprint:** [`SPEC.md`](../SPEC.md) (`SPEC-CTL-01`, `REQ-CTL-01..11`), [`CONTROL-PLANE-BLUEPRINT.md`](../architecture/CONTROL-PLANE-BLUEPRINT.md), [`ADR-004..006`](../architecture/ADR-004-hybrid-daemon-and-steward-coplugin-boundary.md)
+- **Disposition of `E1` (`DEC-06` Option C):** Legacy `E1.1..E1.3` specs/UAT and `WF-SUB-10` are superseded and folded into `SPEC-CTL-01` (`E2.0..E2.5`).
+
+## Historical `E1` Decisions (`2026-10-18`) & `WF-SUB-01..08`
 
 | # | Decision | Evidence / Reference |
 |---|---|---|
@@ -51,4 +67,4 @@ Build `hivemind-substrate` as the deterministic, programmatic context glue acros
 
 - Mutating `~/.local/share/opencode/opencode.db` (always opened `{ readonly: true }`).
 - External LLM API calls or vector embedding spend inside `hivemind-substrate` hooks.
-- Native C++ Tree-sitter bindings or external `.wasm` files that break single-file Bun plugin distribution.
+- Native C++ Tree-sitter bindings or external `.wasm` files inside the **thin OpenCode plugin bundle** (per `DEC-04` Option C, native/WASM analyzers such as `web-tree-sitter`, `@ast-grep/napi`, and `sqlite-vec` are excluded from the single-file plugin bundle and allowed exclusively inside the isolated `E2.5` `substrate-daemon` process).

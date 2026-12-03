@@ -2,13 +2,15 @@
 kind: uat
 phase: viewport-synthesis-compaction
 engineering: ENGINEERING_VERIFIED
-acceptance: UAT_PENDING
+acceptance: superseded
 candidate: de42f87
 snapshot: dist/session-archive.ts
-updated: 2026-10-18T20:46:00+07:00
+updated: 2026-12-04
 ---
 
 # UAT: Phase E1.3 Viewport Synthesis & Compaction Continuity
+
+> **Superseded (2026-12-04, DEC-06 Option C):** Legacy `E1.3` `2.0.32` UAT is superseded and folded into Epic E2 ([`.planning/SPEC.md`](../../SPEC.md) `SPEC-CTL-01`, `CTL0..CTL5`). Historical `2026-10-18` `ENGINEERING_VERIFIED` evidence is preserved below.
 
 ## Engineering evidence
 

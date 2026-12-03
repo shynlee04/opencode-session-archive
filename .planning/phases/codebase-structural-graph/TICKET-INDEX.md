@@ -1,5 +1,7 @@
 # Ticket Index: Phase E1.2 — `codebase-structural-graph`
 
+> **Superseded (2026-12-04, DEC-06 Option C):** Folded into Epic E2 ([`.planning/SPEC.md`](../../SPEC.md) `SPEC-CTL-01`, `CTL0..CTL5`). Preserved as historical E1 audit record.
+
 - **Spec:** [`SPEC.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/phases/codebase-structural-graph/SPEC.md) (`REQ-SUB-09` .. `REQ-SUB-12`)
 - **Independent Review:** [`../trajectory-working-memory/reviews/SPEC-REVIEW.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/phases/trajectory-working-memory/reviews/SPEC-REVIEW.md) (`PASS`)
 - **ADRs:** [`ADR-003`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/architecture/ADR-003-bun-native-codebase-structural-graph.md)

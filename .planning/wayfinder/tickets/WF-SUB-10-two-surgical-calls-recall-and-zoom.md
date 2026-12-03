@@ -1,11 +1,10 @@
 # WF-SUB-10: Two Surgical Calls — `substrate.recall` + `substrate.zoom`
 
 - **ID:** `WF-SUB-10`
-- **Labels:** `wayfinder`, `wayfinder:slice`, `wayfinder:owner-approval-pending`
-- **Status:** `proposed — awaiting owner approval`
-- **Depends on:** `WF-SUB-09`
-- **Owning Phase:** `E1.3 viewport-synthesis-compaction` (`REQ-SUB-13`, `REQ-SUB-17`)
-- **Evidence Input:** [`WF-SUB-09`](../WF-SUB-09-orchestrator-recall-failure-observation.md) · [`RF-SUB-02`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/research/RF-SUB-02-archive-recall-reality-check.md)
+- **Labels:** `wayfinder`, `wayfinder:slice`, `superseded`
+- **Status:** `superseded_folded_into_spec` (folded into [`.planning/SPEC.md`](../../SPEC.md) `REQ-CTL-03`, `REQ-CTL-10` and `ADR-004`/`ADR-006` per `DEC-06` Option C on `2026-12-04`)
+- **Owning Phase:** Historical `E1.3` -> folded into `Epic E2` (`E2.0`, `E2.5`)
+- **Evidence Input:** [`WF-SUB-09`](./WF-SUB-09-orchestrator-recall-failure-observation.md) · [`RF-SUB-02`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/research/RF-SUB-02-archive-recall-reality-check.md)
 - **Owner grill:** beneficiary = **orchestrator agent** · win = **all four failure factors**, each matched to the purpose it is expected to deliver · not framed as a tooling-count question · signal must be **thin and automatically injected**
 
 ## Purpose
@@ -33,7 +32,7 @@ and remove every agent-facing surface that invites a call that cannot pay off.
 
 ## Scope — Out (tracked, not fixed here)
 
-→ [`WF-SUB-11`](../WF-SUB-11-tracked-cross-cutting-regressions.md).
+→ `WF-SUB-11` (not materialized as a separate ticket; cross-cutting regression invariants folded into `SPEC-CTL-01`).
 
 ## Acceptance (falsifiable, one row per owner factor)
 
@@ -61,6 +60,14 @@ bun test test/recall.test.ts test/plugin.test.ts && bun run typecheck && bun run
 Credential: `NPM_HMOC_STEWARD_KEY` in `.env`, consumed by `.npmrc` (`${NPM_HMOC_STEWARD_KEY}`).
 Auth verified as user `hivemind-steward`. Publish is a separate gate from implementation.
 
+## Disposition (`DEC-06` Targeted Fold — 2026-12-04)
+
+This ticket is **superseded and folded** into [`SPEC-CTL-01`](../../SPEC.md) without separate `2.0.32` execution. Its four validated invariants live on directly in `Epic E2`:
+1. Index `delegation_turn.response_blob` + cross-harness summaries in FTS5/RRF (`REQ-CTL-10`).
+2. Address child sessions directly without root collapse (`REQ-CTL-10`).
+3. Enforce hard `maxTokens` + `truncated: true` inside `resolve` / `intel.*` / `recall` (`REQ-CTL-08`, `REQ-CTL-10`).
+4. Fail loudly on unknown actions and unknown CLI flags with zero silent `status` fallback (`REQ-CTL-03`).
+
 ## Next
 
-Owner approval → implementation ticket `VSC-R7` under `E1.3`.
+Proceed under [`SPEC.md`](../../SPEC.md) (`REQ-CTL-03`, `REQ-CTL-10`) via `/to-tickets` after `spec-review` passes.

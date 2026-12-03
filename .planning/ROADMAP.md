@@ -1,21 +1,43 @@
+---
+id: ROADMAP
+kind: roadmap
+uri: hm://coding-projects/hivemind-substrate/roadmap
+title: "Roadmap: hivemind-substrate"
+status: active
+updated: 2026-12-04
+---
+
 # Roadmap: hivemind-substrate
 
-Updated: 2026-10-18. One row per phase; requirements live in each phase's SPEC.md.
+Updated: 2026-12-04. One row per phase; authoritative requirements live in [`.planning/SPEC.md`](./SPEC.md) (`SPEC-CTL-01`).
 Status values: `planned`, `active`, `done`, `empty`, `superseded`, `deferred`.
 
-## E1 Unified Context & Working-Memory Substrate (`active`)
+---
 
-- **Outcome (PM):** Unify session/delegation archival (`opencode-session-archive`), intra-turn working-set pruning (`opencode-context-prune`), compaction continuity (`compaction-continuity.ts`), and structural codebase viewports (`Bun.Transpiler` Depth-2 AST Skeletons, PageRank Repo Map, Git Co-Change) into one local-first OpenCode V2 substrate; success signal: zero-reread intra-turn pruning on 45+ step turns, deterministic post-compaction audit recovery across multi-harness children (including uncommitted draft recovery and false-positive completion detection), and `< 200 ms` incremental indexing.
-- **Non-goals:** Cross-harness native trajectory migration; cloud-dependent or native-C++-addon indexing.
-- **Seams (architect):** `src/spine/` (incremental `opencode.db` + `kv` bindings + shadow snapshot blobs + `tool-output`/`shell` spills + `blobs/`), `src/honeycomb/` (`index.sqlite` relational & provenance store + `Bun.Transpiler` Depth-2 AST skeletonizer + PageRank + `git log` co-change matrix), `src/viewports/` (`substrate.viewport` + `substrate.valve` tools, step-watermark `context` hook, and `compaction` continuity hook).
-- **Depends on:** none
+## E2 Cross-Harness Dual-Persona Control Plane (`active`)
 
-| Phase | Slug | Status | Depends on | Spec |
+- **Outcome (PM):** Transform `hivemind-substrate` (`FF3` Phased Path A) into a dual-persona, four-layer context-management and trajectory orchestration control plane across 8 harnesses—giving human operators a zero-leak 4-tab Coordination Cockpit, NL steering/handoff routing, interactive approvals/drift nudges, and an ACP Registry catalog (`VS-1..VS-5`), while giving AI agents `< 2 ms` Steward-compatible hooks, `session_part` visibility, `intel.*` structural intelligence, `src/changes/` attribution, cache-safe `instructions.entry` onboarding, gated closeout receipts, and 3-way RRF `recall` (`REQ-CTL-01..11`).
+- **Non-goals:** Rebuilding a full Electron IDE/composer (`FF2`); absorbing Steward's ACP `Harness-as-Model` execution (`DEC-02`); parsing `UNKNOWN / UNVERIFIED` private harness stores; external LLM indexing spend.
+- **Seams (architect):** `src/spine/` + `src/changes/` (L4 ingestion & SHA-256 attribution), `src/honeycomb/` (L1 `CodeLanguageAnalyzer`, `outbox-repo`, WAL), `src/governance/` & `src/kb/` (L2/L3), `src/control/` & `src/tui/` (Human Coordination Cockpit & NL Intent Router), `src/registry/` (ACP Registry Hybrid + `HarnessProfile` overrides), `src/daemon/` (Phase `E2.5` single-writer WAL, MCP, HTTP/WS, Tier-2 adapters). See [`CONTROL-PLANE-BLUEPRINT.md`](./architecture/CONTROL-PLANE-BLUEPRINT.md).
+- **Depends on:** Independent Stage-1 `spec-review` **`PASS`** recorded at [`.planning/reviews/SPEC-REVIEW.md`](./reviews/SPEC-REVIEW.md); ready for `/to-tickets` (`CTL0..CTL5`).
+
+| Phase | Slug | Vertical Slice / Focus | Status | Depends on | Requirements |
+|---|---|---|---|---|---|
+| `E2.0` | `core-stabilization-and-steward-coexistence` | `session_part` + typed `kv` fix, `< 2 ms` Steward-scoped `context` hook, `0` sync-on-read, `Command -> Outbox`, `< 600` LOC split of 9 monoliths, `@opencode/*@2.4.x` + `@opentui@0.9.x`, boundary tests | `planned` | `SPEC-REVIEW.md` (`PASS`) | `REQ-CTL-01`, `REQ-CTL-02`, `REQ-CTL-03`, `REQ-CTL-04` |
+| `E2.1` | `human-coordination-cockpit-and-nl-steering` | `VS-1`: 4-tab Coordination Cockpit (`1:Agents..4:Harnesses`), 4-row sidebar, `<= 65`-char pill, zero mechanical leaks, honest verified/claimed labels, NL intent router & keybinds | `planned` | `E2.0` | `REQ-CTL-05`, `REQ-CTL-06` |
+| `E2.2` | `cross-harness-handoff-and-acp-registry` | `VS-2` + Tier-1 `VS-5`: `< 1,200`-tok `HandoffPacket` (0 foreign IDs; live across Tier-1 OpenCode/Steward/opted-in ACP + staged/copyable for Tier-2 CLIs), `compaction` continuity, ACP Registry loader + fail-closed SHA-256 + host CLI overrides | `planned` | `E2.0`, `E2.1` | `REQ-CTL-07`, `REQ-CTL-11` |
+| `E2.3` | `agent-code-and-test-intelligence` | `VS-3`: Agent-only `intel.{overview,impact,similar,drift}`, `<= 180`-tok `execute.after` JIT footer, `src/changes/` `trace`, `CodeLanguageAnalyzer` Tier-0 -> outbox | `planned` | `E2.0` | `REQ-CTL-08` |
+| `E2.4` | `living-governance-kb-and-action-automation` | `VS-4`: `GovernanceReadiness`, YAML + `hm://` `governance_*` graph, `<= 600`-tok `instructions.entry`, `kb_error_pattern`, Action Inbox nudges, `verifyCloseoutReceipt` gate | `planned` | `E2.1`, `E2.3` | `REQ-CTL-09` |
+| `E2.5` | `hybrid-daemon-rrf-recall-and-tier2-harnesses` | `VS-5` Full: `substrate-daemon` (`setCustomSQLite`/`sqlite-vec` + `Float32Array`, MCP, HTTP/WS replay), 3-way RRF `recall` + `WF-SUB-10` invariants, Tier-1/2 `CodeLanguageAnalyzer`, Tier-2 harnesses (Claude/Codex/Cursor/T3) | `planned` | `E2.2`, `E2.3`, `E2.4` | `REQ-CTL-10`, `REQ-CTL-11` |
+
+---
+
+## E1 Unified Context & Working-Memory Substrate (`superseded` by `DEC-06` -> folded into `E2`)
+
+> **Disposition (`DEC-06` Option C, 2026-12-04):** Legacy `E1.1..E1.3` `2.0.32` UAT and `WF-SUB-10` are superseded and folded into `Epic E2` (`SPEC-CTL-01`). Core `src/changes/`, `primitives.ts`, `rpc.ts`, `cochange`/`pagerank`, and `WF-SUB-10` invariants carry forward.
+
+| Phase | Slug | Status | Depends on | Historical Spec |
 |---|---|---|---|---|
-| E1.1 | `trajectory-working-memory` | `active` | none | `.planning/phases/trajectory-working-memory/SPEC.md` |
-| E1.2 | `codebase-structural-graph` | `active` | E1.1 | `.planning/phases/codebase-structural-graph/SPEC.md` |
-| E1.3 | `viewport-synthesis-compaction` | `active` | E1.1, E1.2 | `.planning/phases/viewport-synthesis-compaction/SPEC.md` |
-
-## Deferred
-
-- `semantic-vector-lightrag`: Dense vector embeddings (`sqlite-vec`) and LLM-driven entity extraction; deferred in favor of deterministic `bun:sqlite` FTS5 BM25 + AST/PageRank/Co-Change graph to preserve single-file bundle portability and `< 200 ms` latency; would join E1.
+| E1.1 | `trajectory-working-memory` | `superseded` | none | `.planning/phases/trajectory-working-memory/SPEC.md` |
+| E1.2 | `codebase-structural-graph` | `superseded` | E1.1 | `.planning/phases/codebase-structural-graph/SPEC.md` |
+| E1.3 | `viewport-synthesis-compaction` | `superseded` | E1.1, E1.2 | `.planning/phases/viewport-synthesis-compaction/SPEC.md` |

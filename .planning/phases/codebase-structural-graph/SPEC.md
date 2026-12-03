@@ -1,8 +1,10 @@
 # Phase E1.2 specification: Codebase structural graph (`codebase-structural-graph`)
 
+> **Superseded (2026-12-04, DEC-06 Option C):** Folded into Epic E2 ([`.planning/SPEC.md`](../../SPEC.md) `SPEC-CTL-01`, `CTL0..CTL5`). Preserved as historical E1 audit record.
+
 - **Phase:** `E1.2` (`codebase-structural-graph`, ticket prefix `CSG`)
 - **Epic:** `E1` Unified Context & Working-Memory Substrate
-- **Status:** `draft (ready for spec-review)`
+- **Status:** `superseded` (`DEC-06` Option C -> `.planning/SPEC.md` `SPEC-CTL-01`)
 - **Depends on:** Phase `E1.1` (`trajectory-working-memory`, [`SPEC.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/phases/trajectory-working-memory/SPEC.md))
 - **Requirements:** `REQ-SUB-09`, `REQ-SUB-10`, `REQ-SUB-11`, `REQ-SUB-12`
 - **Authoritative inputs:** [`GLOSSARY.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/GLOSSARY.md), [`PROJECT.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/PROJECT.md), [`ROADMAP.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/ROADMAP.md), [`ADR-001`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/architecture/ADR-001-three-layer-context-substrate.md), [`ADR-003`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/architecture/ADR-003-bun-native-codebase-structural-graph.md), [`WF-SUB-05`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/wayfinder/tickets/WF-SUB-05-bun-transpiler-depth2-ast-skeletonizer.md), [`WF-SUB-06`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/wayfinder/tickets/WF-SUB-06-pagerank-repomap-and-git-cochange-couplings.md), [`WF-SUB-08`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/wayfinder/tickets/WF-SUB-08-substrate-surface-and-cross-harness-switching-grill.md)

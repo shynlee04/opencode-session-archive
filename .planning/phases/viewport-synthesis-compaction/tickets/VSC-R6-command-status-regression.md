@@ -2,7 +2,7 @@
 id: VSC-R6
 phase: viewport-synthesis-compaction
 title: Restore inspector commands and truthful session status
-status: verified
+status: superseded
 dependencies: []
 github_issue: null
 owner: current-session

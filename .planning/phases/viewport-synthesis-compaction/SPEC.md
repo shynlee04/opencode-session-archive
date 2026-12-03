@@ -1,8 +1,10 @@
 # Phase E1.3 specification: Viewport synthesis and compaction continuity (`viewport-synthesis-compaction`)
 
+> **Superseded (2026-12-04, DEC-06 Option C):** Folded into Epic E2 ([`.planning/SPEC.md`](../../SPEC.md) `SPEC-CTL-01`, `CTL0..CTL5`). Preserved as historical E1 audit record.
+
 - **Phase:** `E1.3` (`viewport-synthesis-compaction`, ticket prefix `VSC`)
 - **Epic:** `E1` Unified Context & Working-Memory Substrate
-- **Status:** `draft (ready for spec-review)`
+- **Status:** `superseded` (`DEC-06` Option C -> `.planning/SPEC.md` `SPEC-CTL-01`)
 - **Depends on:** Phase `E1.1` (`trajectory-working-memory`, [`SPEC.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/phases/trajectory-working-memory/SPEC.md)), Phase `E1.2` (`codebase-structural-graph`, [`SPEC.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/phases/codebase-structural-graph/SPEC.md))
 - **Requirements:** `REQ-SUB-13`, `REQ-SUB-14`, `REQ-SUB-15`, `REQ-SUB-16`, `REQ-SUB-17`, `REQ-SUB-18`
 - **Authoritative inputs:** [`GLOSSARY.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/GLOSSARY.md), [`PROJECT.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/PROJECT.md), [`ROADMAP.md`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/ROADMAP.md), [`ADR-001`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/architecture/ADR-001-three-layer-context-substrate.md), [`ADR-002`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/architecture/ADR-002-step-watermark-valve-and-breadcrumb-handles.md), [`ADR-003`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/architecture/ADR-003-bun-native-codebase-structural-graph.md), [`WF-SUB-01`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/wayfinder/tickets/WF-SUB-01-semantic-session-digest-and-vibe-navigation.md), [`WF-SUB-07`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/wayfinder/tickets/WF-SUB-07-compaction-continuity-and-provenance-reconciler.md), [`WF-SUB-08`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/wayfinder/tickets/WF-SUB-08-substrate-surface-and-cross-harness-switching-grill.md)
