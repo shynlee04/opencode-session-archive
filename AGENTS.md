@@ -1,61 +1,55 @@
+<!-- agents-md: class=root -->
 # AGENTS.md
 
-Standalone OpenCode V2 Context & Working-Memory Substrate plugin (`hivemind-substrate`).
-Unifies **The Spine** (deterministic JSONL transcript archive, content-addressed `blobs/<sha256>.txt`, OpenCode shadow worktree Git trees, external `tool-output`/`shell` spills, and `.git` commit history), **The Honeycomb** (`.session-archive/index.sqlite` indexing session/delegation lineage, `kv` bindings, trajectory milestones, user prompts, tool calls, file touches, snapshot artifacts, verification receipts, AST code skeletons, PageRank repo maps, and Git temporal co-change matrices), and **Artifacts & Viewports** (step-watermark working-set pruning, 4-tier progressive disclosure recall for Strategist and Implementor viewports, and deterministic compaction continuity).
+Cross-agent-harness, four-layer context-management and trajectory orchestration control plane (`hivemind-substrate`).
 
-Read `GLOSSARY.md` before naming anything. Read `.opencode/AGENTS.md` for standing operating posture.
+> **Current Stage (`2026-12-04`):** Stack aligned to `@opencode/{client,plugin,theme}@2.4.4`, `@opentui/{core,solid}@0.9.12`, `solid-js@1.9.17`, `bun@1.4.5` (`bun-types@1.4.5`), and `typescript@5.9.3`. Authoritative Epic `E2` spec ([`.planning/SPEC.md`](./.planning/SPEC.md) `SPEC-CTL-01`, `PASS` in [`.planning/reviews/SPEC-REVIEW.md`](./.planning/reviews/SPEC-REVIEW.md)) is sliced into **17 TDD tickets** (`CTL0-01..CTL5-03`) across `E2.0..E2.5`. Start implementation at frontier root `CTL0-01`.
+
+Read [`GLOSSARY.md`](./GLOSSARY.md) (ubiquitous domain terms; never redefine them here) and [`STRUCTURE.md`](./STRUCTURE.md) (current baseline vs target E2 deep-module map) before naming or restructuring anything.
 
 ## Agent skills
 
-- **Issue tracker:** Local ticket files under `.planning/phases/<slug>/tickets/` + upstream `shynlee04/hivemind-steward-oc-devin-dev`. See `docs/agents/issue-tracker.md`.
-- **Labels:** `ticket` + `phase:<slug>`; no separate triage label vocabulary. See `docs/agents/triage-labels.md`.
-- **Domain docs:** Single context; `GLOSSARY.md`, `.planning/architecture/`, `.planning/decisions.tsv`, and `docs/teach-me/`. See `docs/agents/domain.md`.
-- **Artifacts:** `.planning/` root (`PROJECT.md`, `ROADMAP.md`, `STATE.md`), phase prefixes `TWM`/`CSG`/`VSC`. See `docs/agents/artifacts.md`.
+- **Issue tracker:** Local ticket files under `.planning/phases/<slug>/tickets/` (`github_issue: null` until remote/labels authorized). See [`docs/agents/issue-tracker.md`](./docs/agents/issue-tracker.md).
+- **Labels:** `ticket` + `phase:<slug>`; no separate triage label vocabulary. See [`docs/agents/triage-labels.md`](./docs/agents/triage-labels.md).
+- **Domain docs:** Single context; `GLOSSARY.md`, `STRUCTURE.md`, `.planning/SPEC.md`, `.planning/architecture/`, and `.planning/decisions.tsv`. See [`docs/agents/domain.md`](./docs/agents/domain.md).
+- **Artifacts:** `.planning/` root (`PROJECT.md`, `ROADMAP.md`, `STATE.md`), active `E2` prefixes `CTL0`–`CTL5` (`TWM`/`CSG`/`VSC` superseded per `DEC-06`). See [`docs/agents/artifacts.md`](./docs/agents/artifacts.md).
+- **Harness & agents:** Antigravity `.agents/{rules,skills}.json`, `opencode.json` parent inheritance + 17 references, refreshed local `2.4.4`/`0.9.12` stack skills, and 5-role `inherit` routing. See [`docs/agents/harness-and-agents.md`](./docs/agents/harness-and-agents.md).
 
-## Architecture
+## WHERE TO LOOK
 
-| File / Module | Owns |
-|---|---|
-| `src/plugin.ts` | Thin shell: plugin `setup`, tool registration (`substrate.viewport`, `substrate.valve`, `archive.persist`, `ctx.context-prune`), lifecycle hooks (`context`, `compaction`, `tool.execute.after`, `event.subscribe`), option parsing. Imports of `@opencode/plugin` are type-only - the host supplies the runtime module. |
-| `src/changes/` | Live project-agnostic change-set & actor trace (`model.ts`, `git.ts`, `host-ledger.ts`, `store.ts`, `trace.ts`): 2-call disclosure (`signal` -> `package` -> `leaf`) over git + host tool ledger with `HEAD`-seeded edit hash-chains, test/build verification `evidence`, and subagent `actors` conclusions. |
-| `src/archive/index.ts` | Incremental `persist()` driver: walk up to the root, flatten the tree, write JSONL + `info.json` + blobs + `index.sqlite` gated by `(session_id, max_seq, source_updated_at)` watermarks. |
-| `src/archive/source.ts` | `SessionSource` seam + `sqliteSource(dbPath)`: read-only `bun:sqlite` access to `~/.local/share/opencode/opencode.db` (`project`, `session_v2`, `session_message`, `kv`). Validates required columns up front; throws `session-archive: host schema drift: <table>.<column> missing`. |
-| `src/archive/normalize.ts` | `session_message` rows -> archive records (`user | assistant | skill | shell | context | compaction | boundary | unknown`), blob sinking (including external `tool-output`/`shell` spills and shadow snapshot file blobs), delegation facts, and trajectory milestones. |
-| `src/archive/layout.ts` | Archive file layout + lane classification (`root`/`nested`/`external` vs the canonical project root). |
-| `src/archive/index-db.ts` | `index.sqlite` DDL, incremental watermark sync, lineage & structural tables (`session`, `delegation`, `milestone`, `file_touch`, `snapshot_artifact`, `verification_receipt`, `provenance_edge`, `working_valve_state`, `code_file`, `code_symbol`, `code_edge`, `git_cochange`). |
-| `.opencode/plugins/context-prune.ts` | Prototype working-set valve being unified into `src/` (assistant step watermark, fact breadcrumbs, Do-Not-Reread Working-Memory Manifest). |
-| `.opencode/plugins/compaction-continuity.ts` | Prototype compaction continuity prompt contract being unified into `src/` over `index.sqlite`. |
-| `test/helpers.ts` | Host DDL copied verbatim from OpenCode (`sqlite3 opencode.db ".schema ..."`), fixture builders. |
+| Area / Intent | Location | Notes |
+|---|---|---|
+| Package server entry & plugin shell | `index.ts`, `src/plugin.ts` | `@opencode/plugin@2.4.4` Promise seam; `src/plugin.ts` keeps `@opencode/*` type-only |
+| OpenTUI Solid entry & RPC | `tui.tsx`, `src/rpc.ts`, `src/tui/` | `@opentui/solid@0.9.12`; zero `bun:sqlite` imports allowed in UI |
+| CLI & live change-set trace | `src/cli.ts`, `src/changes/` | Project-agnostic git + host-ledger SHA-256 attribution and 2-call trace |
+| Archive & spine ingestion | `src/archive/`, `src/spine/` | Host DB reader, normalizer, step-watermark valve, SQLite index |
+| Codebase structural graph | `src/honeycomb/` | Subsystem guide in [`src/honeycomb/AGENTS.md`](./src/honeycomb/AGENTS.md) |
+| Continuity, digest & briefs | `src/viewports/` | Subsystem guide in [`src/viewports/AGENTS.md`](./src/viewports/AGENTS.md) |
+| Wave 2 evidential spikes | `prototype/human-cockpit/`, `prototype/agent-intel-daemon/` | Leaf guides in [`prototype/human-cockpit/AGENTS.md`](./prototype/human-cockpit/AGENTS.md) and [`prototype/agent-intel-daemon/AGENTS.md`](./prototype/agent-intel-daemon/AGENTS.md) |
+| Build, snapshot & installer | `scripts/build.ts`, `scripts/local-build.mjs`, `bin/install.mjs` | Zero non-builtin runtime imports in `dist/session-archive.ts` |
+| Active E2 spec, blueprint & tickets | `.planning/SPEC.md`, `.planning/architecture/CONTROL-PLANE-BLUEPRINT.md`, `.planning/STATE.md` | Frontier root `CTL0-01` under `.planning/phases/core-stabilization-and-steward-coexistence/` |
 
-## Host contract facts (verified against OpenCode v2.0.32)
+## ARCHITECTURE & HOST CONTRACTS
 
-- All delegation tools (`subagent`, `delegate-devin`, `hivemind-delegate`) record the child session in `state.metadata.sessionID`; `input.sessionID` means "continue an existing child" (`mode: continue`, else `spawn`). Harness comes from the child's `model.providerID` (`devin-native` -> devin, `antigravity-native` -> antigravity, else opencode); `hivemind-delegate` may also carry `input.harness`.
-- Durable foreign session bindings (`foreignSessionID`, `turn`, `phase`, `foreignAck`, `consumedInputs`, `servingWitness`) live in `opencode.db` table `kv` under `plugin:<utf16be-hex>:bindings/<childSessionID>` and `delegate-mode/child/<childSessionID>`.
-- Message types in `@opencode/schema`: `user`, `assistant`, `skill`, `shell`, `synthetic`, `system`, `compaction`, `idle`, `agent-switched`, `model-switched`, `location-switched`.
-- `Assistant.snapshot` (`start`/`end`) are Git `tree` SHAs in OpenCode's shadow bare repo (`~/.local/share/opencode/snapshot/<project_id>/<sha1(directory)>/`), not project `.git` commits.
-- `ctx.session.hook("context", ...)` runs synchronously on the critical path of every primary LLM step and must remain strictly in-memory (`< 2 ms`).
-- Changes under `.opencode/` trigger a host hot-reload - the archive therefore lives in `<canonicalRoot>/.session-archive/`, never under `.opencode/`.
-- Every record carries `raw_ref: {session_id, message_id, seq}` back to `opencode.db`.
+- **Dual-Persona Split (`ADR-006`):** Human UI (`1:Agents`, `2:Timeline`, `3:Actions`, `4:Harnesses`) forbids PageRank, AST outlines, `[GOD FILE]`, `AST estimate`, and `FRESH`/`SLICE`/`STALE`; structural intelligence routes exclusively to agent tools (`substrate.intel`).
+- **OpenCode `v2.4.4` Host Contracts:** Read `opencode.db` (`session_part` ordered by `ordinal`, typed UTF-16BE Steward `kv`) strictly `{ readonly: true }`. Use `ctx.event.subscribe({ types: ["session.status", "session.idle"] })` `AsyncIterable`. Keep `ctx.session.hook("context")` synchronous (`< 2 ms`, `0` I/O), skip Steward-owned providers (`devin-native`, `antigravity-native`, `devin`, `antigravity`), never mutate `event.system[0]` mid-turn, push async onboarding via `ctx.session.instructions.entry.put({ sessionID, key, value })` on transitions, and yield `compaction` when `event.result !== undefined`.
+- **Single-Writer WAL & Archive Locality:** `.session-archive/` lives at `<canonicalRoot>/.session-archive/` (never inside `.opencode/`). All read queries open `index.sqlite` `{ readonly: true }`; writes use `BEGIN IMMEDIATE` + `.writer.lock` (extracting to `substrate-daemon` in `E2.5`).
+- **Deep Modules & Boundaries (`REQ-CTL-04`):** Target 300–600 LOC per module (`< 1,000` hard ceiling). Never parse `UNKNOWN / UNVERIFIED` private stores (`~/.claude/projects/.../*.jsonl`, Cursor `state.vscdb`, `~/.codex/*.sqlite`) or mutate `../hivemind-steward-oc-devin-dev`.
 
-## Agent Surface (`hivemind-substrate`)
-
-- **Auto signal (0 calls):** On `idle`, `context` hook injects `[substrate] dirty|commit <id> ... trace({change:"<id>"})` once per change-set.
-- **Call 1 - Package (`<= 800` tok):** `substrate.viewport({ action: "trace", change?: "<id>", commit?: "<sha>" })` -> ranked branches (`source`, `test`, `config`, `docs`, `owner`, `evidence`, `actors`, `pre-existing`, `noise`, `blocked`, `worktrees`, `related`, `history`) with `<id>:<branch>` handles.
-- **Call 2 - Leaf:** `substrate.viewport({ action: "trace", handle: "<id>:<branch>", path?: "<relPath|ses_id>" })` -> file SHA-256 attribution proof + unified diff (`source`/`test`/`config`), subagent touched files + checks + conclusion (`actors`), or test/build check staleness (`evidence`).
-- **Codebase & Recall (`substrate.viewport`):** `repomap` | `skeleton` (`path`) | `slice` (`path`, `symbol`) | `coupled` (`path`) | `brief` (`targetPaths`, `symbolNames`) | `search` (`query`) | `resolve` (`blob`, `startLine`, `endLine`) | `provenance` | `timeline` | `compaction` | `sync`.
-- **Working-Set Valve (`substrate.valve`):** `prune` | `status` | `reset` (`mode`, `keepRecentSteps`) + `FRESH | SLICE | STALE` manifest.
-
-## Commands
+## COMMANDS & GATES
 
 ```sh
-bun test              # all unit + e2e tests (fixture DBs, no host needed)
-bun run typecheck     # tsc --noEmit
-bun run build         # bundles src/plugin.ts -> dist/session-archive.ts
-ARCHIVE_REAL_DB=1 bun test test/realdb.test.ts   # opt-in drive on the real host DB
+bun test                                          # Unit, integration & Wave 2 prototype suites
+bun run test                                      # Unit + integration tests (test/)
+bun run test:prototypes                           # Wave 2 Human Cockpit & Agent Intel spikes
+bun run typecheck                                 # TypeScript 5.9.3 strict gate (tsc --noEmit)
+bun run build                                     # Bundles src/plugin.ts -> dist/session-archive.ts
+node scripts/local-build.mjs list                 # Inspect manifest inputs and snapshot builds
+ARCHIVE_REAL_DB=1 bun test test/realdb.test.ts    # Opt-in read-only smoke drive on live host DB
 ```
 
-## Rules
+## RULES
 
-- Commit only when authorized by the owner using `atomic-git-commit`.
-- Never write to `opencode.db` or `~/.local/share/opencode/snapshot/` - read-only sources only.
-- Fixture DDL must be re-synced when the pinned host version moves; drift is a loud error, not a silent skip.
+- Commit locally using `atomic-git-commit` only when authorized; never push remotes or mutate GitHub issues without separate explicit approval.
+- Never write to `~/.local/share/opencode/opencode.db`, `~/.local/share/opencode/snapshot/`, `~/.t3/userdata/statev2.sqlite`, `~/.local/share/opencode/repos/**`, or `../hivemind-steward-oc-devin-dev`.
+- Keep fixture DDL synced to OpenCode `v2.4.4`; schema drift must fail loudly (`SessionPartSchemaDriftError`), never silently.

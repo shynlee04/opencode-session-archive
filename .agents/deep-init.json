@@ -1,0 +1,29 @@
+{
+  "commitSha": "28d8ab227d52c26349d294be15106fd1614d9194",
+  "fileCount": 226,
+  "loc": 39608,
+  "timestamp": 1796342045301,
+  "mode": "committed",
+  "agentsFiles": [
+    {
+      "path": "AGENTS.md",
+      "lines": 56
+    },
+    {
+      "path": "prototype/agent-intel-daemon/AGENTS.md",
+      "lines": 29
+    },
+    {
+      "path": "prototype/human-cockpit/AGENTS.md",
+      "lines": 31
+    },
+    {
+      "path": "src/honeycomb/AGENTS.md",
+      "lines": 26
+    },
+    {
+      "path": "src/viewports/AGENTS.md",
+      "lines": 26
+    }
+  ]
+}
