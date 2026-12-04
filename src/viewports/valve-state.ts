@@ -119,7 +119,7 @@ function makeFullReadEntry(
 export function renderWorkingMemoryManifest(manifest: Omit<WorkingMemoryManifest, "renderedMarkdown" | "markdown">): string {
   const lines: string[] = [
     `## WorkingMemoryManifest · \`${manifest.sessionID}\` (Do-Not-Reread Ledger)`,
-    `> **Directive:** Every file slice and skill below is indexed in Retrievable Memory with a SHA-256 blob handle. **DO NOT re-read \`FRESH — DO NOT REREAD\` files or re-invoke \`ACTIVE — DO NOT RE-INVOKE\` skills.** Call \`substrate.viewport({ action: "resolve", blob: "<sha12>" })\` only if exact lines are needed.`,
+    `> **Directive:** Every file slice and skill below is indexed in Retrievable Memory with a SHA-256 blob handle. **DO NOT re-read \`FRESH — DO NOT REREAD\` files or re-invoke \`ACTIVE — DO NOT RE-INVOKE\` skills.** Call \`substrate.resolve({ action: "blob", blob: "<sha12>" })\` only if exact lines are needed.`,
     "", `### Files Already Read (${manifest.filesRead.length})`,
   ]
   for (const f of manifest.filesRead) {

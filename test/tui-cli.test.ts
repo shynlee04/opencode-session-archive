@@ -3,14 +3,17 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { Database } from "bun:sqlite"
-import { sha256Hex } from "../src/archive/primitives.ts"
+import { estimateTokens, sha256Hex } from "../src/archive/primitives.ts"
 import {
+  ValidationError,
   buildSubstrateSnapshot,
   executeSubstrateAction,
   runSubstrateCli,
 } from "../src/cli.ts"
-import { ensureCodeGraphSchema } from "../src/honeycomb/ast-skeleton.ts"
+import { ensureCodeGraphSchema, indexCodebase } from "../src/honeycomb/ast-skeleton.ts"
 import { ensureCochangeSchema } from "../src/honeycomb/cochange.ts"
+import { computeCodebasePageRank } from "../src/honeycomb/pagerank.ts"
+import { initSyncDatabase, openReadOnlyIndexDatabase } from "../src/honeycomb/schema-ddl.ts"
 import {
   SUBSTRATE_RPC_ID,
   SUBSTRATE_UPDATED_EVENT,
@@ -99,7 +102,9 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
     ensureCodeGraphSchema(db)
     ensureCochangeSchema(db)
 
-    // Leave code_file empty initially so buildSubstrateSnapshot must auto-index via ensureCodeGraphIndexed!
+    // Pre-index code graph (background sync / explicit `substrate sync` owns writes; reads stay strictly read-only)
+    indexCodebase(db, tmpRoot)
+    computeCodebasePageRank(db)
     db.prepare(`
       INSERT INTO session (
         id, root_id, project_id, depth, lane_kind, lane_path, title,
@@ -212,13 +217,19 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
     if (siblingRoot) rmSync(siblingRoot, { recursive: true, force: true })
   })
 
-  test("1. buildSubstrateSnapshot auto-indexes code_file, reconciles staleness, and populates topCentralFiles (with exportedSymbols), mudballHotspots, tokenEconomics, gateLabel, and compactionPreview", () => {
-    const snap = buildSubstrateSnapshot(db, {
-      projectRoot: tmpRoot,
-      archiveDir,
-      indexDbPath: dbPath,
-      sessionID: TEST_SESSION_ID,
-    })
+  test("1. buildSubstrateSnapshot reads strictly { readonly: true } and populates topCentralFiles (with exportedSymbols), mudballHotspots, tokenEconomics, gateLabel, and compactionPreview", () => {
+    const roDb = openReadOnlyIndexDatabase(dbPath)
+    let snap: ReturnType<typeof buildSubstrateSnapshot>
+    try {
+      snap = buildSubstrateSnapshot(roDb, {
+        projectRoot: tmpRoot,
+        archiveDir,
+        indexDbPath: dbPath,
+        sessionID: TEST_SESSION_ID,
+      })
+    } finally {
+      roDb.close()
+    }
 
     expect(snap.resolvedSessionID).toBe(TEST_SESSION_ID)
     expect(snap.gateLabel).toBe("PASS (all verified files fresh)")
@@ -356,6 +367,209 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
       if (prevEnv === undefined) delete process.env.OPENCODE_DB_PATH
       else process.env.OPENCODE_DB_PATH = prevEnv
       rmSync(hostTmp, { recursive: true, force: true })
+    }
+  })
+
+  test("2d. CTL0-06 strict CLI validation & zero sync-on-read: throws ValidationError on unknown flags/subcommands and never creates index.sqlite on cold reads", async () => {
+    const coldRoot = join(tmpdir(), `hivemind-cold-cli-${Date.now()}`)
+    mkdirSync(join(coldRoot, "src"), { recursive: true })
+    writeFileSync(join(coldRoot, "src/index.ts"), "export const cold = 1\n", "utf8")
+    const coldIndexPath = join(coldRoot, ".session-archive", "index.sqlite")
+    try {
+      for (const argv of [
+        ["status", "--project-root", coldRoot],
+        ["timeline", "--project-root", coldRoot],
+        ["provenance", "--project-root", coldRoot],
+        ["compaction", "--project-root", coldRoot],
+        ["intel", "overview", "--project-root", coldRoot],
+        ["recall", "status", "--project-root", coldRoot],
+        ["gov", "audit", "--project-root", coldRoot],
+        ["snapshot", "--project-root", coldRoot],
+      ]) {
+        const res = await runSubstrateCli(argv)
+        expect(res.exitCode).toBe(0)
+      }
+      expect(existsSync(coldIndexPath)).toBe(false)
+
+      // Unknown flags and unknown subcommands must throw typed ValidationError (never fall back to status)
+      await expect(runSubstrateCli(["status", "--bogus-flag"])).rejects.toBeInstanceOf(ValidationError)
+      await expect(runSubstrateCli(["bogus-subcommand"])).rejects.toBeInstanceOf(ValidationError)
+      await expect(runSubstrateCli(["status", "--max-tokens", "not-a-number"])).rejects.toBeInstanceOf(ValidationError)
+      await expect(
+        executeSubstrateAction(db, { action: "bogus" as any }, { projectRoot: tmpRoot, archiveDir }),
+      ).rejects.toBeInstanceOf(ValidationError)
+
+      // Explicit `substrate sync` IS authorized to create/write index.sqlite
+      const syncCold = await runSubstrateCli(["sync", "--project-root", coldRoot])
+      expect(syncCold.exitCode).toBe(0)
+      expect(existsSync(coldIndexPath)).toBe(true)
+    } finally {
+      rmSync(coldRoot, { recursive: true, force: true })
+    }
+  })
+
+  test("2e. CTL0-06 remediation: valve reset/status/prune --mode, recall --limit vs --max-tokens, gov verify --req-anchors, and status dead-letter warnings", async () => {
+    // 1. valve reset must explicitly report reset and NEVER fall back to compaction status
+    const resetRes = await runSubstrateCli(["valve", "reset", "--session", TEST_SESSION_ID], {
+      projectRoot: tmpRoot,
+      archiveDir,
+      db,
+    })
+    expect(resetRes.exitCode).toBe(0)
+    expect(resetRes.stdout).toContain("Working-Set Valve Reset")
+    expect(resetRes.stdout).not.toContain("Headline & Gate")
+
+    // 2. valve status renders compact < 250 tok by default and honors --full
+    const valveStatusRes = await runSubstrateCli(["valve", "status", "--session", TEST_SESSION_ID], {
+      projectRoot: tmpRoot,
+      archiveDir,
+      db,
+    })
+    expect(valveStatusRes.exitCode).toBe(0)
+    expect(valveStatusRes.stdout).toContain("WorkingSetValve")
+    expect(valveStatusRes.stdout).not.toContain("Headline & Gate")
+    expect(estimateTokens(valveStatusRes.stdout)).toBeLessThan(250)
+
+    const valveStatusFull = await runSubstrateCli(["valve", "status", "--session", TEST_SESSION_ID, "--full"], {
+      projectRoot: tmpRoot,
+      archiveDir,
+      db,
+    })
+    expect(valveStatusFull.exitCode).toBe(0)
+    expect(valveStatusFull.stdout).toContain("WorkingMemoryManifest")
+
+    // 3. valve prune accepts all canonical PruningMode values and rejects legacy/invalid modes
+    for (const mode of ["step-window", "recent", "initial", "all"] as const) {
+      const pruneModeRes = await runSubstrateCli(
+        ["valve", "prune", "--mode", mode, "--session", TEST_SESSION_ID],
+        { projectRoot: tmpRoot, archiveDir, db },
+      )
+      expect(pruneModeRes.exitCode).toBe(0)
+      expect(pruneModeRes.stdout).toContain(`mode=${mode}`)
+      expect(estimateTokens(pruneModeRes.stdout)).toBeLessThan(250)
+    }
+    await expect(
+      runSubstrateCli(["valve", "prune", "--mode", "manual", "--session", TEST_SESSION_ID], {
+        projectRoot: tmpRoot,
+        archiveDir,
+        db,
+      }),
+    ).rejects.toBeInstanceOf(ValidationError)
+    await expect(
+      runSubstrateCli(["valve", "prune", "--mode", "bogus", "--session", TEST_SESSION_ID], {
+        projectRoot: tmpRoot,
+        archiveDir,
+        db,
+      }),
+    ).rejects.toBeInstanceOf(ValidationError)
+
+    // 4. recall query --limit caps result count without overwriting maxTokens
+    const limitRoot = join(tmpdir(), `hivemind-limit-cli-${Date.now()}`)
+    const limitArchive = join(limitRoot, ".session-archive")
+    const limitDbPath = join(limitArchive, "index.sqlite")
+    mkdirSync(limitArchive, { recursive: true })
+    const limitDb = initSyncDatabase(limitDbPath)
+    try {
+      ensureContinuitySchema(limitDb)
+      ensureSemanticDigestSchema(limitDb)
+      for (const idx of [1, 2, 3]) {
+        const sid = `ses_lim_${idx}`
+        mkdirSync(join(limitArchive, "sessions", sid), { recursive: true })
+        limitDb.prepare(`
+          INSERT INTO session (
+            id, root_id, project_id, depth, lane_kind, lane_path, title,
+            agent, harness, outcome, message_count, transcript_path, t_created, t_updated
+          ) VALUES (?, ?, 'proj_lim', 0, 'root', '', ?, 'ultra', 'opencode', 'succeeded', 2, ?, ?, ?)
+        `).run(sid, sid, `Limit parity session ${idx} for Mudball telemetry`, `sessions/${sid}/${sid}.jsonl`, 1000 + idx, 2000 + idx)
+        writeFileSync(
+          join(limitArchive, "sessions", sid, `${sid}.jsonl`),
+          [
+            JSON.stringify({ kind: "session", id: sid }),
+            JSON.stringify({
+              id: `m_${idx}`,
+              kind: "user",
+              t: 1001 + idx,
+              raw_ref: { session_id: sid, message_id: `m_${idx}`, seq: 1 },
+              text: `Investigate Mudball telemetry pipeline number ${idx} across substrate layers`,
+            }),
+          ].join("\n"),
+          "utf8",
+        )
+      }
+      materializeSemanticDigests(limitDb, { archiveDir: limitArchive })
+
+      const recallLimit = await runSubstrateCli(
+        ["recall", "query", "--query", "Mudball telemetry pipeline", "--limit", "2", "--json"],
+        { projectRoot: limitRoot, archiveDir: limitArchive, db: limitDb },
+      )
+      expect(recallLimit.exitCode).toBe(0)
+      const recallPayload = JSON.parse(recallLimit.stdout) as { markdown: string; matchedCount: number }
+      expect(recallPayload.matchedCount).toBe(2)
+      expect(estimateTokens(recallPayload.markdown)).toBeGreaterThan(20)
+      expect(recallPayload.markdown).toContain("ses_lim_")
+
+      // 5. gov verify --req-anchors CLI parity & failing vs passing receipt discrimination
+      // Legacy fresh provenance chain + failing receipt MUST NOT falsely PASS
+      limitDb.prepare(`
+        INSERT INTO provenance_chain (
+          chain_id, root_session_id, finding_id, finding_summary, child_session_id,
+          decision_pivot_seq, target_path, read_or_review_blob_sha, repair_blob_sha,
+          verification_command, verification_exit_code, verification_blob_ref,
+          disk_blob_sha, staleness_status, updated_at
+        ) VALUES ('ch_1', 'ses_lim_1', 'F1', 'legacy chain', null, 1, 'src/a.ts', 'abc', 'abc', 'bun test', 0, 'blob:abc', 'abc', 'VERIFIED_FRESH', '2026-12-04T00:00:00Z')
+      `).run()
+      limitDb.prepare(`
+        INSERT INTO verification_receipt (
+          receipt_uri, session_id, turn_index, command, cwd, exit_code, outcome,
+          git_head_sha, worktree_tree_sha, test_files_sha256_json, output_blob_sha, duration_ms, executed_at
+        ) VALUES ('hm://receipt/fail1', 'ses_lim_1', 1, 'bun test', ?, 1, 'fail', 'head1', 'tree1', '{}', null, 50, 1000)
+      `).run(limitRoot)
+
+      const govFail = await runSubstrateCli(
+        ["gov", "verify", "--req-anchors", "REQ-CTL-03,REQ-CTL-04", "--json"],
+        { projectRoot: limitRoot, archiveDir: limitArchive, db: limitDb },
+      )
+      expect(govFail.exitCode).toBe(0)
+      const govFailJson = JSON.parse(govFail.stdout) as { markdown: string; metadata: { verified: boolean; reqAnchors: string[] } }
+      expect(govFailJson.metadata.verified).toBe(false)
+      expect(govFailJson.metadata.reqAnchors).toEqual(["REQ-CTL-03", "REQ-CTL-04"])
+      expect(govFailJson.markdown).toContain("UNVERIFIED")
+
+      // Newer passing receipt switches verify to PASS
+      limitDb.prepare(`
+        INSERT INTO verification_receipt (
+          receipt_uri, session_id, turn_index, command, cwd, exit_code, outcome,
+          git_head_sha, worktree_tree_sha, test_files_sha256_json, output_blob_sha, duration_ms, executed_at
+        ) VALUES ('hm://receipt/pass1', 'ses_lim_1', 2, 'bun test', ?, 0, 'pass', 'head1', 'tree1', '{}', null, 45, 2000)
+      `).run(limitRoot)
+
+      const govPass = await runSubstrateCli(
+        ["gov", "verify", "--req-anchors", "REQ-CTL-03", "--json"],
+        { projectRoot: limitRoot, archiveDir: limitArchive, db: limitDb },
+      )
+      expect(govPass.exitCode).toBe(0)
+      const govPassJson = JSON.parse(govPass.stdout) as { markdown: string; metadata: { verified: boolean; reqAnchors: string[] } }
+      expect(govPassJson.metadata.verified).toBe(true)
+      expect(govPassJson.metadata.reqAnchors).toEqual(["REQ-CTL-03"])
+      expect(govPassJson.markdown).toContain("PASS")
+
+      // 6. substrate status routes through renderStatusReadOnly and surfaces dead_letter outbox warning
+      limitDb.prepare(`
+        INSERT INTO effect_outbox (
+          effect_id, effect_type, dedup_key, payload_json, status, attempt_count, lease_owner, lease_expires_at, created_at, updated_at
+        ) VALUES ('eff_dl_1', 'l1.reindex_files', 'src/broken.ts', '{}', 'dead_letter', 3, null, null, 1000, 2000)
+      `).run()
+      const statusWithDl = await runSubstrateCli(["status", "--session", "ses_lim_1"], {
+        projectRoot: limitRoot,
+        archiveDir: limitArchive,
+        db: limitDb,
+      })
+      expect(statusWithDl.exitCode).toBe(0)
+      expect(statusWithDl.stdout).toContain("Outbox Warning")
+      expect(statusWithDl.stdout).toContain("1 dead-letter")
+    } finally {
+      limitDb.close()
+      rmSync(limitRoot, { recursive: true, force: true })
     }
   })
 

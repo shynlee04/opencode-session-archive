@@ -187,9 +187,9 @@ describe("change-set trace action (Iteration 2 — project-agnostic git + host l
     db.close()
 
     const { findTool } = await setup({ dbPath }, root)
-    const viewport = findTool("substrate.viewport")
-    const packageResult = await viewport.execute(
-      { action: "trace", sessionID: "ses_root" },
+    const traceTool = findTool("substrate.trace")
+    const packageResult = await traceTool.execute(
+      { action: "package", sessionID: "ses_root" },
       toolContext("ses_root"),
     )
 
@@ -210,8 +210,8 @@ describe("change-set trace action (Iteration 2 — project-agnostic git + host l
 
     const sourceHandle = (packageResult.metadata.handles as string[]).find((h) => h.endsWith(":source"))
     expect(sourceHandle).toBeString()
-    const leafResult = await viewport.execute(
-      { action: "trace", sessionID: "ses_root", handle: sourceHandle, path: "src/live.ts" },
+    const leafResult = await traceTool.execute(
+      { action: "leaf", sessionID: "ses_root", handle: sourceHandle, path: "src/live.ts" },
       toolContext("ses_root"),
     )
     const leaf = JSON.parse(String(leafResult.content)) as {
@@ -223,21 +223,21 @@ describe("change-set trace action (Iteration 2 — project-agnostic git + host l
     expect(leaf.file.proof.equal).toBe(true)
     expect(leaf.file.proof.expected).toBe(leaf.file.proof.current)
 
-    const branchLeaf = await viewport.execute(
-      { action: "trace", sessionID: "ses_root", branch: "source", path: "src/live.ts" },
+    const branchLeaf = await traceTool.execute(
+      { action: "leaf", sessionID: "ses_root", branch: "source", path: "src/live.ts" },
       toolContext("ses_root"),
     )
     const branchFile = JSON.parse(String(branchLeaf.content)) as { file: { path: string } }
     expect(branchFile.file.path).toBe("src/live.ts")
 
-    const superseded = await viewport.execute(
-      { action: "trace", sessionID: "ses_root", change: "000000000000" },
+    const superseded = await traceTool.execute(
+      { action: "package", sessionID: "ses_root", change: "000000000000" },
       toolContext("ses_root"),
     )
     expect(String(superseded.content)).toContain("requested 000000000000; live")
 
-    const staleHandle = await viewport.execute(
-      { action: "trace", sessionID: "ses_root", handle: "000000000000:source" },
+    const staleHandle = await traceTool.execute(
+      { action: "leaf", sessionID: "ses_root", handle: "000000000000:source" },
       toolContext("ses_root"),
     )
     expect((JSON.parse(String(staleHandle.content)) as { error?: string }).error).toBe("stale-handle")
@@ -303,10 +303,10 @@ describe("change-set trace action (Iteration 2 — project-agnostic git + host l
     db.close()
 
     const { findTool } = await setup({ dbPath }, root)
-    const viewport = findTool("substrate.viewport")
+    const traceTool = findTool("substrate.trace")
 
     // Call 1: package view
-    const pkg = await viewport.execute({ action: "trace", sessionID: "ses_root" }, toolContext("ses_root"))
+    const pkg = await traceTool.execute({ action: "package", sessionID: "ses_root" }, toolContext("ses_root"))
     expect(pkg.metadata.ok).toBe(true)
     expect(pkg.metadata.counts.byAttribution.agent).toBe(1)
     expect(pkg.metadata.counts.byAttribution.pre_existing).toBe(1)
@@ -316,8 +316,8 @@ describe("change-set trace action (Iteration 2 — project-agnostic git + host l
     expect(String(pkg.content)).toContain("ses_child_worker(delegation 1f 1chk)")
 
     // Call 2a: zoom into the file leaf -> proves HEAD-seeded edit chain + includes unified git diff
-    const fileLeafRes = await viewport.execute(
-      { action: "trace", sessionID: "ses_root", branch: "source", path: "src/tracked.ts" },
+    const fileLeafRes = await traceTool.execute(
+      { action: "leaf", sessionID: "ses_root", branch: "source", path: "src/tracked.ts" },
       toolContext("ses_root"),
     )
     const fileLeaf = JSON.parse(String(fileLeafRes.content)) as {
@@ -336,8 +336,8 @@ describe("change-set trace action (Iteration 2 — project-agnostic git + host l
     expect(fileLeaf.file.diffExcerpt).toContain("+  return 42")
 
     // Call 2b: zoom into the child actor leaf -> returns touched files, test checks, and final conclusion
-    const actorLeafRes = await viewport.execute(
-      { action: "trace", sessionID: "ses_root", branch: "actors", path: "ses_child_worker" },
+    const actorLeafRes = await traceTool.execute(
+      { action: "leaf", sessionID: "ses_root", branch: "actors", path: "ses_child_worker" },
       toolContext("ses_root"),
     )
     const actorLeaf = JSON.parse(String(actorLeafRes.content)) as {
@@ -388,9 +388,9 @@ describe("change-set trace action (Iteration 2 — project-agnostic git + host l
     const head = git(root, ["rev-parse", "HEAD"])
 
     const { findTool } = await setup({ dbPath }, root)
-    const viewport = findTool("substrate.viewport")
-    const result = await viewport.execute(
-      { action: "trace", sessionID: "ses_root", commit: head },
+    const traceTool = findTool("substrate.trace")
+    const result = await traceTool.execute(
+      { action: "package", sessionID: "ses_root", commit: head },
       toolContext("ses_root"),
     )
 
@@ -479,8 +479,8 @@ describe("change-set trace action (Iteration 2 — project-agnostic git + host l
     expect(String(signal?.signal)).toContain("[substrate]")
 
     // The archive's own files must not churn the change identity.
-    const live = await findTool("substrate.viewport").execute(
-      { action: "trace", sessionID: "ses_root" },
+    const live = await findTool("substrate.trace").execute(
+      { action: "package", sessionID: "ses_root" },
       toolContext("ses_root"),
     )
     expect(live.metadata.changeId).toBe(row?.id)
@@ -527,11 +527,11 @@ describe("change-set trace action (Iteration 2 — project-agnostic git + host l
     db.close()
 
     const { findTool } = await setup({ dbPath }, root)
-    const viewport = findTool("substrate.viewport")
+    const traceTool = findTool("substrate.trace")
 
     // Querying .env via branch:"source" must still redact and never leak secret content or diffExcerpt
-    const secretViaSource = await viewport.execute(
-      { action: "trace", sessionID: "ses_root", branch: "source", path: ".env" },
+    const secretViaSource = await traceTool.execute(
+      { action: "leaf", sessionID: "ses_root", branch: "source", path: ".env" },
       toolContext("ses_root"),
     )
     const secretRaw = String(secretViaSource.content)
@@ -546,8 +546,8 @@ describe("change-set trace action (Iteration 2 — project-agnostic git + host l
     expect(secretParsed.file.diffExcerpt).toBeUndefined()
 
     // Querying untracked added file includes synthetic unified diff
-    const addedLeaf = await viewport.execute(
-      { action: "trace", sessionID: "ses_root", branch: "source", path: "src/added.ts" },
+    const addedLeaf = await traceTool.execute(
+      { action: "leaf", sessionID: "ses_root", branch: "source", path: "src/added.ts" },
       toolContext("ses_root"),
     )
     const addedParsed = JSON.parse(String(addedLeaf.content)) as {
@@ -619,17 +619,17 @@ describe("change-set trace action (Iteration 2 — project-agnostic git + host l
     db.close()
 
     const { findTool } = await setup({ dbPath }, root)
-    const viewport = findTool("substrate.viewport")
+    const traceTool = findTool("substrate.trace")
 
     // Passing child sessionID walks upward to ses_root and includes both actors + root's write
-    const pkg = await viewport.execute({ action: "trace", sessionID: "ses_child" }, toolContext("ses_child"))
+    const pkg = await traceTool.execute({ action: "package", sessionID: "ses_child" }, toolContext("ses_child"))
     expect(pkg.metadata.ok).toBe(true)
     expect(pkg.metadata.coverage.actors).toBe(2)
     expect(pkg.metadata.counts.byAttribution.agent).toBe(1)
     expect(String(pkg.content)).toContain("(stale)")
 
-    const evLeafRes = await viewport.execute(
-      { action: "trace", sessionID: "ses_child", branch: "evidence" },
+    const evLeafRes = await traceTool.execute(
+      { action: "leaf", sessionID: "ses_child", branch: "evidence" },
       toolContext("ses_child"),
     )
     const evLeaf = JSON.parse(String(evLeafRes.content)) as {
@@ -643,8 +643,8 @@ describe("change-set trace action (Iteration 2 — project-agnostic git + host l
     expect(evLeaf.evidence[1]?.fresh).toBe("stale")
 
     // Unsafe git flag injection in commit parameter must be rejected
-    const badCommit = await viewport.execute(
-      { action: "trace", sessionID: "ses_root", commit: "--output=/tmp/injected" },
+    const badCommit = await traceTool.execute(
+      { action: "package", sessionID: "ses_root", commit: "--output=/tmp/injected" },
       toolContext("ses_root"),
     )
     expect(badCommit.metadata.ok).toBe(false)
@@ -762,9 +762,10 @@ describe("change-set trace action (Iteration 2 — project-agnostic git + host l
     db.close()
 
     const { findTool } = await setup({ dbPath }, root)
-    const viewport = findTool("substrate.viewport")
+    const traceTool = findTool("substrate.trace")
+    const resolveTool = findTool("substrate.resolve")
 
-    const pkg = await viewport.execute({ action: "trace", sessionID: "ses_root" }, toolContext("ses_root"))
+    const pkg = await traceTool.execute({ action: "package", sessionID: "ses_root" }, toolContext("ses_root"))
     expect(pkg.metadata.ok).toBe(true)
     // Both the dirty linked-worktree file (agent) AND the committed session file (agent_sealed) are material!
     expect(pkg.metadata.counts.material).toBe(2)
@@ -778,8 +779,8 @@ describe("change-set trace action (Iteration 2 — project-agnostic git + host l
     expect(String(pkg.content)).toContain("pass:[lane-a] bun test src/core.test.ts")
 
     // Zoom into linked-worktree file leaf -> returns unified diff from linked worktree
-    const laneLeafRes = await viewport.execute(
-      { action: "trace", sessionID: "ses_root", branch: "source", path: ".worktree/lane-a/src/core.ts" },
+    const laneLeafRes = await traceTool.execute(
+      { action: "leaf", sessionID: "ses_root", branch: "source", path: ".worktree/lane-a/src/core.ts" },
       toolContext("ses_root"),
     )
     const laneLeaf = JSON.parse(String(laneLeafRes.content)) as {
@@ -793,8 +794,8 @@ describe("change-set trace action (Iteration 2 — project-agnostic git + host l
     mkdirSync(path.join(root, ".session-archive", "blobs"), { recursive: true })
     const sampleBlob = Array.from({ length: 30 }, (_, i) => `line ${i + 1}: ${i === 14 ? "N1 target finding here" : "filler"}`).join("\n")
     writeFileSync(path.join(root, ".session-archive", "blobs", "deadbeef1234.txt"), sampleBlob)
-    const resolvedQuery = await viewport.execute(
-      { action: "resolve", blob: "deadbeef1234", query: "N1 target" },
+    const resolvedQuery = await resolveTool.execute(
+      { action: "blob", blob: "deadbeef1234", query: "N1 target", contextLines: 3 },
       toolContext("ses_root"),
     )
     expect(String(resolvedQuery.content)).toContain("L15: line 15: N1 target finding here")

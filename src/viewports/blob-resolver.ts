@@ -196,7 +196,7 @@ export function formatFactBreadcrumb(params: Omit<FactBreadcrumb, "blobRef" | "r
     params.tool === "read" && params.lineRange && !params.target.includes("#L")
       ? `${params.target}#${params.lineRange}`
       : params.target
-  const resolveCall = `substrate.viewport({ action: "resolve", blob: "${shortSha}" })`
+  const resolveCall = `substrate.resolve({ action: "blob", blob: "${shortSha}" })`
   const rendered = `[Pruned ${params.tool} ${target} (${params.originalChars} chars) -> ${blobRef} | ${params.summary} | status: ${params.status}; call ${resolveCall} if exact lines needed]`
   return { ...params, blobRef, rendered }
 }

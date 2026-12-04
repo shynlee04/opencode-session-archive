@@ -178,7 +178,7 @@ export function renderTracePackage(result: TraceResult, requestedID?: string): s
       : ""
   const first = result.packageView.branches[0]?.handle
   const leafHint = first
-    ? `\nleaf: substrate.viewport({ action:"trace", handle:"${first}" })`
+    ? `\nleaf: substrate.trace({ action:"leaf", handle:"${first}" })`
     : ""
   const notes = result.notes.length > 0 ? `\nnotes: ${result.notes.join("; ")}` : ""
   return `${result.packageMarkdown}${requested}${leafHint}${notes}`

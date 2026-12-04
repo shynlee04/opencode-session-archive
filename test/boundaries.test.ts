@@ -7,9 +7,7 @@ import ts from "typescript"
 export const HARD_LOC_CEILING = 1000
 
 export const LEGACY_MONOLITH_ALLOWLIST: Readonly<Record<string, string>> = {
-  "src/cli.ts": "CTL0-06",
   "src/honeycomb/ast-skeleton.ts": "CTL3-01",
-  "src/plugin.ts": "CTL0-06",
   "src/viewports/continuity.ts": "CTL2-02",
   "src/viewports/semantic-digest.ts": "CTL5-02",
 }
@@ -369,14 +367,14 @@ export function checkBoundaries(
       }
     }
 
-    if (relPath === "src/plugin.ts") {
+    if (relPath === "src/plugin.ts" || relPath.startsWith("src/opencode/")) {
       for (const ref of refs) {
         if (ref.specifier.startsWith("@opencode/") && !ref.isStatementTypeOnly) {
           violations.push({
             rule: "plugin-opencode-type-only",
             file: relPath,
             line: ref.line,
-            detail: `src/plugin.ts must keep "${ref.specifier}" strictly statement-level import type (found ${ref.kind})`,
+            detail: `${relPath} must keep "${ref.specifier}" strictly statement-level import type (found ${ref.kind})`,
           })
         }
       }
@@ -655,7 +653,7 @@ describe("CTL0-01 boundaries: Blueprint Section 5 negative-case enforcement (RED
     }
   })
 
-  test("rejects non-type @opencode/* imports in src/plugin.ts while allowing statement-level import type", () => {
+  test("rejects non-type @opencode/* imports in src/plugin.ts and src/opencode/** while allowing statement-level import type", () => {
     const synthetic: SourceFileSnapshot[] = [
       {
         relPath: "src/plugin.ts",
@@ -666,12 +664,24 @@ describe("CTL0-01 boundaries: Blueprint Section 5 negative-case enforcement (RED
           'const dyn = await import("@opencode/plugin")',
         ].join("\n"),
       },
+      {
+        relPath: "src/opencode/tool-router.ts",
+        content: [
+          'import type { Plugin } from "@opencode/plugin"',
+          'import { Tool } from "@opencode/schema/tool"',
+        ].join("\n"),
+      },
     ]
 
     const violations = checkBoundaries(synthetic, { monolithAllowlist: {}, readonlyAllowlist: {} })
     const pluginViolations = violations.filter((v) => v.rule === "plugin-opencode-type-only")
-    expect(pluginViolations.length).toBe(3)
-    expect(pluginViolations.map((v) => v.line)).toEqual([2, 3, 4])
+    expect(pluginViolations.length).toBe(4)
+    expect(pluginViolations.map((v) => `${v.file}:${v.line}`)).toEqual([
+      "src/plugin.ts:2",
+      "src/plugin.ts:3",
+      "src/plugin.ts:4",
+      "src/opencode/tool-router.ts:2",
+    ])
   })
 
   test("enforces hard < 1,000 LOC ceiling and bidirectional monolith allowlist ratchet", () => {
@@ -742,7 +752,7 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
     expect(liveViolations.filter((v) => v.rule === "non-opencode-runtime-import")).toEqual([])
   })
 
-  test("Rule 4: src/plugin.ts keeps all @opencode/* imports strictly statement-level import type", () => {
+  test("Rule 4: src/plugin.ts and src/opencode/** keep all @opencode/* imports strictly statement-level import type", () => {
     expect(liveViolations.filter((v) => v.rule === "plugin-opencode-type-only")).toEqual([])
   })
 
@@ -823,5 +833,23 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
     expect(valveBarrel).toBeDefined()
     expect(countLoc(valveBarrel!.content)).toBeLessThan(150)
     expect(valveBarrel!.content).not.toMatch(/\bfunction\s+estimateTokens\s*\(/)
+  })
+
+  test("CTL0-06: src/plugin.ts < 250 LOC and src/opencode/{tool-router,lifecycle-hooks,background-worker}.ts + src/cli.ts + src/cli-renderers.ts stay < 600 LOC", () => {
+    const pluginFile = activeFiles.find((f) => f.relPath === "src/plugin.ts")
+    expect(pluginFile).toBeDefined()
+    expect(countLoc(pluginFile!.content)).toBeLessThan(250)
+
+    for (const relPath of [
+      "src/opencode/tool-router.ts",
+      "src/opencode/lifecycle-hooks.ts",
+      "src/opencode/background-worker.ts",
+      "src/cli.ts",
+      "src/cli-renderers.ts",
+    ]) {
+      const file = activeFiles.find((f) => f.relPath === relPath)
+      expect(file).toBeDefined()
+      expect(countLoc(file!.content)).toBeLessThan(600)
+    }
   })
 })

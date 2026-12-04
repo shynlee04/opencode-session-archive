@@ -1,0 +1,309 @@
+import { existsSync } from "node:fs"
+import type { Database } from "bun:sqlite"
+import type { Plugin } from "@opencode/plugin"
+import { JIT_SKELETON_MARKER, normalizeRepoPath, resolveDiskPath } from "../archive/primitives.ts"
+import {
+  buildCompactionPacketReadOnly,
+  hasTable,
+  safeQueryAll,
+  withReadOnlyIndexDb,
+} from "../cli-renderers.ts"
+import { skeletonizeFile } from "../honeycomb/ast-skeleton.ts"
+import {
+  SUBSTRATE_ONBOARDING_ENTRY_KEY,
+  applyCompactionYieldGuard,
+  createOnboardingPublisher,
+  extractPatchFiles,
+  type CompactionHookEventLike,
+  type ContextHookEventLike,
+  type WorkingSetValve,
+} from "../viewports/index.ts"
+import type { PendingSignal, SubstrateBackgroundWorker } from "./background-worker.ts"
+
+export interface LifecycleHooksDeps {
+  readonly activeWorktreeRoot: string
+  readonly indexDbPath: string
+  readonly valve: WorkingSetValve
+  readonly pendingSignals: Map<string, PendingSignal>
+  readonly backgroundWorker: SubstrateBackgroundWorker
+}
+
+function extractToolResultText(content: unknown): string {
+  if (typeof content === "string") return content
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part
+        if (part && typeof part === "object" && "text" in part && typeof (part as { text?: unknown }).text === "string") {
+          return (part as { text: string }).text
+        }
+        return ""
+      })
+      .join("")
+  }
+  return ""
+}
+
+function appendTextToToolResultContent(content: unknown, suffix: string): unknown {
+  if (typeof content === "string") return `${content}${suffix}`
+  if (Array.isArray(content)) {
+    const cloned = content.map((item) => (item && typeof item === "object" ? { ...item } : item))
+    for (let i = cloned.length - 1; i >= 0; i--) {
+      const part = cloned[i]
+      if (part && typeof part === "object" && "text" in part && typeof (part as { text?: unknown }).text === "string") {
+        ;(part as { text: string }).text = `${(part as { text: string }).text}${suffix}`
+        return cloned
+      }
+    }
+    return [...cloned, { type: "text", text: suffix }]
+  }
+  return suffix
+}
+
+function extractEditedPaths(tool: string, inputObj: Record<string, unknown>): string[] {
+  if (tool === "patch" || tool === "apply_patch") {
+    const patchText = typeof inputObj.patchText === "string" ? inputObj.patchText : typeof inputObj.patch === "string" ? inputObj.patch : ""
+    if (patchText) return extractPatchFiles(patchText).map((p) => p.path).filter(Boolean)
+  }
+  const single = String(inputObj.filePath ?? inputObj.path ?? inputObj.TargetFile ?? inputObj.file ?? "").trim()
+  return single ? [single] : []
+}
+
+export function buildJitReadSkeletonFooterReadOnly(
+  db: Database | null,
+  rootDir: string,
+  filePath: string,
+  readMeta: {
+    readonly startLine: number
+    readonly endLine: number
+    readonly totalLines: number | null
+    readonly isTruncated: boolean
+  },
+): string | null {
+  const isPartial =
+    readMeta.isTruncated ||
+    readMeta.startLine > 1 ||
+    (readMeta.totalLines !== null && readMeta.endLine < readMeta.totalLines)
+  if (!isPartial) return null
+
+  const normPath = normalizeRepoPath(filePath, rootDir)
+  let symbols: Array<{
+    qualified_name: string
+    kind: string
+    depth: number
+    exported: boolean
+    start_line: number
+    end_line: number
+  }> = []
+  let totalLoc = readMeta.totalLines ?? 0
+
+  if (hasTable(db, "code_symbol")) {
+    const rows = safeQueryAll<{
+      qualified_name: string
+      name: string
+      kind: string
+      depth: number
+      exported: number
+      start_line: number
+      end_line: number
+    }>(
+      db,
+      "SELECT qualified_name, name, kind, depth, exported, start_line, end_line FROM code_symbol WHERE path = ? ORDER BY start_line ASC",
+      normPath,
+    )
+    if (rows.length > 0) {
+      symbols = rows.map((r) => ({
+        qualified_name: r.qualified_name || r.name,
+        kind: r.kind,
+        depth: r.depth,
+        exported: Boolean(r.exported),
+        start_line: r.start_line,
+        end_line: r.end_line,
+      }))
+    }
+  }
+
+  if (symbols.length === 0) {
+    const absPath = resolveDiskPath(filePath, rootDir)
+    if (!existsSync(absPath)) return null
+    try {
+      const skel = skeletonizeFile(rootDir, normPath)
+      totalLoc = totalLoc || skel.loc
+      symbols = skel.symbols.map((s) => ({
+        qualified_name: s.qualified_name,
+        kind: s.kind,
+        depth: s.depth,
+        exported: s.exported,
+        start_line: s.start_line,
+        end_line: s.end_line,
+      }))
+    } catch {
+      return null
+    }
+  }
+
+  const unread = symbols.filter(
+    (s) => (s.depth === 1 || s.exported) && (s.start_line < readMeta.startLine || s.end_line > readMeta.endLine),
+  )
+  if (unread.length === 0) return null
+
+  const coRows = hasTable(db, "git_cochange")
+    ? safeQueryAll<{ file_a: string; file_b: string }>(
+        db,
+        "SELECT file_a, file_b FROM git_cochange WHERE file_a = ? OR file_b = ? ORDER BY co_commits DESC LIMIT 2",
+        normPath,
+        normPath,
+      )
+    : []
+  const coPaths = coRows.map((r) => (r.file_a === normPath ? r.file_b : r.file_a))
+  const coSuffix = coPaths.length > 0 ? ` | cochange: ${coPaths.join(", ")}` : ""
+
+  const headerLine = `${JIT_SKELETON_MARKER} ${normPath} (shown L${readMeta.startLine}-L${readMeta.endLine} of ${totalLoc || "?"}; ${unread.length} unread symbols):`
+  const hintLine = `Hint: Use read(offset, limit) or substrate.intel({ action: "impact", path: "${normPath}" })${coSuffix}`
+  const maxChars = 172 * 4 // Strictly <= 180 tokens
+  const bulletLines: string[] = []
+  let usedChars = headerLine.length + 1 + hintLine.length
+
+  for (let i = 0; i < unread.length; i++) {
+    const s = unread[i]!
+    const partial =
+      s.start_line <= readMeta.endLine && s.end_line > readMeta.endLine
+        ? ` (partial L${s.start_line}-L${readMeta.endLine} shown)`
+        : ""
+    const item = `- [L${s.start_line}-L${s.end_line}] ${s.qualified_name} (${s.kind})${partial}`
+    const restLine = unread.length - (i + 1) > 0 ? `- ... (+${unread.length - (i + 1)} more unread symbols)` : ""
+    if (usedChars + 1 + item.length + (restLine ? 1 + restLine.length : 0) > maxChars) {
+      const more = `- ... (+${unread.length - i} more unread symbols)`
+      if (usedChars + 1 + more.length <= maxChars) bulletLines.push(more)
+      break
+    }
+    bulletLines.push(item)
+    usedChars += 1 + item.length
+  }
+
+  return [headerLine, ...bulletLines, hintLine].join("\n")
+}
+
+export function createHostOnboardingPublisher(ctx: Plugin.Context): ((sessionID: string, value: string) => Promise<void>) | undefined {
+  const entryPut = (ctx.session as unknown as {
+    instructions?: { entry?: { put?: (input: { sessionID: string; key: string; value: string }) => Promise<void> } }
+  })?.instructions?.entry?.put
+  if (typeof entryPut !== "function") return undefined
+  const publisher = createOnboardingPublisher((input) => entryPut(input))
+  return async (sessionID: string, value: string) => {
+    await publisher.publish({ sessionID, key: SUBSTRATE_ONBOARDING_ENTRY_KEY, value })
+  }
+}
+
+export async function registerLifecycleHooks(ctx: Plugin.Context, deps: LifecycleHooksDeps): Promise<void> {
+  if (typeof ctx.session?.hook === "function") {
+    // 1. < 2 ms in-memory provider-scoped context hook (0 I/O, skips Steward, keeps system[0] byte-identical)
+    await ctx.session.hook("context", (event) => {
+      const hookEvent = event as unknown as ContextHookEventLike
+      const sessionID = typeof hookEvent.sessionID === "string" ? hookEvent.sessionID : undefined
+      const pending = sessionID ? deps.pendingSignals.get(sessionID) : undefined
+      const tailSignal = pending && !pending.consumed ? pending.text : undefined
+      const res = deps.valve.applyContextHookInMemory(hookEvent, tailSignal ? { tailSignal } : undefined)
+      if (!res.skipped && pending && tailSignal) {
+        pending.consumed = true
+      }
+      if (res.pendingBlobsCount > 0) {
+        deps.backgroundWorker.scheduleBlobFlush()
+      }
+    })
+
+    // 2. Read-only compaction continuity hook yielding on event.result or Steward-owned providers
+    await ctx.session.hook("compaction", (event) => {
+      const compEvent = event as unknown as CompactionHookEventLike
+      applyCompactionYieldGuard(compEvent, () => {
+        const hookSessionID = typeof compEvent.sessionID === "string" ? compEvent.sessionID : undefined
+        const packet = withReadOnlyIndexDb(deps.indexDbPath, (roDb) =>
+          buildCompactionPacketReadOnly(roDb, {
+            sessionID: hookSessionID,
+            hookSessionID,
+            canonicalRoot: deps.activeWorktreeRoot,
+            maxTokens: 1200,
+          }),
+        )
+        if (Array.isArray(compEvent.system)) {
+          compEvent.system.push({ type: "text", text: packet.markdown })
+        }
+        if (typeof compEvent.prompt === "string") {
+          compEvent.prompt = `${compEvent.prompt}\n\n${packet.markdown}`
+        } else if (!Array.isArray(compEvent.system) && compEvent && typeof compEvent === "object") {
+          compEvent.prompt = packet.markdown
+        }
+        if (Array.isArray(compEvent.context)) {
+          compEvent.context.push(packet.markdown)
+        }
+      })
+    })
+  }
+
+  // 3. Read-only JIT read skeleton footer + write/edit ledger & outbox enqueue
+  if (typeof ctx.tool?.hook === "function") {
+    await ctx.tool.hook("execute.after", (event) => {
+      if (event.status !== "completed") return
+      const rawText = extractToolResultText(event.result?.content)
+      const inputObj =
+        event.input && typeof event.input === "object" && !Array.isArray(event.input)
+          ? (event.input as Record<string, unknown>)
+          : {}
+
+      if (
+        event.tool === "write" ||
+        event.tool === "edit" ||
+        event.tool === "patch" ||
+        event.tool === "apply_patch" ||
+        event.tool === "skill"
+      ) {
+        try {
+          deps.valve.recordToolExecuteAfter({
+            sessionID: event.sessionID,
+            tool: event.tool,
+            callId: event.id,
+            input: inputObj,
+            outputText: rawText || "",
+            canonicalRoot: deps.activeWorktreeRoot,
+          })
+          if (event.tool !== "skill") {
+            const editedPaths = extractEditedPaths(event.tool, inputObj)
+            if (editedPaths.length > 0) {
+              deps.backgroundWorker.enqueueFileReindex(event.sessionID, editedPaths)
+            }
+          }
+          if (deps.valve.getPendingBlobs().length > 0) deps.backgroundWorker.scheduleBlobFlush()
+        } catch {}
+        return
+      }
+
+      if (event.tool !== "read" || !rawText) return
+      const capture = deps.valve.recordReadFromHook({
+        sessionID: event.sessionID,
+        callId: event.id,
+        input: inputObj,
+        rawOutput: rawText,
+        canonicalRoot: deps.activeWorktreeRoot,
+      })
+      if (deps.valve.getPendingBlobs().length > 0) deps.backgroundWorker.scheduleBlobFlush()
+
+      const isPartial =
+        capture.isTruncated ||
+        capture.startLine > 1 ||
+        (capture.totalLines !== null && capture.endLine < capture.totalLines)
+      if (!isPartial || rawText.includes(JIT_SKELETON_MARKER)) return
+
+      try {
+        const footer = withReadOnlyIndexDb(deps.indexDbPath, (roDb) =>
+          buildJitReadSkeletonFooterReadOnly(roDb, deps.activeWorktreeRoot, capture.path, capture),
+        )
+        if (footer && event.result) {
+          event.result = {
+            ...event.result,
+            content: appendTextToToolResultContent(event.result.content, `\n\n${footer}`) as typeof event.result.content,
+          }
+        }
+      } catch {}
+    })
+  }
+}

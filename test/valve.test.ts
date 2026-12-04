@@ -172,7 +172,7 @@ describe("TWM-05: computeStepWatermark (REQ-SUB-07)", () => {
 })
 
 describe("TWM-05: FactBreadcrumb, WorkingMemoryManifest & BlobStore (REQ-SUB-08)", () => {
-  test("formats deterministic FactBreadcrumbs with blob:<sha12>, summary, status, and substrate.viewport resolve call", () => {
+  test("formats deterministic FactBreadcrumbs with blob:<sha12>, summary, status, and substrate.resolve call", () => {
     const sha = sha256hex("export const x = 42\n")
     const shortSha = sha.slice(0, 12)
 
@@ -189,7 +189,7 @@ describe("TWM-05: FactBreadcrumb, WorkingMemoryManifest & BlobStore (REQ-SUB-08)
     })
     expect(readBc.blobRef).toBe(`blob:${shortSha}`)
     expect(readBc.rendered).toBe(
-      `[Pruned read src/plugin.ts#L1-L50 (1420 chars) -> blob:${shortSha} | exports: createPlugin, setup | status: FRESH — DO NOT REREAD; call substrate.viewport({ action: "resolve", blob: "${shortSha}" }) if exact lines needed]`,
+      `[Pruned read src/plugin.ts#L1-L50 (1420 chars) -> blob:${shortSha} | exports: createPlugin, setup | status: FRESH — DO NOT REREAD; call substrate.resolve({ action: "blob", blob: "${shortSha}" }) if exact lines needed]`,
     )
 
     const staleBc = formatFactBreadcrumb({
@@ -204,7 +204,7 @@ describe("TWM-05: FactBreadcrumb, WorkingMemoryManifest & BlobStore (REQ-SUB-08)
       status: "STALE (modified since read/review — re-verify slice)",
     })
     expect(staleBc.rendered).toBe(
-      `[Pruned read src/archive/valve.ts#L1-L80 (2400 chars) -> blob:${shortSha} | exports: WorkingSetValve | status: STALE (modified since read/review — re-verify slice); call substrate.viewport({ action: "resolve", blob: "${shortSha}" }) if exact lines needed]`,
+      `[Pruned read src/archive/valve.ts#L1-L80 (2400 chars) -> blob:${shortSha} | exports: WorkingSetValve | status: STALE (modified since read/review — re-verify slice); call substrate.resolve({ action: "blob", blob: "${shortSha}" }) if exact lines needed]`,
     )
 
     const skillBc = formatFactBreadcrumb({
@@ -219,7 +219,7 @@ describe("TWM-05: FactBreadcrumb, WorkingMemoryManifest & BlobStore (REQ-SUB-08)
       status: "ACTIVE IN MANIFEST — DO NOT RE-INVOKE",
     })
     expect(skillBc.rendered).toBe(
-      `[Pruned skill ultra-mode (24526 chars) -> blob:${shortSha} | Loaded ultra-mode | status: ACTIVE IN MANIFEST — DO NOT RE-INVOKE; call substrate.viewport({ action: "resolve", blob: "${shortSha}" }) if exact lines needed]`,
+      `[Pruned skill ultra-mode (24526 chars) -> blob:${shortSha} | Loaded ultra-mode | status: ACTIVE IN MANIFEST — DO NOT RE-INVOKE; call substrate.resolve({ action: "blob", blob: "${shortSha}" }) if exact lines needed]`,
     )
   })
 
@@ -337,7 +337,7 @@ describe("TWM-05: FactBreadcrumb, WorkingMemoryManifest & BlobStore (REQ-SUB-08)
       expect(a1Parts[0].state.input.command).toContain("[context-prune:")
       expect(a1Parts[0].state.input.timeout).toBe(30)
       expect(a1Parts[0].state.content[0].text).toContain("[Pruned bash")
-      expect(a1Parts[0].state.content[0].text).toContain('call substrate.viewport({ action: "resolve", blob: "')
+      expect(a1Parts[0].state.content[0].text).toContain('call substrate.resolve({ action: "blob", blob: "')
 
       expect(a1Parts[1].state.content[0].text).toContain("[Pruned hivemind-delegate")
       expect(a1Parts[1].state.content[0].text).not.toBe(delegateOutput)
@@ -540,7 +540,7 @@ describe("TWM-05: applyContextHookInMemory automatic activation & < 2.0 ms laten
     for (let i = 1; i <= 3; i++) {
       const text = event.messages[i]!.content[0].state.content[0].text
       expect(text).toContain(`[Pruned read src/file_${i}.ts`)
-      expect(text).toContain('call substrate.viewport({ action: "resolve", blob: "')
+      expect(text).toContain('call substrate.resolve({ action: "blob", blob: "')
     }
     for (let i = 4; i <= 15; i++) {
       const text = event.messages[i]!.content[0].state.content[0].text
