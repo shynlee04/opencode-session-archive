@@ -7,9 +7,7 @@ import ts from "typescript"
 export const HARD_LOC_CEILING = 1000
 
 export const LEGACY_MONOLITH_ALLOWLIST: Readonly<Record<string, string>> = {
-  "src/archive/index-db.ts": "CTL0-04",
   "src/archive/valve.ts": "CTL0-05",
-  "src/changes/model.ts": "CTL0-03",
   "src/cli.ts": "CTL0-06",
   "src/honeycomb/ast-skeleton.ts": "CTL3-01",
   "src/plugin.ts": "CTL0-06",
@@ -248,20 +246,51 @@ function forbiddenUiImportReason(ref: ModuleReference): string | null {
   return null
 }
 
+const WRITABLE_DB_EXPORTS = new Set([
+  "initSyncDatabase",
+  "ensureHoneycombSchema",
+  "runImmediateTransaction",
+  "configureWalPragmas",
+  "writeIncrementalIndex",
+  "writeIndex",
+  "applyIncrementalIndex",
+  "commitWithOutbox",
+  "commitWithOutboxLocked",
+  "enqueueEffect",
+  "acquireWriterLock",
+  "acquireWriterLockAsync",
+  "releaseWriterLock",
+  "withWriterLock",
+  "withWriterLockAsync",
+  "reclaimExpiredLeases",
+  "leaseNextEffect",
+  "completeEffect",
+  "failEffect",
+  "runEffectWorkerOnce",
+])
+
+const WRITABLE_HONEYCOMB_MODULE_RE =
+  /^src\/honeycomb(?:\/(?:index|schema-ddl|watermark-repo|outbox-repo)(?:\.[cm]?[jt]s)?)?$/
+
 function writableDbImportReason(ref: ModuleReference): string | null {
   if (ref.isStatementTypeOnly) return null
-  if (ref.importedNames.includes("initSyncDatabase")) {
-    return `initSyncDatabase from ${ref.specifier}`
+  const writableNames = ref.importedNames.filter((name) => WRITABLE_DB_EXPORTS.has(name))
+  if (writableNames.length > 0) {
+    return `${writableNames.join(", ")} from ${ref.specifier}`
   }
   const resolved = ref.resolvedPath ?? ""
-  if (/(?:^|\/)outbox-repo(?:\.[cm]?[jt]s)?$/.test(resolved) || ref.specifier.includes("outbox-repo")) {
-    return `outbox-repo (${ref.specifier})`
-  }
   if (/^src\/archive\/index-db(?:\.[cm]?[jt]s)?$/.test(resolved)) {
     return `writable DB initializer module ${resolved}`
   }
-  if (ref.isNamespaceOrDefault && /^src\/(?:archive|spine)(?:\/index(?:\.[cm]?[jt]s)?)?$/.test(resolved)) {
+  const isUnscopedImport = ref.isNamespaceOrDefault || ref.importedNames.length === 0
+  if (isUnscopedImport && /^src\/(?:archive|spine)(?:\/index(?:\.[cm]?[jt]s)?)?$/.test(resolved)) {
     return `barrel namespace/default import from ${resolved} (re-exports initSyncDatabase)`
+  }
+  if (
+    isUnscopedImport &&
+    (WRITABLE_HONEYCOMB_MODULE_RE.test(resolved) || ref.specifier.includes("outbox-repo"))
+  ) {
+    return `namespace/default/unscoped import from writable honeycomb module ${resolved || ref.specifier}`
   }
   return null
 }
@@ -509,6 +538,62 @@ describe("CTL0-01 boundaries: Blueprint Section 5 negative-case enforcement (RED
     ])
   })
 
+  test("rejects writable exports and namespace/default imports from split src/honeycomb/{schema-ddl,watermark-repo,outbox-repo,index} while allowing read-only named imports and import type", () => {
+    const synthetic: SourceFileSnapshot[] = [
+      {
+        relPath: "src/viewports/bad-ddl.ts",
+        content: [
+          'import { initSyncDatabase, ensureHoneycombSchema, runImmediateTransaction, configureWalPragmas } from "../honeycomb/schema-ddl.ts"',
+          'import * as ddlNs from "../honeycomb/schema-ddl.ts"',
+          'import { openReadOnlyIndexDatabase } from "../honeycomb/schema-ddl.ts"',
+          'import type { WalPragmaStatus } from "../honeycomb/schema-ddl.ts"',
+        ].join("\n"),
+      },
+      {
+        relPath: "src/changes/bad-wm.ts",
+        content: [
+          'import { writeIncrementalIndex, writeIndex, applyIncrementalIndex } from "../honeycomb/watermark-repo.ts"',
+          'import * as wmNs from "../honeycomb/watermark-repo.ts"',
+          'import { readRootWatermarks } from "../honeycomb/watermark-repo.ts"',
+          'import type { RootWatermarksSnapshot } from "../honeycomb/watermark-repo.ts"',
+        ].join("\n"),
+      },
+      {
+        relPath: "src/viewports/bad-outbox.ts",
+        content: [
+          'import { commitWithOutbox, enqueueEffect, acquireWriterLock, withWriterLock } from "../honeycomb/outbox-repo.ts"',
+          'import * as outboxNs from "../honeycomb/outbox-repo.ts"',
+          'import { listDeadLetterEffects } from "../honeycomb/outbox-repo.ts"',
+          'import type { EffectOutboxRow } from "../honeycomb/outbox-repo.ts"',
+        ].join("\n"),
+      },
+      {
+        relPath: "src/cli-renderers.ts",
+        content: [
+          'import * as honeycombRoot from "./honeycomb"',
+          'import honeycombDefault from "./honeycomb/index.ts"',
+          'import { commitWithOutbox } from "./honeycomb/index.ts"',
+          'import { openReadOnlyIndexDatabase, readRootWatermarks, listDeadLetterEffects } from "./honeycomb/index.ts"',
+          'import type * as honeycombTypes from "./honeycomb/index.ts"',
+        ].join("\n"),
+      },
+    ]
+
+    const violations = checkBoundaries(synthetic, { monolithAllowlist: {}, readonlyAllowlist: {} })
+    const roViolations = violations.filter((v) => v.rule === "readonly-writable-db-import")
+    expect(roViolations.map((v) => `${v.file}:${v.line}`)).toEqual([
+      "src/viewports/bad-ddl.ts:1",
+      "src/viewports/bad-ddl.ts:2",
+      "src/changes/bad-wm.ts:1",
+      "src/changes/bad-wm.ts:2",
+      "src/viewports/bad-outbox.ts:1",
+      "src/viewports/bad-outbox.ts:2",
+      "src/cli-renderers.ts:1",
+      "src/cli-renderers.ts:2",
+      "src/cli-renderers.ts:3",
+    ])
+  })
+
   test("rejects any runtime @opencode/* imports in src/changes/**, src/registry/**, and src/control/** while allowing statement-level import type", () => {
     const synthetic: SourceFileSnapshot[] = [
       {
@@ -693,5 +778,34 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
     expect(sourceBarrel).toBeDefined()
     expect(countLoc(normalizeBarrel!.content)).toBeLessThan(100)
     expect(countLoc(sourceBarrel!.content)).toBeLessThan(100)
+  })
+
+  test("CTL0-03: split src/changes/ modules stay < 600 LOC", () => {
+    const splitPaths = [
+      "src/changes/changes-types.ts",
+      "src/changes/evidence-classifier.ts",
+      "src/changes/hash-chain-solver.ts",
+      "src/changes/model.ts",
+    ]
+    for (const relPath of splitPaths) {
+      const file = activeFiles.find((f) => f.relPath === relPath)
+      expect(file).toBeDefined()
+      expect(countLoc(file!.content)).toBeLessThan(600)
+    }
+  })
+
+  test("CTL0-04: split src/honeycomb/{schema-ddl,watermark-repo,outbox-repo}.ts stay < 600 LOC and index-db barrel < 150 LOC", () => {
+    for (const relPath of [
+      "src/honeycomb/schema-ddl.ts",
+      "src/honeycomb/watermark-repo.ts",
+      "src/honeycomb/outbox-repo.ts",
+    ]) {
+      const file = activeFiles.find((f) => f.relPath === relPath)
+      expect(file).toBeDefined()
+      expect(countLoc(file!.content)).toBeLessThan(600)
+    }
+    const indexDbBarrel = activeFiles.find((f) => f.relPath === "src/archive/index-db.ts")
+    expect(indexDbBarrel).toBeDefined()
+    expect(countLoc(indexDbBarrel!.content)).toBeLessThan(150)
   })
 })

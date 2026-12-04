@@ -936,6 +936,54 @@ describe("TWM-02, TWM-03 & TWM-04: spine tables, incremental watermark sync, and
       source.close()
     }
   })
+
+  test("CTL0-04: persist initializes all 15 Epic E2 tables, idx_outbox_pending_dedup partial unique index, WAL pragmas, and cleans up .writer.lock", () => {
+    run()
+    const sqlitePath = path.join(archiveDir(), "index.sqlite")
+    expect(existsSync(path.join(archiveDir(), ".writer.lock"))).toBe(false)
+
+    const index = new Database(sqlitePath, { readonly: true })
+    try {
+      const jm = index.query("PRAGMA journal_mode;").get() as { journal_mode: string }
+      expect(jm.journal_mode.toLowerCase()).toBe("wal")
+
+      const tables = new Set(
+        (
+          index
+            .query("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .all() as Array<{ name: string }>
+        ).map((r) => r.name),
+      )
+      for (const e2Table of [
+        "command_receipt",
+        "effect_outbox",
+        "code_call_edge",
+        "test_impact_edge",
+        "code_fingerprint",
+        "governance_doc",
+        "governance_edge",
+        "kb_error_pattern",
+        "trajectory_session",
+        "trajectory_turn",
+        "trajectory_item",
+        "trajectory_edit_attribution",
+        "verification_receipt",
+        "provenance_edge",
+        "embedding_vector",
+      ]) {
+        expect(tables.has(e2Table)).toBe(true)
+      }
+
+      const dedupIndex = index
+        .query("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_outbox_pending_dedup'")
+        .get() as { sql: string } | null
+      expect(dedupIndex).not.toBeNull()
+      expect(dedupIndex!.sql).toContain("effect_outbox")
+      expect(dedupIndex!.sql).toContain("WHERE status = 'pending'")
+    } finally {
+      index.close()
+    }
+  })
 })
 
 

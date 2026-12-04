@@ -1,4 +1,6 @@
 export * from "./ast-skeleton.ts"
 export * from "./pagerank.ts"
 export * from "./cochange.ts"
-export * from "../archive/index-db.ts"
+export * from "./schema-ddl.ts"
+export * from "./watermark-repo.ts"
+export * from "./outbox-repo.ts"
