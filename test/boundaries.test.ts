@@ -1,0 +1,676 @@
+import { describe, expect, test } from "bun:test"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import path from "node:path"
+import ts from "typescript"
+
+export const HARD_LOC_CEILING = 1000
+
+export const LEGACY_MONOLITH_ALLOWLIST: Readonly<Record<string, string>> = {
+  "src/archive/index-db.ts": "CTL0-04",
+  "src/archive/normalize.ts": "CTL0-02",
+  "src/archive/valve.ts": "CTL0-05",
+  "src/changes/model.ts": "CTL0-03",
+  "src/cli.ts": "CTL0-06",
+  "src/honeycomb/ast-skeleton.ts": "CTL3-01",
+  "src/plugin.ts": "CTL0-06",
+  "src/viewports/continuity.ts": "CTL2-02",
+  "src/viewports/semantic-digest.ts": "CTL5-02",
+}
+
+// Verified 0 current violations under src/viewports/** and src/changes/**; keep empty so any new regression fails.
+export const LEGACY_READONLY_ALLOWLIST: Readonly<Record<string, string>> = {}
+
+export type BoundaryRuleId =
+  | "tui-forbidden-import"
+  | "readonly-writable-db-import"
+  | "non-opencode-runtime-import"
+  | "plugin-opencode-type-only"
+  | "loc-ceiling-exceeded"
+  | "stale-monolith-allowlist"
+  | "stale-readonly-allowlist"
+
+export interface BoundaryViolation {
+  readonly rule: BoundaryRuleId
+  readonly file: string
+  readonly line?: number
+  readonly detail: string
+}
+
+export interface SourceFileSnapshot {
+  readonly relPath: string
+  readonly content: string
+}
+
+export interface ModuleReference {
+  readonly specifier: string
+  readonly resolvedPath: string | null
+  readonly line: number
+  readonly kind: "import" | "export" | "dynamic-import" | "require" | "import-equals" | "import-type"
+  readonly isStatementTypeOnly: boolean
+  readonly importedNames: readonly string[]
+  readonly isNamespaceOrDefault: boolean
+}
+
+export interface BoundaryCheckOptions {
+  readonly monolithAllowlist?: Readonly<Record<string, string>>
+  readonly readonlyAllowlist?: Readonly<Record<string, string>>
+  readonly locCeiling?: number
+}
+
+function normalizePosix(filePath: string): string {
+  return filePath.split(path.sep).join("/").replace(/^\.\//, "")
+}
+
+function resolveRelativeSpecifier(relPath: string, specifier: string): string | null {
+  if (!specifier.startsWith(".")) return null
+  const dir = path.posix.dirname(normalizePosix(relPath))
+  const resolved = normalizePosix(path.posix.normalize(path.posix.join(dir, specifier))).replace(/\/+$/, "")
+  return resolved === "" ? "." : resolved
+}
+
+export function countLoc(content: string): number {
+  if (content.length === 0) return 0
+  return content.replace(/\r?\n$/, "").split(/\r?\n/).length
+}
+
+export function extractModuleReferences(relPath: string, content: string): readonly ModuleReference[] {
+  const scriptKind = relPath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+  const sf = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true, scriptKind)
+  const refs: ModuleReference[] = []
+
+  const lineOf = (node: ts.Node): number =>
+    sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+      const specifier = node.moduleSpecifier.text
+      const clause = node.importClause
+      const importedNames: string[] = []
+      let isNamespaceOrDefault = false
+
+      if (clause?.name) isNamespaceOrDefault = true
+      if (clause?.namedBindings) {
+        if (ts.isNamespaceImport(clause.namedBindings)) {
+          isNamespaceOrDefault = true
+        } else if (ts.isNamedImports(clause.namedBindings)) {
+          for (const el of clause.namedBindings.elements) {
+            importedNames.push(el.propertyName?.text ?? el.name.text)
+          }
+        }
+      }
+
+      refs.push({
+        specifier,
+        resolvedPath: resolveRelativeSpecifier(relPath, specifier),
+        line: lineOf(node),
+        kind: "import",
+        isStatementTypeOnly: clause?.isTypeOnly === true,
+        importedNames,
+        isNamespaceOrDefault,
+      })
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+      const specifier = node.moduleSpecifier.text
+      const importedNames: string[] = []
+      let isNamespaceOrDefault = false
+
+      if (!node.exportClause || ts.isNamespaceExport(node.exportClause)) {
+        isNamespaceOrDefault = true
+      } else if (ts.isNamedExports(node.exportClause)) {
+        for (const el of node.exportClause.elements) {
+          importedNames.push(el.propertyName?.text ?? el.name.text)
+        }
+      }
+
+      refs.push({
+        specifier,
+        resolvedPath: resolveRelativeSpecifier(relPath, specifier),
+        line: lineOf(node),
+        kind: "export",
+        isStatementTypeOnly: node.isTypeOnly === true,
+        importedNames,
+        isNamespaceOrDefault,
+      })
+    } else if (
+      ts.isImportEqualsDeclaration(node) &&
+      ts.isExternalModuleReference(node.moduleReference) &&
+      ts.isStringLiteral(node.moduleReference.expression)
+    ) {
+      const specifier = node.moduleReference.expression.text
+      refs.push({
+        specifier,
+        resolvedPath: resolveRelativeSpecifier(relPath, specifier),
+        line: lineOf(node),
+        kind: "import-equals",
+        isStatementTypeOnly: node.isTypeOnly === true,
+        importedNames: [],
+        isNamespaceOrDefault: true,
+      })
+    } else if (
+      ts.isImportTypeNode(node) &&
+      ts.isLiteralTypeNode(node.argument) &&
+      ts.isStringLiteral(node.argument.literal)
+    ) {
+      const specifier = node.argument.literal.text
+      refs.push({
+        specifier,
+        resolvedPath: resolveRelativeSpecifier(relPath, specifier),
+        line: lineOf(node),
+        kind: "import-type",
+        isStatementTypeOnly: true,
+        importedNames: [],
+        isNamespaceOrDefault: false,
+      })
+    } else if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+      const firstArg = node.arguments[0]
+      if (firstArg && ts.isStringLiteralLike(firstArg)) {
+        const isDynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword
+        const isRequire = ts.isIdentifier(node.expression) && node.expression.text === "require"
+        if (isDynamicImport || isRequire) {
+          const specifier = firstArg.text
+          refs.push({
+            specifier,
+            resolvedPath: resolveRelativeSpecifier(relPath, specifier),
+            line: lineOf(node),
+            kind: isDynamicImport ? "dynamic-import" : "require",
+            isStatementTypeOnly: false,
+            importedNames: [],
+            isNamespaceOrDefault: true,
+          })
+        }
+      }
+    }
+
+    ts.forEachChild(node, visit)
+  }
+
+  visit(sf)
+  return refs
+}
+
+export function collectActiveSourceFiles(repoRoot: string): SourceFileSnapshot[] {
+  const results: SourceFileSnapshot[] = []
+  for (const rootFile of ["index.ts", "tui.tsx"]) {
+    const abs = path.join(repoRoot, rootFile)
+    if (existsSync(abs) && statSync(abs).isFile()) {
+      results.push({ relPath: rootFile, content: readFileSync(abs, "utf8") })
+    }
+  }
+  const srcRoot = path.join(repoRoot, "src")
+  if (existsSync(srcRoot)) {
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const abs = path.join(dir, entry.name)
+        if (entry.isDirectory()) {
+          walk(abs)
+        } else if (entry.isFile() && /\.(?:[cm]?ts|tsx)$/.test(entry.name)) {
+          const relPath = normalizePosix(path.relative(repoRoot, abs))
+          results.push({ relPath, content: readFileSync(abs, "utf8") })
+        }
+      }
+    }
+    walk(srcRoot)
+  }
+  return results.sort((a, b) => a.relPath.localeCompare(b.relPath))
+}
+
+function isUiFile(relPath: string): boolean {
+  return relPath === "tui.tsx" || relPath.startsWith("src/tui/") || relPath.startsWith("src/ui/")
+}
+
+function isReadonlyQueryFile(relPath: string): boolean {
+  return (
+    relPath.startsWith("src/viewports/") ||
+    relPath.startsWith("src/changes/") ||
+    relPath === "src/cli-renderers.ts"
+  )
+}
+
+function isHostFreeRuntimeFile(relPath: string): boolean {
+  return (
+    relPath.startsWith("src/changes/") ||
+    relPath.startsWith("src/registry/") ||
+    relPath.startsWith("src/control/")
+  )
+}
+
+function forbiddenUiImportReason(ref: ModuleReference): string | null {
+  if (ref.specifier === "bun:sqlite") return "bun:sqlite"
+  if (ref.specifier === "hivemind-substrate" || ref.specifier === "hivemind-substrate/server") {
+    return `root package self-import (${ref.specifier})`
+  }
+  const resolved = ref.resolvedPath
+  if (resolved === null) return null
+  if (resolved === "." || /^index(?:\.[cm]?[jt]s)?$/.test(resolved)) return `root index barrel (${resolved})`
+  if (resolved === "src/archive" || resolved.startsWith("src/archive/")) return resolved
+  if (resolved === "src/spine" || resolved.startsWith("src/spine/")) return resolved
+  if (resolved === "src/honeycomb" || resolved.startsWith("src/honeycomb/")) return resolved
+  if (/^src\/plugin(?:\.[cm]?[jt]s)?$/.test(resolved)) return resolved
+  return null
+}
+
+function writableDbImportReason(ref: ModuleReference): string | null {
+  if (ref.isStatementTypeOnly) return null
+  if (ref.importedNames.includes("initSyncDatabase")) {
+    return `initSyncDatabase from ${ref.specifier}`
+  }
+  const resolved = ref.resolvedPath ?? ""
+  if (/(?:^|\/)outbox-repo(?:\.[cm]?[jt]s)?$/.test(resolved) || ref.specifier.includes("outbox-repo")) {
+    return `outbox-repo (${ref.specifier})`
+  }
+  if (/^src\/archive\/index-db(?:\.[cm]?[jt]s)?$/.test(resolved)) {
+    return `writable DB initializer module ${resolved}`
+  }
+  if (ref.isNamespaceOrDefault && /^src\/(?:archive|spine)(?:\/index(?:\.[cm]?[jt]s)?)?$/.test(resolved)) {
+    return `barrel namespace/default import from ${resolved} (re-exports initSyncDatabase)`
+  }
+  return null
+}
+
+export function checkBoundaries(
+  files: readonly SourceFileSnapshot[],
+  options: BoundaryCheckOptions = {},
+): readonly BoundaryViolation[] {
+  const monolithAllowlist = options.monolithAllowlist ?? LEGACY_MONOLITH_ALLOWLIST
+  const readonlyAllowlist = options.readonlyAllowlist ?? LEGACY_READONLY_ALLOWLIST
+  const locCeiling = options.locCeiling ?? HARD_LOC_CEILING
+
+  const violations: BoundaryViolation[] = []
+  const seenAllowlistedMonoliths = new Set<string>()
+  const seenAllowlistedReadonly = new Set<string>()
+
+  for (const file of files) {
+    const relPath = normalizePosix(file.relPath)
+    const loc = countLoc(file.content)
+
+    if (loc >= locCeiling) {
+      if (relPath in monolithAllowlist) {
+        seenAllowlistedMonoliths.add(relPath)
+      } else {
+        violations.push({
+          rule: "loc-ceiling-exceeded",
+          file: relPath,
+          detail: `${loc} LOC reaches hard ceiling (>= ${locCeiling} LOC); split into < 600 LOC deep modules`,
+        })
+      }
+    }
+
+    const refs = extractModuleReferences(relPath, file.content)
+
+    if (isUiFile(relPath)) {
+      for (const ref of refs) {
+        const reason = forbiddenUiImportReason(ref)
+        if (reason) {
+          violations.push({
+            rule: "tui-forbidden-import",
+            file: relPath,
+            line: ref.line,
+            detail: `UI module forbids importing ${reason} (via ${ref.kind} "${ref.specifier}")`,
+          })
+        }
+      }
+    }
+
+    if (isReadonlyQueryFile(relPath)) {
+      for (const ref of refs) {
+        const reason = writableDbImportReason(ref)
+        if (reason) {
+          if (relPath in readonlyAllowlist) {
+            seenAllowlistedReadonly.add(relPath)
+          } else {
+            violations.push({
+              rule: "readonly-writable-db-import",
+              file: relPath,
+              line: ref.line,
+              detail: `Read-only query module forbids importing ${reason}`,
+            })
+          }
+        }
+      }
+    }
+
+    if (isHostFreeRuntimeFile(relPath)) {
+      for (const ref of refs) {
+        if (ref.specifier.startsWith("@opencode/") && !ref.isStatementTypeOnly) {
+          violations.push({
+            rule: "non-opencode-runtime-import",
+            file: relPath,
+            line: ref.line,
+            detail: `Module forbids runtime import from "${ref.specifier}" (${ref.kind}); use statement-level import type only if needed`,
+          })
+        }
+      }
+    }
+
+    if (relPath === "src/plugin.ts") {
+      for (const ref of refs) {
+        if (ref.specifier.startsWith("@opencode/") && !ref.isStatementTypeOnly) {
+          violations.push({
+            rule: "plugin-opencode-type-only",
+            file: relPath,
+            line: ref.line,
+            detail: `src/plugin.ts must keep "${ref.specifier}" strictly statement-level import type (found ${ref.kind})`,
+          })
+        }
+      }
+    }
+  }
+
+  for (const [allowPath, ticket] of Object.entries(monolithAllowlist)) {
+    if (!seenAllowlistedMonoliths.has(allowPath)) {
+      violations.push({
+        rule: "stale-monolith-allowlist",
+        file: allowPath,
+        detail: `LEGACY_MONOLITH_ALLOWLIST entry (${ticket}) is now < ${locCeiling} LOC or deleted; remove it to lock the burn-down`,
+      })
+    }
+  }
+
+  for (const [allowPath, ticket] of Object.entries(readonlyAllowlist)) {
+    if (!seenAllowlistedReadonly.has(allowPath)) {
+      violations.push({
+        rule: "stale-readonly-allowlist",
+        file: allowPath,
+        detail: `LEGACY_READONLY_ALLOWLIST entry (${ticket}) no longer violates read-only isolation; remove it`,
+      })
+    }
+  }
+
+  return violations
+}
+
+const REPO_ROOT = path.resolve(import.meta.dir, "..")
+
+describe("CTL0-01 boundaries: Blueprint Section 5 negative-case enforcement (RED proof)", () => {
+  test("rejects bun:sqlite, src/archive/**, src/honeycomb/**, and src/plugin.ts imports from src/tui/**, src/ui/**, and tui.tsx", () => {
+    const synthetic: SourceFileSnapshot[] = [
+      {
+        relPath: "src/tui/panel.tsx",
+        content: [
+          'import { Database } from "bun:sqlite"',
+          'import { persist } from "../archive/index.ts"',
+          'import { renderRepoMap } from "../honeycomb/pagerank.ts"',
+          'import plugin from "../plugin.ts"',
+        ].join("\n"),
+      },
+      {
+        relPath: "src/ui/app.tsx",
+        content: 'const mod = await import("bun:sqlite")\nexport * from "../archive/primitives.ts"\n',
+      },
+      {
+        relPath: "tui.tsx",
+        content: 'import type { Plugin } from "./src/plugin.ts"\n',
+      },
+    ]
+
+    const violations = checkBoundaries(synthetic, { monolithAllowlist: {}, readonlyAllowlist: {} })
+    const tuiViolations = violations.filter((v) => v.rule === "tui-forbidden-import")
+    expect(tuiViolations.length).toBe(7)
+    expect(tuiViolations.some((v) => v.file === "src/tui/panel.tsx" && v.detail.includes("bun:sqlite"))).toBe(true)
+    expect(tuiViolations.some((v) => v.file === "src/tui/panel.tsx" && v.detail.includes("src/archive"))).toBe(true)
+    expect(tuiViolations.some((v) => v.file === "src/tui/panel.tsx" && v.detail.includes("src/honeycomb"))).toBe(true)
+    expect(tuiViolations.some((v) => v.file === "src/tui/panel.tsx" && v.detail.includes("src/plugin.ts"))).toBe(true)
+    expect(tuiViolations.some((v) => v.file === "src/ui/app.tsx" && v.detail.includes("bun:sqlite"))).toBe(true)
+    expect(tuiViolations.some((v) => v.file === "src/ui/app.tsx" && v.detail.includes("src/archive"))).toBe(true)
+    expect(tuiViolations.some((v) => v.file === "tui.tsx" && v.detail.includes("src/plugin.ts"))).toBe(true)
+  })
+
+  test("rejects root index barrel and bare package self-imports from tui.tsx, src/tui/**, and src/ui/**", () => {
+    const synthetic: SourceFileSnapshot[] = [
+      {
+        relPath: "tui.tsx",
+        content: [
+          'import plugin from "./index.ts"',
+          'import * as rootBarrel from "."',
+          'import { createSubstratePlugin } from "hivemind-substrate"',
+        ].join("\n"),
+      },
+      {
+        relPath: "src/tui/panel.tsx",
+        content: [
+          'import rootDefault from "../../index"',
+          'import * as rootDir from "../../"',
+          'import server from "hivemind-substrate/server"',
+        ].join("\n"),
+      },
+      {
+        relPath: "src/ui/cockpit.tsx",
+        content: 'const rootMod = await import("../../index.ts")\n',
+      },
+    ]
+
+    const violations = checkBoundaries(synthetic, { monolithAllowlist: {}, readonlyAllowlist: {} })
+    const tuiViolations = violations.filter((v) => v.rule === "tui-forbidden-import")
+    expect(tuiViolations.length).toBe(7)
+    expect(tuiViolations.filter((v) => v.file === "tui.tsx").length).toBe(3)
+    expect(tuiViolations.filter((v) => v.file === "src/tui/panel.tsx").length).toBe(3)
+    expect(tuiViolations.filter((v) => v.file === "src/ui/cockpit.tsx").length).toBe(1)
+  })
+
+  test("rejects namespace and default barrel imports from src/archive/index or src/spine/index in read-only query modules", () => {
+    const synthetic: SourceFileSnapshot[] = [
+      {
+        relPath: "src/viewports/recall.ts",
+        content: [
+          'import * as archive from "../archive/index.ts"',
+          'import spineDefault from "../spine/index.ts"',
+          'import type * as archiveTypes from "../archive/index.ts"',
+        ].join("\n"),
+      },
+      {
+        relPath: "src/changes/trace.ts",
+        content: 'import * as spine from "../spine"\nconst dyn = await import("../archive/index.ts")\n',
+      },
+      {
+        relPath: "src/cli-renderers.ts",
+        content: 'import * as archiveBarrel from "./archive/index"\nexport * from "./spine/index.ts"\n',
+      },
+    ]
+
+    const violations = checkBoundaries(synthetic, { monolithAllowlist: {}, readonlyAllowlist: {} })
+    const roViolations = violations.filter((v) => v.rule === "readonly-writable-db-import")
+    expect(roViolations.length).toBe(6)
+    expect(roViolations.filter((v) => v.file === "src/viewports/recall.ts").map((v) => v.line)).toEqual([1, 2])
+    expect(roViolations.filter((v) => v.file === "src/changes/trace.ts").map((v) => v.line)).toEqual([1, 2])
+    expect(roViolations.filter((v) => v.file === "src/cli-renderers.ts").map((v) => v.line)).toEqual([1, 2])
+  })
+
+  test("rejects writable DB initializers (initSyncDatabase, outbox-repo) in read-only query modules and catches stale readonly allowlist entries", () => {
+    const synthetic: SourceFileSnapshot[] = [
+      {
+        relPath: "src/viewports/recall.ts",
+        content: 'import { initSyncDatabase as openDb } from "../archive/index.ts"\n',
+      },
+      {
+        relPath: "src/changes/trace.ts",
+        content: 'import { enqueueEffect } from "../honeycomb/outbox-repo.ts"\n',
+      },
+      {
+        relPath: "src/cli-renderers.ts",
+        content: 'import * as indexDb from "./archive/index-db.ts"\n',
+      },
+      {
+        relPath: "src/viewports/clean.ts",
+        content: 'import type { Database } from "bun:sqlite"\n',
+      },
+    ]
+
+    const violations = checkBoundaries(synthetic, {
+      monolithAllowlist: {},
+      readonlyAllowlist: { "src/viewports/clean.ts": "CTL0-04" },
+    })
+    const roViolations = violations.filter((v) => v.rule === "readonly-writable-db-import")
+    expect(roViolations.map((v) => v.file)).toEqual([
+      "src/viewports/recall.ts",
+      "src/changes/trace.ts",
+      "src/cli-renderers.ts",
+    ])
+    expect(violations.filter((v) => v.rule === "stale-readonly-allowlist").map((v) => v.file)).toEqual([
+      "src/viewports/clean.ts",
+    ])
+  })
+
+  test("rejects any runtime @opencode/* imports in src/changes/**, src/registry/**, and src/control/** while allowing statement-level import type", () => {
+    const synthetic: SourceFileSnapshot[] = [
+      {
+        relPath: "src/changes/model.ts",
+        content: [
+          'import { Plugin } from "@opencode/plugin"',
+          'import { OpenCode } from "@opencode/client"',
+          'import { type OpenCodeClient } from "@opencode/client"',
+        ].join("\n"),
+      },
+      {
+        relPath: "src/registry/acp-registry.ts",
+        content: [
+          'const p = await import("@opencode/plugin/tui")',
+          'import { theme } from "@opencode/theme"',
+        ].join("\n"),
+      },
+      {
+        relPath: "src/control/intent-router.ts",
+        content: [
+          'import type { Plugin } from "@opencode/plugin"',
+          'import type { OpenCodeClient } from "@opencode/client"',
+          'const dyn = await import("@opencode/client")',
+        ].join("\n"),
+      },
+    ]
+
+    const violations = checkBoundaries(synthetic, { monolithAllowlist: {}, readonlyAllowlist: {} })
+    const runtimeViolations = violations.filter((v) => v.rule === "non-opencode-runtime-import")
+    expect(runtimeViolations.map((v) => `${v.file}:${v.line}`)).toEqual([
+      "src/changes/model.ts:1",
+      "src/changes/model.ts:2",
+      "src/changes/model.ts:3",
+      "src/registry/acp-registry.ts:1",
+      "src/registry/acp-registry.ts:2",
+      "src/control/intent-router.ts:3",
+    ])
+  })
+
+  test("collectActiveSourceFiles scans .ts, .tsx, .mts, and .cts under src/", () => {
+    const tempRoot = mkdtempSync(path.join(tmpdir(), "substrate-boundaries-ext-"))
+    try {
+      const srcDir = path.join(tempRoot, "src", "control")
+      mkdirSync(srcDir, { recursive: true })
+      writeFileSync(path.join(srcDir, "a.ts"), "export const a = 1\n")
+      writeFileSync(path.join(srcDir, "b.tsx"), "export const b = 2\n")
+      writeFileSync(path.join(srcDir, "c.mts"), "export const c = 3\n")
+      writeFileSync(path.join(srcDir, "d.cts"), "export const d = 4\n")
+      writeFileSync(path.join(srcDir, "ignored.txt"), "nope\n")
+
+      const collected = collectActiveSourceFiles(tempRoot).map((f) => f.relPath)
+      expect(collected).toEqual([
+        "src/control/a.ts",
+        "src/control/b.tsx",
+        "src/control/c.mts",
+        "src/control/d.cts",
+      ])
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  })
+
+  test("rejects non-type @opencode/* imports in src/plugin.ts while allowing statement-level import type", () => {
+    const synthetic: SourceFileSnapshot[] = [
+      {
+        relPath: "src/plugin.ts",
+        content: [
+          'import type { Plugin } from "@opencode/plugin"',
+          'import { Plugin as RuntimePlugin } from "@opencode/plugin"',
+          'import { type OpenCodeClient } from "@opencode/client"',
+          'const dyn = await import("@opencode/plugin")',
+        ].join("\n"),
+      },
+    ]
+
+    const violations = checkBoundaries(synthetic, { monolithAllowlist: {}, readonlyAllowlist: {} })
+    const pluginViolations = violations.filter((v) => v.rule === "plugin-opencode-type-only")
+    expect(pluginViolations.length).toBe(3)
+    expect(pluginViolations.map((v) => v.line)).toEqual([2, 3, 4])
+  })
+
+  test("enforces hard < 1,000 LOC ceiling and bidirectional monolith allowlist ratchet", () => {
+    const makeLines = (n: number) => Array.from({ length: n }, (_, i) => `export const v${i} = ${i}`).join("\n") + "\n"
+    const synthetic: SourceFileSnapshot[] = [
+      { relPath: "src/new-monolith.ts", content: makeLines(1000) },
+      { relPath: "src/just-under.ts", content: makeLines(999) },
+      { relPath: "src/already-split.ts", content: makeLines(550) },
+      { relPath: "src/still-large.ts", content: makeLines(1200) },
+    ]
+
+    const violations = checkBoundaries(synthetic, {
+      monolithAllowlist: {
+        "src/already-split.ts": "CTL0-02",
+        "src/deleted-monolith.ts": "CTL0-03",
+        "src/still-large.ts": "CTL0-04",
+      },
+      readonlyAllowlist: {},
+    })
+
+    expect(violations.filter((v) => v.rule === "loc-ceiling-exceeded").map((v) => v.file)).toEqual([
+      "src/new-monolith.ts",
+    ])
+    expect(violations.filter((v) => v.rule === "stale-monolith-allowlist").map((v) => v.file).sort()).toEqual([
+      "src/already-split.ts",
+      "src/deleted-monolith.ts",
+    ])
+  })
+
+  test("ignores comments and string literals mentioning forbidden module names", () => {
+    const synthetic: SourceFileSnapshot[] = [
+      {
+        relPath: "src/tui/panel.tsx",
+        content: [
+          '// import { Database } from "bun:sqlite"',
+          '/* import plugin from "../plugin.ts" */',
+          'export const msg = \'import { Database } from "bun:sqlite"\'',
+        ].join("\n"),
+      },
+      {
+        relPath: "src/plugin.ts",
+        content: [
+          'import type { Plugin } from "@opencode/plugin"',
+          'export const doc = \'import { Plugin } from "@opencode/plugin"\'',
+        ].join("\n"),
+      },
+    ]
+
+    expect(checkBoundaries(synthetic, { monolithAllowlist: {}, readonlyAllowlist: {} })).toEqual([])
+  })
+})
+
+describe("CTL0-01 boundaries: live repository structural enforcement", () => {
+  const activeFiles = collectActiveSourceFiles(REPO_ROOT)
+  const liveViolations = checkBoundaries(activeFiles)
+
+  test("Rule 1: src/tui/**, src/ui/**, and tui.tsx have zero forbidden imports", () => {
+    expect(liveViolations.filter((v) => v.rule === "tui-forbidden-import")).toEqual([])
+  })
+
+  test("Rule 2: read-only query modules have zero unallowlisted writable DB init imports and zero stale allowlist entries", () => {
+    expect(
+      liveViolations.filter((v) => v.rule === "readonly-writable-db-import" || v.rule === "stale-readonly-allowlist"),
+    ).toEqual([])
+  })
+
+  test("Rule 3: src/changes/**, src/registry/**, and src/control/** have zero @opencode/* runtime imports", () => {
+    expect(liveViolations.filter((v) => v.rule === "non-opencode-runtime-import")).toEqual([])
+  })
+
+  test("Rule 4: src/plugin.ts keeps all @opencode/* imports strictly statement-level import type", () => {
+    expect(liveViolations.filter((v) => v.rule === "plugin-opencode-type-only")).toEqual([])
+  })
+
+  test("Rule 5: active TS/TSX files enforce < 1,000 LOC ceiling matching exact LEGACY_MONOLITH_ALLOWLIST", () => {
+    expect(
+      liveViolations.filter((v) => v.rule === "loc-ceiling-exceeded" || v.rule === "stale-monolith-allowlist"),
+    ).toEqual([])
+    const currentMonoliths = activeFiles
+      .filter((f) => countLoc(f.content) >= HARD_LOC_CEILING)
+      .map((f) => f.relPath)
+      .sort()
+    expect(currentMonoliths).toEqual(Object.keys(LEGACY_MONOLITH_ALLOWLIST).sort())
+  })
+})
