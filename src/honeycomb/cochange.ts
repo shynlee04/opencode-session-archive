@@ -1,170 +1,98 @@
 import { Database } from "bun:sqlite"
-import { ensureHoneycombSchema } from "../archive/index-db.ts"
 import { normalizeRepoPath } from "../archive/primitives.ts"
-import { ensureCodeGraphSchema, normalizeRelPath } from "./ast-skeleton.ts"
+import {
+  classifyFileSector,
+  isCochangeThreeSectorIncluded,
+  normalizeRelPath,
+} from "./analyzer-contract.ts"
+import { ensureHoneycombSchema, runImmediateTransaction } from "./schema-ddl.ts"
 
 export interface GitCommitRecord {
-  readonly hash: string
-  readonly subject: string
-  readonly files: readonly string[]
-  readonly totalRawFilesCount?: number
+  readonly hash: string; readonly subject: string; readonly files: readonly string[]; readonly totalRawFilesCount?: number
 }
 
 export interface MineGitCoChangeOptions {
-  readonly repoRoot?: string
-  readonly projectRoot?: string
-  readonly maxCommits?: number
-  readonly maxFilesPerCommit?: number
-  readonly pathPrefix?: string
-  readonly minCoCommits?: number
-  readonly maxRecentSubjects?: number
-  readonly range?: string
-  readonly revRange?: string
-  readonly commitsOverride?: readonly GitCommitRecord[]
-  readonly force?: boolean
-  readonly forceReapply?: boolean
-  readonly forceRebuild?: boolean
+  readonly repoRoot?: string; readonly projectRoot?: string; readonly maxCommits?: number
+  readonly maxFilesPerCommit?: number; readonly pathPrefix?: string; readonly minCoCommits?: number
+  readonly maxRecentSubjects?: number; readonly range?: string; readonly revRange?: string
+  readonly commitsOverride?: readonly GitCommitRecord[]; readonly force?: boolean
+  readonly forceReapply?: boolean; readonly forceRebuild?: boolean
 }
 
 export interface GitCoChangeRow {
-  readonly file_a: string
-  readonly file_b: string
-  readonly co_commits: number
-  readonly commits_a: number
-  readonly commits_b: number
-  readonly prob_a_given_b: number
-  readonly prob_b_given_a: number
-  readonly jaccard: number
-  readonly has_static_edge: 0 | 1
+  readonly file_a: string; readonly file_b: string; readonly co_commits: number
+  readonly commits_a: number; readonly commits_b: number; readonly prob_a_given_b: number
+  readonly prob_b_given_a: number; readonly jaccard: number; readonly has_static_edge: 0 | 1
   readonly recent_subjects_json: string
 }
 
 export interface MineGitCoChangeStats {
-  readonly commitsScanned: number
-  readonly commitsAccepted: number
-  readonly commitsApplied: number
-  readonly commitsSkippedExisting: number
-  readonly commitsSkippedBulk: number
-  readonly commitsFilteredBulk: number
-  readonly distinctFilesTracked: number
-  readonly pairsPersisted: number
-  readonly cochangePairsStored: number
-  readonly hiddenCouplingPairs: number
-  readonly headCommitSha: string | null
-  readonly gitSpawnMs: number
-  readonly computeAndPersistMs: number
-  readonly totalElapsedMs: number
-  readonly elapsedMs: number
+  readonly commitsScanned: number; readonly commitsAccepted: number; readonly commitsApplied: number
+  readonly commitsSkippedExisting: number; readonly commitsSkippedBulk: number; readonly commitsFilteredBulk: number
+  readonly distinctFilesTracked: number; readonly pairsPersisted: number; readonly cochangePairsStored: number
+  readonly hiddenCouplingPairs: number; readonly headCommitSha: string | null
+  readonly gitSpawnMs: number; readonly computeAndPersistMs: number
+  readonly totalElapsedMs: number; readonly elapsedMs: number
 }
 
 export interface IncrementalCoChangeStats {
-  readonly revRange: string
-  readonly commitsScanned: number
-  readonly commitsApplied: number
-  readonly pairsUpdated: number
-  readonly updatedPairs: number
-  readonly skippedSameHead: boolean
-  readonly gitSpawnMs: number
-  readonly updateElapsedMs: number
-  readonly totalElapsedMs: number
-  readonly elapsedMs: number
+  readonly revRange: string; readonly commitsScanned: number; readonly commitsApplied: number
+  readonly pairsUpdated: number; readonly updatedPairs: number; readonly skippedSameHead: boolean
+  readonly gitSpawnMs: number; readonly updateElapsedMs: number
+  readonly totalElapsedMs: number; readonly elapsedMs: number
 }
 
 export interface QueryCochangeCouplingsOptions {
-  readonly repoRoot?: string
-  readonly projectRoot?: string
-  readonly rootDir?: string
-  readonly minProbability?: number
-  readonly minCochangeCount?: number
-  readonly minCoCommits?: number
-  readonly onlyHidden?: boolean
-  readonly limit?: number
+  readonly repoRoot?: string; readonly projectRoot?: string; readonly rootDir?: string
+  readonly minProbability?: number; readonly minCochangeCount?: number; readonly minCoCommits?: number
+  readonly onlyHidden?: boolean; readonly limit?: number
 }
 
 export type QueryCoupledOptions = QueryCochangeCouplingsOptions
 
 export interface CoChangeCouplingRow {
-  readonly target_path: string
-  readonly path: string
-  readonly coupled_path: string
-  readonly partner_path: string
-  readonly co_commits: number
-  readonly cochange_count: number
-  readonly target_commits: number
-  readonly coupled_commits: number
-  readonly partner_commits: number
-  readonly probability: number
-  readonly prob_coupled_given_target: number
-  readonly prob_partner_given_target: number
-  readonly prob_target_given_coupled: number
-  readonly prob_target_given_partner: number
-  readonly jaccard: number
-  readonly has_static_edge: 0 | 1
-  readonly hasStaticEdge: boolean
-  readonly hidden_coupling: boolean
-  readonly is_hidden: boolean
-  readonly recent_subjects: readonly string[]
-  readonly recent_subjects_json: string
+  readonly target_path: string; readonly path: string; readonly coupled_path: string; readonly partner_path: string
+  readonly co_commits: number; readonly cochange_count: number; readonly target_commits: number
+  readonly coupled_commits: number; readonly partner_commits: number; readonly probability: number
+  readonly prob_coupled_given_target: number; readonly prob_partner_given_target: number
+  readonly prob_target_given_coupled: number; readonly prob_target_given_partner: number
+  readonly jaccard: number; readonly has_static_edge: 0 | 1; readonly hasStaticEdge: boolean
+  readonly hidden_coupling: boolean; readonly is_hidden: boolean
+  readonly recent_subjects: readonly string[]; readonly recent_subjects_json: string
 }
 
 export interface CoupledFileEntry {
-  readonly path: string
-  readonly co_commits: number
-  readonly target_commits: number
-  readonly coupled_commits: number
-  readonly prob_coupled_given_target: number
-  readonly prob_target_given_coupled: number
-  readonly jaccard: number
-  readonly has_static_edge: boolean
-  readonly hidden_coupling: boolean
+  readonly path: string; readonly co_commits: number; readonly target_commits: number
+  readonly coupled_commits: number; readonly prob_coupled_given_target: number
+  readonly prob_target_given_coupled: number; readonly jaccard: number
+  readonly has_static_edge: boolean; readonly hidden_coupling: boolean
   readonly recent_subjects: readonly string[]
 }
 
 export interface CoupledViewportResult {
-  readonly action: "coupled"
-  readonly path: string
-  readonly total_commits: number
-  readonly coupled_files: readonly CoupledFileEntry[]
-  readonly warning_banner: string
+  readonly action: "coupled"; readonly path: string; readonly total_commits: number
+  readonly coupled_files: readonly CoupledFileEntry[]; readonly warning_banner: string
 }
 
 export const GIT_COCHANGE_DDL = `
 CREATE TABLE IF NOT EXISTS git_cochange (
-  file_a TEXT NOT NULL,
-  file_b TEXT NOT NULL,
-  co_commits INTEGER NOT NULL,
-  commits_a INTEGER NOT NULL,
-  commits_b INTEGER NOT NULL,
-  prob_a_given_b REAL NOT NULL,
-  prob_b_given_a REAL NOT NULL,
-  jaccard REAL NOT NULL,
-  has_static_edge INTEGER NOT NULL,
-  recent_subjects_json TEXT NOT NULL,
-  PRIMARY KEY (file_a, file_b)
+  file_a TEXT NOT NULL, file_b TEXT NOT NULL, co_commits INTEGER NOT NULL,
+  commits_a INTEGER NOT NULL, commits_b INTEGER NOT NULL, prob_a_given_b REAL NOT NULL,
+  prob_b_given_a REAL NOT NULL, jaccard REAL NOT NULL, has_static_edge INTEGER NOT NULL,
+  recent_subjects_json TEXT NOT NULL, PRIMARY KEY (file_a, file_b)
 );
-
 CREATE INDEX IF NOT EXISTS idx_git_cochange_file_a ON git_cochange(file_a);
 CREATE INDEX IF NOT EXISTS idx_git_cochange_file_b ON git_cochange(file_b);
 CREATE INDEX IF NOT EXISTS idx_git_cochange_hidden ON git_cochange(has_static_edge, co_commits DESC);
-
-CREATE TABLE IF NOT EXISTS git_cochange_file_stats (
-  path TEXT PRIMARY KEY,
-  commit_count INTEGER NOT NULL
-);
-
+CREATE TABLE IF NOT EXISTS git_cochange_file_stats (path TEXT PRIMARY KEY, commit_count INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS git_cochange_commit (
-  hash TEXT PRIMARY KEY,
-  subject TEXT NOT NULL,
-  files_json TEXT NOT NULL,
-  applied_at INTEGER NOT NULL DEFAULT 0
-);
-`
+  hash TEXT PRIMARY KEY, subject TEXT NOT NULL, files_json TEXT NOT NULL, applied_at INTEGER NOT NULL DEFAULT 0
+);`
 
 const initializedCochangeDbs = new WeakSet<Database>()
 
 export function ensureCochangeSchema(db: Database): void {
   ensureHoneycombSchema(db)
-  ensureCodeGraphSchema(db)
   if (initializedCochangeDbs.has(db)) {
     const hasTable = db
       .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'git_cochange'")
@@ -246,12 +174,60 @@ function loadStaticEdgePairSet(db: Database): Set<string> {
   return pairSet
 }
 
+function matchesCochangeFilter(relPath: string, pathPrefix: string | undefined): boolean {
+  if (pathPrefix !== undefined) {
+    return pathPrefix.length > 0 ? relPath.startsWith(pathPrefix) : true
+  }
+  return isCochangeThreeSectorIncluded(relPath)
+}
+
+function upsertCochangeTestImpactForPair(
+  stmt: ReturnType<Database["query"]>,
+  fileA: string,
+  fileB: string,
+  probAGivenB: number,
+  probBGivenA: number,
+): void {
+  const sectorA = classifyFileSector(fileA)
+  const sectorB = classifyFileSector(fileB)
+  if (sectorA === "test" && sectorB !== "test") {
+    stmt.run(fileB, "*", fileA, "cochange", Number(probAGivenB.toFixed(4)), 0)
+  } else if (sectorB === "test" && sectorA !== "test") {
+    stmt.run(fileA, "*", fileB, "cochange", Number(probBGivenA.toFixed(4)), 0)
+  }
+}
+
+export function syncCochangeTestImpactEdges(db: Database): number {
+  ensureCochangeSchema(db)
+  const rows = db
+    .query("SELECT file_a, file_b, prob_a_given_b, prob_b_given_a FROM git_cochange")
+    .all() as { file_a: string; file_b: string; prob_a_given_b: number; prob_b_given_a: number }[]
+  return runImmediateTransaction(db, () => {
+    db.query("DELETE FROM test_impact_edge WHERE edge_kind = 'cochange'").run()
+    const upsertImpact = db.query(`
+      INSERT INTO test_impact_edge (source_path, source_symbol, test_path, edge_kind, weight, last_verified_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(source_path, source_symbol, test_path, edge_kind) DO UPDATE SET weight = excluded.weight
+    `)
+    let count = 0
+    for (const r of rows) {
+      const sectorA = classifyFileSector(r.file_a)
+      const sectorB = classifyFileSector(r.file_b)
+      if ((sectorA === "test") !== (sectorB === "test")) {
+        upsertCochangeTestImpactForPair(upsertImpact, r.file_a, r.file_b, r.prob_a_given_b, r.prob_b_given_a)
+        count++
+      }
+    }
+    return count
+  })
+}
+
 function applyIncrementalCommits(
   db: Database,
   commits: readonly GitCommitRecord[],
   options: {
     readonly maxFilesPerCommit: number
-    readonly pathPrefix: string
+    readonly pathPrefix: string | undefined
     readonly maxRecentSubjects: number
     readonly forceReapply: boolean
   },
@@ -282,6 +258,11 @@ function applyIncrementalCommits(
       prob_a_given_b, prob_b_given_a, jaccard, has_static_edge, recent_subjects_json
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
+  const upsertTestImpact = db.query(`
+    INSERT INTO test_impact_edge (source_path, source_symbol, test_path, edge_kind, weight, last_verified_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(source_path, source_symbol, test_path, edge_kind) DO UPDATE SET weight = excluded.weight
+  `)
   const refreshFileA = db.query(`
     UPDATE git_cochange
     SET commits_a = ?,
@@ -296,6 +277,9 @@ function applyIncrementalCommits(
         jaccard = CAST(co_commits AS REAL) / (commits_a + ? - co_commits)
     WHERE file_b = ?
   `)
+  const selectTouchedPairs = db.query(
+    "SELECT file_a, file_b, prob_a_given_b, prob_b_given_a FROM git_cochange WHERE file_a = ? OR file_b = ?",
+  )
 
   let commitsAccepted = 0
   let commitsApplied = 0
@@ -304,8 +288,9 @@ function applyIncrementalCommits(
   let pairsUpdated = 0
 
   const seenInBatch = new Set<string>()
+  const touchedFiles = new Set<string>()
 
-  const applyTx = db.transaction(() => {
+  runImmediateTransaction(db, () => {
     for (const c of commits) {
       if (!forceReapply && (seenInBatch.has(c.hash) || checkCommit.get(c.hash))) {
         commitsSkippedExisting++
@@ -316,7 +301,7 @@ function applyIncrementalCommits(
       const rawDistinctFiles = [...new Set(c.files.map(normalizeRelPath).filter(Boolean))]
       const totalRawFilesCount = c.totalRawFilesCount ?? rawDistinctFiles.length
       const filteredFiles = rawDistinctFiles
-        .filter((f) => (pathPrefix.length > 0 ? f.startsWith(pathPrefix) : true))
+        .filter((f) => matchesCochangeFilter(f, pathPrefix))
         .sort()
       if (filteredFiles.length === 0) {
         insertCommit.run(c.hash, c.subject, "[]", now)
@@ -334,6 +319,7 @@ function applyIncrementalCommits(
 
       const updatedCounts = new Map<string, number>()
       for (const f of filteredFiles) {
+        touchedFiles.add(f)
         if (!forceReapply) {
           upsertFileCount.run(f)
         }
@@ -366,23 +352,29 @@ function applyIncrementalCommits(
               : prevSubjects
 
           upsertPair.run(
-            fileA,
-            fileB,
-            coCommits,
-            commitsA,
-            commitsB,
-            probAGivenB,
-            probBGivenA,
-            jaccard,
-            hasStatic,
-            JSON.stringify(nextSubjects),
+            fileA, fileB, coCommits, commitsA, commitsB,
+            probAGivenB, probBGivenA, jaccard, hasStatic, JSON.stringify(nextSubjects),
           )
           pairsUpdated++
         }
       }
     }
+
+    if (commitsApplied > 0 && touchedFiles.size > 0) {
+      const refreshedPairs = new Set<string>()
+      for (const f of touchedFiles) {
+        const pairRows = selectTouchedPairs.all(f, f) as {
+          file_a: string; file_b: string; prob_a_given_b: number; prob_b_given_a: number
+        }[]
+        for (const r of pairRows) {
+          const pairKey = `${r.file_a}|||${r.file_b}`
+          if (refreshedPairs.has(pairKey)) continue
+          refreshedPairs.add(pairKey)
+          upsertCochangeTestImpactForPair(upsertTestImpact, r.file_a, r.file_b, r.prob_a_given_b, r.prob_b_given_a)
+        }
+      }
+    }
   })
-  applyTx()
 
   return {
     commitsAccepted,
@@ -423,7 +415,7 @@ export function mineGitCochange(
     process.cwd()
   const maxCommits = options.maxCommits ?? 500
   const maxFilesPerCommit = options.maxFilesPerCommit ?? 15
-  const pathPrefix = options.pathPrefix ?? "src/"
+  const pathPrefix = options.pathPrefix
   const minCoCommits = options.minCoCommits ?? 1
   const maxRecentSubjects = options.maxRecentSubjects ?? 5
   const range = options.range ?? options.revRange
@@ -545,7 +537,7 @@ export function mineGitCochange(
     }
 
     const filteredFiles = rawDistinctFiles
-      .filter((f) => (pathPrefix.length > 0 ? f.startsWith(pathPrefix) : true))
+      .filter((f) => matchesCochangeFilter(f, pathPrefix))
       .sort()
 
     if (filteredFiles.length === 0) {
@@ -626,24 +618,28 @@ export function mineGitCochange(
   const clearCochange = db.query("DELETE FROM git_cochange")
   const clearFileStats = db.query("DELETE FROM git_cochange_file_stats")
   const clearCommits = db.query("DELETE FROM git_cochange_commit")
-
+  const clearCochangeImpact = db.query("DELETE FROM test_impact_edge WHERE edge_kind = 'cochange'")
   const insertCochange = db.query(`
     INSERT INTO git_cochange (
       file_a, file_b, co_commits, commits_a, commits_b,
       prob_a_given_b, prob_b_given_a, jaccard, has_static_edge, recent_subjects_json
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
-  const insertFileStat = db.query(`
-    INSERT INTO git_cochange_file_stats (path, commit_count) VALUES (?, ?)
-  `)
-  const insertCommit = db.query(`
-    INSERT OR REPLACE INTO git_cochange_commit (hash, subject, files_json, applied_at) VALUES (?, ?, ?, ?)
+  const insertFileStat = db.query("INSERT INTO git_cochange_file_stats (path, commit_count) VALUES (?, ?)")
+  const insertCommit = db.query(
+    "INSERT OR REPLACE INTO git_cochange_commit (hash, subject, files_json, applied_at) VALUES (?, ?, ?, ?)",
+  )
+  const upsertTestImpact = db.query(`
+    INSERT INTO test_impact_edge (source_path, source_symbol, test_path, edge_kind, weight, last_verified_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(source_path, source_symbol, test_path, edge_kind) DO UPDATE SET weight = excluded.weight
   `)
 
-  const persistTx = db.transaction(() => {
+  runImmediateTransaction(db, () => {
     clearCochange.run()
     clearFileStats.run()
     clearCommits.run()
+    clearCochangeImpact.run()
 
     for (const [f, cnt] of fileCommitCounts.entries()) {
       insertFileStat.run(f, cnt)
@@ -653,20 +649,12 @@ export function mineGitCochange(
     }
     for (const r of rowsToInsert) {
       insertCochange.run(
-        r.file_a,
-        r.file_b,
-        r.co_commits,
-        r.commits_a,
-        r.commits_b,
-        r.prob_a_given_b,
-        r.prob_b_given_a,
-        r.jaccard,
-        r.has_static_edge,
-        r.recent_subjects_json,
+        r.file_a, r.file_b, r.co_commits, r.commits_a, r.commits_b,
+        r.prob_a_given_b, r.prob_b_given_a, r.jaccard, r.has_static_edge, r.recent_subjects_json,
       )
+      upsertCochangeTestImpactForPair(upsertTestImpact, r.file_a, r.file_b, r.prob_a_given_b, r.prob_b_given_a)
     }
   })
-  persistTx()
 
   const computeAndPersistMs = performance.now() - tCompute0
   const totalElapsedMs = performance.now() - t0
@@ -724,7 +712,7 @@ export function updateGitCoChangeIncremental(
   let repoRoot: string
   let revRange = revRangeArg
   let maxFilesPerCommit = optionsArg.maxFilesPerCommit ?? 15
-  let pathPrefix = optionsArg.pathPrefix ?? "src/"
+  let pathPrefix = optionsArg.pathPrefix
   let maxRecentSubjects = optionsArg.maxRecentSubjects ?? 5
   let forceReapply = optionsArg.forceReapply ?? false
 
@@ -737,7 +725,7 @@ export function updateGitCoChangeIncremental(
       process.cwd()
     revRange = repoRootOrOptions.revisionRange ?? repoRootOrOptions.revRange ?? "HEAD~1..HEAD"
     maxFilesPerCommit = repoRootOrOptions.maxFilesPerCommit ?? 15
-    pathPrefix = repoRootOrOptions.pathPrefix ?? "src/"
+    pathPrefix = repoRootOrOptions.pathPrefix
     maxRecentSubjects = repoRootOrOptions.maxRecentSubjects ?? 5
     forceReapply = repoRootOrOptions.forceReapply ?? false
   }
@@ -779,6 +767,10 @@ export function updateGitCoChangeIncremental(
   }
 }
 
+function hasCochangeTable(db: Database, tableName: string): boolean {
+  return db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName) !== null
+}
+
 function resolveCochangeTargetPath(
   db: Database,
   targetPath: string,
@@ -786,22 +778,29 @@ function resolveCochangeTargetPath(
 ): string {
   const rootDir = options.repoRoot ?? options.projectRoot ?? options.rootDir ?? process.cwd()
   const normCandidate = normalizeRelPath(normalizeRepoPath(targetPath, rootDir))
-  const direct = db
-    .query("SELECT path FROM git_cochange_file_stats WHERE path = ? LIMIT 1")
-    .get(normCandidate) as { path: string } | null
-  if (direct) return direct.path
-
-  const srcIdx = normCandidate.indexOf("src/")
-  if (srcIdx > 0) {
-    const sub = normCandidate.slice(srcIdx)
-    const subMatch = db
+  const hasStats = hasCochangeTable(db, "git_cochange_file_stats")
+  if (hasStats) {
+    const direct = db
       .query("SELECT path FROM git_cochange_file_stats WHERE path = ? LIMIT 1")
-      .get(sub) as { path: string } | null
-    if (subMatch) return subMatch.path
-    const pairMatch = db
-      .query("SELECT file_a FROM git_cochange WHERE file_a = ? OR file_b = ? LIMIT 1")
-      .get(sub, sub) as { file_a: string } | null
-    if (pairMatch) return sub
+      .get(normCandidate) as { path: string } | null
+    if (direct) return direct.path
+  }
+
+  for (const marker of ["src/", "test/", ".planning/", "docs/agents/"]) {
+    const idx = normCandidate.indexOf(marker)
+    if (idx > 0) {
+      const sub = normCandidate.slice(idx)
+      if (hasStats) {
+        const subMatch = db
+          .query("SELECT path FROM git_cochange_file_stats WHERE path = ? LIMIT 1")
+          .get(sub) as { path: string } | null
+        if (subMatch) return subMatch.path
+      }
+      const pairMatch = db
+        .query("SELECT file_a FROM git_cochange WHERE file_a = ? OR file_b = ? LIMIT 1")
+        .get(sub, sub) as { file_a: string } | null
+      if (pairMatch) return sub
+    }
   }
   return normCandidate
 }
@@ -814,7 +813,8 @@ export function queryCochangeCouplings(
   targetPath: string,
   options: QueryCochangeCouplingsOptions = {},
 ): CoChangeCouplingRow[] {
-  ensureCochangeSchema(db)
+  try { ensureCochangeSchema(db) } catch { /* read-only handle */ }
+  if (!hasCochangeTable(db, "git_cochange")) return []
   const normTarget = resolveCochangeTargetPath(db, targetPath, options)
   const minCoCommits = options.minCochangeCount ?? options.minCoCommits ?? 2
   const minProbability = options.minProbability ?? 0.3
@@ -890,7 +890,18 @@ export function queryCoupledFiles(
   targetPath: string,
   options: QueryCoupledOptions = {},
 ): CoupledViewportResult {
-  ensureCochangeSchema(db)
+  try { ensureCochangeSchema(db) } catch { /* read-only handle */ }
+  if (!hasCochangeTable(db, "git_cochange")) {
+    const rootDir = options.repoRoot ?? options.projectRoot ?? options.rootDir ?? process.cwd()
+    const normTarget = normalizeRelPath(normalizeRepoPath(targetPath, rootDir))
+    return {
+      action: "coupled",
+      path: normTarget,
+      total_commits: 0,
+      coupled_files: [],
+      warning_banner: `// Coupled files for ${normTarget} (0 commits in window):`,
+    }
+  }
   const normTarget = resolveCochangeTargetPath(db, targetPath, options)
   const minCoCommits = options.minCochangeCount ?? options.minCoCommits ?? 2
   const minProbability = options.minProbability ?? 0.2
@@ -905,9 +916,11 @@ export function queryCoupledFiles(
     limit,
   })
 
-  const statRow = db
-    .query("SELECT commit_count FROM git_cochange_file_stats WHERE path = ?")
-    .get(normTarget) as { commit_count: number } | null
+  const statRow = hasCochangeTable(db, "git_cochange_file_stats")
+    ? (db.query("SELECT commit_count FROM git_cochange_file_stats WHERE path = ?").get(normTarget) as {
+        commit_count: number
+      } | null)
+    : null
 
   let targetCommits = statRow?.commit_count ?? 0
   for (const r of rows) {

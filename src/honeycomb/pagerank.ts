@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite"
-import { estimateTokens, normalizeRepoPath } from "../archive/primitives.ts"
-import { ensureCodeGraphSchema, normalizeRelPath } from "./ast-skeleton.ts"
+import { estimateTokens } from "../archive/primitives.ts"
+import { classifyFileSector, type FileSector, normalizeRelPath } from "./analyzer-contract.ts"
+import { ensureHoneycombSchema, runImmediateTransaction } from "./schema-ddl.ts"
 
 export interface PageRankOptions {
   readonly iterations?: number
@@ -10,6 +11,7 @@ export interface PageRankOptions {
 
 export interface PageRankNode {
   readonly path: string
+  readonly sector: FileSector
   readonly pagerank: number
   readonly in_degree: number
   readonly out_degree: number
@@ -27,6 +29,7 @@ export interface PageRankResult {
   readonly solveElapsedMs: number
   readonly persistElapsedMs: number
   readonly totalElapsedMs: number
+  readonly sectorCounts: Readonly<Record<FileSector, number>>
   readonly nodes: readonly PageRankNode[]
 }
 
@@ -49,6 +52,7 @@ export interface RepoMapSymbolSummary {
 export interface RepoMapEntry {
   readonly rank: number
   readonly path: string
+  readonly sector: FileSector
   readonly pagerank: number
   readonly in_degree: number
   readonly out_degree: number
@@ -78,6 +82,7 @@ function symbolKindPriority(kind: string): number {
     case "interface":
       return 4
     case "type":
+    case "heading":
       return 3
     case "const":
     case "enum":
@@ -97,7 +102,13 @@ export function computeCodebasePageRank(
   options: PageRankOptions = {},
 ): PageRankResult {
   const t0 = performance.now()
-  ensureCodeGraphSchema(db)
+  if (options.persist !== false) {
+    try {
+      ensureHoneycombSchema(db)
+    } catch {
+      // Read-only handles may compute PageRank in memory without DDL writes.
+    }
+  }
 
   const iterations = options.iterations ?? 20
   const damping = options.damping ?? 0.85
@@ -112,6 +123,7 @@ export function computeCodebasePageRank(
 
   const tSolveStart = performance.now()
   const n = fileRows.length
+  const emptyCounts: Record<FileSector, number> = { planning: 0, code: 0, test: 0, config: 0 }
   if (n === 0) {
     const elapsed = performance.now() - t0
     return {
@@ -125,6 +137,7 @@ export function computeCodebasePageRank(
       solveElapsedMs: 0,
       persistElapsedMs: 0,
       totalElapsedMs: elapsed,
+      sectorCounts: emptyCounts,
       nodes: [],
     }
   }
@@ -224,20 +237,24 @@ export function computeCodebasePageRank(
   if (shouldPersist) {
     const now = Date.now()
     const updateStmt = db.query("UPDATE code_file SET pagerank = ?, updated_at = ? WHERE path = ?")
-    const persistTx = db.transaction(() => {
+    runImmediateTransaction(db, () => {
       for (let i = 0; i < n; i++) {
         updateStmt.run(pr[i]!, now, fileRows[i]!.path)
       }
     })
-    persistTx()
   }
 
   const tPersistDone = performance.now()
 
+  const sectorCounts: Record<FileSector, number> = { planning: 0, code: 0, test: 0, config: 0 }
   const nodes: PageRankNode[] = []
   for (let i = 0; i < n; i++) {
+    const filePath = fileRows[i]!.path
+    const sector = classifyFileSector(filePath)
+    sectorCounts[sector] += 1
     nodes.push({
-      path: fileRows[i]!.path,
+      path: filePath,
+      sector,
       pagerank: pr[i]!,
       in_degree: inDegree[i]!,
       out_degree: outDegree[i]!,
@@ -258,6 +275,7 @@ export function computeCodebasePageRank(
     solveElapsedMs: tSolveDone - tSolveStart,
     persistElapsedMs: tPersistDone - tSolveDone,
     totalElapsedMs: tPersistDone - t0,
+    sectorCounts,
     nodes,
   }
 }
@@ -352,7 +370,7 @@ export function queryMudballAdvisor(
   db: Database,
   options: QueryMudballAdvisorOptions = {},
 ): MudballAdvisorReport {
-  ensureCodeGraphSchema(db)
+  try { ensureHoneycombSchema(db) } catch { /* read-only handle */ }
 
   const godFileLocThreshold = options.godFileLocThreshold ?? 600
   const godSymbolSpanThreshold = options.godSymbolSpanThreshold ?? 120
@@ -375,18 +393,20 @@ export function queryMudballAdvisor(
   }[]
 
   if (fileRows.length > 0 && fileRows.every((r) => r.pagerank === 0)) {
-    computeCodebasePageRank(db, { persist: true })
-    fileRows = db
-      .query(
-        "SELECT path, loc, raw_tokens, skeleton_tokens, pagerank FROM code_file ORDER BY pagerank DESC, loc DESC, path ASC",
-      )
-      .all() as {
-      path: string
-      loc: number
-      raw_tokens: number
-      skeleton_tokens: number
-      pagerank: number
-    }[]
+    try {
+      computeCodebasePageRank(db, { persist: true })
+      fileRows = db
+        .query(
+          "SELECT path, loc, raw_tokens, skeleton_tokens, pagerank FROM code_file ORDER BY pagerank DESC, loc DESC, path ASC",
+        )
+        .all() as typeof fileRows
+    } catch {
+      const memPr = computeCodebasePageRank(db, { persist: false })
+      const scoreByPath = new Map(memPr.nodes.map((node) => [node.path, node.pagerank]))
+      fileRows = fileRows
+        .map((r) => ({ ...r, pagerank: scoreByPath.get(r.path) ?? 0 }))
+        .sort((a, b) => b.pagerank - a.pagerank || b.loc - a.loc || a.path.localeCompare(b.path))
+    }
   }
 
   const edgeRows = db
@@ -506,7 +526,8 @@ export function queryMudballAdvisor(
       exportedSymbols: largestSyms,
     })
 
-    if (f.loc >= godFileLocThreshold) {
+    const sector = classifyFileSector(f.path)
+    if (sector !== "planning" && f.loc >= godFileLocThreshold) {
       const severity: "high" | "warn" = f.loc >= 1000 ? "high" : "warn"
       godFileHotspots.push({
         kind: "god_file",
@@ -539,24 +560,26 @@ export function queryMudballAdvisor(
       })
     }
 
-    for (const s of leafSyms) {
-      if (s.kind === "interface" || s.kind === "type") continue
-      const span = Math.max(1, s.end_line - s.start_line + 1)
-      if (span >= godSymbolSpanThreshold) {
-        const severity: "high" | "warn" = span >= 200 ? "high" : "warn"
-        const symLabel = s.parent_symbol ? `${s.parent_symbol}.${s.name}` : s.name
-        godSymbolHotspots.push({
-          kind: "god_symbol",
-          path: f.path,
-          target: `${f.path}#${symLabel}`,
-          metric: `${span} lines [L${s.start_line}-L${s.end_line}]`,
-          symbol_name: symLabel,
-          start_line: s.start_line,
-          end_line: s.end_line,
-          line_span: span,
-          severity,
-          detail: `${f.path}#${symLabel} [L${s.start_line}-L${s.end_line}] (${span} lines)`,
-        })
+    if (sector !== "planning") {
+      for (const s of leafSyms) {
+        if (s.kind === "interface" || s.kind === "type" || s.kind === "heading") continue
+        const span = Math.max(1, s.end_line - s.start_line + 1)
+        if (span >= godSymbolSpanThreshold) {
+          const severity: "high" | "warn" = span >= 200 ? "high" : "warn"
+          const symLabel = s.parent_symbol ? `${s.parent_symbol}.${s.name}` : s.name
+          godSymbolHotspots.push({
+            kind: "god_symbol",
+            path: f.path,
+            target: `${f.path}#${symLabel}`,
+            metric: `${span} lines [L${s.start_line}-L${s.end_line}]`,
+            symbol_name: symLabel,
+            start_line: s.start_line,
+            end_line: s.end_line,
+            line_span: span,
+            severity,
+            detail: `${f.path}#${symLabel} [L${s.start_line}-L${s.end_line}] (${span} lines)`,
+          })
+        }
       }
     }
   }
@@ -665,7 +688,7 @@ export function queryMudballAdvisor(
  */
 export function renderRepoMap(db: Database, options: RenderRepoMapOptions = {}): Tier1RepoMapView {
   const t0 = performance.now()
-  ensureCodeGraphSchema(db)
+  try { ensureHoneycombSchema(db) } catch { /* read-only handle */ }
 
   const requestedBudget = options.budgetTokens ?? options.tokenBudget ?? options.maxTokens ?? 1000
   const effectiveCap = requestedBudget === 1000 ? 999 : requestedBudget
@@ -689,18 +712,20 @@ export function renderRepoMap(db: Database, options: RenderRepoMapOptions = {}):
   }[]
 
   if (fileRows.length > 0 && fileRows.every((r) => r.pagerank === 0)) {
-    computeCodebasePageRank(db, { persist: true })
-    fileRows = db
-      .query(
-        "SELECT path, loc, raw_tokens, skeleton_tokens, pagerank FROM code_file ORDER BY pagerank DESC, loc DESC, path ASC",
-      )
-      .all() as {
-      path: string
-      loc: number
-      raw_tokens: number
-      skeleton_tokens: number
-      pagerank: number
-    }[]
+    try {
+      computeCodebasePageRank(db, { persist: true })
+      fileRows = db
+        .query(
+          "SELECT path, loc, raw_tokens, skeleton_tokens, pagerank FROM code_file ORDER BY pagerank DESC, loc DESC, path ASC",
+        )
+        .all() as typeof fileRows
+    } catch {
+      const memPr = computeCodebasePageRank(db, { persist: false })
+      const scoreByPath = new Map(memPr.nodes.map((node) => [node.path, node.pagerank]))
+      fileRows = fileRows
+        .map((r) => ({ ...r, pagerank: scoreByPath.get(r.path) ?? 0 }))
+        .sort((a, b) => b.pagerank - a.pagerank || b.loc - a.loc || a.path.localeCompare(b.path))
+    }
   }
 
   if (focusSet && focusSet.size > 0) {
@@ -760,7 +785,12 @@ export function renderRepoMap(db: Database, options: RenderRepoMapOptions = {}):
       start_line: s.start_line,
       end_line: s.end_line,
     })
-    if (s.kind !== "interface" && s.kind !== "type") {
+    if (
+      classifyFileSector(s.path) !== "planning" &&
+      s.kind !== "interface" &&
+      s.kind !== "type" &&
+      s.kind !== "heading"
+    ) {
       const span = s.end_line - s.start_line + 1
       if (span >= 120 && (!topGodSymbol || span > topGodSymbol.span)) {
         topGodSymbol = { path: s.path, name: s.name, start_line: s.start_line, end_line: s.end_line, span }
@@ -780,7 +810,7 @@ export function renderRepoMap(db: Database, options: RenderRepoMapOptions = {}):
       const raw = Math.max(skel, f.raw_tokens || f.loc * 10)
       rawTotal += raw
       skelTotal += skel
-      if (f.loc >= 600 && (!topGodFile || f.loc > topGodFile.loc)) {
+      if (classifyFileSector(f.path) !== "planning" && f.loc >= 600 && (!topGodFile || f.loc > topGodFile.loc)) {
         topGodFile = { path: f.path, loc: f.loc, pagerank: f.pagerank }
       }
       const ic = inDeg.get(f.path) ?? 0
@@ -874,6 +904,7 @@ export function renderRepoMap(db: Database, options: RenderRepoMapOptions = {}):
     entries.push({
       rank: entries.length + 1,
       path: f.path,
+      sector: classifyFileSector(f.path),
       pagerank: f.pagerank,
       in_degree: inCount,
       out_degree: outCount,

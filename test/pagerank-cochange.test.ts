@@ -1,6 +1,8 @@
 // CSG-02 & CSG-03: Iterative Float64Array CSR PageRank, <1,000-token RepoMap & Git Co-Change Couplings
 import { describe, expect, test } from "bun:test"
-import { existsSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { Database } from "bun:sqlite"
 import {
   type GitCommitRecord,
@@ -14,6 +16,7 @@ import {
   mineGitCochange,
   queryCochangeCouplings,
   queryCoupledFiles,
+  queryMudballAdvisor,
   renderCochangeWarnings,
   renderRepoMap,
   renderTier1RepoMap,
@@ -479,6 +482,242 @@ describe("CSG-02 & CSG-03: PageRank RepoMap & Git Temporal Co-Change Couplings",
       expect(map.estimated_tokens).toBeLessThan(1000)
     } finally {
       db.close()
+    }
+  })
+
+  test("CTL3-01: 3-sector default mineGitCochange indexes Planning <-> Code <-> Test couplings (index.ts, tui.tsx, src/**, test/**, .planning/**) and populates cochange test_impact_edge rows while excluding private/prototype dirs", () => {
+    const db = new Database(":memory:")
+    try {
+      ensureCodeGraphSchema(db)
+      ensureCochangeSchema(db)
+
+      const commits: GitCommitRecord[] = [
+        {
+          hash: "sec-1",
+          subject: "feat(ctl3): align spec, entrypoint, core, and tests #1",
+          files: [
+            ".planning/SPEC.md",
+            "index.ts",
+            "tui.tsx",
+            "src/core/engine.ts",
+            "test/engine.test.ts",
+            ".planning/notes-for-human-used-only/scratch.md",
+            "prototype/spike/tmp.ts",
+          ],
+        },
+        {
+          hash: "sec-2",
+          subject: "feat(ctl3): align spec, entrypoint, core, and tests #2",
+          files: [
+            ".planning/SPEC.md",
+            "index.ts",
+            "src/core/engine.ts",
+            "test/engine.test.ts",
+            "AGENTS.md",
+          ],
+        },
+        {
+          hash: "sec-3",
+          subject: "fix(tui): update tui and engine test",
+          files: ["tui.tsx", "src/core/engine.ts", "test/engine.test.ts"],
+        },
+      ]
+
+      // Default invocation WITHOUT pathPrefix must include all 3 sectors
+      const stats = mineGitCochange(db, { commitsOverride: commits, maxFilesPerCommit: 15 })
+      expect(stats.commitsAccepted).toBe(3)
+
+      const trackedPaths = (
+        db.query("SELECT path FROM git_cochange_file_stats ORDER BY path ASC").all() as { path: string }[]
+      ).map((r) => r.path)
+      expect(trackedPaths).toContain(".planning/SPEC.md")
+      expect(trackedPaths).toContain("AGENTS.md")
+      expect(trackedPaths).toContain("index.ts")
+      expect(trackedPaths).toContain("tui.tsx")
+      expect(trackedPaths).toContain("src/core/engine.ts")
+      expect(trackedPaths).toContain("test/engine.test.ts")
+      expect(trackedPaths).not.toContain(".planning/notes-for-human-used-only/scratch.md")
+      expect(trackedPaths).not.toContain("prototype/spike/tmp.ts")
+
+      // Cross-sector coupling: .planning/SPEC.md <-> src/core/engine.ts <-> test/engine.test.ts
+      const specCouplings = queryCochangeCouplings(db, ".planning/SPEC.md", {
+        minCochangeCount: 2,
+        minProbability: 0.5,
+      })
+      expect(specCouplings.map((r) => r.coupled_path)).toContain("src/core/engine.ts")
+      expect(specCouplings.map((r) => r.coupled_path)).toContain("test/engine.test.ts")
+      expect(specCouplings.map((r) => r.coupled_path)).toContain("index.ts")
+
+      // Automatic cochange test_impact_edge rows linking source/planning -> test/engine.test.ts
+      const cochangeImpact = db
+        .query("SELECT source_path, test_path, edge_kind, weight FROM test_impact_edge WHERE edge_kind = 'cochange'")
+        .all() as { source_path: string; test_path: string; edge_kind: string; weight: number }[]
+      expect(
+        cochangeImpact.some((r) => r.source_path === "src/core/engine.ts" && r.test_path === "test/engine.test.ts" && r.weight === 1),
+      ).toBe(true)
+      expect(
+        cochangeImpact.some((r) => r.source_path === "index.ts" && r.test_path === "test/engine.test.ts"),
+      ).toBe(true)
+      expect(
+        cochangeImpact.some((r) => r.source_path === ".planning/SPEC.md" && r.test_path === "test/engine.test.ts"),
+      ).toBe(true)
+
+      // Explicit pathPrefix: "src/" continues to restrict mining when requested
+      const srcOnlyDb = new Database(":memory:")
+      try {
+        mineGitCochange(srcOnlyDb, { commitsOverride: commits, maxFilesPerCommit: 15, pathPrefix: "src/" })
+        const srcTracked = (
+          srcOnlyDb.query("SELECT path FROM git_cochange_file_stats").all() as { path: string }[]
+        ).map((r) => r.path)
+        expect(srcTracked).toEqual(["src/core/engine.ts"])
+      } finally {
+        srcOnlyDb.close()
+      }
+    } finally {
+      db.close()
+    }
+  })
+
+  test("CTL3-01: 3-sector PageRank parity ranks planning, code, and test sectors with SUM=1.0, skips false god_file alerts on planning prose, and supports 3-sector updateGitCoChangeIncremental", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ctl3-01-pr-3sec-"))
+    const db = new Database(":memory:")
+    const runGit = (args: string[]) => {
+      const p = Bun.spawnSync(["git", ...args], { cwd: tmpDir, stdout: "pipe", stderr: "pipe" })
+      if (p.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${p.stderr.toString("utf8")}`)
+    }
+    try {
+      runGit(["init"])
+      runGit(["config", "user.email", "test@substrate.local"])
+      runGit(["config", "user.name", "Substrate Test"])
+
+      mkdirSync(path.join(tmpDir, "src"), { recursive: true })
+      mkdirSync(path.join(tmpDir, "test"), { recursive: true })
+      mkdirSync(path.join(tmpDir, ".planning"), { recursive: true })
+
+      // Large planning spec (> 650 lines) linking to src/core.ts and test/core.test.ts
+      const longSpec = [
+        "# Authoritative Spec",
+        "## Architecture",
+        "Defined in [core.ts](../src/core.ts) and verified by `test/core.test.ts`.",
+        ...Array.from({ length: 660 }, (_, idx) => `Requirement detail line ${idx + 1}.`),
+      ].join("\n")
+      writeFileSync(path.join(tmpDir, ".planning/SPEC.md"), longSpec)
+      writeFileSync(path.join(tmpDir, "index.ts"), 'import { coreRun } from "./src/core.ts"\nexport const main = () => coreRun()\n')
+      writeFileSync(path.join(tmpDir, "tui.tsx"), 'import { coreRun } from "./src/core.ts"\nexport const view = () => coreRun()\n')
+      writeFileSync(path.join(tmpDir, "src/core.ts"), "export function coreRun(): number { return 42 }\n")
+      writeFileSync(path.join(tmpDir, "test/core.test.ts"), 'import { coreRun } from "../src/core.ts"\nexport const ok = coreRun() === 42\n')
+
+      runGit(["add", "."])
+      runGit(["commit", "-m", "feat: initial 3-sector graph"])
+
+      indexCodebase(db, tmpDir)
+      const pr = computeCodebasePageRank(db, { iterations: 20, damping: 0.85, persist: true })
+      expect(Math.abs(pr.totalMass - 1.0)).toBeLessThan(1e-6)
+      expect(pr.sectorCounts.planning).toBeGreaterThanOrEqual(1)
+      expect(pr.sectorCounts.code).toBeGreaterThanOrEqual(3)
+      expect(pr.sectorCounts.test).toBeGreaterThanOrEqual(1)
+      // src/core.ts is referenced by index.ts, tui.tsx, test/core.test.ts, and .planning/SPEC.md -> highest PageRank!
+      expect(pr.nodes[0]?.path).toBe("src/core.ts")
+      expect(pr.nodes[0]?.sector).toBe("code")
+      expect(pr.nodes.some((n) => n.path === ".planning/SPEC.md" && n.sector === "planning")).toBe(true)
+
+      const map = renderRepoMap(db, { budgetTokens: 1000 })
+      expect(map.entries.some((e) => e.path === ".planning/SPEC.md" && e.sector === "planning")).toBe(true)
+      // Large planning markdown doc must NOT trigger false god_file / god_symbol alerts in renderRepoMap
+      expect(map.text).not.toContain("god_file")
+      expect(map.text).not.toContain("god_symbol")
+
+      // Large planning markdown doc must NOT trigger false god_file hotspot
+      const advisor = queryMudballAdvisor(db, { godFileLocThreshold: 600 })
+      expect(advisor.hotspots.some((h) => h.kind === "god_file" && h.path === ".planning/SPEC.md")).toBe(false)
+
+      // Commit #2 and apply incrementally WITHOUT explicit pathPrefix -> 3-sector incremental parity
+      writeFileSync(path.join(tmpDir, ".planning/SPEC.md"), `${longSpec}\nAmended.\n`)
+      writeFileSync(path.join(tmpDir, "src/core.ts"), "export function coreRun(): number { return 43 }\n")
+      writeFileSync(path.join(tmpDir, "test/core.test.ts"), 'import { coreRun } from "../src/core.ts"\nexport const ok = coreRun() === 43\n')
+      runGit(["add", "."])
+      runGit(["commit", "-m", "fix: update spec, core, and test together"])
+
+      mineGitCochange(db, tmpDir, { maxCommits: 5 })
+      const inc = updateGitCoChangeIncremental(db, tmpDir, "HEAD~1..HEAD")
+      expect(inc.commitsApplied).toBe(0) // idempotent skip
+
+      const specCouplings = queryCochangeCouplings(db, ".planning/SPEC.md", { minCochangeCount: 2, minProbability: 0.5 })
+      expect(specCouplings.map((c) => c.coupled_path)).toContain("src/core.ts")
+      expect(specCouplings.map((c) => c.coupled_path)).toContain("test/core.test.ts")
+    } finally {
+      db.close()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("CTL3-01 regression #2: queryCochangeCouplings and queryCoupledFiles return empty results cleanly on an empty { readonly: true } DB", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ctl3-01-ro-cochange-"))
+    const dbPath = path.join(tmpDir, "empty.sqlite")
+    const initDb = new Database(dbPath)
+    initDb.close()
+    const roDb = new Database(dbPath, { readonly: true })
+    try {
+      expect(queryCochangeCouplings(roDb, "src/missing.ts")).toEqual([])
+      const coupled = queryCoupledFiles(roDb, "src/missing.ts")
+      expect(coupled.action).toBe("coupled")
+      expect(coupled.path).toBe("src/missing.ts")
+      expect(coupled.total_commits).toBe(0)
+      expect(coupled.coupled_files).toEqual([])
+    } finally {
+      roDb.close()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("CTL3-01 regression #5: incremental commit touching src/b.ts without test/b.test.ts decays test_impact_edge.weight from 1.0 to ~0.6667", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ctl3-01-inc-impact-"))
+    const db = new Database(":memory:")
+    const runGit = (args: string[]) => {
+      const p = Bun.spawnSync(["git", ...args], { cwd: tmpDir, stdout: "pipe", stderr: "pipe" })
+      if (p.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${p.stderr.toString("utf8")}`)
+    }
+    try {
+      runGit(["init"])
+      runGit(["config", "user.email", "test@substrate.local"])
+      runGit(["config", "user.name", "Substrate Test"])
+
+      mkdirSync(path.join(tmpDir, "src"), { recursive: true })
+      mkdirSync(path.join(tmpDir, "test"), { recursive: true })
+
+      writeFileSync(path.join(tmpDir, "src/b.ts"), "export const v = 1\n")
+      writeFileSync(path.join(tmpDir, "test/b.test.ts"), 'import { v } from "../src/b.ts"\nexport const t = v === 1\n')
+      runGit(["add", "."])
+      runGit(["commit", "-m", "feat: commit 1"])
+
+      writeFileSync(path.join(tmpDir, "src/b.ts"), "export const v = 2\n")
+      writeFileSync(path.join(tmpDir, "test/b.test.ts"), 'import { v } from "../src/b.ts"\nexport const t = v === 2\n')
+      runGit(["add", "."])
+      runGit(["commit", "-m", "feat: commit 2"])
+
+      mineGitCochange(db, tmpDir, { maxCommits: 10 })
+      const getWeight = () =>
+        (
+          db
+            .query(
+              "SELECT weight FROM test_impact_edge WHERE source_path = 'src/b.ts' AND test_path = 'test/b.test.ts' AND edge_kind = 'cochange'",
+            )
+            .get() as { weight: number } | null
+        )?.weight
+
+      expect(getWeight()).toBe(1)
+
+      // Commit 3 touches ONLY src/b.ts without test/b.test.ts
+      writeFileSync(path.join(tmpDir, "src/b.ts"), "export const v = 3\n")
+      runGit(["add", "."])
+      runGit(["commit", "-m", "chore: touch src/b.ts only"])
+
+      const inc = updateGitCoChangeIncremental(db, tmpDir, "HEAD~1..HEAD")
+      expect(inc.commitsApplied).toBe(1)
+      expect(getWeight()).toBeCloseTo(2 / 3, 4)
+    } finally {
+      db.close()
+      rmSync(tmpDir, { recursive: true, force: true })
     }
   })
 })

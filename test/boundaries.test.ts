@@ -7,7 +7,6 @@ import ts from "typescript"
 export const HARD_LOC_CEILING = 1000
 
 export const LEGACY_MONOLITH_ALLOWLIST: Readonly<Record<string, string>> = {
-  "src/honeycomb/ast-skeleton.ts": "CTL3-01",
   "src/viewports/continuity.ts": "CTL2-02",
   "src/viewports/semantic-digest.ts": "CTL5-02",
 }
@@ -264,6 +263,13 @@ const WRITABLE_DB_EXPORTS = new Set([
   "completeEffect",
   "failEffect",
   "runEffectWorkerOnce",
+  "syncAnalyzedFilesToDb",
+  "recordTestImpactEdges",
+  "processL1OutboxEffect",
+  "indexCodebase",
+  "indexSingleFileSkeleton",
+  "mineGitCochange",
+  "updateGitCoChangeIncremental",
 ])
 
 const WRITABLE_HONEYCOMB_MODULE_RE =
@@ -851,5 +857,58 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
       expect(file).toBeDefined()
       expect(countLoc(file!.content)).toBeLessThan(600)
     }
+  })
+
+  test("CTL1-01: src/rpc.ts and all src/control/** files stay < 600 LOC with zero bun:sqlite imports", () => {
+    const controlFiles = activeFiles.filter((f) => f.relPath === "src/rpc.ts" || f.relPath.startsWith("src/control/"))
+    expect(controlFiles.map((f) => f.relPath)).toContain("src/rpc.ts")
+    expect(controlFiles.map((f) => f.relPath)).toContain("src/control/cockpit-state.ts")
+    expect(controlFiles.map((f) => f.relPath)).toContain("src/control/intent-router.ts")
+    expect(controlFiles.map((f) => f.relPath)).toContain("src/control/action-dispatch.ts")
+    for (const file of controlFiles) {
+      expect(countLoc(file.content)).toBeLessThan(600)
+      const refs = extractModuleReferences(file.relPath, file.content)
+      expect(refs.some((r) => r.specifier === "bun:sqlite")).toBe(false)
+    }
+  })
+
+  test("CTL2-01: packages/acp-contract/** has 0 external or escaping deps and src/registry/** stays < 600 LOC", () => {
+    const registryFiles = activeFiles.filter((f) => f.relPath.startsWith("src/registry/"))
+    expect(registryFiles.length).toBeGreaterThanOrEqual(2)
+    for (const file of registryFiles) {
+      expect(countLoc(file.content)).toBeLessThan(600)
+    }
+    const contractDir = path.join(path.dirname(import.meta.dir), "packages/acp-contract")
+    const contractFiles = readdirSync(contractDir)
+      .filter((name) => /\.(?:[cm]?ts|tsx)$/.test(name))
+      .sort()
+    expect(contractFiles.length).toBeGreaterThanOrEqual(5)
+    for (const name of contractFiles) {
+      const abs = path.join(contractDir, name)
+      const content = readFileSync(abs, "utf8")
+      expect(countLoc(content)).toBeLessThan(600)
+      const relPath = `packages/acp-contract/${name}`
+      const refs = extractModuleReferences(relPath, content)
+      expect(
+        refs.filter((r) => r.resolvedPath === null || !r.resolvedPath.startsWith("packages/acp-contract/")),
+      ).toEqual([])
+    }
+  })
+
+  test("CTL3-01: split src/honeycomb/{analyzer-contract,ts-bun-analyzer,skeleton-renderer}.ts stay < 600 LOC and ast-skeleton barrel < 150 LOC", () => {
+    for (const relPath of [
+      "src/honeycomb/analyzer-contract.ts",
+      "src/honeycomb/ts-bun-analyzer.ts",
+      "src/honeycomb/skeleton-renderer.ts",
+    ]) {
+      const file = activeFiles.find((f) => f.relPath === relPath)
+      expect(file).toBeDefined()
+      expect(countLoc(file!.content)).toBeLessThan(600)
+      expect(file!.content).not.toMatch(/\bfunction\s+estimateTokens\s*\(/)
+    }
+    const astBarrel = activeFiles.find((f) => f.relPath === "src/honeycomb/ast-skeleton.ts")
+    expect(astBarrel).toBeDefined()
+    expect(countLoc(astBarrel!.content)).toBeLessThan(150)
+    expect(astBarrel!.content).not.toMatch(/\bfunction\s+estimateTokens\s*\(/)
   })
 })
