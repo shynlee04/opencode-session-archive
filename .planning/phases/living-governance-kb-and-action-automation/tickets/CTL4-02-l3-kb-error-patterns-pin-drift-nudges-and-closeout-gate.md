@@ -4,7 +4,7 @@ id: CTL4-02
 uri: hm://coding-projects/hivemind-substrate/tickets/CTL4-02
 phase: living-governance-kb-and-action-automation
 title: "L3 kb_error_pattern, reference pin-drift, 3:Actions nudges & tamper-evident substrate.gov verify gate"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -54,12 +54,12 @@ github_issue: null
 
 - **Automated command:** `bun test test/governance-closeout-kb.test.ts && bun run typecheck`
 - **Failing direction (RED):** Fails if editing .planning/STATE.md or tickets/*.md self-invalidates worktree_tree_sha, if editing code or test files after receipt does NOT fail closeout verification, if exit_code != 0 or empty req_anchors passes, or if kb_error_pattern fabricates records without a paired fail->repair->pass chain.
-- [ ] REQ-CTL-09: src/governance/closeout-gate.ts (substrate.gov verify) hashes code/test/config excluding .planning/** & .session-archive/** (plus non-git deterministic fallback), verifies worktree_tree_sha, test_files_sha256 (tracked + untracked), exit_code === 0, and non-empty req_anchors, refusing stale/tampered closeouts while never blocking WIP turns.
-- [ ] REQ-CTL-09: src/kb/error-patterns.ts records kb_error_pattern strictly from paired (failing receipt -> repair diff -> passing receipt) chains; src/kb/reference-pins.ts surfaces opencode.json pin-drift alerts.
-- [ ] REQ-CTL-09: 3:Actions renders plain-English stale-test, drift, and recurring-error workflow nudges actionable via [y] without raw compiler dumps.
-- [ ] Verification: bun test test/governance-closeout-kb.test.ts && bun run typecheck pass with 0 errors.
+- [x] REQ-CTL-09: src/governance/closeout-gate.ts (substrate.gov verify) hashes code/test/config excluding .planning/** & .session-archive/** (plus non-git deterministic fallback), verifies worktree_tree_sha, test_files_sha256 (tracked + untracked), exit_code === 0, and non-empty req_anchors, refusing stale/tampered closeouts while never blocking WIP turns.
+- [x] REQ-CTL-09: src/kb/error-patterns.ts records kb_error_pattern strictly from paired (failing receipt -> repair diff -> passing receipt) chains; src/kb/reference-pins.ts surfaces opencode.json pin-drift alerts.
+- [x] REQ-CTL-09: 3:Actions renders plain-English stale-test, drift, and recurring-error workflow nudges actionable via [y] without raw compiler dumps.
+- [x] Verification: bun test test/governance-closeout-kb.test.ts && bun run typecheck pass with 0 errors.
 
 ## Runtime / UAT
 
 - **Real journey:** Editing code invalidates prior test receipts and triggers a plain-English nudge in 3:Actions; pressing [y] records a fresh receipt so substrate.gov verify passes even after STATE.md updates.
-- **Gate status:** `NOT_STARTED` (ready for TDD once dependencies pass).
+- **Gate status:** `ENGINEERING_VERIFIED` (`23f32d1`, `UAT_PENDING` in `../UAT.md`).
