@@ -8,7 +8,6 @@ export const HARD_LOC_CEILING = 1000
 
 export const LEGACY_MONOLITH_ALLOWLIST: Readonly<Record<string, string>> = {
   "src/archive/index-db.ts": "CTL0-04",
-  "src/archive/normalize.ts": "CTL0-02",
   "src/archive/valve.ts": "CTL0-05",
   "src/changes/model.ts": "CTL0-03",
   "src/cli.ts": "CTL0-06",
@@ -672,5 +671,27 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
       .map((f) => f.relPath)
       .sort()
     expect(currentMonoliths).toEqual(Object.keys(LEGACY_MONOLITH_ALLOWLIST).sort())
+  })
+
+  test("CTL0-02: every src/spine/*.ts module is strictly < 600 LOC and archive barrels stay < 100 LOC", () => {
+    const spineFiles = activeFiles.filter((f) => f.relPath.startsWith("src/spine/"))
+    expect(spineFiles.map((f) => f.relPath).sort()).toEqual([
+      "src/spine/blob-sink.ts",
+      "src/spine/delegation-extractor.ts",
+      "src/spine/index.ts",
+      "src/spine/part-normalizer.ts",
+      "src/spine/source.ts",
+    ])
+    const oversizedSpine = spineFiles
+      .map((f) => ({ relPath: f.relPath, loc: countLoc(f.content) }))
+      .filter((entry) => entry.loc >= 600)
+    expect(oversizedSpine).toEqual([])
+
+    const normalizeBarrel = activeFiles.find((f) => f.relPath === "src/archive/normalize.ts")
+    const sourceBarrel = activeFiles.find((f) => f.relPath === "src/archive/source.ts")
+    expect(normalizeBarrel).toBeDefined()
+    expect(sourceBarrel).toBeDefined()
+    expect(countLoc(normalizeBarrel!.content)).toBeLessThan(100)
+    expect(countLoc(sourceBarrel!.content)).toBeLessThan(100)
   })
 })

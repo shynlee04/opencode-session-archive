@@ -1,6 +1,20 @@
 import { describe, expect, test } from "bun:test"
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import path from "node:path"
 import { normalizeMessage, sha256hex } from "../src/archive/normalize.ts"
+import {
+  classifyMessagesOutcome,
+  createDiskBlobSink,
+  extractSessionProvenanceChains,
+  normalizeDelegationTurns,
+  readBlob,
+  segmentChildStops,
+  sinkExternalSpills,
+  writeBlobAtomic,
+  type SessionPartRow,
+} from "../src/spine/index.ts"
 import type { BlobSink, MessageRow } from "../src/archive/types.ts"
+import { makeTmpDir } from "./helpers.ts"
 
 const collect = () => {
   const blobs = new Map<string, string>()
@@ -973,5 +987,491 @@ describe("TWM-02: REQ-SUB-03 & REQ-SUB-04", () => {
     expect(roChains[0]!.disk_blob_sha).toBe(expectedRoSliceSha)
   })
 })
+
+describe("CTL0-02: atomic blob-sink, session_part-first normalization & ReportedOutcome vs VerifiedOutcome", () => {
+  test("CTL0-02: createDiskBlobSink and writeBlobAtomic persist content-addressed blobs/<sha256>.txt idempotently with zero temp leftovers and support session_part spills", () => {
+    const tmp = makeTmpDir()
+    try {
+      const archiveDir = path.join(tmp, ".session-archive")
+      const payload = "atomic content-addressed payload\nline 2\n"
+      const expectedSha = sha256hex(payload)
+
+      const first = writeBlobAtomic(archiveDir, payload)
+      expect(first).toEqual({
+        sha256: expectedSha,
+        ref: `blob:${expectedSha}`,
+        relPath: path.join("blobs", `${expectedSha}.txt`),
+        written: true,
+      })
+      expect(readFileSync(path.join(archiveDir, "blobs", `${expectedSha}.txt`), "utf8")).toBe(payload)
+      expect(readBlob(archiveDir, `blob:${expectedSha.toUpperCase()}`)).toBe(payload)
+
+      // Idempotent second write does not rewrite identical bytes
+      const second = writeBlobAtomic(archiveDir, payload)
+      expect(second.written).toBe(false)
+
+      // Batched sink flushes new blobs atomically and leaves zero .tmp files
+      const diskSink = createDiskBlobSink(archiveDir)
+      const refA = diskSink.sink(payload)
+      const refB = diskSink.sink("second distinct blob")
+      expect(refA).toBe(`blob:${expectedSha}`)
+      expect(diskSink.read(refB.toUpperCase().replace("BLOB:", "blob:"))).toBe("second distinct blob")
+      const flushed = diskSink.flush()
+      expect(flushed.unchanged).toBe(1)
+      expect(flushed.newFiles).toBe(1)
+      expect(flushed.written).toEqual([path.join("blobs", `${sha256hex("second distinct blob")}.txt`)])
+      expect(diskSink.read(refB)).toBe("second distinct blob")
+      expect(diskSink.read(refB.toUpperCase().replace("BLOB:", "blob:"))).toBe("second distinct blob")
+
+      const filesInBlobs = readdirSync(path.join(archiveDir, "blobs"))
+      expect(filesInBlobs.some((f) => f.includes(".tmp."))).toBe(false)
+      expect(filesInBlobs).toHaveLength(2)
+
+      // External spill recovery when message parts live in session_part (data.content = [])
+      const dataDir = path.join(tmp, "opencode-data")
+      mkdirSync(path.join(dataDir, "tool-output"), { recursive: true })
+      const spillPath = path.join(dataDir, "tool-output", "tool_sp_1")
+      writeFileSync(spillPath, "FULL SPILL FROM SESSION_PART\n", "utf8")
+
+      const spillParts: readonly SessionPartRow[] = [
+        {
+          message_id: "msg_sp",
+          session_id: "ses_sp",
+          ordinal: 0,
+          type: "tool",
+          call_id: "sp_1",
+          time_created: 1,
+          time_updated: 2,
+          data: { type: "tool", id: "sp_1", name: "grep", state: { status: "completed", content: [{ type: "text", text: "preview" }] } },
+        },
+      ]
+
+      const spills = sinkExternalSpills(
+        [{ id: "ses_sp", project_id: "proj_1", parent_id: null, directory: "/repo", title: null, time_created: 1, time_updated: 2 }],
+        new Map([
+          [
+            "ses_sp",
+            [{ id: "msg_sp", session_id: "ses_sp", seq: 1, type: "assistant", time_created: 1, time_updated: 2, data: { content: [] } }],
+          ],
+        ]),
+        dataDir,
+        (buf) => diskSink.sinkBuffer(buf),
+        "host_db",
+        new Map([["msg_sp", spillParts]]),
+      )
+      expect(spills).toHaveLength(1)
+      expect(spills[0]!.blob_sha).toBe(sha256hex("FULL SPILL FROM SESSION_PART\n"))
+      expect(existsSync(spillPath)).toBe(true)
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  test("CTL0-02: part-normalizer hydrates session_part-only messages (data.content = []) in ascending ordinal order across normalizeMessage, ledgers, and provenance chains", () => {
+    const { sink } = collect()
+    const userRow = row("user", { text: "Fix auth module and run tests" }, { id: "msg_u_sp", seq: 1 })
+    const asstRow = row(
+      "assistant",
+      { time: { created: 100, completed: 200 }, agent: "executor", content: [] },
+      { id: "msg_a_sp", seq: 2 },
+    )
+
+    // Intentionally out of ordinal order (3, 0, 2, 1) to prove ascending ordinal ordering
+    const rawParts: readonly SessionPartRow[] = [
+      {
+        message_id: "msg_a_sp",
+        session_id: "ses_1",
+        ordinal: 3,
+        type: "tool",
+        call_id: "call_bash_sp",
+        time_created: 130,
+        time_updated: 135,
+        data: {
+          type: "tool",
+          id: "call_bash_sp",
+          name: "bash",
+          state: {
+            status: "completed",
+            metadata: { exitCode: 0 },
+            input: { command: "bun test test/auth.test.ts" },
+            content: [{ type: "text", text: "2 pass, 0 fail" }],
+          },
+        },
+      },
+      {
+        message_id: "msg_a_sp",
+        session_id: "ses_1",
+        ordinal: 0,
+        type: "text",
+        call_id: null,
+        time_created: 100,
+        time_updated: 105,
+        data: { type: "text", text: "Reading and editing auth.ts" },
+      },
+      {
+        message_id: "msg_a_sp",
+        session_id: "ses_1",
+        ordinal: 2,
+        type: "tool",
+        call_id: "call_edit_sp",
+        time_created: 120,
+        time_updated: 125,
+        data: {
+          type: "tool",
+          id: "call_edit_sp",
+          name: "edit",
+          state: {
+            status: "completed",
+            input: { filePath: "src/auth.ts", newString: "export const ok = true\n" },
+            content: [{ type: "text", text: "edited" }],
+          },
+        },
+      },
+      {
+        message_id: "msg_a_sp",
+        session_id: "ses_1",
+        ordinal: 1,
+        type: "tool",
+        call_id: "call_read_sp",
+        time_created: 110,
+        time_updated: 115,
+        data: {
+          type: "tool",
+          id: "call_read_sp",
+          name: "read",
+          state: {
+            status: "completed",
+            input: { filePath: "src/auth.ts" },
+            content: [{ type: "text", text: "1: export const ok = false\n" }],
+          },
+        },
+      },
+    ]
+
+    const normU = normalizeMessage(userRow, sink, null)
+    const normA = normalizeMessage(asstRow, sink, 1, undefined, rawParts)
+    if (normA.record.kind !== "assistant") throw new Error("expected assistant")
+    expect(normA.record.parts).toHaveLength(4)
+    expect(normA.record.parts.map((p) => (p.type === "tool" ? p.call_id : p.type))).toEqual([
+      "text",
+      "call_read_sp",
+      "call_edit_sp",
+      "call_bash_sp",
+    ])
+    expect(normA.fileReads).toHaveLength(1)
+    expect(normA.fileTouches).toHaveLength(1)
+
+    const chains = extractSessionProvenanceChains(
+      "ses_1",
+      "ses_1",
+      [normU, normA],
+      [userRow, asstRow],
+      undefined,
+      new Map([["msg_a_sp", rawParts]]),
+    )
+    expect(chains).toHaveLength(1)
+    expect(chains[0]).toMatchObject({
+      target_path: "src/auth.ts",
+      verification_command: "bun test test/auth.test.ts",
+      verification_exit_code: 0,
+      outcome: "VERIFIED_PASS",
+    })
+  })
+
+  test("CTL0-02: delegation-extractor separates ReportedOutcome from VerifiedOutcome (verified_status / semantic_status / host_idle_outcome) including non-zero shell exitCode and session_part turns", () => {
+    const { sink } = collect()
+
+    // 1. Prose-only claim: host says succeeded, but zero tools ran -> unverified / reported_only
+    const proseOnly = classifyMessagesOutcome(
+      [
+        row("assistant", { content: [{ type: "text", text: "Everything is fixed and passing." }] }),
+        row("idle", { outcome: "succeeded" }),
+      ],
+      "succeeded",
+    )
+    expect(proseOnly.host_idle_outcome).toBe("succeeded")
+    expect(proseOnly.reported_outcome).toBe("succeeded")
+    expect(proseOnly.semantic_status).toBe("reported_only")
+    expect(proseOnly.verified_outcome).toBe("reported_only")
+    expect(proseOnly.verified_status).toBe("unverified")
+
+    // 2. Shell command exited non-zero even though tool status is "completed" and idle outcome is "succeeded"
+    const failedExit = classifyMessagesOutcome(
+      [
+        row("assistant", { content: [] }, { id: "msg_shell_fail", seq: 1 }),
+        row("idle", { outcome: "succeeded" }, { id: "msg_idle_fail", seq: 2 }),
+      ],
+      "succeeded",
+      new Map([
+        [
+          "msg_shell_fail",
+          [
+            {
+              message_id: "msg_shell_fail",
+              session_id: "ses_1",
+              ordinal: 0,
+              type: "tool",
+              call_id: "call_sh_fail",
+              time_created: 1,
+              time_updated: 2,
+              data: {
+                type: "tool",
+                id: "call_sh_fail",
+                name: "bash",
+                state: {
+                  status: "completed",
+                  metadata: { exitCode: 1 },
+                  input: { command: "bun test" },
+                  content: [{ type: "text", text: "1 fail" }],
+                },
+              },
+            },
+          ],
+        ],
+      ]),
+    )
+    expect(failedExit.host_idle_outcome).toBe("succeeded")
+    expect(failedExit.reported_outcome).toBe("succeeded")
+    expect(failedExit.semantic_status).toBe("tool_error_inside")
+    expect(failedExit.verified_outcome).toBe("tool_error_inside")
+    expect(failedExit.verified_status).toBe("verified_fail")
+    expect(failedExit.tool_error_count).toBe(1)
+
+    // 3. Verified pass via session_part with exitCode 0
+    const passed = classifyMessagesOutcome(
+      [
+        row("assistant", { content: [] }, { id: "msg_shell_ok", seq: 1 }),
+        row("idle", { outcome: "succeeded" }, { id: "msg_idle_ok", seq: 2 }),
+      ],
+      "succeeded",
+      new Map([
+        [
+          "msg_shell_ok",
+          [
+            {
+              message_id: "msg_shell_ok",
+              session_id: "ses_1",
+              ordinal: 0,
+              type: "tool",
+              call_id: "call_sh_ok",
+              time_created: 1,
+              time_updated: 2,
+              data: {
+                type: "tool",
+                id: "call_sh_ok",
+                name: "bash",
+                state: {
+                  status: "completed",
+                  metadata: { exitCode: 0 },
+                  input: { command: "bun test" },
+                  content: [{ type: "text", text: "4 pass, 0 fail" }],
+                },
+              },
+            },
+          ],
+        ],
+      ]),
+    )
+    expect(passed.host_idle_outcome).toBe("succeeded")
+    expect(passed.semantic_status).toBe("verified_pass")
+    expect(passed.verified_outcome).toBe("verified_pass")
+    expect(passed.verified_status).toBe("verified_pass")
+    expect(passed.tool_completed_count).toBe(1)
+
+    // 4. Multi-stop DelegationTurn extraction keyed by (parent_session_id, call_id, turn_index) over session_part-only rows
+    const partsByMsg = new Map([
+      [
+        "msg_p_sp1",
+        [
+          {
+            message_id: "msg_p_sp1",
+            session_id: "ses_p_sp",
+            ordinal: 0,
+            type: "tool",
+            call_id: "call_sp_turn0",
+            time_created: 10,
+            time_updated: 11,
+            data: {
+              type: "tool",
+              id: "call_sp_turn0",
+              name: "hivemind-delegate",
+              state: {
+                status: "completed",
+                input: { harness: "devin", agent: "executor", prompt: "Step 0" },
+                metadata: { sessionID: "ses_c_sp" },
+              },
+            },
+          },
+        ],
+      ],
+      [
+        "msg_p_sp2",
+        [
+          {
+            message_id: "msg_p_sp2",
+            session_id: "ses_p_sp",
+            ordinal: 0,
+            type: "tool",
+            call_id: "call_sp_turn1",
+            time_created: 20,
+            time_updated: 21,
+            data: {
+              type: "tool",
+              id: "call_sp_turn1",
+              name: "hivemind-delegate",
+              state: {
+                status: "completed",
+                input: { harness: "devin", sessionID: "ses_c_sp", prompt: "Step 1" },
+                metadata: { sessionID: "ses_c_sp" },
+              },
+            },
+          },
+        ],
+      ],
+      [
+        "msg_c_sp_a0",
+        [
+          {
+            message_id: "msg_c_sp_a0",
+            session_id: "ses_c_sp",
+            ordinal: 0,
+            type: "text",
+            call_id: null,
+            time_created: 12,
+            time_updated: 13,
+            data: { type: "text", text: "Turn 0 prose only" },
+          },
+        ],
+      ],
+      [
+        "msg_c_sp_a1",
+        [
+          {
+            message_id: "msg_c_sp_a1",
+            session_id: "ses_c_sp",
+            ordinal: 0,
+            type: "tool",
+            call_id: "call_c_test",
+            time_created: 22,
+            time_updated: 23,
+            data: {
+              type: "tool",
+              id: "call_c_test",
+              name: "bash",
+              state: { status: "completed", metadata: { exitCode: 0 }, input: { command: "bun test" }, content: [] },
+            },
+          },
+          {
+            message_id: "msg_c_sp_a1",
+            session_id: "ses_c_sp",
+            ordinal: 1,
+            type: "text",
+            call_id: null,
+            time_created: 24,
+            time_updated: 25,
+            data: { type: "text", text: "Turn 1 verified pass" },
+          },
+        ],
+      ],
+    ])
+    const turns = normalizeDelegationTurns(
+      "ses_p_sp",
+      [
+        row("assistant", { content: [] }, { id: "msg_p_sp1", session_id: "ses_p_sp", seq: 1 }),
+        row("assistant", { content: [] }, { id: "msg_p_sp2", session_id: "ses_p_sp", seq: 2 }),
+      ],
+      [{ id: "ses_c_sp", parent_id: "ses_p_sp", model: { id: "swe-2", providerID: "devin-native" }, idle_outcome: "succeeded" }],
+      new Map([
+        [
+          "ses_c_sp",
+          [
+            row("user", { text: "Step 0" }, { id: "msg_c_sp_u0", session_id: "ses_c_sp", seq: 1 }),
+            row("assistant", { content: [] }, { id: "msg_c_sp_a0", session_id: "ses_c_sp", seq: 2 }),
+            row("idle", { outcome: "succeeded" }, { id: "msg_c_sp_i0", session_id: "ses_c_sp", seq: 3 }),
+            row("user", { text: "Step 1" }, { id: "msg_c_sp_u1", session_id: "ses_c_sp", seq: 4 }),
+            row("assistant", { content: [] }, { id: "msg_c_sp_a1", session_id: "ses_c_sp", seq: 5 }),
+            row("idle", { outcome: "succeeded" }, { id: "msg_c_sp_i1", session_id: "ses_c_sp", seq: 6 }),
+          ],
+        ],
+      ]),
+      new Map(),
+      sink,
+      "host_db",
+      partsByMsg,
+    )
+    expect(turns).toHaveLength(2)
+    expect(turns[0]).toMatchObject({
+      parent_session_id: "ses_p_sp",
+      call_id: "call_sp_turn0",
+      turn_index: 0,
+      reported_outcome: "succeeded",
+      verified_outcome: "reported_only",
+    })
+    expect(turns[1]).toMatchObject({
+      parent_session_id: "ses_p_sp",
+      call_id: "call_sp_turn1",
+      turn_index: 1,
+      reported_outcome: "succeeded",
+      verified_outcome: "verified_pass",
+    })
+  })
+
+  test("CTL0-02 remediation: classifyMessagesOutcome handles state.status === 'error' without state.error cleanly without throwing TypeError", () => {
+    const res = classifyMessagesOutcome(
+      [
+        row("assistant", {
+          content: [{ type: "tool", id: "c1", name: "bash", state: { status: "error" } }],
+        }),
+        row("idle", { outcome: "succeeded" }),
+      ],
+      "succeeded",
+    )
+    expect(res.reported_outcome).toBe("succeeded")
+    expect(res.verified_outcome).toBe("tool_error_inside")
+    expect(res.verified_status).toBe("verified_fail")
+    expect(res.tool_error_count).toBe(1)
+    expect(res.blocker_summary).toContain("tool_error(bash): error")
+  })
+
+  test("CTL0-02 remediation: segmentChildStops falls back to resolveMessageContent text extraction when child user data.text is empty", () => {
+    const partsByMsg = new Map<string, readonly SessionPartRow[]>([
+      [
+        "msg_u_parts",
+        [
+          {
+            message_id: "msg_u_parts",
+            session_id: "ses_child",
+            ordinal: 0,
+            type: "text",
+            call_id: null,
+            time_created: 1,
+            time_updated: 1,
+            data: { type: "text", text: "Prompt from session_part" },
+          },
+        ],
+      ],
+    ])
+    const stops = segmentChildStops(
+      [
+        row("user", { content: [] }, { id: "msg_u_parts", session_id: "ses_child", seq: 1 }),
+        row("assistant", { content: [{ type: "text", text: "Ack 0" }] }, { id: "msg_a0", session_id: "ses_child", seq: 2 }),
+        row("idle", { outcome: "succeeded" }, { id: "msg_i0", session_id: "ses_child", seq: 3 }),
+        row(
+          "user",
+          { text: "", content: [{ type: "text", text: "Prompt from inline content" }] },
+          { id: "msg_u_inline", session_id: "ses_child", seq: 4 },
+        ),
+        row("assistant", { content: [{ type: "text", text: "Ack 1" }] }, { id: "msg_a1", session_id: "ses_child", seq: 5 }),
+        row("idle", { outcome: "succeeded" }, { id: "msg_i1", session_id: "ses_child", seq: 6 }),
+      ],
+      "succeeded",
+      partsByMsg,
+    )
+    expect(stops).toHaveLength(2)
+    expect(stops[0]!.prompt_text).toBe("Prompt from session_part")
+    expect(stops[1]!.prompt_text).toBe("Prompt from inline content")
+  })
+})
+
 
 

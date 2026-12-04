@@ -1,35 +1,73 @@
 export {
   decodeHostKvKey,
   decodeUtf16BeHex,
+  encodeUtf16BeHex,
+  formatStewardKvKey,
+  hydrateMessageDataWithParts,
   ingestHostKv,
+  listStewardKvRecords,
+  parseStewardKvRow,
+  readStewardAuthStateByPk,
+  readStewardBindingByPk,
+  readStewardCatalogEvidenceByPk,
+  readStewardDelegateModeByPk,
+  readStewardKvByExactKey,
+  SessionPartSchemaDriftError,
   sqliteSource,
+  validateHostSchema,
+  type ListStewardKvOptions,
+  type SessionPartRow,
   type SessionSource,
-} from "../archive/source.ts"
+  type StewardAuthStateRecord,
+  type StewardBindingPhase,
+  type StewardBindingRecord,
+  type StewardCatalogEvidenceRecord,
+  type StewardDelegateModeRecord,
+  type StewardKvRecord,
+} from "./source.ts"
+export {
+  extractSessionLedgers,
+  foldSessionLedgers,
+  harnessOf,
+  mergeMessageParts,
+  normalizeMessage,
+  normalizeSessionMessages,
+  sessionHeader,
+} from "./part-normalizer.ts"
+export {
+  classifyMessagesOutcome,
+  extractSessionProvenanceChains,
+  normalizeDelegationTurns,
+  segmentChildStops,
+  type ChildSessionTurnInput,
+  type MessageOutcomeInput,
+  type OutcomeClassification,
+  type VerifiedStatus,
+} from "./delegation-extractor.ts"
+export {
+  batchExtractGitBlobs,
+  createDiskBlobSink,
+  createMemoryBlobSink,
+  readBlob,
+  resolveShadowRepoDir,
+  sha256hex,
+  sinkExternalSpills,
+  sinkShadowSnapshots,
+  stripBlobPrefix,
+  toBlobRef,
+  writeBlobAtomic,
+  type BlobFlushReport,
+  type BlobWriteResult,
+  type ContentAddressedBlobSink,
+} from "./blob-sink.ts"
 export { persist, type PersistOptions, type PersistReport } from "../archive/index.ts"
 export {
   configureWalPragmas,
+  DDL,
   initSyncDatabase,
   readRootWatermarks,
   writeIncrementalIndex,
   writeIndex,
-  DDL,
 } from "../archive/index-db.ts"
 export { laneOf, sessionRelDir } from "../archive/layout.ts"
-export {
-  classifyMessagesOutcome,
-  extractSessionLedgers,
-  foldSessionLedgers,
-  harnessOf,
-  normalizeDelegationTurns,
-  normalizeMessage,
-  segmentChildStops,
-  sessionHeader,
-  sha256hex,
-} from "../archive/normalize.ts"
-export {
-  batchExtractGitBlobs,
-  resolveShadowRepoDir,
-  sinkShadowSnapshots,
-} from "../archive/snapshots.ts"
-export { sinkExternalSpills } from "../archive/spills.ts"
 export type * from "../archive/types.ts"
