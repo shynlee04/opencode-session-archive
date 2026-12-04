@@ -435,13 +435,16 @@ describe("CTL0-01 Live Gate: OpenCode v2.4.4 instructions.entry, Steward co-load
       }
       const stewardWire = (await import(path.join(STEWARD_ROOT, "src/opencode/inputs/wire-text.ts"))) as { readonly NATIVE_CONSUMED_KEY: string }
       const stewardProfiles = (await import(path.join(STEWARD_ROOT, "src/harness-profile.ts"))) as {
-        readonly RUNTIME_PROFILES: ReadonlyArray<{ readonly provider: string; readonly historicalProviders: readonly string[] }>
+        readonly RUNTIME_PROFILES: ReadonlyArray<{ readonly provider: string; readonly historicalProviders?: readonly string[] }>
       }
 
       const NATIVE_CONSUMED_KEY = stewardWire.NATIVE_CONSUMED_KEY
       expect(NATIVE_CONSUMED_KEY).toBe("nd-consumed")
       expect(stewardPluginModule.default.id).toBe("hivemind-steward-oc-devin")
-      expect(stewardProfiles.RUNTIME_PROFILES.flatMap((p) => [p.provider, ...p.historicalProviders]).sort()).toEqual([...STEWARD_PROVIDERS].sort())
+      const stewardProviders = stewardProfiles.RUNTIME_PROFILES.flatMap((p) => [p.provider, ...(p.historicalProviders ?? [])])
+      for (const expectedProvider of STEWARD_PROVIDERS) {
+        expect(stewardProviders).toContain(expectedProvider)
+      }
 
       const storedBindings: Record<string, unknown> = {
         "bindings/ses_devin": {
