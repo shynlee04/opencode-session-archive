@@ -1,0 +1,77 @@
+{
+  "harness": "claude",
+  "schema_source": "claude-code-hooks-v2",
+  "captured_at": "2026-12-04T00:00:00Z",
+  "events": [
+    {
+      "hook_event_name": "PostToolUse",
+      "session_id": "ses_tier2_claude_001",
+      "cwd": "/workspace/sample-project",
+      "agent_id": "main",
+      "agent_type": "claude-code",
+      "tool_name": "Edit",
+      "tool_use_id": "toolu_claude_edit_01",
+      "tool_input": {
+        "file_path": "/workspace/sample-project/src/auth/session.ts",
+        "old_string": "return expiresAt < now",
+        "new_string": "return expiresAt <= now"
+      },
+      "tool_response": {
+        "success": true,
+        "filePath": "/workspace/sample-project/src/auth/session.ts",
+        "structuredPatch": [
+          {
+            "oldStart": 14,
+            "oldLines": 1,
+            "newStart": 14,
+            "newLines": 1,
+            "lines": [
+              "-  return expiresAt < now",
+              "+  return expiresAt <= now"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "hook_event_name": "PostToolBatch",
+      "session_id": "ses_tier2_claude_001",
+      "cwd": "/workspace/sample-project",
+      "agent_id": "main",
+      "agent_type": "claude-code",
+      "turn_id": "turn_claude_02",
+      "batch": [
+        {
+          "tool_use_id": "toolu_claude_read_02",
+          "tool_name": "Read",
+          "tool_input": {
+            "file_path": "/workspace/sample-project/src/auth/session.ts",
+            "offset": 1,
+            "limit": 40
+          },
+          "status": "completed"
+        },
+        {
+          "tool_use_id": "toolu_claude_bash_03",
+          "tool_name": "Bash",
+          "tool_input": {
+            "command": "bun test test/auth-session.test.ts"
+          },
+          "tool_response": {
+            "exit_code": 0,
+            "stdout": "3 pass, 0 fail"
+          },
+          "status": "completed"
+        }
+      ]
+    },
+    {
+      "hook_event_name": "FileChanged",
+      "session_id": "ses_tier2_claude_001",
+      "cwd": "/workspace/sample-project",
+      "file_path": "/workspace/sample-project/src/auth/session.ts",
+      "change_type": "modified",
+      "sha256": "a4f0c1d2e3b405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e"
+    }
+  ]
+}

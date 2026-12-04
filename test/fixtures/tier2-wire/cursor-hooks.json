@@ -1,0 +1,50 @@
+{
+  "harness": "cursor",
+  "schema_source": "cursor-hooks-json-v2026.12",
+  "captured_at": "2026-12-04T00:00:00Z",
+  "events": [
+    {
+      "hook_event_name": "afterFileEdit",
+      "conversation_id": "conv_tier2_cursor_001",
+      "generation_id": "gen_cursor_001",
+      "model": "cursor-agent-default",
+      "cursor_version": "2026.12.02",
+      "workspace_roots": [
+        "/workspace/sample-project"
+      ],
+      "file_path": "/workspace/sample-project/src/payments/invoice.ts",
+      "edits": [
+        {
+          "old_string": "totalCents = subtotal",
+          "new_string": "totalCents = subtotal + taxCents"
+        }
+      ]
+    },
+    {
+      "hook_event_name": "afterShellExecution",
+      "conversation_id": "conv_tier2_cursor_001",
+      "generation_id": "gen_cursor_002",
+      "model": "cursor-agent-default",
+      "cursor_version": "2026.12.02",
+      "workspace_roots": [
+        "/workspace/sample-project"
+      ],
+      "command": "bun test test/invoice.test.ts",
+      "exit_code": 0,
+      "duration_ms": 184,
+      "output": "4 pass, 0 fail"
+    },
+    {
+      "hook_event_name": "stop",
+      "conversation_id": "conv_tier2_cursor_001",
+      "generation_id": "gen_cursor_002",
+      "model": "cursor-agent-default",
+      "cursor_version": "2026.12.02",
+      "workspace_roots": [
+        "/workspace/sample-project"
+      ],
+      "status": "completed",
+      "loop_count": 1
+    }
+  ]
+}

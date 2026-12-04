@@ -23,6 +23,7 @@ import {
   safeQueryAll,
   withReadOnlyIndexDb,
 } from "./cli-renderers.ts"
+import { runDaemonCliAction } from "./daemon/daemon-ctl.ts"
 import { ensureCodeGraphSchema, indexCodebase } from "./honeycomb/ast-skeleton.ts"
 import { ensureCochangeSchema, mineGitCochange } from "./honeycomb/cochange.ts"
 import { withWriterLockAsync, writerLockPathForDb } from "./honeycomb/outbox-repo.ts"
@@ -59,12 +60,12 @@ export interface SubstrateCliResult {
   readonly snapshot?: SubstrateSnapshotOutput; readonly actionOutput?: SubstrateActionOutput
 }
 
-type CliCommand = SubstrateActionKind | "intel" | "recall" | "resolve" | "valve" | "gov" | "snapshot"
+type CliCommand = SubstrateActionKind | "intel" | "recall" | "resolve" | "valve" | "gov" | "snapshot" | "daemon"
 
 const VALID_ACTIONS = new Set<SubstrateActionKind>([
   "status", "sync", "repomap", "skeleton", "slice", "coupled", "provenance", "timeline", "search", "brief", "compaction", "prune", "trace",
 ])
-const VALID_CLI_COMMANDS = new Set<CliCommand>([...VALID_ACTIONS, "intel", "recall", "resolve", "valve", "gov", "snapshot"])
+const VALID_CLI_COMMANDS = new Set<CliCommand>([...VALID_ACTIONS, "intel", "recall", "resolve", "valve", "gov", "snapshot", "daemon"])
 type LegacyPruneMode = "manual" | "auto" | "off"
 const CANONICAL_VALVE_MODES = new Set<PruningMode>(["step-window", "recent", "initial", "all"])
 const LEGACY_PRUNE_MODES = new Set<LegacyPruneMode>(["manual", "auto", "off"])
@@ -74,6 +75,7 @@ const SUB_VERBS: Readonly<Record<string, ReadonlySet<string>>> = {
   resolve: new Set<ResolveAction>(["blob", "ref"]),
   valve: new Set<ValveAction>(["prune", "status", "reset"]),
   gov: new Set<GovAction>(["audit", "verify"]),
+  daemon: new Set(["start", "stop", "status"]),
 }
 
 function expandHomeDir(inputPath: string): string {
@@ -291,6 +293,7 @@ export interface ParsedCliArgs {
   readonly full: boolean; readonly includePrivate: boolean; readonly jsonOutput: boolean
   readonly change?: string; readonly handle?: string; readonly branch?: string; readonly commit?: string
   readonly detail?: "package" | "leaf"; readonly projectRoot?: string; readonly dbPath?: string
+  readonly stateDir?: string; readonly port?: number; readonly socketPath?: string
 }
 
 function parseStrictIntFlag(raw: string, flag: string, min: number): number {
@@ -314,6 +317,7 @@ export function parseCliArgs(argv: readonly string[], defaults: SubstrateCliOpti
   let change: string | undefined, handle: string | undefined, branch: string | undefined, commit: string | undefined
   let detail: "package" | "leaf" | undefined
   let projectRoot = defaults.projectRoot, dbPath = defaults.dbPath
+  let stateDir: string | undefined, port: number | undefined, socketPath: string | undefined
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
@@ -388,6 +392,9 @@ export function parseCliArgs(argv: readonly string[], defaults: SubstrateCliOpti
       }
       case "--project-root": case "--project": projectRoot = consumeVal(); break
       case "--db": dbPath = consumeVal(); break
+      case "--state-dir": stateDir = consumeVal(); break
+      case "--port": port = parseStrictIntFlag(consumeVal(), flag, 0); break
+      case "--socket": socketPath = consumeVal(); break
       default: throw new ValidationError(`Unknown CLI flag "${flag}"`, { field: flag })
     }
   }
@@ -414,6 +421,7 @@ export function parseCliArgs(argv: readonly string[], defaults: SubstrateCliOpti
   return {
     command: finalCmd, subAction, sessionID, paths, symbols, reqAnchors, query, blob, limit, maxTokens, startLine, endLine,
     keepRecentSteps, mode, scope, full, includePrivate, jsonOutput, change, handle, branch, commit, detail, projectRoot, dbPath,
+    stateDir, port, socketPath,
   }
 }
 
@@ -424,6 +432,17 @@ export async function runSubstrateCli(argv: readonly string[], options: Substrat
   const effectiveDbPath = parsed.dbPath ?? path.join(effectiveArchiveDir, "index.sqlite")
   const withReadDb = <T>(fn: (db: Database | null) => T): T => (options.db ? fn(options.db) : withReadOnlyIndexDb(effectiveDbPath, fn))
 
+  if (parsed.command === "daemon") {
+    const res = await runDaemonCliAction(parsed.subAction, {
+      projectRoot: effectiveProjectRoot,
+      sqlitePath: parsed.dbPath,
+      stateDir: parsed.stateDir,
+      port: parsed.port,
+      socketPath: parsed.socketPath,
+      jsonOutput: parsed.jsonOutput,
+    })
+    return { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr }
+  }
   if (parsed.command === "snapshot") {
     const snap = withReadDb((db) => buildSubstrateSnapshotFromDb(db, { projectRoot: effectiveProjectRoot, archiveDir: effectiveArchiveDir, indexDbPath: effectiveDbPath, sessionID: parsed.sessionID }))
     return { exitCode: 0, stdout: JSON.stringify(snap, null, 2), stderr: "", snapshot: snap }

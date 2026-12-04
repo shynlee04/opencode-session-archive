@@ -1,0 +1,75 @@
+{
+  "harness": "codex",
+  "schema_source": "codex-app-server-v2",
+  "captured_at": "2026-12-04T00:00:00Z",
+  "frames": [
+    {
+      "direction": "inbound_notification",
+      "method": "thread/started",
+      "params": {
+        "thread": {
+          "id": "thr_codex_001",
+          "cwd": "/workspace/sample-project",
+          "createdAt": 1796360000,
+          "status": {
+            "type": "idle"
+          }
+        }
+      }
+    },
+    {
+      "direction": "inbound_notification",
+      "method": "item/started",
+      "params": {
+        "threadId": "thr_codex_001",
+        "turnId": "turn_codex_001",
+        "startedAtMs": 1796360001000,
+        "item": {
+          "type": "commandExecution",
+          "id": "item_cmd_001",
+          "command": "bun test test/router.test.ts",
+          "cwd": "/workspace/sample-project",
+          "status": "inProgress"
+        }
+      }
+    },
+    {
+      "direction": "inbound_notification",
+      "method": "item/completed",
+      "params": {
+        "threadId": "thr_codex_001",
+        "turnId": "turn_codex_001",
+        "completedAtMs": 1796360001420,
+        "item": {
+          "type": "commandExecution",
+          "id": "item_cmd_001",
+          "command": "bun test test/router.test.ts",
+          "cwd": "/workspace/sample-project",
+          "status": "completed",
+          "exitCode": 0,
+          "aggregatedOutput": "5 pass, 0 fail"
+        }
+      }
+    },
+    {
+      "direction": "outbound_request",
+      "id": 7,
+      "method": "thread/inject_items",
+      "params": {
+        "threadId": "thr_codex_001",
+        "items": [
+          {
+            "type": "message",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "## Substrate Handoff Context\n- Active Goal: Verify route guard checks\n- Verified Files: src/router/guard.ts\n- Blockers: none"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

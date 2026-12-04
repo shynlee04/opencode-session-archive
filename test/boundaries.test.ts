@@ -980,4 +980,37 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
       expect(refs.filter((r) => !r.isStatementTypeOnly && r.specifier.startsWith("@opencode/"))).toEqual([])
     }
   })
+
+  test("CTL5-01: src/daemon/*.ts stay < 600 LOC (index < 100 LOC) with 0 @opencode/* runtime imports and dist/session-archive.ts excludes src/daemon/ & setCustomSQLite", () => {
+    const daemonFiles = activeFiles.filter((f) => f.relPath.startsWith("src/daemon/"))
+    expect(daemonFiles.map((f) => f.relPath).sort()).toEqual([
+      "src/daemon/daemon-ctl.ts",
+      "src/daemon/effect-worker.ts",
+      "src/daemon/index.ts",
+      "src/daemon/mcp.ts",
+      "src/daemon/native-engines.ts",
+      "src/daemon/server.ts",
+    ])
+    for (const file of daemonFiles) {
+      expect(countLoc(file.content)).toBeLessThan(600)
+      if (file.relPath === "src/daemon/index.ts") {
+        expect(countLoc(file.content)).toBeLessThan(100)
+      }
+      const refs = extractModuleReferences(file.relPath, file.content)
+      expect(refs.filter((r) => !r.isStatementTypeOnly && r.specifier.startsWith("@opencode/"))).toEqual([])
+    }
+
+    const cliFile = activeFiles.find((f) => f.relPath === "src/cli.ts")
+    expect(cliFile).toBeDefined()
+    expect(countLoc(cliFile!.content)).toBeLessThan(600)
+
+    const bundlePath = path.join(REPO_ROOT, "dist/session-archive.ts")
+    expect(existsSync(bundlePath)).toBe(true)
+    const bundleContent = readFileSync(bundlePath, "utf8")
+    expect(bundleContent).not.toContain("setCustomSQLite")
+    expect(bundleContent).not.toContain("src/daemon/")
+    expect(bundleContent).not.toContain("web-tree-sitter")
+    expect(bundleContent).not.toContain("@ast-grep/napi")
+    expect(bundleContent).not.toContain("sqlite-vec")
+  })
 })
