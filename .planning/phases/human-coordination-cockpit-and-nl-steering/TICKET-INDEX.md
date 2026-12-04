@@ -3,7 +3,7 @@ id: TICKET-INDEX-CTL1
 kind: ticket-index
 uri: hm://coding-projects/hivemind-substrate/phases/human-coordination-cockpit-and-nl-steering/TICKET-INDEX
 title: "Ticket Index: Phase E2.1 — human-coordination-cockpit-and-nl-steering"
-planned
+status: planned
 phase: human-coordination-cockpit-and-nl-steering
 date: 2026-12-04
 ---

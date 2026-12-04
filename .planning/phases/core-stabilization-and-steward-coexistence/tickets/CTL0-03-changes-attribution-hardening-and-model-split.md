@@ -4,7 +4,7 @@ id: CTL0-03
 uri: hm://coding-projects/hivemind-substrate/tickets/CTL0-03
 phase: core-stabilization-and-steward-coexistence
 title: "Fix all 5 verified src/changes/ attribution bugs, 3-sector materiality & split model.ts (< 600 LOC)"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -63,4 +63,4 @@ github_issue: null
 ## Runtime / UAT
 
 - **Real journey:** Running trace against a repo with linked worktrees, patched edits, human commits, external deletions, src/auth/credentials.ts, and edited .planning/SPEC.md produces truthful attribution and <= 800-tok progressive disclosure.
-- **Gate status:** `NOT_STARTED` (ready for TDD once dependencies pass).
+- **Gate status:** `ENGINEERING_VERIFIED` (`UAT_PENDING`; see `../UAT.md`).

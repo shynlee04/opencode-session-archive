@@ -4,7 +4,7 @@ id: CTL0-01
 uri: hm://coding-projects/hivemind-substrate/tickets/CTL0-01
 phase: core-stabilization-and-steward-coexistence
 title: "Live Gate: OpenCode v2.4.4 instructions.entry, Steward co-load, OpenTUI 0.9.12 KeymapLayer & boundary gate"
-status: todo
+status: engineering_verified
 type: gate
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -62,4 +62,4 @@ github_issue: null
 ## Runtime / UAT
 
 - **Real journey:** Live OpenCode v2.4.4 plugin load alongside hivemind-steward-oc-devin-dev confirms zero hook collisions and passing OpenTUI 0.9.12 frame verification before CTL0-02..06 refactor production modules.
-- **Gate status:** `NOT_STARTED` (ready for TDD once dependencies pass).
+- **Gate status:** `ENGINEERING_VERIFIED` (`UAT_PENDING`; see `../UAT.md`).

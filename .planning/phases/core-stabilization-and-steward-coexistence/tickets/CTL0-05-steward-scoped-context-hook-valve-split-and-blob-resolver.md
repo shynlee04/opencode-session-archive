@@ -4,7 +4,7 @@ id: CTL0-05
 uri: hm://coding-projects/hivemind-substrate/tickets/CTL0-05
 phase: core-stabilization-and-steward-coexistence
 title: "Steward-scoped < 2 ms context hook, cache-safe instructions.entry, compaction yield & valve.ts split"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -63,4 +63,4 @@ github_issue: null
 ## Runtime / UAT
 
 - **Real journey:** Multi-turn OpenCode sessions with Steward Devin/Antigravity delegations retain byte-identical prompt-cache prefixes, intact NATIVE_CONSUMED_KEY hashes, and bounded blob resolution.
-- **Gate status:** `NOT_STARTED` (ready for TDD once dependencies pass).
+- **Gate status:** `ENGINEERING_VERIFIED` (`UAT_PENDING`; see `../UAT.md`).

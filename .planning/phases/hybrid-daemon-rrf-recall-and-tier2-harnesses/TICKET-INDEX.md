@@ -3,7 +3,7 @@ id: TICKET-INDEX-CTL5
 kind: ticket-index
 uri: hm://coding-projects/hivemind-substrate/phases/hybrid-daemon-rrf-recall-and-tier2-harnesses/TICKET-INDEX
 title: "Ticket Index: Phase E2.5 — hybrid-daemon-rrf-recall-and-tier2-harnesses"
-planned
+status: planned
 phase: hybrid-daemon-rrf-recall-and-tier2-harnesses
 date: 2026-12-04
 ---

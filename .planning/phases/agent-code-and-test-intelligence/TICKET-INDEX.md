@@ -3,7 +3,7 @@ id: TICKET-INDEX-CTL3
 kind: ticket-index
 uri: hm://coding-projects/hivemind-substrate/phases/agent-code-and-test-intelligence/TICKET-INDEX
 title: "Ticket Index: Phase E2.3 — agent-code-and-test-intelligence"
-planned
+status: planned
 phase: agent-code-and-test-intelligence
 date: 2026-12-04
 ---

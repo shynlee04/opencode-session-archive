@@ -4,7 +4,7 @@ id: CTL0-02
 uri: hm://coding-projects/hivemind-substrate/tickets/CTL0-02
 phase: core-stabilization-and-steward-coexistence
 title: "Read-only session_part + Steward UTF-16BE kv ingestion, v2.4.4 fixture DDL & src/spine/ split"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -62,4 +62,4 @@ github_issue: null
 ## Runtime / UAT
 
 - **Real journey:** Replaying a modern v2.4.4 session whose message parts reside exclusively in session_part (plus opt-in ARCHIVE_REAL_DB=1 read-only smoke check with PRAGMA data_version invariance) recovers all tool calls, edits, and Steward bindings with 0 host DB writes.
-- **Gate status:** `NOT_STARTED` (ready for TDD once dependencies pass).
+- **Gate status:** `ENGINEERING_VERIFIED` (`UAT_PENDING`; see `../UAT.md`).

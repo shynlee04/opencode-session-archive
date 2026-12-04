@@ -4,7 +4,7 @@ id: CTL0-04
 uri: hm://coding-projects/hivemind-substrate/tickets/CTL0-04
 phase: core-stabilization-and-steward-coexistence
 title: "Single-writer WAL BEGIN IMMEDIATE + .writer.lock, coalesced effect_outbox & index-db.ts split"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -62,4 +62,4 @@ github_issue: null
 ## Runtime / UAT
 
 - **Real journey:** Concurrent plugin/CLI writes serialize cleanly via .writer.lock + BEGIN IMMEDIATE while read-only query handles observe projections with 0 SQLITE_BUSY errors.
-- **Gate status:** `NOT_STARTED` (ready for TDD once dependencies pass).
+- **Gate status:** `ENGINEERING_VERIFIED` (`UAT_PENDING`; see `../UAT.md`).

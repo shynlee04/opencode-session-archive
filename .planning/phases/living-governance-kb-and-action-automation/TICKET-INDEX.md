@@ -3,7 +3,7 @@ id: TICKET-INDEX-CTL4
 kind: ticket-index
 uri: hm://coding-projects/hivemind-substrate/phases/living-governance-kb-and-action-automation/TICKET-INDEX
 title: "Ticket Index: Phase E2.4 — living-governance-kb-and-action-automation"
-planned
+status: planned
 phase: living-governance-kb-and-action-automation
 date: 2026-12-04
 ---

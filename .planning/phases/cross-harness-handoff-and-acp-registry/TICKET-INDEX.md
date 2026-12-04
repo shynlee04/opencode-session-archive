@@ -3,7 +3,7 @@ id: TICKET-INDEX-CTL2
 kind: ticket-index
 uri: hm://coding-projects/hivemind-substrate/phases/cross-harness-handoff-and-acp-registry/TICKET-INDEX
 title: "Ticket Index: Phase E2.2 — cross-harness-handoff-and-acp-registry"
-planned
+status: planned
 phase: cross-harness-handoff-and-acp-registry
 date: 2026-12-04
 ---

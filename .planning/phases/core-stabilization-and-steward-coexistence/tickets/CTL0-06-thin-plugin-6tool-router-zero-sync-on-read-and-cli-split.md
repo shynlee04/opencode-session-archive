@@ -4,7 +4,7 @@ id: CTL0-06
 uri: hm://coding-projects/hivemind-substrate/tickets/CTL0-06
 phase: core-stabilization-and-steward-coexistence
 title: "Thin src/plugin.ts (< 250 LOC) 6-tool router, zero sync-on-read, loud ValidationError & readonly cli.ts split"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -62,4 +62,4 @@ github_issue: null
 ## Runtime / UAT
 
 - **Real journey:** Loading the rebuilt plugin in OpenCode v2.4.4 exposes the 6 clean codemode tools with zero sync-on-read stalls, loud validation errors, and clean Steward coexistence.
-- **Gate status:** `NOT_STARTED` (ready for TDD once dependencies pass).
+- **Gate status:** `ENGINEERING_VERIFIED` (`UAT_PENDING`; see `../UAT.md`).
