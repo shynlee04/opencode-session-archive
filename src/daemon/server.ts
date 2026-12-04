@@ -5,6 +5,14 @@ import type { Server, ServerWebSocket } from "bun"
 import { ValidationError } from "../cli-renderers.ts"
 import type { CommitWithOutboxInput } from "../honeycomb/outbox-repo.ts"
 import {
+  ForbiddenPrivateStoreError,
+  OPAQUE_HOOK_METADATA_KEYS,
+  dispatchDaemonHandoffRequest,
+  findForbiddenPrivateStorePath,
+  ingestDaemonAdapterRequest,
+  type DaemonAdapterTransports,
+} from "./adapters/index.ts"
+import {
   createDaemonEffectWorker, type DaemonEffectHandler, type DaemonEffectWorker,
   type DaemonHarnessHookName, type DaemonSequencedEvent, type DaemonWorkerStats,
 } from "./effect-worker.ts"
@@ -24,6 +32,7 @@ export interface DaemonServerOptions {
   readonly loadTreeSitter?: () => Promise<OptionalTreeSitterEngine | null>
   readonly loadAstGrep?: () => Promise<OptionalAstGrepEngine | null>
   readonly customEffectHandlers?: Readonly<Record<string, DaemonEffectHandler>>; readonly holdWriterLock?: boolean
+  readonly adapterTransports?: DaemonAdapterTransports
 }
 export interface DaemonServerStatus {
   readonly ok: true; readonly pid: number; readonly host: string; readonly port: number
@@ -49,13 +58,6 @@ const MAX_HTTP_BODY_BYTES = 1024 * 1024
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"])
 const VALID_HOOK_HARNESSES = new Set<DaemonHarnessHookName>(["claude", "cursor", "codex"])
 const RPC_TOOL_METHODS = new Set<DaemonToolShortName>(["intel", "trace", "recall", "resolve", "valve", "gov"])
-const OPAQUE_HOOK_METADATA_KEYS = new Set(["transcript_path", "agent_transcript_path"])
-const FORBIDDEN_PRIVATE_STORE_PATTERNS: readonly RegExp[] = [
-  /(?:^|[\\/])\.claude[\\/]projects[\\/].*\.jsonl$/i,
-  /(?:^|[\\/])state\.vscdb(?:-(?:wal|shm))?$/i,
-  /(?:^|[\\/])\.codex[\\/].*\.(?:sqlite3?|db)(?:-(?:wal|shm))?$/i,
-  /(?:^|[\\/])userdata[\\/]secrets(?:$|[\\/])/i,
-]
 
 const isRecord = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object" && !Array.isArray(v)
 const jsonResponse = (body: unknown, status = 200): Response =>
@@ -118,37 +120,11 @@ async function readJsonBody(
   try { return { ok: true, body: JSON.parse(raw) } } catch { return { ok: false, status: 400, error: "Request body is not valid JSON" } }
 }
 
-function findForbiddenPrivateStore(value: unknown, keyPath = "payload", depth = 0): string | null {
-  if (depth > 16 || value === null || value === undefined) return null
-  if (typeof value === "string") {
-    const trimmed = value.trim()
-    for (const pattern of FORBIDDEN_PRIVATE_STORE_PATTERNS) {
-      if (pattern.test(trimmed)) return `${keyPath} references forbidden private store: ${trimmed}`
-    }
-    return null
-  }
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i += 1) {
-      const hit = findForbiddenPrivateStore(value[i], `${keyPath}[${i}]`, depth + 1)
-      if (hit) return hit
-    }
-    return null
-  }
-  if (isRecord(value)) {
-    for (const [k, v] of Object.entries(value)) {
-      if (OPAQUE_HOOK_METADATA_KEYS.has(k)) continue
-      const hit = findForbiddenPrivateStore(v, `${keyPath}.${k}`, depth + 1)
-      if (hit) return hit
-    }
-  }
-  return null
-}
-
 function validateHookPayload(
   harness: DaemonHarnessHookName, payload: unknown,
 ): { readonly ok: true; readonly data: Record<string, unknown> } | { readonly ok: false; readonly error: string; readonly code: string } {
   if (!isRecord(payload)) return { ok: false, code: "invalid_hook_payload", error: "Hook payload must be a JSON object" }
-  const forbidden = findForbiddenPrivateStore(payload)
+  const forbidden = findForbiddenPrivateStorePath(payload, { opaqueKeys: OPAQUE_HOOK_METADATA_KEYS })
   if (forbidden) return { ok: false, code: "forbidden_private_store", error: forbidden }
   if (harness === "claude" || harness === "cursor") {
     if (typeof payload.hook_event_name !== "string" || payload.hook_event_name.trim().length === 0) {
@@ -278,6 +254,47 @@ export async function startSubstrateDaemonServer(options: DaemonServerOptions): 
         return jsonResponse({ ok: true, commandId: res.commandId, deduplicated: res.deduplicated, effectCount: res.effects.length }, 202)
       } catch (err) {
         return jsonResponse({ error: "validation_error", message: err instanceof Error ? err.message : String(err) }, 400)
+      }
+    }
+    if (method === "handoff") {
+      try {
+        const res = await dispatchDaemonHandoffRequest(params, {
+          defaultWorktreeRoot: projectRoot,
+          transports: options.adapterTransports,
+        })
+        const status = res.ok ? 200 : res.mode === "refused_quarantined" ? 403 : res.mode === "refused_invalid_packet" ? 400 : 502
+        await effectWorker.runWrite(() =>
+          effectWorker.eventLog.append("rpc.executed", { method: "handoff", ok: res.ok, mode: res.mode, harnessId: res.harnessId }),
+        ).catch(() => {})
+        return jsonResponse(res, status)
+      } catch (err) {
+        if (err instanceof ForbiddenPrivateStoreError) {
+          return jsonResponse({ error: err.code, code: err.code, message: err.message }, 400)
+        }
+        if (err instanceof ValidationError) {
+          return jsonResponse({ error: "validation_error", field: err.field, message: err.message }, 400)
+        }
+        return jsonResponse({ error: "internal_error", message: err instanceof Error ? err.message : String(err) }, 500)
+      }
+    }
+    if (method === "adapters.ingest") {
+      try {
+        const res = await effectWorker.runWrite((database) => ingestDaemonAdapterRequest(database, projectRoot, params))
+        await effectWorker.runWrite(() =>
+          effectWorker.eventLog.append("rpc.executed", {
+            method: "adapters.ingest", harness: res.harness,
+            sessionsUpserted: res.persisted.sessionsUpserted, itemsUpserted: res.persisted.itemsUpserted,
+          }),
+        ).catch(() => {})
+        return jsonResponse(res, 200)
+      } catch (err) {
+        if (err instanceof ForbiddenPrivateStoreError) {
+          return jsonResponse({ error: err.code, code: err.code, message: err.message }, 400)
+        }
+        if (err instanceof ValidationError) {
+          return jsonResponse({ error: "validation_error", field: err.field, message: err.message }, 400)
+        }
+        return jsonResponse({ error: "internal_error", message: err instanceof Error ? err.message : String(err) }, 500)
       }
     }
     if (RPC_TOOL_METHODS.has(method as DaemonToolShortName)) {

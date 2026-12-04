@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { renameSync, unlinkSync, writeFileSync } from "node:fs"
 import type { Database } from "bun:sqlite"
-import { sha256Hex } from "../archive/primitives.ts"
 import { L2_DRIFT_AUDIT_EFFECT_TYPE, processL2DriftOutboxEffect } from "../governance/frontmatter-graph.ts"
 import type { CodeLanguageAnalyzer } from "../honeycomb/analyzer-contract.ts"
 import {
@@ -14,6 +13,7 @@ import { initSyncDatabase, runImmediateTransaction } from "../honeycomb/schema-d
 import { processL1OutboxEffect } from "../honeycomb/skeleton-renderer.ts"
 import { defaultCodeLanguageAnalyzer } from "../honeycomb/ts-bun-analyzer.ts"
 import { L3_REF_CHECK_EFFECT_TYPE, processL3RefCheckOutboxEffect } from "../kb/reference-pins.ts"
+import { normalizeDaemonHookPayload, persistCanonicalTrajectoryBatch } from "./adapters/index.ts"
 
 export const DAEMON_INGEST_HOOK_EFFECT_TYPE = "daemon.ingest_hook" as const
 
@@ -67,6 +67,7 @@ export interface DaemonEffectWorker {
   ): Promise<{ readonly commandId: string; readonly effectId: string; readonly event: DaemonSequencedEvent }>
   drainOnce(): Promise<DaemonDrainStepResult>
   drainAll(maxItems?: number): Promise<number>
+  runWrite<T>(fn: (db: Database) => T): Promise<T>
   getStats(): DaemonWorkerStats
 }
 
@@ -96,91 +97,20 @@ function rowToEvent(r: RawEventRow): DaemonSequencedEvent {
   return { sequence: r.sequence, timestamp: r.timestamp, kind: r.kind, ...(r.harness ? { harness: r.harness } : {}), payload }
 }
 
-function extractHookProjection(harness: DaemonHarnessHookName, raw: Record<string, unknown>, projectRoot: string) {
-  const params = isRecord(raw.params) ? raw.params : {}
-  const codexThread = isRecord(params.thread) ? params.thread : {}
-  const codexItem = isRecord(params.item) ? params.item : {}
-  const toolInput = isRecord(raw.tool_input) ? raw.tool_input : {}
-
-  if (harness === "claude") {
-    const eventName = nonEmpty(raw.hook_event_name) ?? "PostToolUse"
-    const sessionId = nonEmpty(raw.session_id) ?? "claude_default"
-    const toolName = nonEmpty(raw.tool_name) ?? (eventName === "FileChanged" ? "file_changed" : eventName)
-    const callId = nonEmpty(raw.tool_use_id) ?? nonEmpty(raw.turn_id)
-    const targetPath = nonEmpty(raw.file_path) ?? nonEmpty(toolInput.file_path)
-    const worktreeRoot = nonEmpty(raw.cwd) ?? projectRoot
-    const batchLen = Array.isArray(raw.batch) ? raw.batch.length : 0
-    return {
-      canonicalHarness: "claude_code", driver: "claude_hooks", sessionId, eventName, worktreeRoot,
-      itemKind: eventName === "FileChanged" ? "diff" : "tool_call", callId, toolName, status: "completed", targetPath,
-      summary: batchLen > 0 ? `${eventName} (${batchLen} tool items)` : `${eventName}: ${toolName}${targetPath ? ` (${targetPath})` : ""}`,
-    }
-  }
-  if (harness === "cursor") {
-    const eventName = nonEmpty(raw.hook_event_name) ?? "afterFileEdit"
-    const sessionId = nonEmpty(raw.conversation_id) ?? "cursor_default"
-    const targetPath = nonEmpty(raw.file_path)
-    const cmd = nonEmpty(raw.command)
-    const roots = Array.isArray(raw.workspace_roots) ? raw.workspace_roots : []
-    const worktreeRoot = nonEmpty(roots[0]) ?? projectRoot
-    return {
-      canonicalHarness: "cursor", driver: "cursor_acp", sessionId, eventName, worktreeRoot,
-      itemKind: eventName === "afterFileEdit" ? "diff" : "tool_call",
-      callId: nonEmpty(raw.generation_id), toolName: cmd ? "shell" : eventName,
-      status: nonEmpty(raw.status) ?? "completed", targetPath,
-      summary: cmd ? `${eventName}: ${cmd}` : `${eventName}${targetPath ? ` (${targetPath})` : ""}`,
-    }
-  }
-  const eventName = nonEmpty(raw.method) ?? "item/completed"
-  const sessionId = nonEmpty(codexThread.id) ?? nonEmpty(params.threadId) ?? nonEmpty(raw.threadId) ?? "codex_default"
-  const itemType = nonEmpty(codexItem.type) ?? eventName
-  const cmd = nonEmpty(codexItem.command)
-  const worktreeRoot = nonEmpty(codexThread.cwd) ?? nonEmpty(params.cwd) ?? projectRoot
-  const threadStatus = isRecord(codexThread.status) ? nonEmpty(codexThread.status.type) : null
-  return {
-    canonicalHarness: "codex", driver: "codex_app_server", sessionId, eventName, worktreeRoot,
-    itemKind: itemType === "agentMessage" ? "assistant" : "tool_call",
-    callId: nonEmpty(codexItem.id) ?? nonEmpty(params.turnId), toolName: itemType,
-    status: nonEmpty(codexItem.status) ?? threadStatus ?? (eventName === "item/started" ? "inProgress" : "completed"),
-    targetPath: nonEmpty(codexItem.cwd) ?? worktreeRoot,
-    summary: cmd ? `${eventName}: ${cmd}` : `${eventName} (${itemType})`,
-  }
-}
-
 function projectHookIntoTrajectory(
-  db: Database, projectRoot: string, effectId: string, harness: DaemonHarnessHookName, rawPayload: Record<string, unknown>,
+  db: Database, projectRoot: string, harness: DaemonHarnessHookName, rawPayload: Record<string, unknown>,
 ): Record<string, unknown> {
-  const proj = extractHookProjection(harness, rawPayload, projectRoot)
-  const now = Date.now()
-  const sessionUri = `hm://trajectory/${proj.canonicalHarness}/${proj.sessionId}`
-  const itemUri = `hm://trajectory/${proj.canonicalHarness}/${proj.sessionId}/item/${effectId}`
-  const payloadSha = sha256Hex(JSON.stringify(rawPayload))
-
-  runImmediateTransaction(db, () => {
-    db.query(
-      `INSERT INTO trajectory_session (
-         session_uri, session_id, root_session_id, parent_session_id, depth, harness, driver,
-         native_session_ref, native_parent_ref, project_root, worktree_root, status, created_at, updated_at
-       ) VALUES (?, ?, ?, NULL, 0, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
-       ON CONFLICT(session_id) DO UPDATE SET status = excluded.status, worktree_root = excluded.worktree_root, updated_at = excluded.updated_at`,
-    ).run(
-      sessionUri, proj.sessionId, proj.sessionId, proj.canonicalHarness, proj.driver,
-      proj.sessionId, projectRoot, proj.worktreeRoot, proj.status === "inProgress" ? "running" : "idle", now, now,
-    )
-    const maxRow = db
-      .query("SELECT COALESCE(MAX(ordinal), 0) AS max_ord FROM trajectory_item WHERE session_id = ? AND turn_index = 0")
-      .get(proj.sessionId) as { max_ord?: number } | null
-    db.query(
-      `INSERT OR REPLACE INTO trajectory_item (
-         item_uri, session_id, turn_index, ordinal, item_kind, call_id, tool_name,
-         status, target_path, summary, payload_blob_sha, raw_source_ref, created_at
-       ) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      itemUri, proj.sessionId, (maxRow?.max_ord ?? 0) + 1, proj.itemKind, proj.callId, proj.toolName,
-      proj.status, proj.targetPath, proj.summary, payloadSha, `hook:${harness}:${proj.eventName}`, now,
-    )
-  })
-  return { harness: proj.canonicalHarness, sessionId: proj.sessionId, eventName: proj.eventName, itemUri }
+  const batch = normalizeDaemonHookPayload(harness, rawPayload, projectRoot)
+  const persisted = persistCanonicalTrajectoryBatch(db, batch)
+  return {
+    harness: batch.sessions[0]?.harness ?? harness,
+    sessionIds: persisted.sessionIds,
+    sessionsUpserted: persisted.sessionsUpserted,
+    turnsUpserted: persisted.turnsUpserted,
+    itemsUpserted: persisted.itemsUpserted,
+    attributionsUpserted: persisted.attributionsUpserted,
+    itemUris: persisted.itemUris,
+  }
 }
 
 export function createDaemonEffectWorker(options: DaemonEffectWorkerOptions): DaemonEffectWorker {
@@ -330,7 +260,7 @@ export function createDaemonEffectWorker(options: DaemonEffectWorkerOptions): Da
     if (effect.effect_type === DAEMON_INGEST_HOOK_EFFECT_TYPE) {
       const envelope = JSON.parse(effect.payload_json || "{}") as { harness?: DaemonHarnessHookName; payload?: Record<string, unknown> }
       return runSerializedWrite((database) =>
-        projectHookIntoTrajectory(database, options.projectRoot, effect.effect_id, envelope.harness ?? "claude", isRecord(envelope.payload) ? envelope.payload : {}),
+        projectHookIntoTrajectory(database, options.projectRoot, envelope.harness ?? "claude", isRecord(envelope.payload) ? envelope.payload : {}),
       )
     }
     return { ignored: true, effectType: effect.effect_type }
@@ -455,6 +385,6 @@ export function createDaemonEffectWorker(options: DaemonEffectWorkerOptions): Da
 
   return {
     db, sqlitePath: options.sqlitePath, projectRoot: options.projectRoot, eventLog,
-    start, stop, enqueueCommand, enqueueHookEvent, drainOnce, drainAll, getStats,
+    start, stop, enqueueCommand, enqueueHookEvent, drainOnce, drainAll, runWrite: runSerializedWrite, getStats,
   }
 }

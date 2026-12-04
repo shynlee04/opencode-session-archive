@@ -20,6 +20,8 @@ export type BoundaryRuleId =
   | "loc-ceiling-exceeded"
   | "stale-monolith-allowlist"
   | "stale-readonly-allowlist"
+  | "forbidden-private-store-access"
+  | "t3code-readonly-sqlite-required"
 
 export interface BoundaryViolation {
   readonly rule: BoundaryRuleId
@@ -404,6 +406,230 @@ export function checkBoundaries(
         file: allowPath,
         detail: `LEGACY_READONLY_ALLOWLIST entry (${ticket}) no longer violates read-only isolation; remove it`,
       })
+    }
+  }
+
+  return violations
+}
+
+const FORBIDDEN_STORE_LITERAL_CHECKS: ReadonlyArray<{ readonly label: string; readonly re: RegExp }> = [
+  { label: ".claude/projects/.../*.jsonl", re: /\.claude(?:\/|\\|\[\\\\\/\])projects.*jsonl/i },
+  { label: "Cursor state.vscdb", re: /state\\?\.vscdb/i },
+  { label: ".codex/*.sqlite", re: /\.codex(?:\/|\\|\[\\\\\/\]).*(?:sqlite|\bdb\b)/i },
+  { label: ".codex/sessions/.../*.jsonl", re: /\.codex(?:\/|\\|\[\\\\\/\])sessions.*jsonl/i },
+  { label: "userdata/secrets", re: /userdata(?:\/|\\|\[\\\\\/\])secrets/i },
+  { label: "userdata/clerk", re: /userdata(?:\/|\\|\[\\\\\/\])clerk/i },
+]
+
+const DENYLIST_VALIDATOR_FILES = new Set([
+  "src/daemon/adapters/index.ts",
+  "src/daemon/adapters/t3code.ts",
+])
+
+const DENYLIST_CONST_NAMES = new Set([
+  "FORBIDDEN_PRIVATE_STORE_PATTERNS",
+  "T3_FORBIDDEN_PATH_PATTERNS",
+])
+
+function foldPlusStringExpr(node: ts.Expression): string {
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text
+  if (ts.isTemplateExpression(node)) {
+    return node.head.text + node.templateSpans.map((s) => `\${_}${s.literal.text}`).join("")
+  }
+  if (ts.isParenthesizedExpression(node)) return foldPlusStringExpr(node.expression)
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    return foldPlusStringExpr(node.left) + foldPlusStringExpr(node.right)
+  }
+  return "${_}"
+}
+
+function collectBunSqliteBindings(sf: ts.SourceFile): {
+  readonly direct: Set<string>
+  readonly namespaces: Set<string>
+} {
+  const direct = new Set<string>(["Database"])
+  const namespaces = new Set<string>()
+  for (const stmt of sf.statements) {
+    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier) || stmt.moduleSpecifier.text !== "bun:sqlite") {
+      continue
+    }
+    const clause = stmt.importClause
+    if (!clause || clause.isTypeOnly) continue
+    if (clause.name) direct.add(clause.name.text)
+    if (clause.namedBindings) {
+      if (ts.isNamespaceImport(clause.namedBindings)) {
+        namespaces.add(clause.namedBindings.name.text)
+      } else if (ts.isNamedImports(clause.namedBindings)) {
+        for (const el of clause.namedBindings.elements) {
+          if (!el.isTypeOnly) direct.add(el.name.text)
+        }
+      }
+    }
+  }
+  return { direct, namespaces }
+}
+
+function isBunSqliteOpenExpr(
+  expr: ts.Expression,
+  sf: ts.SourceFile,
+  bindings: { readonly direct: ReadonlySet<string>; readonly namespaces: ReadonlySet<string> },
+): boolean {
+  const text = expr.getText(sf).trim()
+  for (const name of bindings.direct) {
+    if (text === name || text === `${name}.open`) return true
+  }
+  for (const ns of bindings.namespaces) {
+    if (text === `${ns}.Database` || text === `${ns}.Database.open` || text === `${ns}.default` || text === `${ns}.default.open`) {
+      return true
+    }
+  }
+  return false
+}
+
+function isInsideAllowedDenylistRegex(relPath: string, node: ts.Node): boolean {
+  if (!DENYLIST_VALIDATOR_FILES.has(relPath) || !ts.isRegularExpressionLiteral(node)) return false
+  let cur: ts.Node | undefined = node.parent
+  while (cur) {
+    if (ts.isVariableDeclaration(cur) && ts.isIdentifier(cur.name) && DENYLIST_CONST_NAMES.has(cur.name.text)) {
+      return true
+    }
+    cur = cur.parent
+  }
+  return false
+}
+
+function hasReadonlyTrueArg(args: ts.NodeArray<ts.Expression> | undefined): boolean {
+  if (!args || args.length < 2) return false
+  const opts = args[1]
+  if (!opts || !ts.isObjectLiteralExpression(opts)) return false
+  return opts.properties.some(
+    (prop) =>
+      ts.isPropertyAssignment(prop) &&
+      ((ts.isIdentifier(prop.name) && prop.name.text === "readonly") ||
+        (ts.isStringLiteral(prop.name) && prop.name.text === "readonly")) &&
+      prop.initializer.kind === ts.SyntaxKind.TrueKeyword,
+  )
+}
+
+export function checkForbiddenPrivateStoreBoundaries(
+  files: readonly SourceFileSnapshot[],
+): readonly BoundaryViolation[] {
+  const violations: BoundaryViolation[] = []
+
+  for (const file of files) {
+    const relPath = normalizePosix(file.relPath)
+    const scriptKind = relPath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+    const sf = ts.createSourceFile(relPath, file.content, ts.ScriptTarget.Latest, true, scriptKind)
+    const lineOf = (node: ts.Node): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+
+    const checkText = (node: ts.Node, text: string): void => {
+      if (isInsideAllowedDenylistRegex(relPath, node)) return
+      for (const check of FORBIDDEN_STORE_LITERAL_CHECKS) {
+        if (check.re.test(text)) {
+          violations.push({
+            rule: "forbidden-private-store-access",
+            file: relPath,
+            line: lineOf(node),
+            detail: `Forbidden UNKNOWN/UNVERIFIED private store reference (${check.label}) outside explicit denylist regex`,
+          })
+        }
+      }
+    }
+
+    let t3DbOpens = 0
+    const sqliteBindings = relPath === "src/daemon/adapters/t3code.ts" ? collectBunSqliteBindings(sf) : null
+
+    const visit = (node: ts.Node): void => {
+      if (
+        ts.isStringLiteral(node) ||
+        ts.isNoSubstitutionTemplateLiteral(node) ||
+        ts.isRegularExpressionLiteral(node)
+      ) {
+        checkText(node, node.text)
+      } else if (ts.isTemplateExpression(node)) {
+        const joined = node.head.text + node.templateSpans.map((s) => `\${_}${s.literal.text}`).join("")
+        checkText(node, joined)
+      } else if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.PlusToken &&
+        !(node.parent && ts.isBinaryExpression(node.parent) && node.parent.operatorToken.kind === ts.SyntaxKind.PlusToken)
+      ) {
+        checkText(node, foldPlusStringExpr(node))
+      } else if (ts.isCallExpression(node)) {
+        const callee = node.expression.getText(sf)
+        if (callee === "join" || callee === "resolve" || callee.endsWith(".join") || callee.endsWith(".resolve")) {
+          const litParts = node.arguments.map((arg) =>
+            ts.isStringLiteralLike(arg) ? arg.text : "${_}",
+          )
+          if (litParts.length > 0) checkText(node, litParts.join("/"))
+        }
+        if (sqliteBindings) {
+          const firstArg = node.arguments[0]
+          const isDynamicSqlite =
+            (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+              (ts.isIdentifier(node.expression) && node.expression.text === "require")) &&
+            firstArg !== undefined &&
+            ts.isStringLiteralLike(firstArg) &&
+            firstArg.text === "bun:sqlite"
+          if (isDynamicSqlite) {
+            violations.push({
+              rule: "t3code-readonly-sqlite-required",
+              file: relPath,
+              line: lineOf(node),
+              detail: 'src/daemon/adapters/t3code.ts forbids dynamic import/require of "bun:sqlite"',
+            })
+          } else if (isBunSqliteOpenExpr(node.expression, sf, sqliteBindings)) {
+            t3DbOpens += 1
+            if (!hasReadonlyTrueArg(node.arguments)) {
+              violations.push({
+                rule: "t3code-readonly-sqlite-required",
+                file: relPath,
+                line: lineOf(node),
+                detail: "src/daemon/adapters/t3code.ts MUST open SQLite strictly with { readonly: true }",
+              })
+            }
+          }
+        }
+      }
+
+      if (sqliteBindings && ts.isNewExpression(node) && isBunSqliteOpenExpr(node.expression, sf, sqliteBindings)) {
+        t3DbOpens += 1
+        if (!hasReadonlyTrueArg(node.arguments)) {
+          violations.push({
+            rule: "t3code-readonly-sqlite-required",
+            file: relPath,
+            line: lineOf(node),
+            detail: "src/daemon/adapters/t3code.ts MUST open SQLite strictly with { readonly: true }",
+          })
+        }
+      }
+
+      ts.forEachChild(node, visit)
+    }
+
+    visit(sf)
+
+    if (relPath === "src/daemon/adapters/t3code.ts") {
+      const refs = extractModuleReferences(relPath, file.content)
+      for (const ref of refs) {
+        if (ref.isStatementTypeOnly) continue
+        const bad = ref.importedNames.filter((n) => n === "initSyncDatabase" || n === "ensureHoneycombSchema" || n === "configureWalPragmas")
+        if (bad.length > 0) {
+          violations.push({
+            rule: "t3code-readonly-sqlite-required",
+            file: relPath,
+            line: ref.line,
+            detail: `src/daemon/adapters/t3code.ts forbids importing writable DB initializer (${bad.join(", ")})`,
+          })
+        }
+      }
+      if (t3DbOpens === 0) {
+        violations.push({
+          rule: "t3code-readonly-sqlite-required",
+          file: relPath,
+          detail: "src/daemon/adapters/t3code.ts must open statev2.sqlite via new Database(dbPath, { readonly: true })",
+        })
+      }
     }
   }
 
@@ -981,7 +1207,9 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
   })
 
   test("CTL5-01: src/daemon/*.ts stay < 600 LOC (index < 100 LOC) with 0 @opencode/* runtime imports and dist/session-archive.ts excludes src/daemon/ & setCustomSQLite", () => {
-    const daemonFiles = activeFiles.filter((f) => f.relPath.startsWith("src/daemon/"))
+    const daemonFiles = activeFiles.filter(
+      (f) => f.relPath.startsWith("src/daemon/") && !f.relPath.startsWith("src/daemon/adapters/"),
+    )
     expect(daemonFiles.map((f) => f.relPath).sort()).toEqual([
       "src/daemon/daemon-ctl.ts",
       "src/daemon/effect-worker.ts",
@@ -1040,5 +1268,80 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
       expect(file).toBeDefined()
       expect(countLoc(file!.content)).toBeLessThan(600)
     }
+  })
+
+  test("CTL5-03 negative-case proof: rejects forbidden private store reads and writable T3 Code SQLite opens", () => {
+    const synthetic: SourceFileSnapshot[] = [
+      {
+        relPath: "src/daemon/adapters/bad-claude.ts",
+        content: 'import { readFileSync } from "node:fs"\nexport const x = readFileSync("/tmp/.claude/projects/repo/s.jsonl", "utf8")\n',
+      },
+      {
+        relPath: "src/daemon/adapters/bad-cursor.ts",
+        content: 'import { Database } from "bun:sqlite"\nexport const d = new Database("/tmp/Cursor/state.vscdb", { readonly: true })\n',
+      },
+      {
+        relPath: "src/daemon/adapters/bad-codex.ts",
+        content: 'import { Database } from "bun:sqlite"\nexport const d = new Database("/tmp/.codex/state_5.sqlite", { readonly: true })\n',
+      },
+      {
+        relPath: "src/daemon/adapters/bad-t3-secrets.ts",
+        content: 'export const s = Bun.file("/tmp/.t3/userdata/secrets/key.json")\nexport const c = Bun.file("/tmp/.t3/userdata/clerk/auth.db")\n',
+      },
+      {
+        relPath: "src/daemon/adapters/bad-split-path.ts",
+        content: [
+          'import path from "node:path"',
+          'export const a = `${home}/.claude/projects/${proj}/${id}.jsonl`',
+          'export const b = path.join(home, ".codex", "state_5.sqlite")',
+          'export const c = home + "/.claude" + "/projects/" + id + ".jsonl"',
+        ].join("\n"),
+      },
+      {
+        relPath: "src/daemon/adapters/t3code.ts",
+        content: [
+          'import { Database as Db } from "bun:sqlite"',
+          'export const d1 = new Db("/tmp/statev2.sqlite")',
+          'export const d2 = Db.open("/tmp/statev2.sqlite")',
+          'export const d3 = await import("bun:sqlite")',
+        ].join("\n"),
+      },
+    ]
+
+    const violations = checkForbiddenPrivateStoreBoundaries(synthetic)
+    const storeViolations = violations.filter((v) => v.rule === "forbidden-private-store-access")
+    expect(storeViolations.map((v) => v.file)).toEqual([
+      "src/daemon/adapters/bad-claude.ts",
+      "src/daemon/adapters/bad-cursor.ts",
+      "src/daemon/adapters/bad-codex.ts",
+      "src/daemon/adapters/bad-t3-secrets.ts",
+      "src/daemon/adapters/bad-t3-secrets.ts",
+      "src/daemon/adapters/bad-split-path.ts",
+      "src/daemon/adapters/bad-split-path.ts",
+      "src/daemon/adapters/bad-split-path.ts",
+    ])
+    const roViolations = violations.filter((v) => v.rule === "t3code-readonly-sqlite-required")
+    expect(roViolations).toHaveLength(3)
+    expect(roViolations.every((v) => v.file === "src/daemon/adapters/t3code.ts")).toBe(true)
+  })
+
+  test("CTL5-03: src/daemon/adapters/*.ts stay < 600 LOC with 0 @opencode/* runtime imports, 0 forbidden private store reads across src/, and strictly { readonly: true } SQLite in t3code.ts", () => {
+    const adapterFiles = activeFiles.filter((f) => f.relPath.startsWith("src/daemon/adapters/"))
+    expect(adapterFiles.map((f) => f.relPath).sort()).toEqual([
+      "src/daemon/adapters/acp-generic.ts",
+      "src/daemon/adapters/claude-code.ts",
+      "src/daemon/adapters/codex.ts",
+      "src/daemon/adapters/cursor.ts",
+      "src/daemon/adapters/index.ts",
+      "src/daemon/adapters/t3code.ts",
+    ])
+
+    for (const file of adapterFiles) {
+      expect(countLoc(file.content)).toBeLessThan(600)
+      const refs = extractModuleReferences(file.relPath, file.content)
+      expect(refs.filter((r) => !r.isStatementTypeOnly && r.specifier.startsWith("@opencode/"))).toEqual([])
+    }
+
+    expect(checkForbiddenPrivateStoreBoundaries(activeFiles)).toEqual([])
   })
 })
