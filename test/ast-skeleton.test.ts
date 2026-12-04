@@ -424,42 +424,46 @@ describe("CSG-01: Zero-Dependency Bun.Transpiler + Depth-2 AST Skeletonizer & SQ
     }
   })
 
-  test("CSG-R2 S2-1: regex literal immediately after => in src/archive/valve.ts does not corrupt brace depth across all 1,956 lines", () => {
+  test("CSG-R2 S2-1: regex literal immediately after => in split valve modules and 1,956-line synthetic file does not corrupt brace depth", () => {
     const db = new Database(":memory:")
     try {
       ensureCodeGraphSchema(db)
-      indexCodebase(db, SUBSTRATE_ROOT, ["src/archive/valve.ts"])
+      indexCodebase(db, SUBSTRATE_ROOT, [
+        "src/viewports/blob-resolver.ts",
+        "src/viewports/valve-state.ts",
+        "src/viewports/context-hook.ts",
+      ])
 
-      const valveAbsPath = path.join(SUBSTRATE_ROOT, "src/archive/valve.ts")
-      const skel = queryAstSkeleton(db, valveAbsPath, { rootDir: SUBSTRATE_ROOT })
-      expect(skel).not.toBeNull()
-      expect(skel!.loc).toBe(1956)
+      const blobAbsPath = path.join(SUBSTRATE_ROOT, "src/viewports/blob-resolver.ts")
+      const blobSkel = queryAstSkeleton(db, blobAbsPath, { rootDir: SUBSTRATE_ROOT })
+      expect(blobSkel).not.toBeNull()
+      expect(blobSkel!.loc).toBeLessThan(600)
 
-      // summarizeReadOutput (which contains `(l) => /^(?:describe|test|it)\(["'`]/` at L473) must close at L486, NOT L1956
-      const summarizeSym = skel!.symbols.find((s) => s.name === "summarizeReadOutput")
+      // summarizeReadOutput (containing regex literal after `=>`) must close cleanly well before EOF
+      const summarizeSym = blobSkel!.symbols.find((s) => s.name === "summarizeReadOutput")
       expect(summarizeSym).toBeDefined()
-      expect(summarizeSym!.start_line).toBe(454)
-      expect(summarizeSym!.end_line).toBe(486)
+      expect(summarizeSym!.end_line).toBeLessThan(blobSkel!.loc)
+      expect(summarizeSym!.end_line - summarizeSym!.start_line).toBeLessThan(60)
 
-      const summarizeSlice = readSymbolSlice(db, SUBSTRATE_ROOT, valveAbsPath, "summarizeReadOutput")
+      const summarizeSlice = readSymbolSlice(db, SUBSTRATE_ROOT, blobAbsPath, "summarizeReadOutput")
       expect(summarizeSlice).not.toBeNull()
-      expect(summarizeSlice!.start_line).toBe(454)
-      expect(summarizeSlice!.end_line).toBe(486)
+      expect(summarizeSlice!.start_line).toBe(summarizeSym!.start_line)
+      expect(summarizeSlice!.end_line).toBe(summarizeSym!.end_line)
       expect(summarizeSlice!.slice_tokens).toBeLessThanOrEqual(600)
 
-      // WorkingSetValve after line 850 and its methods after line 880, plus trailing exports through L1956, are extracted
-      const valveClass = skel!.symbols.find((s) => s.name === "WorkingSetValve")
+      const valveAbsPath = path.join(SUBSTRATE_ROOT, "src/viewports/valve-state.ts")
+      const valveSkel = queryAstSkeleton(db, valveAbsPath, { rootDir: SUBSTRATE_ROOT })
+      expect(valveSkel).not.toBeNull()
+      const valveClass = valveSkel!.symbols.find((s) => s.name === "WorkingSetValve")
       expect(valveClass).toBeDefined()
-      expect(valveClass!.start_line).toBe(856)
-      expect(valveClass!.end_line).toBe(1909)
-
-      const resolveBlobMethod = skel!.symbols.find((s) => s.qualified_name === "WorkingSetValve.resolveBlob")
+      const resolveBlobMethod = valveSkel!.symbols.find((s) => s.qualified_name === "WorkingSetValve.resolveBlob")
       expect(resolveBlobMethod).toBeDefined()
-      expect(resolveBlobMethod!.start_line).toBeGreaterThanOrEqual(879)
 
-      const cloneHookFn = skel!.symbols.find((s) => s.name === "cloneMessagesForHook")
+      const hookAbsPath = path.join(SUBSTRATE_ROOT, "src/viewports/context-hook.ts")
+      const hookSkel = queryAstSkeleton(db, hookAbsPath, { rootDir: SUBSTRATE_ROOT })
+      expect(hookSkel).not.toBeNull()
+      const cloneHookFn = hookSkel!.symbols.find((s) => s.name === "cloneMessagesForHook")
       expect(cloneHookFn).toBeDefined()
-      expect(cloneHookFn!.end_line).toBe(1955)
 
       // Also verify a synthetic [L214-L280] computeStepWatermark containing `(l) => /^(?:describe|test|it)\(["'`]/`
       const prefixLines = Array.from({ length: 213 }, (_, idx) => `// line ${idx + 1}`)

@@ -7,7 +7,6 @@ import ts from "typescript"
 export const HARD_LOC_CEILING = 1000
 
 export const LEGACY_MONOLITH_ALLOWLIST: Readonly<Record<string, string>> = {
-  "src/archive/valve.ts": "CTL0-05",
   "src/cli.ts": "CTL0-06",
   "src/honeycomb/ast-skeleton.ts": "CTL3-01",
   "src/plugin.ts": "CTL0-06",
@@ -807,5 +806,22 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
     const indexDbBarrel = activeFiles.find((f) => f.relPath === "src/archive/index-db.ts")
     expect(indexDbBarrel).toBeDefined()
     expect(countLoc(indexDbBarrel!.content)).toBeLessThan(150)
+  })
+
+  test("CTL0-05: split src/viewports/{valve-state,context-hook,blob-resolver}.ts stay < 600 LOC and src/archive/valve.ts barrel < 150 LOC", () => {
+    for (const relPath of [
+      "src/viewports/valve-state.ts",
+      "src/viewports/context-hook.ts",
+      "src/viewports/blob-resolver.ts",
+    ]) {
+      const file = activeFiles.find((f) => f.relPath === relPath)
+      expect(file).toBeDefined()
+      expect(countLoc(file!.content)).toBeLessThan(600)
+      expect(file!.content).not.toMatch(/\bfunction\s+estimateTokens\s*\(/)
+    }
+    const valveBarrel = activeFiles.find((f) => f.relPath === "src/archive/valve.ts")
+    expect(valveBarrel).toBeDefined()
+    expect(countLoc(valveBarrel!.content)).toBeLessThan(150)
+    expect(valveBarrel!.content).not.toMatch(/\bfunction\s+estimateTokens\s*\(/)
   })
 })

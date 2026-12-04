@@ -17,6 +17,10 @@ import {
   runSevenSampleCompactionBenchmark,
   shortBlobRef,
 } from "../src/viewports/continuity.ts"
+import {
+  applyCompactionYieldGuard,
+  shouldYieldCompaction,
+} from "../src/viewports/context-hook.ts"
 
 const ROOT_SESSION_1 = "ses_root_alpha"
 const ROOT_SESSION_2 = "ses_root_beta"
@@ -582,5 +586,69 @@ describe("VSC-02 / VSC-R1 / VSC-R4: ProvenanceChain Reconciler, Verification Gat
     expect(report.compactionsEvaluated).toBe(2)
     expect(report.aggregateBuildPacketMedianMs).toBeLessThan(2.0)
     expect(report.aggregateReconcileMedianMs).toBeLessThan(2.0)
+  })
+
+  test("7. CTL0-05: compaction yield guard yields with 0 mutations when event.result !== undefined or provider is Steward-owned, and populates tail when absent", () => {
+    // 1. Pre-populated event.result -> immediate yield, 0 mutations, populate never runs
+    let populateCalls = 0
+    const stewardResult = { summary: "Steward bound checkpoint", metadata: { source: "native-delegation" } }
+    const prePopulatedEvent = {
+      sessionID: ROOT_SESSION_1,
+      providerID: "openai",
+      model: { id: "gpt-6.2-sol", providerID: "openai" },
+      system: [{ type: "text" as const, text: "Immutable compaction base prompt" }],
+      prompt: "Summarize",
+      context: [] as string[],
+      result: stewardResult,
+    }
+    expect(shouldYieldCompaction(prePopulatedEvent)).toEqual({ yielded: true, reason: "existing_result" })
+    const yieldedRes = applyCompactionYieldGuard(prePopulatedEvent, () => {
+      populateCalls += 1
+      return applyCompactionContinuityHook(db, prePopulatedEvent)
+    })
+    expect(yieldedRes).toEqual({ yielded: true, reason: "existing_result" })
+    expect(populateCalls).toBe(0)
+    expect(prePopulatedEvent.result).toBe(stewardResult)
+    expect(prePopulatedEvent.system).toEqual([{ type: "text", text: "Immutable compaction base prompt" }])
+    expect(prePopulatedEvent.prompt).toBe("Summarize")
+    expect(prePopulatedEvent.context).toEqual([])
+
+    // 2. Steward-owned providers yield even when event.result === undefined
+    for (const provider of ["devin-native", "antigravity-native", "devin", "antigravity"] as const) {
+      const stewardEvent = {
+        sessionID: ROOT_SESSION_1,
+        providerID: provider,
+        model: { id: "swe-2-high", providerID: provider },
+        system: [{ type: "text" as const, text: "Steward compaction system" }],
+      }
+      const guard = applyCompactionYieldGuard(stewardEvent, () => {
+        populateCalls += 1
+        return applyCompactionContinuityHook(db, stewardEvent)
+      })
+      expect(guard).toEqual({ yielded: true, reason: "steward_owned_provider" })
+      expect(stewardEvent.system).toEqual([{ type: "text", text: "Steward compaction system" }])
+    }
+    expect(populateCalls).toBe(0)
+
+    // 3. Primary OpenCode provider with event.result === undefined populates continuity packet at system tail
+    const baseText = "Primary OpenCode compaction base prompt"
+    const baseHash = sha256Hex(baseText)
+    const primaryEvent = {
+      sessionID: ROOT_SESSION_1,
+      seq: 100,
+      providerID: "openai",
+      model: { id: "gpt-6.2-sol", providerID: "openai" },
+      system: [{ type: "text" as const, text: baseText }],
+    }
+    expect(shouldYieldCompaction(primaryEvent)).toEqual({ yielded: false })
+    const populated = applyCompactionYieldGuard(primaryEvent, () => {
+      populateCalls += 1
+      return applyCompactionContinuityHook(db, primaryEvent)
+    })
+    expect(populated.yielded).toBe(false)
+    expect(populateCalls).toBe(1)
+    expect(primaryEvent.system).toHaveLength(2)
+    expect(sha256Hex(primaryEvent.system[0]!.text)).toBe(baseHash)
+    expect(primaryEvent.system[1]!.text).toContain("Headline & Gate")
   })
 })

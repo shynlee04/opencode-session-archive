@@ -252,7 +252,8 @@ describe("plugin shell & VSC-04 / VSC-R2 unified surface (REQ-SUB-17, A1..A4)", 
     await contextHook!(hookEvent)
     const elapsedMs = performance.now() - t0
     expect(elapsedMs).toBeLessThan(10)
-    expect(hookEvent.system[0]).toContain("WorkingMemoryManifest")
+    expect(hookEvent.system[0]).toBe("Base system prompt")
+    expect(hookEvent.system[hookEvent.system.length - 1]).toContain("WorkingMemoryManifest")
     expect(hookEvent.messages[1].content[0].state.content[0].text).toContain("[Pruned read")
 
     // Resolve pruned blob via substrate.viewport({ action: "resolve" })
