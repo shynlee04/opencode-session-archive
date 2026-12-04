@@ -429,7 +429,23 @@ export async function runSubstrateCli(argv: readonly string[], options: Substrat
     return { exitCode: 0, stdout: JSON.stringify(snap, null, 2), stderr: "", snapshot: snap }
   }
   if (parsed.command === "intel") {
-    const res = withReadDb((db) => queryIntelReadOnly(db, (parsed.subAction ?? "overview") as IntelAction, { path: parsed.paths[0], query: parsed.query, maxTokens: parsed.maxTokens }, effectiveProjectRoot))
+    const verb = (parsed.subAction ?? "overview") as IntelAction
+    const res = withReadDb((db) =>
+      queryIntelReadOnly(
+        db,
+        verb,
+        {
+          path: parsed.paths[0],
+          paths: parsed.paths.length > 0 ? parsed.paths : undefined,
+          focusPaths: verb === "overview" && parsed.paths.length > 0 ? parsed.paths : undefined,
+          symbol: parsed.symbols[0],
+          symbolName: parsed.symbols[0],
+          query: parsed.query,
+          maxTokens: parsed.maxTokens,
+        },
+        effectiveProjectRoot,
+      ),
+    )
     return { exitCode: 0, stdout: parsed.jsonOutput ? JSON.stringify(res, null, 2) : res.markdown, stderr: "" }
   }
   if (parsed.command === "gov") {

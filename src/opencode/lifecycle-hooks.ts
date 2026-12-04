@@ -1,11 +1,13 @@
 import { existsSync } from "node:fs"
 import type { Database } from "bun:sqlite"
 import type { Plugin } from "@opencode/plugin"
-import { JIT_SKELETON_MARKER, normalizeRepoPath, resolveDiskPath } from "../archive/primitives.ts"
+import { JIT_SKELETON_MARKER, estimateTokens, normalizeRepoPath, resolveDiskPath } from "../archive/primitives.ts"
 import {
+  boundMarkdownToTokens,
   buildCompactionPacketReadOnly,
   hasTable,
   safeQueryAll,
+  safeQueryGet,
   withReadOnlyIndexDb,
 } from "../cli-renderers.ts"
 import { skeletonizeFile } from "../honeycomb/ast-skeleton.ts"
@@ -112,6 +114,9 @@ export function buildJitReadSkeletonFooterReadOnly(
       normPath,
     )
     if (rows.length > 0) {
+      if (!totalLoc && hasTable(db, "code_file")) {
+        totalLoc = safeQueryGet<{ loc: number }>(db, "SELECT loc FROM code_file WHERE path = ? LIMIT 1", normPath)?.loc ?? 0
+      }
       symbols = rows.map((r) => ({
         qualified_name: r.qualified_name || r.name,
         kind: r.kind,
@@ -148,32 +153,74 @@ export function buildJitReadSkeletonFooterReadOnly(
   if (unread.length === 0) return null
 
   const coRows = hasTable(db, "git_cochange")
-    ? safeQueryAll<{ file_a: string; file_b: string }>(
+    ? safeQueryAll<{ file_a: string; file_b: string; co_commits: number; has_static_edge: number }>(
         db,
-        "SELECT file_a, file_b FROM git_cochange WHERE file_a = ? OR file_b = ? ORDER BY co_commits DESC LIMIT 2",
+        "SELECT file_a, file_b, co_commits, has_static_edge FROM git_cochange WHERE file_a = ? OR file_b = ? ORDER BY has_static_edge ASC, co_commits DESC LIMIT 3",
         normPath,
         normPath,
       )
     : []
-  const coPaths = coRows.map((r) => (r.file_a === normPath ? r.file_b : r.file_a))
-  const coSuffix = coPaths.length > 0 ? ` | cochange: ${coPaths.join(", ")}` : ""
+  const coItems = coRows.map((r) => `${r.file_a === normPath ? r.file_b : r.file_a}(${r.co_commits})`)
+  // Cap footer at 178 tokens so appending "\n\n" + footer stays strictly <= 180 tokens.
+  const maxTokens = 178
+  const maxChars = maxTokens * 4
+  const hintLine = `Hint: read(offset, limit) or substrate.intel({ action: "impact", paths: ["${normPath}"] })`
+  let headerPath = normPath
+  let headerLine = `${JIT_SKELETON_MARKER} ${headerPath} (shown L${readMeta.startLine}-L${readMeta.endLine} of ${totalLoc || "?"}; ${unread.length} unread):`
+  if (headerLine.length + 1 + hintLine.length > maxChars - 180 && normPath.length > 64) {
+    headerPath = `…${normPath.slice(-60)}`
+    headerLine = `${JIT_SKELETON_MARKER} ${headerPath} (shown L${readMeta.startLine}-L${readMeta.endLine} of ${totalLoc || "?"}; ${unread.length} unread):`
+  }
 
-  const headerLine = `${JIT_SKELETON_MARKER} ${normPath} (shown L${readMeta.startLine}-L${readMeta.endLine} of ${totalLoc || "?"}; ${unread.length} unread symbols):`
-  const hintLine = `Hint: Use read(offset, limit) or substrate.intel({ action: "impact", path: "${normPath}" })${coSuffix}`
-  const maxChars = 172 * 4 // Strictly <= 180 tokens
-  const bulletLines: string[] = []
-  let usedChars = headerLine.length + 1 + hintLine.length
-
-  for (let i = 0; i < unread.length; i++) {
-    const s = unread[i]!
+  const formatBullet = (s: (typeof unread)[number], maxWidth: number): string => {
     const partial =
       s.start_line <= readMeta.endLine && s.end_line > readMeta.endLine
-        ? ` (partial L${s.start_line}-L${readMeta.endLine} shown)`
+        ? ` (partial L${s.start_line}-L${readMeta.endLine})`
         : ""
-    const item = `- [L${s.start_line}-L${s.end_line}] ${s.qualified_name} (${s.kind})${partial}`
-    const restLine = unread.length - (i + 1) > 0 ? `- ... (+${unread.length - (i + 1)} more unread symbols)` : ""
+    const full = `- [L${s.start_line}-L${s.end_line}] ${s.qualified_name} (${s.kind})${partial}`
+    if (full.length <= maxWidth) return full
+    const compact = `- [L${s.start_line}-L${s.end_line}] ${s.qualified_name}`
+    if (compact.length <= maxWidth) return compact
+    const prefix = `- [L${s.start_line}-L${s.end_line}] `
+    const avail = Math.max(4, maxWidth - prefix.length - 1)
+    return `${prefix}${s.qualified_name.slice(0, avail)}…`
+  }
+
+  const reservedBase = headerLine.length + 1 + hintLine.length
+  const minCount = Math.min(2, unread.length)
+  const maxPerReserved = Math.max(36, Math.min(96, Math.floor((maxChars - reservedBase - 24) / Math.max(1, minCount)) - 1))
+  const preformattedMin = unread.slice(0, minCount).map((s) => formatBullet(s, maxPerReserved))
+  const minBulletsChars =
+    preformattedMin.reduce((sum, line) => sum + 1 + line.length, 0) + (unread.length > minCount ? 22 : 0)
+
+  const coBudget = Math.min(180, maxChars - reservedBase - minBulletsChars - 1)
+  let coLine: string | null = null
+  if (coItems.length > 0 && coBudget >= 18) {
+    const keptCo: string[] = []
+    let coLen = "cochange: ".length
+    for (const item of coItems) {
+      const sep = keptCo.length === 0 ? 0 : 2
+      if (coLen + sep + item.length <= coBudget) {
+        keptCo.push(item)
+        coLen += sep + item.length
+      } else if (keptCo.length === 0) {
+        const avail = coBudget - coLen - 1
+        if (avail >= 8) keptCo.push(`…${item.slice(-avail)}`)
+        break
+      } else {
+        break
+      }
+    }
+    if (keptCo.length > 0) coLine = `cochange: ${keptCo.join(", ")}`
+  }
+
+  let usedChars = reservedBase + (coLine ? 1 + coLine.length : 0)
+  const bulletLines: string[] = []
+  for (let i = 0; i < unread.length; i++) {
+    const item = i < preformattedMin.length ? preformattedMin[i]! : formatBullet(unread[i]!, 110)
+    const restLine = unread.length - (i + 1) > 0 ? `- ... (+${unread.length - (i + 1)} more)` : ""
     if (usedChars + 1 + item.length + (restLine ? 1 + restLine.length : 0) > maxChars) {
-      const more = `- ... (+${unread.length - i} more unread symbols)`
+      const more = `- ... (+${unread.length - i} more)`
       if (usedChars + 1 + more.length <= maxChars) bulletLines.push(more)
       break
     }
@@ -181,7 +228,9 @@ export function buildJitReadSkeletonFooterReadOnly(
     usedChars += 1 + item.length
   }
 
-  return [headerLine, ...bulletLines, hintLine].join("\n")
+  const assembled = [headerLine, ...bulletLines, ...(coLine ? [coLine] : []), hintLine]
+  const footer = assembled.join("\n")
+  return estimateTokens(footer) <= maxTokens ? footer : boundMarkdownToTokens(assembled, maxTokens).markdown
 }
 
 export function createHostOnboardingPublisher(ctx: Plugin.Context): ((sessionID: string, value: string) => Promise<void>) | undefined {

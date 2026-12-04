@@ -1,25 +1,21 @@
 import { existsSync, readFileSync, statSync } from "node:fs"
 import path from "node:path"
-import { Database } from "bun:sqlite"
+import type { Database } from "bun:sqlite"
 import { estimateTokens, normalizeRepoPath } from "../archive/primitives.ts"
 import {
   type CodeSymbolRow,
-  ensureCodeGraphSchema,
   readAstSkeleton,
   readSymbolSlice,
   skeletonizeSource,
 } from "../honeycomb/ast-skeleton.ts"
 import {
   type CoChangeCouplingRow,
-  ensureCochangeSchema,
   queryCochangeCouplings,
 } from "../honeycomb/cochange.ts"
 import { renderRepoMap } from "../honeycomb/pagerank.ts"
 import {
   type ProvenanceChainRow,
-  ensureContinuitySchema,
   formatProvenanceStatusLabel,
-  resolveDefaultSessionId,
   shortBlobRef,
 } from "./continuity.ts"
 
@@ -101,8 +97,44 @@ export interface ImplementorViewportBriefResult {
 export type ImplementorViewportBrief = ImplementorViewportBriefResult
 
 function resolveEffectiveRootDir(explicitRootDir: string | undefined): string {
-  if (explicitRootDir) return explicitRootDir
-  return process.cwd()
+  return explicitRootDir || process.cwd()
+}
+
+function hasBriefTable(db: Database, tableName: string): boolean {
+  try {
+    return db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1").get(tableName) !== null
+  } catch {
+    return false
+  }
+}
+
+function resolveBriefSessionIdReadOnly(db: Database, explicit?: string): string | null {
+  const trimmed = explicit?.trim()
+  if (trimmed) {
+    if (hasBriefTable(db, "session")) {
+      const row = db
+        .query("SELECT id, root_id, depth FROM session WHERE id = ? LIMIT 1")
+        .get(trimmed) as { id: string; root_id: string | null; depth: number } | null
+      if (row && row.depth > 0 && row.root_id && row.root_id !== trimmed) return row.root_id
+    }
+    return trimmed
+  }
+  if (hasBriefTable(db, "session")) {
+    const root = db
+      .query("SELECT id FROM session WHERE depth = 0 ORDER BY COALESCE(t_updated, t_created, 0) DESC, id DESC LIMIT 1")
+      .get() as { id: string } | null
+    if (root?.id) return root.id
+  }
+  for (const [table, col] of [
+    ["session_semantic_digest", "session_id"],
+    ["provenance_chain", "root_session_id"],
+    ["file_read_ledger", "session_id"],
+  ] as const) {
+    if (!hasBriefTable(db, table)) continue
+    const row = db.query(`SELECT ${col} AS id FROM ${table} LIMIT 1`).get() as { id?: string } | null
+    if (row?.id) return row.id
+  }
+  return null
 }
 
 function truncateLinesToBudget(
@@ -180,9 +212,6 @@ export function buildImplementorViewportBrief(
   db: Database,
   options: ImplementorViewportBriefOptions,
 ): ImplementorViewportBriefResult {
-  ensureContinuitySchema(db)
-  ensureCodeGraphSchema(db)
-  ensureCochangeSchema(db)
   const t0 = performance.now()
 
   const maxTokens = Math.max(100, options.maxTokens ?? options.maxTokensBudget ?? 1500)
@@ -197,11 +226,7 @@ export function buildImplementorViewportBrief(
     ...new Set(rawPaths.map((p) => normalizeRepoPath(p, effectiveRootDir)).filter(Boolean)),
   ]
 
-  const rawSessionId = options.sessionID ?? options.sessionId
-  const resolvedSession = rawSessionId
-    ? resolveDefaultSessionId(db, rawSessionId)
-    : resolveDefaultSessionId(db)
-  const resolvedSessionID = resolvedSession.sessionId || null
+  const resolvedSessionID = resolveBriefSessionIdReadOnly(db, options.sessionID ?? options.sessionId)
 
   // Normalize requested symbols from symbolNames and focusSymbols
   const requestedSymbolRefs: { readonly path?: string; readonly symbol: string }[] = []
@@ -235,21 +260,21 @@ export function buildImplementorViewportBrief(
     }
   }
 
-  // 1. Active ProvenanceChain constraints for targetPaths or sessionID
+  // 1. Active ProvenanceChain constraints for targetPaths or sessionID (read-only safe)
   const targetSet = new Set(targetPaths)
-  const allChains = (
-    resolvedSessionID
-      ? db
-          .query(
-            "SELECT * FROM provenance_chain WHERE root_session_id = ? OR target_path IN (SELECT value FROM json_each(?)) ORDER BY chain_id ASC",
-          )
-          .all(resolvedSessionID, JSON.stringify(targetPaths))
-      : db
-          .query(
-            "SELECT * FROM provenance_chain WHERE target_path IN (SELECT value FROM json_each(?)) ORDER BY chain_id ASC",
-          )
-          .all(JSON.stringify(targetPaths))
-  ) as ProvenanceChainRow[]
+  const allChains = hasBriefTable(db, "provenance_chain")
+    ? ((resolvedSessionID
+        ? db
+            .query(
+              "SELECT * FROM provenance_chain WHERE root_session_id = ? OR target_path IN (SELECT value FROM json_each(?)) ORDER BY chain_id ASC",
+            )
+            .all(resolvedSessionID, JSON.stringify(targetPaths))
+        : db
+            .query(
+              "SELECT * FROM provenance_chain WHERE target_path IN (SELECT value FROM json_each(?)) ORDER BY chain_id ASC",
+            )
+            .all(JSON.stringify(targetPaths))) as ProvenanceChainRow[])
+    : []
 
   const sortedChains = [...allChains].sort((a, b) => {
     const aMatch = targetSet.has(normalizeRepoPath(a.target_path, effectiveRootDir)) ? 1 : 0
@@ -268,12 +293,11 @@ export function buildImplementorViewportBrief(
   const warningLines: string[] = []
   const seenPairs = new Set<string>()
 
+  const hasCochange = hasBriefTable(db, "git_cochange")
   for (const p of targetPaths) {
-    const rows: CoChangeCouplingRow[] = queryCochangeCouplings(db, p, {
-      minProbability,
-      minCochangeCount: 2,
-      limit: 8,
-    })
+    const rows: CoChangeCouplingRow[] = hasCochange
+      ? queryCochangeCouplings(db, p, { minProbability, minCochangeCount: 2, limit: 8 })
+      : []
     rows.sort(
       (a, b) =>
         Number(b.has_static_edge === 0) - Number(a.has_static_edge === 0) ||
@@ -308,9 +332,12 @@ export function buildImplementorViewportBrief(
   }
 
   // 3. Tier-2 AstSkeleton outlines for each path in targetPaths
+  const hasCodeFile = hasBriefTable(db, "code_file")
+  const hasCodeSymbol = hasBriefTable(db, "code_symbol")
+  const hasImportEdge = hasBriefTable(db, "code_import_edge")
   const skeletons: ImplementorBriefSkeletonEntry[] = []
   for (const p of targetPaths) {
-    const view = readAstSkeleton(db, p)
+    const view = hasCodeFile && hasCodeSymbol && hasImportEdge ? readAstSkeleton(db, p) : null
     if (view) {
       skeletons.push({
         path: view.path,
@@ -335,16 +362,18 @@ export function buildImplementorViewportBrief(
   const includedSymbols: string[] = []
   const symbolSlices: ImplementorBriefSliceEntry[] = []
 
-  const symLookupQuery = db.query(
-    "SELECT * FROM code_symbol WHERE path = ? AND (qualified_name = ? OR name = ?) ORDER BY depth ASC, start_line ASC LIMIT 1",
-  )
+  const symLookupQuery = hasCodeSymbol
+    ? db.query(
+        "SELECT * FROM code_symbol WHERE path = ? AND (qualified_name = ? OR name = ?) ORDER BY depth ASC, start_line ASC LIMIT 1",
+      )
+    : null
 
   for (const ref of requestedSymbolRefs) {
     const candidatePaths = ref.path ? [ref.path, ...targetPaths] : targetPaths
     let resolvedSlice: ImplementorBriefSliceEntry | null = null
 
     for (const p of candidatePaths) {
-      const symRow = symLookupQuery.get(p, ref.symbol, ref.symbol) as CodeSymbolRow | null
+      const symRow = symLookupQuery ? (symLookupQuery.get(p, ref.symbol, ref.symbol) as CodeSymbolRow | null) : null
       if (symRow) {
         const symLabel =
           symRow.qualified_name && symRow.qualified_name.length > 0
@@ -416,10 +445,9 @@ export function buildImplementorViewportBrief(
 
   // 5. Focused Tier-1 RepoMap
   const repoMapBudgetTokens = Math.min(400, Math.max(50, Math.floor(maxTokens * 0.2)))
-  const repoMapView = renderRepoMap(db, {
-    focusPaths: targetPaths,
-    budgetTokens: repoMapBudgetTokens,
-  })
+  const repoMapText = hasCodeFile && hasImportEdge && hasCodeSymbol
+    ? renderRepoMap(db, { focusPaths: targetPaths, budgetTokens: repoMapBudgetTokens }).text
+    : "# Tier-1 RepoMap (0 files, 0 import edges, sorted by PageRank)"
 
   const headerLines: string[] = [
     `# Implementor Viewport Brief (${targetPaths.length} target paths, budget=${maxTokens} tok)`,
@@ -490,7 +518,7 @@ export function buildImplementorViewportBrief(
   }
   sectionBlocks.push(truncateLinesToBudget(skelSectionLines, skelBudgetChars))
 
-  const repoMapLines = repoMapView.text.split("\n")
+  const repoMapLines = repoMapText.split("\n")
   sectionBlocks.push(truncateLinesToBudget(repoMapLines, repoMapBudgetChars))
 
   let markdown = sectionBlocks.join("\n\n")

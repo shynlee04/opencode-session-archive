@@ -3,11 +3,10 @@ import path from "node:path"
 import type { Database } from "bun:sqlite"
 import type { Plugin } from "@opencode/plugin"
 import { sqliteSource } from "../archive/index.ts"
-import { estimateTokens, normalizeRepoPath } from "../archive/primitives.ts"
+import { estimateTokens } from "../archive/primitives.ts"
 import { buildTrace, renderTraceLeaf, renderTracePackage } from "../changes/trace.ts"
 import {
   ValidationError,
-  boundMarkdownToTokens,
   buildCompactionPacketReadOnly,
   computeLiveFileReadRows,
   hasTable,
@@ -20,6 +19,7 @@ import {
   withReadOnlyIndexDb,
   type OutputFormat,
 } from "../cli-renderers.ts"
+import { dispatchIntelQuery, type IntelActionVerb } from "../honeycomb/intel-queries.ts"
 import { renderCompactValveStatus, type PruningMode, type WorkingSetValve } from "../viewports/index.ts"
 import type { SubstrateBackgroundWorker } from "./background-worker.ts"
 
@@ -38,7 +38,7 @@ export interface ToolRouterDeps {
   readonly backgroundWorker: SubstrateBackgroundWorker
 }
 
-export type IntelAction = "overview" | "impact" | "similar" | "drift"
+export type IntelAction = IntelActionVerb
 export type TraceAction = "package" | "leaf"
 export type RecallAction = "query" | "timeline" | "provenance" | "compaction" | "status"
 export type ResolveAction = "blob" | "ref"
@@ -84,6 +84,30 @@ function parseOptionalInt(raw: unknown, field: string, min: number): number | un
     throw new ValidationError(`Invalid ${field} "${String(raw)}"; expected finite integer >= ${min}`, { field })
   }
   return Math.floor(raw)
+}
+
+function parseOptionalString(raw: unknown, field: string): string | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== "string") {
+    throw new ValidationError(`Invalid ${field}; expected string`, { field })
+  }
+  return raw
+}
+
+function parseOptionalStringArray(raw: unknown, field: string): readonly string[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw) || raw.some((item) => typeof item !== "string")) {
+    throw new ValidationError(`Invalid ${field}; expected an array of strings`, { field })
+  }
+  return raw as string[]
+}
+
+function parseOptionalNumber(raw: unknown, field: string, min: number, max: number): number | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < min || raw > max) {
+    throw new ValidationError(`Invalid ${field} "${String(raw)}"; expected finite number in [${min}, ${max}]`, { field })
+  }
+  return raw
 }
 
 function parseOptionalScope(raw: unknown): RecallScope | undefined {
@@ -132,71 +156,43 @@ function formatToolResult(params: {
   return { content: fmt === "both" ? `${md}\n\n\`\`\`json\n${JSON.stringify(jsonEnvelope, null, 2)}\n\`\`\`` : md, metadata }
 }
 
+export interface QueryIntelReadOnlyInput {
+  readonly path?: string
+  readonly paths?: readonly string[]
+  readonly focusPaths?: readonly string[]
+  readonly symbol?: string
+  readonly symbolName?: string
+  readonly query?: string
+  readonly codeSnippet?: string
+  readonly threshold?: number
+  readonly maxTokens?: number
+}
+
 export function queryIntelReadOnly(
   db: Database | null,
   action: IntelAction,
-  input: { readonly path?: string; readonly query?: string; readonly maxTokens?: number },
+  input: QueryIntelReadOnlyInput,
   worktreeRoot: string,
-): { readonly markdown: string; readonly tokens: number; readonly truncated: boolean; readonly metadata: Record<string, unknown> } {
-  const maxTokens = input.maxTokens ?? (action === "overview" ? 800 : 600)
-  if (!db || !hasTable(db, "code_file")) {
-    const out = boundMarkdownToTokens([`## substrate.intel (${action})`, "Code graph unindexed (`index.sqlite` absent or empty; run `substrate sync` or wait for idle sync)."], maxTokens)
-    return { ...out, metadata: { indexed: false, truncated: out.truncated } }
+): {
+  readonly action: IntelAction
+  readonly markdown: string
+  readonly tokens: number
+  readonly maxTokens: number
+  readonly truncated: boolean
+  readonly data: Record<string, unknown>
+  readonly metadata: Record<string, unknown>
+} {
+  const res = dispatchIntelQuery(db, action, { ...input, rootDir: worktreeRoot })
+  const data: Record<string, unknown> = { ...res.data }
+  return {
+    action: res.action,
+    markdown: res.markdown,
+    tokens: res.tokens,
+    maxTokens: res.maxTokens,
+    truncated: res.truncated,
+    data,
+    metadata: { ...data, tokens: res.tokens, maxTokens: res.maxTokens, truncated: res.truncated },
   }
-  if (action === "overview") {
-    const files = safeQueryAll<{ path: string; loc: number; pagerank: number }>(db, "SELECT path, loc, pagerank FROM code_file ORDER BY pagerank DESC, loc DESC, path ASC LIMIT 25")
-    const lines = [`## Intel Overview (${files.length} indexed files)`]
-    for (const f of files) {
-      const syms = safeQueryAll<{ name: string; start_line: number; end_line: number }>(db, "SELECT name, start_line, end_line FROM code_symbol WHERE path = ? AND depth = 1 AND exported = 1 ORDER BY start_line ASC LIMIT 5", f.path)
-      lines.push(`- \`${f.path}\` (${f.loc}L, PR=${f.pagerank.toFixed(3)}): ${syms.map((s) => `${s.name} [${f.path}:L${s.start_line}-L${s.end_line}]`).join(", ") || `[${f.path}:L1-L${f.loc}]`}`)
-    }
-    const out = boundMarkdownToTokens(lines, maxTokens)
-    return { ...out, metadata: { indexed: true, filesCount: files.length, truncated: out.truncated } }
-  }
-  if (action === "impact") {
-    const target = input.path?.trim() ? normalizeRepoPath(input.path.trim(), worktreeRoot) : ""
-    const direct = target ? safeQueryAll<{ from_path: string }>(db, "SELECT from_path FROM code_import_edge WHERE to_path = ? ORDER BY from_path ASC LIMIT 20", target).map((r) => r.from_path) : []
-    const hop2 = direct.length > 0
-      ? safeQueryAll<{ from_path: string }>(db, `SELECT DISTINCT from_path FROM code_import_edge WHERE to_path IN (${direct.map(() => "?").join(",")}) ORDER BY from_path ASC LIMIT 20`, ...direct)
-          .map((r) => r.from_path)
-          .filter((p) => p !== target && !direct.includes(p))
-      : []
-    const cochange = target
-      ? safeQueryAll<{ file_a: string; file_b: string; co_commits: number; has_static_edge: number }>(db, "SELECT file_a, file_b, co_commits, has_static_edge FROM git_cochange WHERE file_a = ? OR file_b = ? ORDER BY co_commits DESC LIMIT 8", target, target)
-          .map((r) => ({ path: r.file_a === target ? r.file_b : r.file_a, coCommits: r.co_commits, hidden: r.has_static_edge === 0 }))
-      : []
-    const impactedTests = [...new Set([...direct, ...hop2, ...cochange.map((c) => c.path)].filter((p) => /(?:^test\/|\.test\.|\.spec\.)/.test(p)))]
-    const out = boundMarkdownToTokens([
-      `## Intel Impact · \`${target || "(all)"}\``,
-      `- **Direct Dependents (${direct.length}):** ${direct.join(", ") || "none"}`,
-      `- **2-Hop Dependents (${hop2.length}):** ${hop2.join(", ") || "none"}`,
-      `- **Impacted Tests (${impactedTests.length}):** ${impactedTests.join(", ") || "none"}`,
-      `- **Co-Change (${cochange.length}):** ${cochange.map((c) => `${c.path}(${c.coCommits}${c.hidden ? ",hidden" : ""})`).join(", ") || "none"}`,
-    ], maxTokens)
-    return { ...out, metadata: { indexed: true, target, direct, hop2, impactedTests, cochange, truncated: out.truncated } }
-  }
-  if (action === "similar") {
-    const q = (input.query ?? input.path ?? "").trim().toLowerCase()
-    const tokens = q.split(/[^a-z0-9]+/).filter((t) => t.length >= 2)
-    const syms = safeQueryAll<{ path: string; qualified_name: string; name: string; kind: string; start_line: number; end_line: number; signature: string }>(
-      db, "SELECT path, qualified_name, name, kind, start_line, end_line, signature FROM code_symbol ORDER BY path ASC, start_line ASC",
-    )
-    const matches = syms.filter((s) => tokens.length === 0 || tokens.some((t) => `${s.qualified_name} ${s.name} ${s.signature} ${s.path}`.toLowerCase().includes(t))).slice(0, 15)
-    const out = boundMarkdownToTokens([`## Intel Similar · \`${q || "all"}\` (${matches.length} matches)`, ...matches.map((m) => `- [${m.path}:L${m.start_line}-L${m.end_line}] \`${m.qualified_name || m.name}\` (${m.kind})`)], maxTokens)
-    return { ...out, metadata: { indexed: true, matchCount: matches.length, truncated: out.truncated } }
-  }
-  const monoliths = safeQueryAll<{ path: string; loc: number }>(db, "SELECT path, loc FROM code_file WHERE loc > 700 ORDER BY loc DESC LIMIT 12")
-  const godSyms = safeQueryAll<{ path: string; qualified_name: string; start_line: number; end_line: number }>(db, "SELECT path, qualified_name, start_line, end_line FROM code_symbol WHERE depth = 1 AND (end_line - start_line + 1) >= 120 ORDER BY (end_line - start_line) DESC LIMIT 10")
-  const hidden = safeQueryAll<{ file_a: string; file_b: string; co_commits: number }>(db, "SELECT file_a, file_b, co_commits FROM git_cochange WHERE has_static_edge = 0 AND co_commits >= 2 ORDER BY co_commits DESC LIMIT 8")
-  const lines = [
-    `## Intel Drift (${monoliths.length} monoliths, ${godSyms.length} large symbols, ${hidden.length} hidden couplings)`,
-    ...monoliths.map((m) => `- [${m.loc >= 1000 ? "HIGH" : "WARN"} monolith] [${m.path}:L1-L${m.loc}] (${m.loc} LOC)`),
-    ...godSyms.map((s) => `- [WARN god_symbol] [${s.path}:L${s.start_line}-L${s.end_line}] \`${s.qualified_name}\``),
-    ...hidden.map((h) => `- [WARN hidden_coupling] \`${h.file_a}\` <-> \`${h.file_b}\` (${h.co_commits} co-commits)`),
-  ]
-  if (lines.length === 1) lines.push("- No structural drift findings detected.")
-  const out = boundMarkdownToTokens(lines, maxTokens)
-  return { ...out, metadata: { indexed: true, monolithCount: monoliths.length, godSymbolCount: godSyms.length, hiddenCouplingCount: hidden.length, truncated: out.truncated } }
 }
 
 export function runGovernanceBaselineReadOnly(
@@ -285,13 +281,41 @@ export async function registerSubstrateTools(ctx: Plugin.Context, deps: ToolRout
     const action = requireAction("substrate.intel", input?.action, INTEL_ACTIONS)
     const format = parseOptionalFormat(input?.format)
     const maxTokens = parseOptionalInt(input?.maxTokens, "maxTokens", 1)
+    const paths = parseOptionalStringArray(input?.paths, "paths")
+    const focusPaths = parseOptionalStringArray(input?.focusPaths, "focusPaths")
+    const pathArg = parseOptionalString(input?.path, "path")
+    const symbol = parseOptionalString(input?.symbol, "symbol")
+    const symbolName = parseOptionalString(input?.symbolName, "symbolName")
+    const query = parseOptionalString(input?.query, "query")
+    const codeSnippet = parseOptionalString(input?.codeSnippet, "codeSnippet")
+    const threshold = parseOptionalNumber(input?.threshold, "threshold", 0, 1)
     const res = withReadOnlyIndexDb(deps.indexDbPath, (roDb) =>
-      queryIntelReadOnly(roDb, action, { path: typeof input?.path === "string" ? input.path : undefined, query: typeof input?.query === "string" ? input.query : undefined, maxTokens }, deps.activeWorktreeRoot),
+      queryIntelReadOnly(
+        roDb,
+        action,
+        {
+          path: pathArg,
+          paths,
+          focusPaths,
+          symbol,
+          symbolName,
+          query,
+          codeSnippet,
+          threshold,
+          maxTokens,
+        },
+        deps.activeWorktreeRoot,
+      ),
     )
     return formatToolResult({
-      action, sessionID: context?.sessionID ?? null, budgetTokens: maxTokens ?? (action === "overview" ? 800 : 600),
-      markdown: res.markdown, metadata: { ...res.metadata, tokens: res.tokens, truncated: res.truncated },
-      format, elapsedMs: performance.now() - t0, skipFooter: true,
+      action,
+      sessionID: context?.sessionID ?? null,
+      budgetTokens: res.maxTokens,
+      markdown: res.markdown,
+      metadata: { ...res.metadata, tokens: res.tokens, truncated: res.truncated },
+      format,
+      elapsedMs: performance.now() - t0,
+      skipFooter: true,
     })
   }
 
@@ -465,7 +489,19 @@ export async function registerSubstrateTools(ctx: Plugin.Context, deps: ToolRout
     {
       name: "intel",
       description: "Read-only L1 code & test intelligence (overview | impact | similar | drift) with [path:L1-L2] anchors and hard maxTokens caps.",
-      properties: { action: { type: "string", enum: ["overview", "impact", "similar", "drift"] }, path: { type: "string" }, query: { type: "string" }, maxTokens: { type: "number" }, format: formatProp },
+      properties: {
+        action: { type: "string", enum: ["overview", "impact", "similar", "drift"] },
+        path: { type: "string" },
+        paths: { type: "array", items: { type: "string" } },
+        focusPaths: { type: "array", items: { type: "string" } },
+        symbol: { type: "string" },
+        symbolName: { type: "string" },
+        query: { type: "string" },
+        codeSnippet: { type: "string" },
+        threshold: { type: "number" },
+        maxTokens: { type: "number" },
+        format: formatProp,
+      },
       execute: executeIntel as unknown as ToolExecute,
     },
     {

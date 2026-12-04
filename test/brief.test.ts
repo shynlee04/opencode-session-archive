@@ -181,4 +181,85 @@ describe("VSC-03 / VSC-R1: Cross-Harness Implementor Viewport Brief Helper (buil
       expect(brief.markdown.length).toBeGreaterThan(100)
     }
   })
+
+  test("4. CTL3-02: buildImplementorViewportBrief operates purely read-only on both empty and indexed { readonly: true } SQLite DBs", () => {
+    const roDir = join(tmpdir(), `hivemind-brief-ro-${Date.now()}`)
+    mkdirSync(roDir, { recursive: true })
+    const emptyDbPath = join(roDir, "empty.sqlite")
+    const indexedDbPath = join(roDir, "indexed.sqlite")
+
+    try {
+      // Create a completely empty SQLite file (zero tables) and open it { readonly: true }
+      const seedEmpty = new Database(emptyDbPath)
+      seedEmpty.exec("PRAGMA user_version = 1;")
+      seedEmpty.close()
+
+      const emptyRo = new Database(emptyDbPath, { readonly: true })
+      try {
+        const emptyBrief = buildImplementorViewportBrief(emptyRo, {
+          targetPaths: ["src/delegation/native-delegation.ts"],
+          symbolNames: ["NativeDelegationDriver.turnStream"],
+          rootDir: tmpRoot,
+          maxTokens: 1200,
+        })
+        expect(emptyBrief.withinBudget).toBe(true)
+        expect(emptyBrief.tokenEstimate).toBeLessThanOrEqual(1200)
+        expect(emptyBrief.skeletons.length).toBe(1)
+        expect(emptyBrief.includedSymbols).toContain("NativeDelegationDriver.turnStream")
+        expect(emptyBrief.markdown).toContain("src/delegation/native-delegation.ts")
+        expect(emptyBrief.markdown).toContain("NativeDelegationDriver.turnStream")
+      } finally {
+        emptyRo.close()
+      }
+
+      // Create an indexed SQLite DB on disk, close writer, and reopen strictly { readonly: true }
+      const seedIndexed = new Database(indexedDbPath)
+      try {
+        ensureContinuitySchema(seedIndexed)
+        ensureCodeGraphSchema(seedIndexed)
+        ensureCochangeSchema(seedIndexed)
+        indexCodebase(seedIndexed, tmpRoot)
+        computeCodebasePageRank(seedIndexed)
+        seedIndexed.prepare(`
+          INSERT INTO session (
+            id, root_id, project_id, depth, lane_kind, lane_path, title, harness, t_created, t_updated
+          ) VALUES (?, ?, 'proj_brief_ro', 0, 'root', '', 'Brief RO Session', 'opencode', 1000, 2000)
+        `).run(TEST_SESSION_ID, TEST_SESSION_ID)
+        seedIndexed.prepare(`
+          INSERT INTO git_cochange (
+            file_a, file_b, co_commits, commits_a, commits_b,
+            prob_a_given_b, prob_b_given_a, jaccard, has_static_edge, recent_subjects_json
+          ) VALUES (
+            'src/delegation/native-delegation.ts', 'src/harness-antigravity.ts',
+            5, 6, 5, 0.83, 1.0, 0.83, 0, '["sync native driver with antigravity"]'
+          )
+        `).run()
+      } finally {
+        seedIndexed.close()
+      }
+
+      const indexedRo = new Database(indexedDbPath, { readonly: true })
+      try {
+        const indexedBrief = buildImplementorViewportBrief(indexedRo, {
+          targetPaths: ["src/delegation/native-delegation.ts", "src/devin-executable.ts"],
+          symbolNames: ["NativeDelegationDriver.turnStream"],
+          sessionID: TEST_SESSION_ID,
+          rootDir: tmpRoot,
+          maxTokens: 1500,
+        })
+        expect(indexedBrief.withinBudget).toBe(true)
+        expect(indexedBrief.tokenEstimate).toBeLessThanOrEqual(1500)
+        expect(indexedBrief.resolvedSessionID).toBe(TEST_SESSION_ID)
+        expect(indexedBrief.skeletons.length).toBe(2)
+        expect(indexedBrief.coupledWarnings).toBeGreaterThanOrEqual(1)
+        expect(indexedBrief.markdown).toContain("Tier-1 RepoMap")
+        expect(indexedBrief.markdown).toContain("src/harness-antigravity.ts")
+        expect(indexedBrief.markdown).toContain("HIDDEN")
+      } finally {
+        indexedRo.close()
+      }
+    } finally {
+      rmSync(roDir, { recursive: true, force: true })
+    }
+  })
 })

@@ -270,6 +270,8 @@ const WRITABLE_DB_EXPORTS = new Set([
   "indexSingleFileSkeleton",
   "mineGitCochange",
   "updateGitCoChangeIncremental",
+  "ensureCodeGraphSchema",
+  "ensureCochangeSchema",
 ])
 
 const WRITABLE_HONEYCOMB_MODULE_RE =
@@ -910,5 +912,29 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
     expect(astBarrel).toBeDefined()
     expect(countLoc(astBarrel!.content)).toBeLessThan(150)
     expect(astBarrel!.content).not.toMatch(/\bfunction\s+estimateTokens\s*\(/)
+  })
+
+  test("CTL1-02: tui.tsx and all src/tui/*.tsx stay < 600 LOC with zero forbidden imports", () => {
+    expect(liveViolations.filter((v) => v.rule === "tui-forbidden-import")).toEqual([])
+    const tuiFiles = activeFiles.filter((f) => f.relPath === "tui.tsx" || f.relPath.startsWith("src/tui/"))
+    expect(tuiFiles.map((f) => f.relPath)).toContain("tui.tsx")
+    expect(tuiFiles.map((f) => f.relPath)).toContain("src/tui/cockpit-view.tsx")
+    for (const file of tuiFiles) {
+      expect(countLoc(file.content)).toBeLessThan(600)
+    }
+  })
+
+  test("CTL3-02: src/honeycomb/intel-{queries,drift}.ts, src/opencode/{tool-router,lifecycle-hooks}.ts, and src/viewports/brief.ts stay < 600 LOC", () => {
+    for (const relPath of [
+      "src/honeycomb/intel-queries.ts",
+      "src/honeycomb/intel-drift.ts",
+      "src/opencode/tool-router.ts",
+      "src/opencode/lifecycle-hooks.ts",
+      "src/viewports/brief.ts",
+    ]) {
+      const file = activeFiles.find((f) => f.relPath === relPath)
+      expect(file).toBeDefined()
+      expect(countLoc(file!.content)).toBeLessThan(600)
+    }
   })
 })
