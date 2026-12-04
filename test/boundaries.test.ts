@@ -6,9 +6,8 @@ import ts from "typescript"
 
 export const HARD_LOC_CEILING = 1000
 
-export const LEGACY_MONOLITH_ALLOWLIST: Readonly<Record<string, string>> = {
-  "src/viewports/semantic-digest.ts": "CTL5-02",
-}
+// Verified 0 active monoliths >= 1,000 LOC across all of src/ (final CTL5-02 split completed).
+export const LEGACY_MONOLITH_ALLOWLIST: Readonly<Record<string, string>> = {}
 
 // Verified 0 current violations under src/viewports/** and src/changes/**; keep empty so any new regression fails.
 export const LEGACY_READONLY_ALLOWLIST: Readonly<Record<string, string>> = {}
@@ -1012,5 +1011,34 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
     expect(bundleContent).not.toContain("web-tree-sitter")
     expect(bundleContent).not.toContain("@ast-grep/napi")
     expect(bundleContent).not.toContain("sqlite-vec")
+  })
+
+  test("CTL5-02: LEGACY_MONOLITH_ALLOWLIST is empty (0 files >= 1,000 LOC across all of src/), split digest/rrf modules < 600 LOC, semantic-digest barrel < 150 LOC", () => {
+    expect(Object.keys(LEGACY_MONOLITH_ALLOWLIST)).toEqual([])
+    const oversizedAll = activeFiles
+      .map((f) => ({ relPath: f.relPath, loc: countLoc(f.content) }))
+      .filter((entry) => entry.loc >= HARD_LOC_CEILING)
+    expect(oversizedAll).toEqual([])
+
+    for (const relPath of [
+      "src/viewports/digest-incremental.ts",
+      "src/viewports/rrf-recall.ts",
+      "src/viewports/digest-vibe.ts",
+    ]) {
+      const file = activeFiles.find((f) => f.relPath === relPath)
+      expect(file).toBeDefined()
+      expect(countLoc(file!.content)).toBeLessThan(600)
+      expect(file!.content).not.toMatch(/\bfunction\s+estimateTokens\s*\(/)
+    }
+
+    const barrel = activeFiles.find((f) => f.relPath === "src/viewports/semantic-digest.ts")
+    expect(barrel).toBeDefined()
+    expect(countLoc(barrel!.content)).toBeLessThan(150)
+
+    for (const wired of ["src/opencode/tool-router.ts", "src/daemon/mcp.ts"]) {
+      const file = activeFiles.find((f) => f.relPath === wired)
+      expect(file).toBeDefined()
+      expect(countLoc(file!.content)).toBeLessThan(600)
+    }
   })
 })

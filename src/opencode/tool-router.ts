@@ -9,7 +9,6 @@ import {
   buildCompactionPacketReadOnly,
   computeLiveFileReadRows,
   renderProvenanceReadOnly,
-  renderRecallSearchReadOnly,
   renderStatusReadOnly,
   renderTimelineReadOnly,
   resolveSessionIdReadOnly,
@@ -22,7 +21,14 @@ import {
   type GovernanceToolInput,
 } from "../governance/closeout-gate.ts"
 import { dispatchIntelQuery, type IntelActionVerb } from "../honeycomb/intel-queries.ts"
-import { renderCompactValveStatus, type PruningMode, type WorkingSetValve } from "../viewports/index.ts"
+import {
+  RECALL_ENTITY_KINDS,
+  queryRrfRecall,
+  renderCompactValveStatus,
+  type PruningMode,
+  type RecallEntityKind,
+  type WorkingSetValve,
+} from "../viewports/index.ts"
 import type { SubstrateBackgroundWorker } from "./background-worker.ts"
 
 export { ValidationError }
@@ -57,6 +63,7 @@ const VALVE_MODES = new Set<PruningMode>(["step-window", "recent", "initial", "a
 const OUTPUT_FORMATS = new Set<OutputFormat>(["markdown", "json", "both"])
 type RecallScope = "session" | "project" | "all-projects"
 const RECALL_SCOPES = new Set<RecallScope>(["session", "project", "all-projects"])
+const RECALL_ENTITY_KIND_SET = new Set<string>(RECALL_ENTITY_KINDS)
 
 function requireAction<T extends string>(toolId: string, raw: unknown, allowed: ReadonlySet<T>): T {
   if (typeof raw !== "string" || raw.trim().length === 0) {
@@ -118,6 +125,14 @@ function parseOptionalScope(raw: unknown): RecallScope | undefined {
     throw new ValidationError(`Invalid scope "${String(raw)}"; expected session | project | all-projects`, { field: "scope" })
   }
   return raw as RecallScope
+}
+
+function parseOptionalEntityKinds(raw: unknown): readonly RecallEntityKind[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw) || raw.some((item) => typeof item !== "string" || !RECALL_ENTITY_KIND_SET.has(item))) {
+    throw new ValidationError(`Invalid entityKinds; expected subset of ${RECALL_ENTITY_KINDS.join(" | ")}`, { field: "entityKinds" })
+  }
+  return raw as RecallEntityKind[]
 }
 
 function formatToolResult(params: {
@@ -313,22 +328,35 @@ export async function registerSubstrateTools(ctx: Plugin.Context, deps: ToolRout
     const action = requireAction("substrate.recall", input?.action, RECALL_ACTIONS)
     const format = parseOptionalFormat(input?.format)
     const scope = parseOptionalScope(input?.scope)
+    const entityKinds = parseOptionalEntityKinds(input?.entityKinds)
     const maxTokens = parseOptionalInt(input?.maxTokens, "maxTokens", 1)
     const limit = parseOptionalInt(input?.limit, "limit", 1)
-    const explicitSession = typeof input?.sessionID === "string" ? input.sessionID : undefined
-    const hookSession = typeof context?.sessionID === "string" ? context.sessionID : undefined
+    const rawExplicitSession = parseOptionalString(input?.sessionID ?? input?.sessionId, "sessionID")
+    if (rawExplicitSession !== undefined && rawExplicitSession.trim().length === 0) {
+      throw new ValidationError("Invalid sessionID; expected non-empty string", { field: "sessionID" })
+    }
+    const explicitSession = rawExplicitSession?.trim() || undefined
+    const hookSession = typeof context?.sessionID === "string" && context.sessionID.trim().length > 0 ? context.sessionID.trim() : undefined
 
     if (action === "query") {
-      const query = typeof input?.query === "string" ? input.query.trim() : ""
+      const query = (parseOptionalString(input?.query, "query") ?? "").trim()
       if (!query) throw new ValidationError('substrate.recall({ action: "query" }) requires a non-empty query string', { field: "query" })
       const budget = maxTokens ?? 600
       const filterSessionID = scope === "session" ? (explicitSession ?? hookSession) : (scope === undefined ? explicitSession : undefined)
+      if (scope === "session" && !filterSessionID) {
+        throw new ValidationError('substrate.recall({ action: "query", scope: "session" }) requires a non-empty sessionID', { field: "sessionID" })
+      }
       const res = withReadOnlyIndexDb(deps.indexDbPath, (roDb) =>
-        renderRecallSearchReadOnly(roDb, query, { limit, maxTokens: budget, sessionID: filterSessionID, activeSessionID: explicitSession ?? hookSession, scope }),
+        queryRrfRecall(roDb, { query, limit, maxTokens: budget, sessionId: filterSessionID, activeSessionId: explicitSession ?? hookSession, scope, entityKinds }),
       )
       return formatToolResult({
         action, sessionID: filterSessionID ?? explicitSession ?? hookSession ?? null, budgetTokens: budget,
-        markdown: res.markdown, metadata: { indexed: res.indexed, matchedCount: res.matchedCount, truncated: res.truncated, query, scope: scope ?? (filterSessionID ? "session" : "project") },
+        markdown: res.markdown,
+        metadata: {
+          indexed: res.indexed, matchedCount: res.matchedCount, truncated: res.truncated, query,
+          scope: res.scope, mode: res.mode, degradedCapabilities: res.degradedCapabilities,
+          hits: res.hits, markdown: res.markdown, latencyMs: res.latencyMs,
+        },
         format, elapsedMs: performance.now() - t0, skipFooter: true,
       })
     }
@@ -482,8 +510,8 @@ export async function registerSubstrateTools(ctx: Plugin.Context, deps: ToolRout
     },
     {
       name: "recall",
-      description: "Read-only cross-session trajectory recall & continuity (query | timeline | provenance | compaction | status).",
-      properties: { action: { type: "string", enum: ["query", "timeline", "provenance", "compaction", "status"] }, query: { type: "string" }, scope: { type: "string", enum: ["session", "project", "all-projects"] }, sessionID: { type: "string" }, limit: { type: "number" }, maxTokens: { type: "number" }, format: formatProp },
+      description: "Read-only 3-way RRF cross-session recall & continuity (query | timeline | provenance | compaction | status).",
+      properties: { action: { type: "string", enum: ["query", "timeline", "provenance", "compaction", "status"] }, query: { type: "string" }, scope: { type: "string", enum: ["session", "project", "all-projects"] }, sessionID: { type: "string" }, sessionId: { type: "string" }, entityKinds: { type: "array", items: { type: "string", enum: [...RECALL_ENTITY_KINDS] } }, limit: { type: "number" }, maxTokens: { type: "number" }, format: formatProp },
       execute: executeRecall as unknown as ToolExecute,
     },
     {

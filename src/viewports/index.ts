@@ -93,7 +93,10 @@ export {
 } from "./valve-state.ts"
 
 export {
+  DEGRADED_EMBEDDINGS_OFFLINE_2WAY,
   INTENT_PIVOT_KINDS,
+  RECALL_ENTITY_KINDS,
+  RRF_K,
   SEMANTIC_DIGEST_DDL,
   buildSemanticDigestIndex,
   classifyIntentPivot,
@@ -105,12 +108,24 @@ export {
   expandCompoundTokensForFts,
   isHumanPromptText,
   materializeSemanticDigests,
+  queryRrfRecall,
   queryVibeNavigation,
   renderIntentTimeline,
   resolvePromptBlob,
+  syncIncrementalFtsIndex,
   tokenizeVibeQuery,
+  type IncrementalFtsSyncOptions,
+  type IncrementalFtsSyncReport,
   type IntentPivotKind,
   type IntentPivotRow,
+  type QueryEmbedder,
+  type RecallEntityKind,
+  type RecallScope,
+  type RrfLane,
+  type RrfRecallHit,
+  type RrfRecallMode,
+  type RrfRecallOptions,
+  type RrfRecallResult,
   type VibeNavigationResult,
 } from "./semantic-digest.ts"
 

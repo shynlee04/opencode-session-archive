@@ -4,13 +4,14 @@ import { estimateTokens } from "../archive/primitives.ts"
 import { buildTrace, renderTraceLeaf, renderTracePackage } from "../changes/trace.ts"
 import {
   ValidationError, buildCompactionPacketReadOnly, computeLiveFileReadRows, renderProvenanceReadOnly,
-  renderRecallSearchReadOnly, renderStatusReadOnly, renderTimelineReadOnly, resolveSessionIdReadOnly,
+  renderStatusReadOnly, renderTimelineReadOnly, resolveSessionIdReadOnly,
   withReadOnlyIndexDb,
 } from "../cli-renderers.ts"
 import { dispatchGovernanceToolAction, type GovernanceToolAction } from "../governance/closeout-gate.ts"
 import { dispatchIntelQuery, type IntelActionVerb } from "../honeycomb/intel-queries.ts"
 import { isFreshOrSliceStatus, isSliceStatus } from "../viewports/continuity.ts"
 import type { PruningMode } from "../viewports/context-hook.ts"
+import { RECALL_ENTITY_KINDS, queryRrfRecall, type RecallEntityKind } from "../viewports/index.ts"
 import { WorkingSetValve, renderCompactValveStatus, renderWorkingMemoryManifest } from "../viewports/valve-state.ts"
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05" as const
@@ -58,6 +59,7 @@ const VALVE_ACTIONS = new Set(["prune", "status", "reset"] as const)
 const GOV_ACTIONS = new Set<GovernanceToolAction>(["audit", "readiness", "drift", "verify", "onboard", "kb", "pin_drift"])
 const VALVE_MODES = new Set<PruningMode>(["step-window", "recent", "initial", "all"])
 const RECALL_SCOPES = new Set(["session", "project", "all-projects"] as const)
+const RECALL_ENTITY_KIND_SET = new Set<string>(RECALL_ENTITY_KINDS)
 
 const SHORT_TO_MCP: Readonly<Record<DaemonToolShortName, McpToolName>> = {
   intel: "substrate_intel", trace: "substrate_trace", recall: "substrate_recall",
@@ -92,10 +94,12 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   },
   {
     name: "substrate_recall",
-    description: "Read-only cross-session trajectory recall & continuity (query | timeline | provenance | compaction | status).",
+    description: "Read-only 3-way RRF cross-session recall & continuity (query | timeline | provenance | compaction | status).",
     inputSchema: makeSchema({
       action: { type: "string", enum: ["query", "timeline", "provenance", "compaction", "status"] },
-      query: S, scope: { type: "string", enum: ["session", "project", "all-projects"] }, sessionID: S, limit: N, maxTokens: N,
+      query: S, scope: { type: "string", enum: ["session", "project", "all-projects"] },
+      sessionID: S, sessionId: S, entityKinds: { type: "array", items: { type: "string", enum: [...RECALL_ENTITY_KINDS] } },
+      limit: N, maxTokens: N,
     }),
   },
   {
@@ -168,6 +172,14 @@ function optStringArray(raw: unknown, field: string): readonly string[] | undefi
     throw new ValidationError(`Invalid ${field}; expected string[]`, { field })
   }
   return raw as string[]
+}
+
+function optEntityKinds(raw: unknown): readonly RecallEntityKind[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw) || raw.some((item) => typeof item !== "string" || !RECALL_ENTITY_KIND_SET.has(item))) {
+    throw new ValidationError(`Invalid entityKinds; expected subset of ${RECALL_ENTITY_KINDS.join(" | ")}`, { field: "entityKinds" })
+  }
+  return raw as RecallEntityKind[]
 }
 
 function normalizeToolName(rawName: string): McpToolName {
@@ -245,17 +257,34 @@ export function createDaemonMcpHandler(deps: DaemonMcpDeps): DaemonMcpHandler {
         throw new ValidationError(`Invalid scope "${rawScope}"; expected session | project | all-projects`, { field: "scope" })
       }
       const scope = rawScope as "session" | "project" | "all-projects" | undefined
+      const entityKinds = optEntityKinds(input.entityKinds)
       const maxTokens = optInt(input.maxTokens, "maxTokens", 1)
       const limit = optInt(input.limit, "limit", 1)
-      const explicitSession = optString(input.sessionID, "sessionID")
+      const rawExplicitSession = optString(input.sessionID ?? input.sessionId, "sessionID")
+      if (rawExplicitSession !== undefined && rawExplicitSession.trim().length === 0) {
+        throw new ValidationError("Invalid sessionID; expected non-empty string", { field: "sessionID" })
+      }
+      const explicitSession = rawExplicitSession?.trim() || undefined
 
       if (action === "query") {
         const q = (optString(input.query, "query") ?? "").trim()
         if (!q) throw new ValidationError('substrate_recall({ action: "query" }) requires a non-empty query string', { field: "query" })
+        if (scope === "session" && !explicitSession) {
+          throw new ValidationError('substrate_recall({ action: "query", scope: "session" }) requires a non-empty sessionID', { field: "sessionID" })
+        }
         const res = withReadOnlyIndexDb(deps.indexDbPath, (roDb) =>
-          renderRecallSearchReadOnly(roDb, q, { limit, maxTokens: maxTokens ?? 600, sessionID: explicitSession, scope }),
+          queryRrfRecall(roDb, { query: q, limit, maxTokens: maxTokens ?? 600, sessionId: explicitSession, scope, entityKinds }),
         )
-        return out(true, action, res.markdown, { indexed: res.indexed, matchedCount: res.matchedCount, truncated: res.truncated, query: q })
+        const mergedDegraded = [...new Set([...(deps.degradedCapabilities?.() ?? []), ...res.degradedCapabilities])]
+        return out(
+          true, action, res.markdown,
+          {
+            indexed: res.indexed, matchedCount: res.matchedCount, truncated: res.truncated, query: q,
+            scope: res.scope, mode: res.mode, degradedCapabilities: mergedDegraded,
+            hits: res.hits, markdown: res.markdown, latencyMs: res.latencyMs,
+          },
+          res.tokens,
+        )
       }
 
       return withReadOnlyIndexDb(deps.indexDbPath, (roDb) => {
