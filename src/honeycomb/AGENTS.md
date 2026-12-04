@@ -1,25 +1,25 @@
 <!-- agents-md: class=subsystem -->
-# src/honeycomb — Codebase Structural Graph & Co-Change Engine
+# src/honeycomb — L1 Structural Graph, WAL Storage & Agent Intelligence
 
 **Generated:** 2026-12-04
 
 ## OVERVIEW
-Pure-Bun Tier-0 structural intelligence subsystem exposing AST symbol skeletonization, `Float64Array` PageRank centrality, and `git log` temporal co-change coupling via [`index.ts`](./index.ts). Domain terms are governed by root [`GLOSSARY.md`](../../GLOSSARY.md); target E2 decomposition lives in [`STRUCTURE.md`](../../STRUCTURE.md).
+Pure-Bun Tier-0 structural intelligence, SQLite WAL schema/outbox owner, and agent-only `substrate.intel` query engine exposed via [`index.ts`](./index.ts). Domain terms live in [`GLOSSARY.md`](../../GLOSSARY.md); module map lives in [`STRUCTURE.md`](../../STRUCTURE.md).
 
 ## MEMBER CATALOG
 | Member | Source File | Responsibility |
 |---|---|---|
-| Barrel exports | `src/honeycomb/index.ts` | Public facade for skeleton, PageRank, and co-change queries |
-| AST skeletonizer | `src/honeycomb/ast-skeleton.ts` | Depth-2 closure-factory `Bun.Transpiler` skeletonizer and JIT footer builder |
-| PageRank RepoMap | `src/honeycomb/pagerank.ts` | Pure-TS CSR `Float64Array` PageRank solver and bounded RepoMap renderer |
-| Temporal co-change | `src/honeycomb/cochange.ts` | Incremental `git log` co-change miner surfacing hidden couplings |
+| Schema & WAL repos | `schema-ddl.ts`, `outbox-repo.ts`, `watermark-repo.ts` | 15-table E2 DDL, `BEGIN IMMEDIATE`, atomic `.writer.lock`, coalesced outbox, watermarks |
+| Analyzer & skeletons | `analyzer-contract.ts`, `ts-bun-analyzer.ts`, `skeleton-renderer.ts`, `ast-skeleton.ts` | Tier-0 `CodeLanguageAnalyzer` (`Bun.Transpiler`), 3-sector parity, compact skeletons (81-LOC barrel) |
+| Agent `intel.*` | `intel-queries.ts`, `intel-drift.ts` | Strictly read-only `overview`, ranked `impact`, behavioral MinHash `similar`, and Blueprint §5 `drift` |
+| Graph & co-change | `pagerank.ts`, `cochange.ts`, `index.ts` | CSR `Float64Array` PageRank RepoMap and 3-sector `git log` temporal co-change miner |
 
-## INVARIANTS & ACCEPTED DEBT
-- **Agent-Only Persona Rule:** All PageRank, AST symbol outline, and coupling outputs belong exclusively to agent-facing tools (`substrate.intel`), never human TUI views.
-- **Zero Native Addons in Plugin Path:** Keep this subtree pure Bun (`bun:sqlite`, `Bun.Transpiler`, `node:*`); native multi-language analyzers live in the E2.5 daemon.
-- **Tracked Debt (`CTL0-04`, `CTL3-01`):** `src/honeycomb/ast-skeleton.ts` exceeds the module size ceiling and will split into analyzer-contract, ts-bun-analyzer, and skeleton-renderer modules while removing `src/`-only default filters for three-sector parity.
+## INVARIANTS
+- **Agent-Only Persona Rule:** All PageRank, AST symbol outline, similarity, and coupling outputs route exclusively to agent tools (`substrate.intel`), never human TUI views.
+- **Zero Native Addons in Plugin Path:** Keep `src/honeycomb/` 100% pure Bun (`bun:sqlite`, `Bun.Transpiler`, `node:*`); optional native Tier-1/2 analyzers live in `src/daemon/native-engines.ts`.
+- **Single-Writer WAL & Read-Only Queries:** All writes use `runImmediateTransaction` (`BEGIN IMMEDIATE`); `intel-queries.ts` and `intel-drift.ts` stay strictly `{ readonly: true }`.
 
 ## COMMANDS
 ```sh
-bun test test/ast-skeleton.test.ts test/pagerank-cochange.test.ts
+bun test test/ast-skeleton.test.ts test/pagerank-cochange.test.ts test/outbox-wal.test.ts test/intel-tools.test.ts
 ```
