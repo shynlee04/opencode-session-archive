@@ -12,9 +12,13 @@ import {
   queryCochangeCouplings, readAstSkeleton, readSymbolSlice, renderCochangeWarnings, renderRepoMap,
 } from "./honeycomb/index.ts"
 import { createBackgroundWorker, type PendingSignal, type RpcEmitHandle } from "./opencode/background-worker.ts"
+import { registerCockpitRpc, type CockpitRpcEmitHandle } from "./opencode/cockpit-rpc.ts"
 import { createHostOnboardingPublisher, registerLifecycleHooks } from "./opencode/lifecycle-hooks.ts"
 import { registerSubstrateTools } from "./opencode/tool-router.ts"
-import { SUBSTRATE_RPC_ID, substrateRpcContract, type SubstrateActionInput, type SubstrateSnapshotInput } from "./rpc.ts"
+import {
+  COCKPIT_RPC_ID, SUBSTRATE_RPC_ID, cockpitRpcContract, substrateRpcContract,
+  type SubstrateActionInput, type SubstrateSnapshotInput,
+} from "./rpc.ts"
 import {
   WorkingSetValve, applyContextHookInMemory, buildCompactionContinuationPacket, buildImplementorViewportBrief,
   computeStepWatermark, materializeSemanticDigests, querySubstrateContinuity, queryVibeNavigation,
@@ -24,8 +28,8 @@ import { formatVerificationGateLabel, renderProvenanceViewport } from "./viewpor
 
 export type { OutputFormat }
 export {
-  SUBSTRATE_RPC_ID, ValidationError, WorkingSetValve, applyContextHookInMemory, buildCompactionContinuationPacket,
-  buildImplementorViewportBrief, buildJitReadSkeletonFooter, buildSubstrateSnapshot, computeCodebasePageRank,
+  COCKPIT_RPC_ID, SUBSTRATE_RPC_ID, ValidationError, WorkingSetValve, applyContextHookInMemory, buildCompactionContinuationPacket,
+  buildImplementorViewportBrief, buildJitReadSkeletonFooter, buildSubstrateSnapshot, cockpitRpcContract, computeCodebasePageRank,
   computeStepWatermark, executeSubstrateAction, formatVerificationGateLabel, indexCodebase, materializeSemanticDigests,
   mineGitCochange, persist, queryCochangeCouplings, querySubstrateContinuity, queryVibeNavigation, readAstSkeleton,
   readSymbolSlice, reconcileProvenanceStaleness, renderCochangeWarnings, renderIntentTimeline, renderProvenanceReport,
@@ -87,8 +91,15 @@ export function createPlugin(): Plugin.Plugin {
         )
 
       if (typeof ctx.rpc?.register === "function") {
+        let cockpitRpc: CockpitRpcEmitHandle | null = null
+        let substrateRpc: RpcEmitHandle | null = null
         try {
-          rpcHandle = (await ctx.rpc.register(substrateRpcContract, {
+          cockpitRpc = await registerCockpitRpc(ctx, { activeWorktreeRoot, archiveDir, indexDbPath })
+        } catch {
+          // Ignore if cockpit RPC is already registered or unsupported in test harness
+        }
+        try {
+          substrateRpc = (await ctx.rpc.register(substrateRpcContract, {
             snapshot: async (input: SubstrateSnapshotInput) => readSnapshot(input?.sessionID),
             action: async (input: SubstrateActionInput) => {
               if (input.action === "sync") {
@@ -110,6 +121,17 @@ export function createPlugin(): Plugin.Plugin {
           })) as unknown as RpcEmitHandle
         } catch {
           // Ignore if host RPC is already registered or unsupported in test harness
+        }
+        if (substrateRpc || cockpitRpc) {
+          rpcHandle = {
+            emit(event, data) {
+              const fn = substrateRpc?.events?.emit ?? substrateRpc?.emit
+              if (typeof fn === "function") void Promise.resolve(fn(event, data)).catch(() => {})
+              const sessionID = typeof data.sessionID === "string" ? data.sessionID : undefined
+              const reason = typeof data.action === "string" && data.action.trim().length > 0 ? data.action : "updated"
+              cockpitRpc?.emitUpdated(sessionID, reason)
+            },
+          }
         }
       }
 

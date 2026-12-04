@@ -3,7 +3,6 @@ import { Plugin } from "@opencode/plugin/tui"
 import type { Route } from "@opencode/plugin/tui/context"
 import { Show, createEffect, createMemo, createRoot, createSignal, on } from "solid-js"
 import {
-  dispatchHandoffSession,
   dispatchPauseAgent,
   dispatchPermissionReply,
   dispatchSteerPrompt,
@@ -18,6 +17,8 @@ import {
   type CockpitControllerState,
   type CockpitStateEvent,
 } from "./src/control/cockpit-state.ts"
+import { createHandoffPacket, executeCrossHarnessHandoff } from "./src/control/handoff.ts"
+import { normalizeHarnessKey } from "./src/control/intent-router.ts"
 import {
   SUBSTRATE_RPC_ID,
   type CockpitPermissionDecision,
@@ -300,18 +301,45 @@ export async function setup(context: Plugin.Context): Promise<() => void> {
     }
 
     const handleConfirmHandoff = async () => {
-      const draft = state().handoffDraft
+      const current = state()
+      const draft = current.handoffDraft
       if (!draft) return
-      if (typeof dispatchClient?.session?.create === "function") {
-        const worktreeRoot = readLocationDirectory(context) ?? process.cwd()
-        const res = await dispatchHandoffSession(dispatchClient, { worktreeRoot, packet: draft })
-        if (!res.ok) {
-          context.ui?.toast?.show({ title: "Substrate", message: res.notice, variant: "error" })
-          setState((prev) => ({ ...prev, lastNotice: res.notice }))
-          return
-        }
+      const targetKey = normalizeHarnessKey(draft.targetHarnessId)
+      const targetHarness =
+        current.harnesses.find((h) => h.id === draft.targetHarnessId || normalizeHarnessKey(h.id) === targetKey) ??
+        draft.targetHarnessId
+      const focusPaths = [...new Set([...draft.verifiedFiles, ...draft.unverifiedFiles])].slice(0, 6)
+      const packet = createHandoffPacket({
+        targetHarnessId: draft.targetHarnessId,
+        targetHarnessLabel: draft.targetHarnessLabel,
+        goal: draft.goal,
+        agents: current.agents,
+        checksFresh: current.checksFresh,
+        verifiedFiles: draft.verifiedFiles,
+        unverifiedFiles: draft.unverifiedFiles,
+        blockers: draft.blockers,
+        intentPivots: current.timeline.slice(-5).map((entry) => ({ kind: entry.kind, summary: entry.summary })),
+        focusSpans: focusPaths.map((filePath) => ({ path: filePath, startLine: 1, endLine: 1 })),
+        confirmed: true,
+        maxTokenBudget: draft.maxTokenBudget,
+      })
+      const worktreeRoot = readLocationDirectory(context) ?? process.cwd()
+      const res = await executeCrossHarnessHandoff({
+        packet,
+        targetHarness,
+        worktreeRoot,
+        client: dispatchClient,
+      })
+      if (!res.ok) {
+        context.ui?.toast?.show({ title: "Substrate", message: res.notice, variant: "error" })
+        setState((prev) => ({ ...prev, lastNotice: res.notice }))
+        return
+      }
+      if (res.mode === "staged_copyable") {
+        context.ui?.toast?.show({ title: "Substrate", message: res.notice, variant: "info" })
       }
       dispatchEvent({ type: "confirm_handoff" })
+      setState((prev) => ({ ...prev, lastNotice: res.notice }))
     }
 
     const openFullScreen = (initialTab?: CockpitTabId, openPrompt?: boolean, sessionID = viewedSessionID()) => {

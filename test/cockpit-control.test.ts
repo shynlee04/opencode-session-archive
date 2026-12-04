@@ -46,6 +46,14 @@ import {
   type DispatchPermissionReplyInput,
   type DispatchSteerPromptInput,
 } from "../src/control/action-dispatch.ts"
+import { createPlugin } from "../src/plugin.ts"
+import { DEFAULT_ACP_REGISTRY_DIR } from "../src/registry/acp-registry.ts"
+import { initSyncDatabase } from "../src/honeycomb/schema-ddl.ts"
+import { recordVerificationReceipt } from "../src/governance/closeout-gate.ts"
+import { synthesizeErrorPattern } from "../src/kb/error-patterns.ts"
+import { ensureContinuitySchema } from "../src/viewports/continuity.ts"
+import { ensureSemanticDigestSchema } from "../src/viewports/semantic-digest.ts"
+import type { Plugin } from "@opencode/plugin"
 
 // Compile-time guard: banned mechanical telemetry keys must NOT exist on CockpitSnapshot.
 type BannedMechanicalKeys =
@@ -940,7 +948,10 @@ function resolveOpenCodeBinary(): string {
   throw new Error("OpenCode v2.4.4 binary not found; install opencode or set OPENCODE_BIN")
 }
 
-async function startIsolatedOpenCodeServer() {
+async function startIsolatedOpenCodeServer(options?: {
+  readonly configContent?: string
+  readonly extraEnv?: Readonly<Record<string, string>>
+}) {
   const sandboxRoot = mkdtempSync(path.join(tmpdir(), "substrate-ctl1-e21-"))
   const workdir = path.join(sandboxRoot, "repo")
   mkdirSync(workdir, { recursive: true })
@@ -960,11 +971,12 @@ async function startIsolatedOpenCodeServer() {
       XDG_STATE_HOME: path.join(sandboxRoot, "state"),
       XDG_CACHE_HOME: path.join(sandboxRoot, "cache"),
       OPENCODE_CONFIG_DIR: path.join(sandboxRoot, "config"),
-      OPENCODE_CONFIG_CONTENT: "{}",
+      OPENCODE_CONFIG_CONTENT: options?.configContent ?? "{}",
       OPENCODE_CONFIG_PROJECT_DISABLE: "1",
       OPENCODE_DISABLE_FILEWATCHER: "1",
       OPENCODE_DISABLE_MODELS_FETCH: "1",
       OPENCODE_PASSWORD: password,
+      ...(options?.extraEnv ?? {}),
     },
   })
 
@@ -1013,11 +1025,12 @@ async function startIsolatedOpenCodeServer() {
     if (typeof url !== "string" || !url.startsWith("http")) {
       throw new Error(`Unexpected opencode serve payload: ${readyLine}`)
     }
+    const authHeader = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`
     const client = OpenCode.make({
       baseUrl: url,
-      headers: { Authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}` },
+      headers: { Authorization: authHeader },
     })
-    return { client, workdir, sandboxRoot, stop }
+    return { client, url, authHeader, workdir, sandboxRoot, stop }
   } catch (error) {
     await stop()
     throw error
@@ -1389,4 +1402,385 @@ describe("CTL1-01 Slice 3: @opencode/client@2.4.4 dispatch adapters, async [y] r
       await server.stop()
     }
   }, 25_000)
+})
+
+function makeFixtureRegistryDir(root: string): string {
+  const regDir = path.join(root, "acp-registry")
+  mkdirSync(regDir, { recursive: true })
+  writeFileSync(
+    path.join(regDir, "registry.json"),
+    JSON.stringify({
+      agents: [
+        {
+          id: "opencode",
+          name: "OpenCode",
+          version: "2.4.4",
+          description: "Lead coordinator harness",
+          distribution: { binary: { "darwin-aarch64": { archive: "https://example.invalid/oc.tar.gz", cmd: "opencode", args: ["acp"] } } },
+        },
+        {
+          id: "devin",
+          name: "Devin",
+          version: "3000.16.11",
+          description: "Devin ACP worker",
+          distribution: { binary: { "darwin-aarch64": { archive: "https://example.invalid/devin.tar.gz", cmd: "devin", args: ["acp"] } } },
+        },
+        {
+          id: "cursor",
+          name: "Cursor",
+          version: "0.49.0",
+          description: "Cursor CLI",
+          distribution: { npx: { package: "@cursor/acp" } },
+        },
+        {
+          id: "vtcode",
+          name: "VT Code",
+          version: "0.9.0",
+          description: "Quarantined agent",
+          distribution: { npx: { package: "@vtcode/acp" } },
+        },
+      ],
+    }),
+    "utf8",
+  )
+  writeFileSync(
+    path.join(regDir, "quarantine.json"),
+    JSON.stringify({ vtcode: "Blocked in registry quarantine.json" }),
+    "utf8",
+  )
+  mkdirSync(path.join(regDir, ".protocol-matrix"), { recursive: true })
+  writeFileSync(
+    path.join(regDir, ".protocol-matrix", "latest.json"),
+    JSON.stringify({
+      generatedAt: "2026-12-04T00:00:00.000Z",
+      agents: [
+        { id: "opencode", protocolVersion: 1, initialize: { status: "success" }, authMethods: ["oauth"] },
+        { id: "devin", protocolVersion: 1, initialize: { status: "success" }, authMethods: ["oauth"] },
+      ],
+    }),
+    "utf8",
+  )
+  return regDir
+}
+
+describe("Live Cockpit RPC wiring: dual registration, read-only snapshot, handlers & live OpenCode v2.4.4 HTTP 200", () => {
+  test("plugin registers both cockpitRpcContract and substrateRpcContract, keeps cold repos read-only, enforces quarantine refusal, and serves all 5 cockpit RPC methods", async () => {
+    const tmpRoot = mkdtempSync(path.join(tmpdir(), "substrate-cockpit-rpc-"))
+    const prevRegEnv = process.env.HIVEMIND_ACP_REGISTRY_DIR
+    try {
+      const regDir = makeFixtureRegistryDir(tmpRoot)
+      process.env.HIVEMIND_ACP_REGISTRY_DIR = regDir
+
+      // Seed a mismatched pin in opencode.json + node_modules to prove live L3 pin-drift nudges hydrate in 3:Actions
+      mkdirSync(path.join(tmpRoot, "node_modules", "@opencode", "plugin"), { recursive: true })
+      writeFileSync(
+        path.join(tmpRoot, "node_modules", "@opencode", "plugin", "package.json"),
+        JSON.stringify({ name: "@opencode/plugin", version: "2.4.4" }),
+        "utf8",
+      )
+      writeFileSync(
+        path.join(tmpRoot, "opencode.json"),
+        JSON.stringify({
+          references: {
+            "opencode-v2": {
+              repository: "anomalyco/opencode",
+              description: "Pinned to @opencode/plugin@2.4.1",
+            },
+          },
+        }),
+        "utf8",
+      )
+
+      const registered = new Map<string, { readonly def: unknown; readonly handlers: Record<string, (input: any) => Promise<any>> }>()
+      const emittedEvents: Array<{ readonly rpcId: string; readonly event: string; readonly data: Record<string, unknown> }> = []
+      const promptCalls: Array<Record<string, unknown>> = []
+      const createCalls: Array<Record<string, unknown>> = []
+      const interruptCalls: Array<Record<string, unknown>> = []
+      const permissionReplies: Array<Record<string, unknown>> = []
+
+      const fakeCtx = {
+        options: {},
+        location: { project: { id: "proj_rpc", canonical: tmpRoot }, worktree: tmpRoot, directory: tmpRoot },
+        session: {
+          hook: async () => ({ dispose: async () => {} }),
+          context: async () => [],
+          get: async (sessionID: string) => ({ id: sessionID, parentID: null }),
+          create: async (input: Record<string, unknown>) => {
+            createCalls.push(input)
+            return { id: "ses_fresh_handoff_live_1", title: String(input?.title ?? "Handoff") }
+          },
+          prompt: async (input: Record<string, unknown>) => {
+            promptCalls.push(input)
+            return { id: "msg_live_1", delivery: String(input?.delivery ?? "steer") }
+          },
+          interrupt: async (input: Record<string, unknown>) => {
+            interruptCalls.push(input)
+            return { interrupted: true }
+          },
+          instructions: { entry: { put: async () => {} } },
+        },
+        permission: {
+          reply: async (input: Record<string, unknown>) => {
+            permissionReplies.push(input)
+          },
+        },
+        event: {
+          subscribe: async () => ({
+            [Symbol.asyncIterator]() {
+              return {
+                next: () => new Promise<IteratorResult<unknown>>(() => {}),
+                return: async () => ({ value: undefined, done: true }),
+              }
+            },
+          }),
+        },
+        tool: {
+          hook: async () => ({ dispose: async () => {} }),
+          transform: async () => ({ dispose: async () => {} }),
+        },
+        rpc: {
+          register: async (def: { id: string }, handlers: Record<string, (input: any) => Promise<any>>) => {
+            registered.set(def.id, { def, handlers })
+            return {
+              dispose: async () => {},
+              events: {
+                emit: async (event: string, data: Record<string, unknown>) => {
+                  emittedEvents.push({ rpcId: def.id, event, data })
+                },
+              },
+            }
+          },
+        },
+      }
+
+      const pluginInstance = createPlugin()
+      const cleanup = await pluginInstance.setup(fakeCtx as unknown as Plugin.Context)
+      try {
+        // 1. Both RPC contracts registered under distinct IDs
+        expect(registered.has(COCKPIT_RPC_ID)).toBe(true)
+        expect(registered.has(SUBSTRATE_RPC_ID)).toBe(true)
+        const cockpitHandlers = registered.get(COCKPIT_RPC_ID)!.handlers
+
+        // 2. Cold-repo cockpit:snapshot returns real agents, timeline, actions (pin-drift + readiness), harnesses (with quarantine) & creates ZERO index.sqlite
+        const indexDbPath = path.join(tmpRoot, ".session-archive", "index.sqlite")
+        const snap = (await cockpitHandlers[COCKPIT_RPC.snapshot]!({ sessionID: "ses_cold_1" })) as CockpitSnapshot
+        expect(existsSync(indexDbPath)).toBe(false)
+        expect(snap.agents.length).toBeGreaterThanOrEqual(1)
+        expect(snap.timeline.length).toBeGreaterThanOrEqual(1)
+        expect(snap.harnesses.some((h) => h.id === "vtcode" && h.quarantined && h.readiness === "Quarantined")).toBe(true)
+        expect(snap.harnesses.some((h) => h.id === "opencode")).toBe(true)
+        expect(snap.actions.some((a) => a.id.startsWith("nudge:pin-drift:"))).toBe(true)
+        expect(snap.footerPillText.length).toBeLessThanOrEqual(MAX_FOOTER_PILL_CHARS)
+
+        const serialized = JSON.stringify(snap)
+        for (const banned of BANNED_HUMAN_STRINGS) {
+          expect(serialized.includes(banned)).toBe(false)
+        }
+
+        // 3. Fallback catalog works cleanly when registry dir does not exist (zero crash, zero network)
+        process.env.HIVEMIND_ACP_REGISTRY_DIR = path.join(tmpRoot, "does-not-exist-registry")
+        const fallbackSnap = (await cockpitHandlers[COCKPIT_RPC.snapshot]!({})) as CockpitSnapshot
+        expect(fallbackSnap.harnesses.length).toBeGreaterThanOrEqual(6)
+        expect(fallbackSnap.harnesses.some((h) => h.id === "opencode")).toBe(true)
+        expect(fallbackSnap.harnesses.some((h) => h.id === "devin")).toBe(true)
+        process.env.HIVEMIND_ACP_REGISTRY_DIR = regDir
+
+        // 4. cockpit:handoff refuses Quarantined targets, executes Tier-1 live session.create + prompt, and stages Tier-2 portable bundles
+        const refusedQuarantined = await cockpitHandlers[COCKPIT_RPC.handoff]!({
+          targetHarnessId: "vtcode",
+          confirm: true,
+        })
+        expect(refusedQuarantined.ok).toBe(false)
+        expect(refusedQuarantined.notice).toContain("Quarantined")
+        expect(createCalls.length).toBe(0)
+
+        const previewHandoff = await cockpitHandlers[COCKPIT_RPC.handoff]!({
+          targetHarnessId: "opencode",
+          confirm: false,
+        })
+        expect(previewHandoff.ok).toBe(true)
+        expect(previewHandoff.packet).not.toBeNull()
+        expect(previewHandoff.packet.tokenEstimate).toBeLessThan(1200)
+        expect(previewHandoff.packet.transplantedForeignSessionId).toBe(false)
+        expect(createCalls.length).toBe(0)
+
+        const tier1Live = await cockpitHandlers[COCKPIT_RPC.handoff]!({
+          targetHarnessId: "opencode",
+          confirm: true,
+        })
+        expect(tier1Live.ok).toBe(true)
+        expect(createCalls.length).toBe(1)
+        expect(promptCalls.length).toBe(1)
+        expect(String(promptCalls[0]!.text)).toContain("## Goal")
+        expect(String(promptCalls[0]!.text)).not.toContain("ses_cold_1")
+
+        const tier2Staged = await cockpitHandlers[COCKPIT_RPC.handoff]!({
+          targetHarnessId: "cursor",
+          confirm: true,
+        })
+        expect(tier2Staged.ok).toBe(true)
+        expect(tier2Staged.notice).toContain("Staged copyable handoff packet")
+        expect(createCalls.length).toBe(1)
+
+        // 5. cockpit:steer routes NL input through routeNaturalLanguageIntent & dispatches ctx.session.prompt
+        const steerOk = await cockpitHandlers[COCKPIT_RPC.steer]!({
+          sessionID: "ses_cold_1",
+          naturalLanguageInput: "Ask Lead to review recent diffs and run impacted tests",
+        })
+        expect(steerOk.ok).toBe(true)
+        expect(steerOk.route.kind).toBe("steer")
+        expect(steerOk.dispatched).toBe(true)
+        expect(promptCalls.length).toBe(2)
+
+        const steerClarify = await cockpitHandlers[COCKPIT_RPC.steer]!({
+          naturalLanguageInput: "do the thing",
+        })
+        expect(steerClarify.ok).toBe(false)
+        expect(steerClarify.route.kind).toBe("clarify")
+        expect(steerClarify.dispatched).toBe(false)
+
+        // 6. cockpit:pauseAgent dispatches ctx.session.interrupt
+        const pauseRes = await cockpitHandlers[COCKPIT_RPC.pauseAgent]!({
+          agentId: "lead-opencode",
+          sessionID: "ses_cold_1",
+        })
+        expect(pauseRes.ok).toBe(true)
+        expect(pauseRes.interrupted).toBe(true)
+        expect(interruptCalls.length).toBe(1)
+
+        // 7. cockpit:resolveAction runs real impacted tests and returns honest VerificationReceiptRecord
+        const runPass = await cockpitHandlers[COCKPIT_RPC.resolveAction]!({
+          actionId: "nudge:custom-check",
+          decision: "run_tests",
+          message: undefined,
+        })
+        expect(runPass.receipt).toBeDefined()
+        expect(["resolved", "failed"]).toContain(runPass.status)
+
+        // 8. Indexed workspace with recurring KB error pattern hydrates 3:Actions read-only without mutating index.sqlite
+        const rwDb = initSyncDatabase(indexDbPath)
+        try {
+          ensureContinuitySchema(rwDb)
+          ensureSemanticDigestSchema(rwDb)
+          writeFileSync(path.join(tmpRoot, "app.ts"), "export const v = 1\n", "utf8")
+          const failRec = recordVerificationReceipt(rwDb, {
+            receiptId: "rcpt_fail_kb",
+            sessionId: "ses_idx_1",
+            canonicalRoot: tmpRoot,
+            testCommand: "bun test",
+            exitCode: 1,
+            reqAnchors: ["REQ-CTL-09"],
+            executedAt: 1000,
+          })
+          writeFileSync(path.join(tmpRoot, "app.ts"), "export const v = 2\n", "utf8")
+          const passRec = recordVerificationReceipt(rwDb, {
+            receiptId: "rcpt_pass_kb",
+            sessionId: "ses_idx_1",
+            canonicalRoot: tmpRoot,
+            testCommand: "bun test",
+            exitCode: 0,
+            reqAnchors: ["REQ-CTL-09"],
+            executedAt: 2000,
+          })
+          synthesizeErrorPattern(rwDb, {
+            failingReceiptId: failRec.receiptUri,
+            passingReceiptId: passRec.receiptUri,
+            rawErrorOutput: "TypeError: Cannot read properties of undefined (reading 'id')",
+            changedFiles: ["app.ts"],
+            repairDiffSummary: "Guard null session lookup before reading id",
+          })
+        } finally {
+          rwDb.close()
+        }
+
+        const idxSnap = (await cockpitHandlers[COCKPIT_RPC.snapshot]!({ sessionID: "ses_idx_1" })) as CockpitSnapshot
+        expect(idxSnap.actions.some((a) => a.id.startsWith("nudge:error-pattern:"))).toBe(true)
+        expect(idxSnap.lastReceipt?.exitCode).toBe(0)
+
+        // 9. Background sync notifies BOTH substrate:updated AND cockpit:updated
+        const substrateHandlers = registered.get(SUBSTRATE_RPC_ID)!.handlers
+        await substrateHandlers.action!({ action: "sync", sessionID: "ses_idx_1" })
+        expect(emittedEvents.some((e) => e.rpcId === SUBSTRATE_RPC_ID && e.event === "substrate:updated")).toBe(true)
+        expect(emittedEvents.some((e) => e.rpcId === COCKPIT_RPC_ID && e.event === COCKPIT_UPDATED_EVENT)).toBe(true)
+      } finally {
+        if (typeof cleanup === "function") await cleanup()
+      }
+    } finally {
+      if (prevRegEnv === undefined) delete process.env.HIVEMIND_ACP_REGISTRY_DIR
+      else process.env.HIVEMIND_ACP_REGISTRY_DIR = prevRegEnv
+      rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test("Live OpenCode v2.4.4 HTTP 200 gate: POST /api/rpc/hivemind-substrate-cockpit/cockpit:snapshot returns real agents, timeline, actions & harnesses with zero HTTP 400", async () => {
+    const repoRoot = path.resolve(import.meta.dir, "..")
+    const server = await startIsolatedOpenCodeServer({
+      configContent: JSON.stringify({
+        plugins: [{ package: repoRoot }],
+      }),
+      extraEnv: existsSync(DEFAULT_ACP_REGISTRY_DIR)
+        ? { HIVEMIND_ACP_REGISTRY_DIR: DEFAULT_ACP_REGISTRY_DIR }
+        : {},
+    })
+    try {
+      const info = await server.client.server.info()
+      expect(info.version).toBe("2.4.4")
+
+      // Wait for cold-location plugin activation on OpenCode v2.4.4 so hivemind-substrate registers its RPC handlers
+      const activateDeadline = Date.now() + 8_000
+      let pluginActive = false
+      while (Date.now() < activateDeadline) {
+        const list = await server.client.plugin.list({ location: { directory: server.workdir } })
+        if (list.data.some((p) => p.id === SUBSTRATE_RPC_ID && p.state.status === "active")) {
+          pluginActive = true
+          break
+        }
+        await new Promise((r) => setTimeout(r, 80))
+      }
+      expect(pluginActive).toBe(true)
+
+      // 1. Direct HTTP POST /api/rpc/hivemind-substrate-cockpit/cockpit:snapshot returns HTTP 200 (never 400!)
+      const rawRes = await fetch(
+        `${server.url}/api/rpc/${COCKPIT_RPC_ID}/${COCKPIT_RPC.snapshot}?location[directory]=${encodeURIComponent(server.workdir)}`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: server.authHeader,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ input: {} }),
+        },
+      )
+      expect(rawRes.status).toBe(200)
+      const body = (await rawRes.json()) as { readonly output?: CockpitSnapshot }
+      const snap = body.output
+      expect(snap).toBeDefined()
+      expect(Array.isArray(snap!.agents)).toBe(true)
+      expect(snap!.agents.length).toBeGreaterThanOrEqual(1)
+      expect(Array.isArray(snap!.timeline)).toBe(true)
+      expect(snap!.timeline.length).toBeGreaterThanOrEqual(1)
+      expect(Array.isArray(snap!.actions)).toBe(true)
+      expect(snap!.actions.length).toBeGreaterThanOrEqual(1)
+      expect(Array.isArray(snap!.harnesses)).toBe(true)
+      expect(snap!.harnesses.length).toBeGreaterThanOrEqual(6)
+
+      // 2. Typed @opencode/client RPC caller also succeeds cleanly on the same live server
+      const rpcClient = server.client.rpc(cockpitRpcContract)
+      const typedSnap = await rpcClient[COCKPIT_RPC.snapshot]({}, { location: { directory: server.workdir } })
+      expect(typedSnap.agents.length).toBeGreaterThanOrEqual(1)
+      expect(typedSnap.harnesses.length).toBeGreaterThanOrEqual(6)
+      expect(typedSnap.footerPillText.length).toBeLessThanOrEqual(MAX_FOOTER_PILL_CHARS)
+
+      // 3. Cold-repo zero-write invariant held on live server
+      expect(existsSync(path.join(server.workdir, ".session-archive", "index.sqlite"))).toBe(false)
+
+      // 4. Zero banned mechanical telemetry leaked on live snapshot
+      const serialized = JSON.stringify(typedSnap)
+      for (const banned of BANNED_HUMAN_STRINGS) {
+        expect(serialized.includes(banned)).toBe(false)
+      }
+    } finally {
+      await server.stop()
+    }
+  }, 30_000)
 })

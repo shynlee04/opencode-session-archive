@@ -1067,15 +1067,24 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
     expect(valveBarrel!.content).not.toMatch(/\bfunction\s+estimateTokens\s*\(/)
   })
 
-  test("CTL0-06: src/plugin.ts < 250 LOC and src/opencode/{tool-router,lifecycle-hooks,background-worker}.ts + src/cli.ts + src/cli-renderers.ts stay < 600 LOC", () => {
+  test("CTL0-06: src/plugin.ts < 250 LOC and all src/opencode/*.ts + src/cli.ts + src/cli-renderers.ts stay < 600 LOC with zero @opencode/* runtime imports", () => {
     const pluginFile = activeFiles.find((f) => f.relPath === "src/plugin.ts")
     expect(pluginFile).toBeDefined()
     expect(countLoc(pluginFile!.content)).toBeLessThan(250)
+
+    const opencodeFiles = activeFiles.filter((f) => f.relPath.startsWith("src/opencode/"))
+    expect(opencodeFiles.map((f) => f.relPath)).toContain("src/opencode/cockpit-rpc.ts")
+    for (const file of opencodeFiles) {
+      expect(countLoc(file.content)).toBeLessThan(600)
+      const refs = extractModuleReferences(file.relPath, file.content)
+      expect(refs.filter((r) => !r.isStatementTypeOnly && r.specifier.startsWith("@opencode/"))).toEqual([])
+    }
 
     for (const relPath of [
       "src/opencode/tool-router.ts",
       "src/opencode/lifecycle-hooks.ts",
       "src/opencode/background-worker.ts",
+      "src/opencode/cockpit-rpc.ts",
       "src/cli.ts",
       "src/cli-renderers.ts",
     ]) {
