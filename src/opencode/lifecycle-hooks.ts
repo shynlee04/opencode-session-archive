@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs"
+import path from "node:path"
 import type { Database } from "bun:sqlite"
 import type { Plugin } from "@opencode/plugin"
 import { JIT_SKELETON_MARKER, estimateTokens, normalizeRepoPath, resolveDiskPath } from "../archive/primitives.ts"
@@ -10,17 +11,28 @@ import {
   safeQueryGet,
   withReadOnlyIndexDb,
 } from "../cli-renderers.ts"
+import { synthesizeL2OnboardingBlock } from "../governance/onboarding.ts"
 import { skeletonizeFile } from "../honeycomb/ast-skeleton.ts"
 import {
+  MAX_ONBOARDING_ENTRY_TOKENS,
   SUBSTRATE_ONBOARDING_ENTRY_KEY,
   applyCompactionYieldGuard,
   createOnboardingPublisher,
   extractPatchFiles,
   type CompactionHookEventLike,
   type ContextHookEventLike,
+  type InstructionsEntryPutFn,
   type WorkingSetValve,
 } from "../viewports/index.ts"
 import type { PendingSignal, SubstrateBackgroundWorker } from "./background-worker.ts"
+
+export interface HostOnboardingPublisherOptions {
+  readonly projectRoot?: string
+  readonly indexDbPath?: string
+  readonly activeSlice?: string
+  readonly activeTicketId?: string
+  readonly maxTokens?: number
+}
 
 export interface LifecycleHooksDeps {
   readonly activeWorktreeRoot: string
@@ -233,14 +245,126 @@ export function buildJitReadSkeletonFooterReadOnly(
   return estimateTokens(footer) <= maxTokens ? footer : boundMarkdownToTokens(assembled, maxTokens).markdown
 }
 
-export function createHostOnboardingPublisher(ctx: Plugin.Context): ((sessionID: string, value: string) => Promise<void>) | undefined {
+const TICKET_ID_HINT_RE = /(?<![A-Za-z0-9_-])([A-Z][A-Z0-9]{0,7}(?:-[A-Z][A-Z0-9]{0,7})?-\d{2,})(?![A-Za-z0-9_-])/gi
+const EXCLUDED_TICKET_PREFIXES = new Set(["REQ", "ADR", "SPEC", "VS", "DEC", "US"])
+const SLICE_HINT_RE = /\b(VS-\d+|E2\.\d+)\b/i
+
+interface SessionOnboardingHint {
+  readonly activeTicketId?: string
+  readonly activeSlice?: string
+}
+
+interface SharedHostOnboardingState {
+  readonly publisher: ReturnType<typeof createOnboardingPublisher>
+  readonly sessionHints: Map<string, SessionOnboardingHint>
+}
+
+const hostOnboardingStates = new WeakMap<Plugin.Context, SharedHostOnboardingState>()
+
+function resolveHostEntryPut(ctx: Plugin.Context): InstructionsEntryPutFn | undefined {
   const entryPut = (ctx.session as unknown as {
-    instructions?: { entry?: { put?: (input: { sessionID: string; key: string; value: string }) => Promise<void> } }
+    instructions?: { entry?: { put?: InstructionsEntryPutFn } }
   })?.instructions?.entry?.put
-  if (typeof entryPut !== "function") return undefined
-  const publisher = createOnboardingPublisher((input) => entryPut(input))
-  return async (sessionID: string, value: string) => {
-    await publisher.publish({ sessionID, key: SUBSTRATE_ONBOARDING_ENTRY_KEY, value })
+  return typeof entryPut === "function" ? (input) => entryPut(input) : undefined
+}
+
+function getSharedHostOnboardingState(ctx: Plugin.Context): SharedHostOnboardingState | undefined {
+  const existing = hostOnboardingStates.get(ctx)
+  if (existing) return existing
+  const entryPut = resolveHostEntryPut(ctx)
+  if (!entryPut) return undefined
+  const state: SharedHostOnboardingState = {
+    publisher: createOnboardingPublisher(entryPut),
+    sessionHints: new Map(),
+  }
+  hostOnboardingStates.set(ctx, state)
+  return state
+}
+
+function resolveHostWorkspacePaths(
+  ctx: Plugin.Context,
+  options?: HostOnboardingPublisherOptions,
+): { readonly projectRoot: string; readonly indexDbPath: string } {
+  const loc = (ctx.location ?? {}) as unknown as {
+    project?: { canonical?: string }
+    worktree?: string
+    directory?: string
+  }
+  const canonicalRoot = loc.project?.canonical || loc.worktree || loc.directory || process.cwd()
+  const projectRoot = options?.projectRoot || loc.worktree || loc.directory || canonicalRoot
+  if (options?.indexDbPath) return { projectRoot, indexDbPath: options.indexDbPath }
+  const dir = typeof ctx.options?.dir === "string" ? ctx.options.dir : undefined
+  const archiveDir = !dir
+    ? path.join(canonicalRoot, ".session-archive")
+    : path.isAbsolute(dir)
+      ? path.resolve(dir)
+      : path.resolve(canonicalRoot, dir)
+  return { projectRoot, indexDbPath: path.join(archiveDir, "index.sqlite") }
+}
+
+function extractCompactOnboardingHints(rawValue: string | undefined): readonly string[] {
+  if (!rawValue || rawValue.trim().length === 0) return []
+  const hints: string[] = []
+  for (const rawLine of rawValue.split(/\r?\n/)) {
+    const line = rawLine.trim().replace(/^-\s*/, "")
+    if (!line || line.startsWith("## ") || line.startsWith("Workspace:") || line.startsWith("Tools:")) continue
+    hints.push(line)
+    if (hints.length >= 2) break
+  }
+  return hints
+}
+
+function extractPromptTransitionHints(prompt: unknown): SessionOnboardingHint {
+  const text =
+    typeof prompt === "string"
+      ? prompt
+      : prompt && typeof prompt === "object" && typeof (prompt as { text?: unknown }).text === "string"
+        ? (prompt as { text: string }).text
+        : ""
+  if (!text) return {}
+  let activeTicketId: string | undefined
+  for (const match of text.matchAll(TICKET_ID_HINT_RE)) {
+    const candidate = match[1]!.toUpperCase()
+    if (EXCLUDED_TICKET_PREFIXES.has(candidate.split("-", 1)[0]!)) continue
+    activeTicketId = candidate
+    break
+  }
+  const sliceMatch = SLICE_HINT_RE.exec(text)
+  return {
+    ...(activeTicketId ? { activeTicketId } : {}),
+    ...(sliceMatch ? { activeSlice: sliceMatch[1]!.toUpperCase() } : {}),
+  }
+}
+
+export function createHostOnboardingPublisher(
+  ctx: Plugin.Context,
+  options?: HostOnboardingPublisherOptions,
+): ((sessionID: string, value?: string) => Promise<void>) | undefined {
+  const onboardingState = getSharedHostOnboardingState(ctx)
+  if (!onboardingState) return undefined
+  const { projectRoot, indexDbPath } = resolveHostWorkspacePaths(ctx, options)
+  const maxTokens = options?.maxTokens ?? MAX_ONBOARDING_ENTRY_TOKENS
+
+  return async (sessionID: string, value?: string) => {
+    const extraHints = extractCompactOnboardingHints(value)
+    const stickyHint = onboardingState.sessionHints.get(sessionID)
+    // Open index.sqlite strictly { readonly: true } (when present) and close before awaiting entry.put.
+    const synthesized = withReadOnlyIndexDb(indexDbPath, (roDb) =>
+      synthesizeL2OnboardingBlock({
+        projectRoot,
+        db: roDb,
+        activeSlice: options?.activeSlice ?? stickyHint?.activeSlice,
+        activeTicketId: options?.activeTicketId ?? stickyHint?.activeTicketId,
+        extraHints,
+        maxTokens,
+      }),
+    )
+    await onboardingState.publisher.publish({
+      sessionID,
+      key: SUBSTRATE_ONBOARDING_ENTRY_KEY,
+      value: synthesized.markdown,
+      maxTokens,
+    })
   }
 }
 
@@ -261,7 +385,42 @@ export async function registerLifecycleHooks(ctx: Plugin.Context, deps: Lifecycl
       }
     })
 
-    // 2. Read-only compaction continuity hook yielding on event.result or Steward-owned providers
+    // 2. Async prompt-transition L2 onboarding publisher (runs before context hook; never touches event.system[0])
+    const onboardingState = getSharedHostOnboardingState(ctx)
+    if (onboardingState) {
+      await ctx.session.hook("prompt", async (event) => {
+        const promptEvt = event as unknown as { readonly sessionID?: string; readonly prompt?: unknown }
+        const sessionID = typeof promptEvt.sessionID === "string" ? promptEvt.sessionID : ""
+        if (!sessionID) return
+        try {
+          const extracted = extractPromptTransitionHints(promptEvt.prompt)
+          let activeHint = onboardingState.sessionHints.get(sessionID)
+          if (extracted.activeTicketId || extracted.activeSlice) {
+            activeHint = extracted
+            onboardingState.sessionHints.set(sessionID, extracted)
+          }
+          const synthesized = withReadOnlyIndexDb(deps.indexDbPath, (roDb) =>
+            synthesizeL2OnboardingBlock({
+              projectRoot: deps.activeWorktreeRoot,
+              db: roDb,
+              activeTicketId: activeHint?.activeTicketId,
+              activeSlice: activeHint?.activeSlice,
+              maxTokens: MAX_ONBOARDING_ENTRY_TOKENS,
+            }),
+          )
+          await onboardingState.publisher.publish({
+            sessionID,
+            key: SUBSTRATE_ONBOARDING_ENTRY_KEY,
+            value: synthesized.markdown,
+            maxTokens: MAX_ONBOARDING_ENTRY_TOKENS,
+          })
+        } catch {
+          // Non-fatal async onboarding refresh
+        }
+      })
+    }
+
+    // 3. Read-only compaction continuity hook yielding on event.result or Steward-owned providers
     await ctx.session.hook("compaction", (event) => {
       const compEvent = event as unknown as CompactionHookEventLike
       applyCompactionYieldGuard(compEvent, () => {
@@ -289,7 +448,7 @@ export async function registerLifecycleHooks(ctx: Plugin.Context, deps: Lifecycl
     })
   }
 
-  // 3. Read-only JIT read skeleton footer + write/edit ledger & outbox enqueue
+  // 4. Read-only JIT read skeleton footer + write/edit ledger & outbox enqueue
   if (typeof ctx.tool?.hook === "function") {
     await ctx.tool.hook("execute.after", (event) => {
       if (event.status !== "completed") return

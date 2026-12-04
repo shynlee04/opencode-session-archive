@@ -953,4 +953,15 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
     expect(countLoc(continuityBarrel!.content)).toBeLessThan(150)
   })
 
+  test("CTL4-01: src/governance/*.ts stay < 600 LOC with zero @opencode/* runtime imports", () => {
+    const govFiles = activeFiles.filter((f) => f.relPath.startsWith("src/governance/"))
+    expect(govFiles.map((f) => f.relPath)).toContain("src/governance/readiness.ts")
+    expect(govFiles.map((f) => f.relPath)).toContain("src/governance/frontmatter-graph.ts")
+    expect(govFiles.map((f) => f.relPath)).toContain("src/governance/onboarding.ts")
+    for (const file of govFiles) {
+      expect(countLoc(file.content)).toBeLessThan(600)
+      const refs = extractModuleReferences(file.relPath, file.content)
+      expect(refs.filter((r) => !r.isStatementTypeOnly && r.specifier.startsWith("@opencode/"))).toEqual([])
+    }
+  })
 })

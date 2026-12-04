@@ -1,0 +1,45 @@
+export {
+  ANTIGRAVITY_BRIDGE_MANIFESTS,
+  REQUIRED_WORKFLOW_DOCS,
+  STATE_MAX_LINES,
+  assessGovernanceReadiness,
+  parseJsonc,
+  stripJsoncCommentsAndTrailingCommas,
+  type GovernanceCheckCategory,
+  type GovernanceCheckItem,
+  type GovernanceReadinessReport,
+  type GovernanceReadinessStatus,
+  type GovernanceReferencesSummary,
+  type StateLineBudgetSummary,
+  type TildePathViolation,
+} from "./readiness.ts"
+
+export {
+  L2_DRIFT_AUDIT_EFFECT_TYPE,
+  isSupersededGovernanceStatus,
+  parseYamlFrontmatter,
+  processL2DriftOutboxEffect,
+  runL2DriftAudit,
+  scanGovernanceDocs,
+  syncGovernanceGraph,
+  type GovernanceAnchorDrift,
+  type GovernanceBrokenEdge,
+  type GovernanceEdgeRelation,
+  type GovernanceGraphSyncReport,
+  type L2DriftAuditReport,
+  type L2DriftOutboxResult,
+  type ParsedYamlFrontmatter,
+  type ScannedGovernanceDoc,
+  type UnverifiedReqAnchor,
+} from "./frontmatter-graph.ts"
+
+export {
+  createL2OnboardingTransitionPublisher,
+  publishL2OnboardingTransition,
+  synthesizeL2OnboardingBlock,
+  type L2OnboardingPointers,
+  type PublishL2OnboardingTransitionInput,
+  type PublishL2OnboardingTransitionResult,
+  type SynthesizeL2OnboardingInput,
+  type SynthesizedL2Onboarding,
+} from "./onboarding.ts"
