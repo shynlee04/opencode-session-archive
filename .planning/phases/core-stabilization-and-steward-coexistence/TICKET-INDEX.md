@@ -3,7 +3,7 @@ id: TICKET-INDEX-CTL0
 kind: ticket-index
 uri: hm://coding-projects/hivemind-substrate/phases/core-stabilization-and-steward-coexistence/TICKET-INDEX
 title: "Ticket Index: Phase E2.0 — core-stabilization-and-steward-coexistence"
-status: active
+status: engineering_verified
 phase: core-stabilization-and-steward-coexistence
 date: 2026-12-04
 ---

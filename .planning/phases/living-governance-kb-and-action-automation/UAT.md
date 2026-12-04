@@ -7,14 +7,14 @@ phase: living-governance-kb-and-action-automation
 status: uat_pending
 engineering_status: ENGINEERING_VERIFIED
 updated: 2026-12-04
-commit: 23f32d1
+commit: c8d5fa5
 snapshot: .local-builds/1327b6a2aa839b325f8ae1316819bdfcdb8a964dd6683e50ae441ba56172610a
 ---
 
 # Phase E2.4 UAT — `living-governance-kb-and-action-automation`
 
 - **Status:** `ENGINEERING_VERIFIED` · `UAT_PENDING` (only human acceptance marks `DONE`)
-- **Commits Verified:** `a8ec9e9` (`CTL4-01`), `23f32d1` (`CTL4-02`)
+- **Commits Verified:** `a8ec9e9` (`CTL4-01`), `23f32d1` (`CTL4-02`), `c8d5fa5` (sibling Steward optional `historicalProviders?` live-gate alignment)
 - **Build Snapshot:** `.local-builds/1327b6a2aa839b325f8ae1316819bdfcdb8a964dd6683e50ae441ba56172610a`
 - **Spec Coverage:** `REQ-CTL-09`, `REQ-CTL-02`, `REQ-CTL-05`, `REQ-CTL-04` (`VS-4`)
 

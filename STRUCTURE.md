@@ -9,7 +9,7 @@ updated: 2026-12-04
 
 # Structure — `hivemind-substrate`
 
-Maps the completed **Epic `E2` deep-module codebase** (`39,030` LOC across `96` active TypeScript/TSX source files in `index.ts`, `tui.tsx`, `src/**`, and `packages/acp-contract/**`, aligned on `@opencode/*@2.4.4`, `@opentui/*@0.9.12`, `solid-js@1.9.17`, `bun@1.4.5`, and `typescript@5.9.3`). All **9 / 9** legacy monoliths are split (`LEGACY_MONOLITH_ALLOWLIST = {}` — **`0` active files `>= 1,000` LOC** across `src/`, enforced by [`test/boundaries.test.ts`](./test/boundaries.test.ts)).
+Maps the completed **Epic `E2` deep-module codebase** (`39,030` LOC across `99` active TypeScript/TSX source files in `index.ts`, `tui.tsx`, `src/**`, and `packages/acp-contract/**`, aligned on `@opencode/*@2.4.4`, `@opentui/*@0.9.12`, `solid-js@1.9.17`, `bun@1.4.5`, and `typescript@5.9.3`). All **9 / 9** legacy monoliths are split (`LEGACY_MONOLITH_ALLOWLIST = {}` — **`0` active files `>= 1,000` LOC** across `src/`, enforced by [`test/boundaries.test.ts`](./test/boundaries.test.ts)).
 
 ## 1. Completed Epic `E2` Deep-Module Architecture
 
