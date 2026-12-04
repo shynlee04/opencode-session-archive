@@ -4,7 +4,7 @@ id: CTL4-01
 uri: hm://coding-projects/hivemind-substrate/tickets/CTL4-01
 phase: living-governance-kb-and-action-automation
 title: "L2 GovernanceReadiness, YAML + hm:// governance graph, async <= 600-tok onboarding & l2.drift_audit"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -54,12 +54,12 @@ github_issue: null
 
 - **Automated command:** `bun test test/governance-l2.test.ts && bun run typecheck`
 - **Failing direction (RED):** Fails if GovernanceReadiness writes any file, misses ~/ paths in .agents/*.json, fails to index hm:// YAML frontmatter into governance_doc/governance_edge, exceeds 600 tokens in substrate.onboarding, or mutates event.system[0] mid-session.
-- [ ] REQ-CTL-09: src/governance/readiness.ts classifies complete | partial | uninitialized non-destructively across all required steering/skeleton/bridge/reference files and flags tilde paths in .agents/*.json.
-- [ ] REQ-CTL-09: src/governance/frontmatter-graph.ts indexes YAML frontmatter + hm:// URIs into governance_doc and governance_edge and catches stale code/test anchors or unverified REQ-* in l2.drift_audit.
-- [ ] REQ-CTL-02 / REQ-CTL-09: src/governance/onboarding.ts updates <= 600-tok key 'substrate.onboarding' asynchronously on prompt/task/idle transitions via ctx.session.instructions.entry.put while keeping event.system[0] byte-identical.
-- [ ] Verification: bun test test/governance-l2.test.ts && bun run typecheck pass with 0 errors.
+- [x] REQ-CTL-09: src/governance/readiness.ts classifies complete | partial | uninitialized non-destructively across all required steering/skeleton/bridge/reference files and flags tilde paths in .agents/*.json.
+- [x] REQ-CTL-09: src/governance/frontmatter-graph.ts indexes YAML frontmatter + hm:// URIs into governance_doc and governance_edge and catches stale code/test anchors or unverified REQ-* in l2.drift_audit.
+- [x] REQ-CTL-02 / REQ-CTL-09: src/governance/onboarding.ts updates <= 600-tok key 'substrate.onboarding' asynchronously on prompt/task/idle transitions via ctx.session.instructions.entry.put while keeping event.system[0] byte-identical.
+- [x] Verification: bun test test/governance-l2.test.ts && bun run typecheck pass with 0 errors.
 
 ## Runtime / UAT
 
 - **Real journey:** Switching slices asynchronously refreshes a <= 600-tok keyed onboarding block pointing to the active SPEC, ADR, write lease, and drift status without busting prompt cache.
-- **Gate status:** `NOT_STARTED` (ready for TDD once dependencies pass).
+- **Gate status:** `ENGINEERING_VERIFIED` (`a8ec9e9`, `UAT_PENDING` pending `CTL4-02` & Phase `E2.4` `UAT.md`).

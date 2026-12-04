@@ -4,7 +4,7 @@ id: CTL2-02
 uri: hm://coding-projects/hivemind-substrate/tickets/CTL2-02
 phase: cross-harness-handoff-and-acp-registry
 title: "Split continuity.ts (< 600 LOC), read-only compaction packet & one-keystroke cross-harness HandoffPacket"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -53,12 +53,12 @@ github_issue: null
 
 - **Automated command:** `bun test test/continuity.test.ts test/handoff.test.ts test/boundaries.test.ts && bun run typecheck`
 - **Failing direction (RED):** Fails if HandoffPacket or CompactionContinuationPacket exceeds 1,200 tokens, transplants any foreign session ID across harnesses, triggers ensureSyncedDb during compaction, accepts a Quarantined target harness, retains the dead LIKE query branch, or leaves continuity modules >= 600 LOC.
-- [ ] REQ-CTL-07: src/control/handoff.ts builds < 1,200-tok HandoffPacket separating verifiedFiles, unverifiedFiles, blockers, IntentPivot summary, and [path:L1-L2] spans with transplantedForeignSessionId === false and freshNativeTrajectory === true.
-- [ ] REQ-CTL-07: Live Tier-1 handoff executes via ctx.client.session.create + prompt, Tier-2 CLIs stage a copyable portable packet, Quarantined targets are refused, and ACP v1 mid-turn steer honestly offers 'Cancel & reprompt with carried context'.
-- [ ] REQ-CTL-07 / REQ-CTL-04: src/viewports/continuity.ts (2,267 LOC) is split into compaction-packet.ts, continuity-queries.ts, and provenance-view.ts (each < 600 LOC), deleting the dead LIKE branch and reading index.sqlite strictly { readonly: true }.
-- [ ] Verification: bun test test/continuity.test.ts test/handoff.test.ts test/boundaries.test.ts && bun run typecheck pass with 0 errors.
+- [x] REQ-CTL-07: src/control/handoff.ts builds < 1,200-tok HandoffPacket separating verifiedFiles, unverifiedFiles, blockers, IntentPivot summary, and [path:L1-L2] spans with transplantedForeignSessionId === false and freshNativeTrajectory === true.
+- [x] REQ-CTL-07: Live Tier-1 handoff executes via ctx.client.session.create + prompt, Tier-2 CLIs stage a copyable portable packet, Quarantined targets are refused, and ACP v1 mid-turn steer honestly offers 'Cancel & reprompt with carried context'.
+- [x] REQ-CTL-07 / REQ-CTL-04: src/viewports/continuity.ts (2,267 LOC) is split into compaction-packet.ts, continuity-queries.ts, and provenance-view.ts (each < 600 LOC), deleting the dead LIKE branch and reading index.sqlite strictly { readonly: true }.
+- [x] Verification: bun test test/continuity.test.ts test/handoff.test.ts test/boundaries.test.ts && bun run typecheck pass with 0 errors.
 
 ## Runtime / UAT
 
 - **Real journey:** Operator presses h in the Cockpit, previews the bounded HandoffPacket, and hands off cleanly to a fresh Tier-1 trajectory (or copies a staged Tier-2 packet) while compaction stays seamless and read-only.
-- **Gate status:** `NOT_STARTED` (ready for TDD once dependencies pass).
+- **Gate status:** `ENGINEERING_VERIFIED` (`1603373`, `UAT_PENDING` in `../UAT.md`).
