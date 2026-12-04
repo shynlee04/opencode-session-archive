@@ -3,7 +3,7 @@ id: TICKET-INDEX-CTL3
 kind: ticket-index
 uri: hm://coding-projects/hivemind-substrate/phases/agent-code-and-test-intelligence/TICKET-INDEX
 title: "Ticket Index: Phase E2.3 — agent-code-and-test-intelligence"
-status: planned
+status: engineering_verified
 phase: agent-code-and-test-intelligence
 date: 2026-12-04
 ---
@@ -26,5 +26,5 @@ graph TD
 
 | ID | Title | Requirements | Depends on | Write Lease | Automated Check | Status |
 |---|---|---|---|---|---|---|
-| [`CTL3-01`](./tickets/CTL3-01-code-language-analyzer-3sector-parity-and-ast-split.md) | CodeLanguageAnalyzer seam, ast-skeleton.ts split (< 600 LOC), 3-sector graph parity & outbox L1 indexing | `REQ-CTL-04`, `REQ-CTL-08` | `CTL0-06` | `src/honeycomb/analyzer-contract.ts`, `src/honeycomb/ts-bun-analyzer.ts`, `src/honeycomb/skeleton-renderer.ts`, `src/honeycomb/ast-skeleton.ts`, +6 more | `bun test test/ast-skeleton.test.ts test/pagerank-cochange.test.ts test/boundaries.test.ts && bun run typecheck` | `todo` |
-| [`CTL3-02`](./tickets/CTL3-02-agent-intel-tools-and-jit-read-footer.md) | Agent-only substrate.intel.{overview,impact,similar,drift}, <= 180-tok JIT read footer & trace/brief parity | `REQ-CTL-08` | `CTL3-01` | `src/honeycomb/intel-queries.ts`, `src/honeycomb/index.ts`, `src/opencode/tool-router.ts`, `src/opencode/lifecycle-hooks.ts`, +3 more | `bun test test/intel-tools.test.ts test/brief.test.ts && bun run typecheck` | `todo` |
+| [`CTL3-01`](./tickets/CTL3-01-code-language-analyzer-3sector-parity-and-ast-split.md) | CodeLanguageAnalyzer seam, ast-skeleton.ts split (< 600 LOC), 3-sector graph parity & outbox L1 indexing | `REQ-CTL-04`, `REQ-CTL-08` | `CTL0-06` | `src/honeycomb/analyzer-contract.ts`, `src/honeycomb/ts-bun-analyzer.ts`, `src/honeycomb/skeleton-renderer.ts`, `src/honeycomb/ast-skeleton.ts`, +6 more | `bun test test/ast-skeleton.test.ts test/pagerank-cochange.test.ts test/boundaries.test.ts && bun run typecheck` | `engineering_verified` |
+| [`CTL3-02`](./tickets/CTL3-02-agent-intel-tools-and-jit-read-footer.md) | Agent-only substrate.intel.{overview,impact,similar,drift}, <= 180-tok JIT read footer & trace/brief parity | `REQ-CTL-08` | `CTL3-01` | `src/honeycomb/intel-queries.ts`, `src/honeycomb/index.ts`, `src/opencode/tool-router.ts`, `src/opencode/lifecycle-hooks.ts`, +3 more | `bun test test/intel-tools.test.ts test/brief.test.ts && bun run typecheck` | `engineering_verified` |

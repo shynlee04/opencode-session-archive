@@ -4,7 +4,7 @@ id: CTL1-02
 uri: hm://coding-projects/hivemind-substrate/tickets/CTL1-02
 phase: human-coordination-cockpit-and-nl-steering
 title: "Zero-leak 4-tab Human Coordination Cockpit, 4-row sidebar, <= 65-char pill & KeymapLayer scoping"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -62,4 +62,4 @@ github_issue: null
 ## Runtime / UAT
 
 - **Real journey:** Human operator opens /substrate or ctrl+shift+s in OpenCode v2.4.4 and coordinates agents, approves permissions, triggers impacted tests, and steers in plain English with zero mechanical noise.
-- **Gate status:** `NOT_STARTED` (ready for TDD once dependencies pass).
+- **Gate status:** `ENGINEERING_VERIFIED` (`UAT_PENDING`; see `../UAT.md`).

@@ -4,7 +4,7 @@ id: CTL3-01
 uri: hm://coding-projects/hivemind-substrate/tickets/CTL3-01
 phase: agent-code-and-test-intelligence
 title: "CodeLanguageAnalyzer seam, ast-skeleton.ts split (< 600 LOC), 3-sector graph parity & outbox L1 indexing"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -62,4 +62,4 @@ github_issue: null
 ## Runtime / UAT
 
 - **Real journey:** Editing any source, test, or planning doc updates the 3-sector structural graph and test-impact edges incrementally in the background without blocking reads.
-- **Gate status:** `NOT_STARTED` (ready for TDD once dependencies pass).
+- **Gate status:** `ENGINEERING_VERIFIED` (`UAT_PENDING`; see `../UAT.md`).

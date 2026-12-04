@@ -4,7 +4,7 @@ id: CTL2-01
 uri: hm://coding-projects/hivemind-substrate/tickets/CTL2-01
 phase: cross-harness-handoff-and-acp-registry
 title: "Shared @hivemind/acp-contract seam & Hybrid ACP Registry resolver (quarantine, 3-state integrity, overrides)"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -62,4 +62,4 @@ github_issue: null
 ## Runtime / UAT
 
 - **Real journey:** Opening 4:Harnesses in the Cockpit lists live ACP Registry agents with honest v1-verified badges, host agy CLI overrides, quarantine refusal, and 3-state integrity verdicts.
-- **Gate status:** `NOT_STARTED` (ready for TDD once dependencies pass).
+- **Gate status:** `ENGINEERING_VERIFIED` (`UAT_PENDING`; see `../UAT.md`).

@@ -4,7 +4,7 @@ id: CTL1-01
 uri: hm://coding-projects/hivemind-substrate/tickets/CTL1-01
 phase: human-coordination-cockpit-and-nl-steering
 title: "Live Gate: @opencode/client@2.4.4 dispatch, dynamic NL intent router, async [y] runner & Cockpit RPC"
-status: todo
+status: engineering_verified
 type: gate
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -63,4 +63,4 @@ github_issue: null
 ## Runtime / UAT
 
 - **Real journey:** Operator directives and approval/test actions dispatch cleanly through typed Cockpit RPC without blocking the UI or fabricating outcomes.
-- **Gate status:** `NOT_STARTED` (ready for TDD once dependencies pass).
+- **Gate status:** `ENGINEERING_VERIFIED` (`UAT_PENDING`; see `../UAT.md`).

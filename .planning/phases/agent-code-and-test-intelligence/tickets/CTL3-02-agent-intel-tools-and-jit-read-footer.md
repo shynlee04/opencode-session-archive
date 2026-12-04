@@ -4,7 +4,7 @@ id: CTL3-02
 uri: hm://coding-projects/hivemind-substrate/tickets/CTL3-02
 phase: agent-code-and-test-intelligence
 title: "Agent-only substrate.intel.{overview,impact,similar,drift}, <= 180-tok JIT read footer & trace/brief parity"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -61,4 +61,4 @@ github_issue: null
 ## Runtime / UAT
 
 - **Real journey:** Coding and review agents query substrate.intel and truncated read footers for exact [path:L1-L2] spans and minimal impacted tests while human UI stays 100% free of mechanical telemetry.
-- **Gate status:** `NOT_STARTED` (ready for TDD once dependencies pass).
+- **Gate status:** `ENGINEERING_VERIFIED` (`UAT_PENDING`; see `../UAT.md`).

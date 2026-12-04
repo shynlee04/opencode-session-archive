@@ -3,7 +3,7 @@ id: TICKET-INDEX-CTL1
 kind: ticket-index
 uri: hm://coding-projects/hivemind-substrate/phases/human-coordination-cockpit-and-nl-steering/TICKET-INDEX
 title: "Ticket Index: Phase E2.1 — human-coordination-cockpit-and-nl-steering"
-status: planned
+status: engineering_verified
 phase: human-coordination-cockpit-and-nl-steering
 date: 2026-12-04
 ---
@@ -26,5 +26,5 @@ graph TD
 
 | ID | Title | Requirements | Depends on | Write Lease | Automated Check | Status |
 |---|---|---|---|---|---|---|
-| [`CTL1-01`](./tickets/CTL1-01-live-gate-client-dispatch-nl-router-and-cockpit-rpc.md) | Live Gate: @opencode/client@2.4.4 dispatch, dynamic NL intent router, async [y] runner & Cockpit RPC | `REQ-CTL-05`, `REQ-CTL-06` | `CTL0-06` | `src/rpc.ts`, `src/control/cockpit-state.ts`, `src/control/intent-router.ts`, `src/control/action-dispatch.ts`, +2 more | `bun test test/cockpit-control.test.ts test/boundaries.test.ts && bun run typecheck` | `todo` |
-| [`CTL1-02`](./tickets/CTL1-02-zero-leak-4tab-human-coordination-cockpit-tui.md) | Zero-leak 4-tab Human Coordination Cockpit, 4-row sidebar, <= 65-char pill & KeymapLayer scoping | `REQ-CTL-05`, `REQ-CTL-06` | `CTL1-01` | `tui.tsx`, `src/tui/cockpit-view.tsx`, `src/tui/agents-tab.tsx`, `src/tui/timeline-tab.tsx`, +11 more | `bun test test/tui-rpc.test.ts test/tui-cli.test.ts test/boundaries.test.ts && bun run typecheck && bun run build` | `todo` |
+| [`CTL1-01`](./tickets/CTL1-01-live-gate-client-dispatch-nl-router-and-cockpit-rpc.md) | Live Gate: @opencode/client@2.4.4 dispatch, dynamic NL intent router, async [y] runner & Cockpit RPC | `REQ-CTL-05`, `REQ-CTL-06` | `CTL0-06` | `src/rpc.ts`, `src/control/cockpit-state.ts`, `src/control/intent-router.ts`, `src/control/action-dispatch.ts`, +2 more | `bun test test/cockpit-control.test.ts test/boundaries.test.ts && bun run typecheck` | `engineering_verified` |
+| [`CTL1-02`](./tickets/CTL1-02-zero-leak-4tab-human-coordination-cockpit-tui.md) | Zero-leak 4-tab Human Coordination Cockpit, 4-row sidebar, <= 65-char pill & KeymapLayer scoping | `REQ-CTL-05`, `REQ-CTL-06` | `CTL1-01` | `tui.tsx`, `src/tui/cockpit-view.tsx`, `src/tui/agents-tab.tsx`, `src/tui/timeline-tab.tsx`, +11 more | `bun test test/tui-rpc.test.ts test/tui-cli.test.ts test/boundaries.test.ts && bun run typecheck && bun run build` | `engineering_verified` |
