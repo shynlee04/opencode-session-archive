@@ -1,7 +1,9 @@
 /** @jsxImportSource @opentui/solid */
 import { For, Show, createMemo } from "solid-js"
 import type { RegistryHarnessEntry } from "../rpc.ts"
-import { type SubstrateThemeColors, padRight, sanitizeHumanText, sliceVisibleWindow } from "./status.tsx"
+import { type SubstrateThemeColors, fitLine, padRight, sanitizeHumanText, sliceVisibleWindow } from "./status.tsx"
+
+const MAX_DETAIL_ROW_CHARS = 78
 
 export interface HarnessesTabProps {
   readonly colors: () => SubstrateThemeColors
@@ -24,15 +26,37 @@ function integrityColorFor(entry: RegistryHarnessEntry, colors: SubstrateThemeCo
   return colors.warning
 }
 
+function formatProtocolIntegrityRow(entry: RegistryHarnessEntry): string {
+  const probe = entry.protocolProbeLabel === "v1-verified" ? "v1-verified; v1 probe only" : "unprobed"
+  return fitLine(`Protocol: ACP v${entry.protocolVersion} (${probe}) · Integrity: ${entry.integrityVerdict}`, MAX_DETAIL_ROW_CHARS)
+}
+
+function formatAuthHandoffRow(entry: RegistryHarnessEntry): string {
+  const isQuarantined = entry.quarantined || entry.readiness === "Quarantined"
+  const handoffHint = isQuarantined ? "[h] Handoff refused (Quarantined)" : "[h] Handoff"
+  const prefix = "Auth: "
+  const separator = " · "
+  const maxAuthWidth = Math.max(4, MAX_DETAIL_ROW_CHARS - prefix.length - separator.length - handoffHint.length)
+  const authText = fitLine(sanitizeHumanText(entry.authModes.join(", "), "none"), maxAuthWidth)
+  return `${prefix}${authText}${separator}${handoffHint}`
+}
+
 export function HarnessesTab(props: HarnessesTabProps) {
   const maxVisibleRows = () => (props.compact ? 4 : 7)
 
   const windowSlice = createMemo(() => sliceVisibleWindow(props.harnesses(), props.selectedIndex(), maxVisibleRows()))
+  const catalogCounts = createMemo(() => {
+    const list = props.harnesses()
+    const ready = list.filter((e) => !e.quarantined && e.readiness === "Ready").length
+    const v1Verified = list.filter((e) => e.protocolProbeLabel === "v1-verified").length
+    const quarantined = list.filter((e) => e.quarantined || e.readiness === "Quarantined").length
+    return { total: list.length, ready, v1Verified, quarantined }
+  })
 
   return (
     <box flexDirection="column" flexGrow={1} minHeight={0}>
       <text fg={props.colors().textMuted} wrapMode="none">
-        {`ACP Harness Catalog (${props.harnesses().length} harnesses · protocol matrix probe & integrity verdicts)`}
+        {`ACP Harness Catalog (${catalogCounts().total} harnesses · ${catalogCounts().ready} ready · ${catalogCounts().v1Verified} v1-verified · ${catalogCounts().quarantined} quarantined)`}
       </text>
 
       <Show
@@ -121,7 +145,10 @@ export function HarnessesTab(props: HarnessesTabProps) {
               </Show>
               <Show when={!props.compact}>
                 <text fg={props.colors().textMuted} wrapMode="none">
-                  {`Protocol: ACP v${sel().protocolVersion} (${sel().protocolProbeLabel}) · Integrity: ${sel().integrityVerdict} · Auth: ${sel().authModes.join(", ") || "none"} · [h] stage handoff`}
+                  {formatProtocolIntegrityRow(sel())}
+                </text>
+                <text fg={props.colors().textMuted} wrapMode="none">
+                  {formatAuthHandoffRow(sel())}
                 </text>
               </Show>
             </box>

@@ -72,6 +72,7 @@ const controlFiles = [
   "cockpit-state.ts",
   "intent-router.ts",
   "action-dispatch.ts",
+  "handoff.ts",
 ] as const
 
 copyFileSync(path.join(root, "tui.tsx"), path.join(distDir, "tui.tsx"))

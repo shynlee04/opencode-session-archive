@@ -115,26 +115,55 @@ export {
 } from "./semantic-digest.ts"
 
 export {
-  applyCompactionContinuityHook,
-  buildCompactionContinuationPacket,
   ensureContinuitySchema,
   formatProvenanceStatusLabel,
+  formatVerificationGateLabel,
   isFreshOrSliceStatus,
   isSliceStatus,
-  querySubstrateContinuity,
-  reconcileProvenanceStaleness,
-  recordCompactionSummaryHash,
-  renderProvenanceReport,
   resolveDefaultSessionId,
   shortBlobRef,
   type CompactionContinuationPacket,
+  type CompactionPacketOptions,
   type FileReadLedgerRow,
   type FileStalenessStatus,
   type ProvenanceChainRow,
+  type ProvenanceStalenessStatus,
   type ReconcileResult,
+  type ResolveDefaultSessionOptions,
   type ResolvedSessionId,
+  type SkillLoadLedgerRow,
   type StalenessReconciliationResult,
-} from "./continuity.ts"
+  type SubstrateContinuityAction,
+  type SubstrateContinuityInput,
+  type SubstrateContinuityResult,
+  type SubstrateHookContext,
+} from "./continuity-queries.ts"
+
+export {
+  evaluateProvenanceStaleness,
+  queryProvenanceReport,
+  reconcileProvenanceStaleness,
+  renderProvenanceReport,
+  renderProvenanceViewport,
+  renderVerificationGateLine,
+  type EvaluatedProvenanceStaleness,
+  type ProvenanceQueryOptions,
+  type ProvenanceReconcileOptions,
+  type ProvenanceReportData,
+} from "./provenance-view.ts"
+
+export {
+  applyCompactionContinuityHook,
+  applyGuardedCompactionContinuityHook,
+  buildCompactionContinuationPacket,
+  querySubstrateContinuity,
+  recordCompactionSummaryHash,
+  runSevenSampleCompactionBenchmark,
+  type CompactionBenchmarkEntry,
+  type CompactionBenchmarkReport,
+  type CompactionContinuityHookEvent,
+  type GuardedCompactionContinuityResult,
+} from "./compaction-packet.ts"
 
 export {
   buildImplementorViewportBrief,

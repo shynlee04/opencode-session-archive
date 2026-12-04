@@ -9,7 +9,11 @@ import {
   applyCompactionContinuityHook,
   buildCompactionContinuationPacket,
   ensureContinuitySchema,
+  evaluateProvenanceStaleness,
+  queryCochangeAlerts,
+  queryIntentPivots,
   querySubstrateContinuity,
+  queryTopCodeFiles,
   reconcileProvenanceStaleness,
   renderProvenanceReport,
   resolveDefaultSessionId,
@@ -409,6 +413,225 @@ describe("VSC-02 / VSC-R1: ProvenanceChain Reconciler, Slice-Aware Staleness & C
       expect(entry.packetTokens).toBeLessThan(1200)
       expect(entry.buildPacketMedianMs).toBeLessThan(2.0)
       expect(entry.reconcileMedianMs).toBeLessThan(2.0)
+    }
+  })
+})
+
+describe("CTL2-02: split continuity modules (< 600 LOC), strict read-only compaction packet & zero dead LIKE branch", () => {
+  test("6. CompactionContinuationPacket and ProvenanceReport execute strictly on a { readonly: true } index.sqlite with 0 writes and < 1,200 tokens", async () => {
+    const { readFileSync } = await import("node:fs")
+    const tmpRoot = join(tmpdir(), `hivemind-ctl2-02-ro-${Date.now()}`)
+    mkdirSync(join(tmpRoot, "src"), { recursive: true })
+    const dbPath = join(tmpRoot, "index.sqlite")
+    const seedDb = new Database(dbPath)
+    try {
+      seedSyntheticContinuityDb(seedDb)
+      const modContent = "export const alpha = 1\nexport const beta = 2\n"
+      const modPath = join(tmpRoot, "src/engine.ts")
+      writeFileSync(modPath, modContent, "utf8")
+      const modSha = sha256Hex(modContent)
+
+      seedDb
+        .query("UPDATE file_read_ledger SET read_blob_sha = ?, disk_blob_sha = ? WHERE session_id = ? AND path = 'src/engine.ts'")
+        .run(modSha, modSha, ROOT_SESSION_1)
+      seedDb
+        .query("UPDATE provenance_chain SET read_or_review_blob_sha = ?, repair_blob_sha = ?, disk_blob_sha = ? WHERE chain_id = 'chain_alpha_engine'")
+        .run(modSha, modSha, modSha)
+      // Insert a pseudo-target row that read-only views must exclude without mutating SQLite
+      seedDb
+        .query(
+          `INSERT INTO provenance_chain (
+            chain_id, root_session_id, finding_id, finding_seq, finding_summary, target_path,
+            read_or_review_blob_sha, repair_blob_sha, verification_exit_code, disk_blob_sha, staleness_status, updated_at
+          ) VALUES ('chain_pseudo_ro', ?, 'F-PSEUDO-RO', 1, 'Pseudo row must not appear', '(unknown)', ?, ?, 0, ?, 'VERIFIED_FRESH', '2026-12-04T00:00:00Z')`,
+        )
+        .run(ROOT_SESSION_1, modSha, modSha, modSha)
+
+      // Modify src/engine.ts after seeding so read-only staleness detection must notice drift without writing to SQLite
+      writeFileSync(modPath, "export const alpha = 1\nexport const beta = 999\n", "utf8")
+    } finally {
+      seedDb.close()
+    }
+
+    const roDb = new Database(dbPath, { readonly: true })
+    try {
+      const compactionMod = await import("../src/viewports/compaction-packet.ts")
+      const provenanceMod = await import("../src/viewports/provenance-view.ts")
+      const queriesMod = await import("../src/viewports/continuity-queries.ts")
+
+      const pkt = compactionMod.buildCompactionContinuationPacket(roDb, {
+        sessionID: ROOT_SESSION_1,
+        canonicalRoot: tmpRoot,
+        seq: 100,
+      })
+      expect(pkt.withinBudget).toBe(true)
+      expect(pkt.tokenCount).toBeLessThan(1200)
+      expect(pkt.verificationGateStatus).toBe("verified_stale_by_later_touch")
+      expect(pkt.markdown).not.toContain("Pseudo row must not appear")
+      expect(pkt.markdown).toContain("verified_stale_by_later_touch")
+
+      const prov = provenanceMod.queryProvenanceReport(roDb, ROOT_SESSION_1, { canonicalRoot: tmpRoot })
+      expect(prov.sessionId).toBe(ROOT_SESSION_1)
+      expect(prov.gateState).toBe("verified_stale_by_later_touch")
+      expect(prov.chains.some((c) => c.target_path === "(unknown)")).toBe(false)
+      expect(provenanceMod.renderVerificationGateLine(prov.gateState, prov.stalePaths)).toContain("verified_stale_by_later_touch")
+
+      const report = provenanceMod.renderProvenanceReport(roDb, ROOT_SESSION_1, { canonicalRoot: tmpRoot })
+      expect(report).toContain("verified_stale_by_later_touch")
+      expect(report).not.toContain("(unknown)")
+
+      // Direct compaction hook yields with 0 mutations when event.result !== undefined
+      const prePopulated = {
+        sessionID: ROOT_SESSION_1,
+        seq: 100,
+        system: [{ type: "text" as const, text: "Immutable base system" }],
+        result: { summary: "Steward foreign compaction" },
+      }
+      const yieldedPkt = compactionMod.applyCompactionContinuityHook(roDb, prePopulated)
+      expect(yieldedPkt.yielded).toBe(true)
+      expect(prePopulated.system).toHaveLength(1)
+
+      // No ensureSyncedDb anywhere in split continuity modules
+      for (const rel of [
+        "src/viewports/compaction-packet.ts",
+        "src/viewports/continuity-queries.ts",
+        "src/viewports/provenance-view.ts",
+        "src/viewports/continuity.ts",
+      ]) {
+        const src = readFileSync(join(import.meta.dir, "..", rel), "utf8")
+        expect(src).not.toContain("ensureSyncedDb")
+      }
+      expect(typeof queriesMod.resolveDefaultSessionId).toBe("function")
+    } finally {
+      roDb.close()
+      rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test("7. REQ-CTL-10: resolveDefaultSessionId preserves child sessions for explicit/preserveChildSession queries without unintended child->root collapse", () => {
+    const childDb = new Database(":memory:")
+    try {
+      seedSyntheticContinuityDb(childDb)
+
+      // Explicit child session ID must NOT collapse silently to root
+      const explicitChild = resolveDefaultSessionId(childDb, CHILD_SESSION_1)
+      expect(explicitChild.source).toBe("explicit_input")
+      expect(explicitChild.sessionId).toBe(CHILD_SESSION_1)
+      expect(explicitChild.sessionID).toBe(CHILD_SESSION_1)
+      expect(explicitChild.rootSessionId).toBe(ROOT_SESSION_1)
+      expect(explicitChild.resolvedChildSessionID).toBe(CHILD_SESSION_1)
+
+      // Hook context with preserveChildSession: true keeps child session targeted
+      const preservedHook = resolveDefaultSessionId(childDb, {
+        hookContext: { sessionID: CHILD_SESSION_1 },
+        preserveChildSession: true,
+      })
+      expect(preservedHook.source).toBe("hook_context")
+      expect(preservedHook.sessionId).toBe(CHILD_SESSION_1)
+      expect(preservedHook.rootSessionId).toBe(ROOT_SESSION_1)
+      expect(preservedHook.resolvedChildSessionID).toBe(CHILD_SESSION_1)
+
+      // Explicit opt-in collapse still works when requested
+      const collapsedExplicit = resolveDefaultSessionId(childDb, {
+        sessionID: CHILD_SESSION_1,
+        preserveChildSession: false,
+      })
+      expect(collapsedExplicit.sessionId).toBe(ROOT_SESSION_1)
+      expect(collapsedExplicit.resolvedChildSessionID).toBe(CHILD_SESSION_1)
+    } finally {
+      childDb.close()
+    }
+  })
+
+  test("8. REQ-CTL-04: dead LIKE query branch is deleted and split continuity modules are strictly < 600 LOC (barrel < 150 LOC)", async () => {
+    const { readFileSync } = await import("node:fs")
+    const repoRoot = join(import.meta.dir, "..")
+    const splitFiles = [
+      "src/viewports/compaction-packet.ts",
+      "src/viewports/continuity-queries.ts",
+      "src/viewports/provenance-view.ts",
+    ] as const
+
+    for (const rel of splitFiles) {
+      const content = readFileSync(join(repoRoot, rel), "utf8")
+      const loc = content.replace(/\r?\n$/, "").split(/\r?\n/).length
+      expect(loc).toBeLessThan(600)
+      expect(content).not.toMatch(/lower\(headline\)\s+LIKE\s+\?/i)
+      expect(content).not.toMatch(/key_decisions_json\)\s+LIKE\s+\?/i)
+    }
+
+    const barrelContent = readFileSync(join(repoRoot, "src/viewports/continuity.ts"), "utf8")
+    const barrelLoc = barrelContent.replace(/\r?\n$/, "").split(/\r?\n/).length
+    expect(barrelLoc).toBeLessThan(150)
+    expect(barrelContent).not.toMatch(/LIKE\s+\?/i)
+
+    const memDb = new Database(":memory:")
+    try {
+      seedSyntheticContinuityDb(memDb)
+      expect(() =>
+        querySubstrateContinuity(memDb, {
+          action: "search" as never,
+          query: "alpha",
+        }),
+      ).toThrow(/unsupported|recall/i)
+    } finally {
+      memDb.close()
+    }
+  })
+
+  test("9. CTL2-02 remediation: evaluateProvenanceStaleness/reconcileProvenanceStaleness honor { preserveChildSession: false }, normalize 'blob:<sha>' overrides without spurious transitions, and safely clamp/bind SQL limits", () => {
+    const workDb = new Database(":memory:")
+    try {
+      seedSyntheticContinuityDb(workDb)
+
+      // A. Third-arg { preserveChildSession: false } must be parsed as options, not currentDiskHashes
+      const evaluated = evaluateProvenanceStaleness(workDb, CHILD_SESSION_1, { preserveChildSession: false })
+      expect(evaluated.sessionId).toBe(ROOT_SESSION_1)
+      expect(evaluated.sessionID).toBe(ROOT_SESSION_1)
+      expect(evaluated.rootSessionId).toBe(ROOT_SESSION_1)
+      expect(evaluated.resolvedChildSessionID).toBe(CHILD_SESSION_1)
+      expect(evaluated.totalChainsChecked).toBe(1)
+
+      const reconciled = reconcileProvenanceStaleness(workDb, CHILD_SESSION_1, { preserveChildSession: false })
+      expect(reconciled.sessionId).toBe(ROOT_SESSION_1)
+      expect(reconciled.totalChainsChecked).toBe(1)
+
+      // B. Override hash prefixed with "blob:" matching stored disk_blob_sha must NOT trigger spurious transitions
+      const engineSha = sha256Hex("file:src/engine.ts")
+      const serviceSha = sha256Hex("file:src/service.ts")
+      const stateSha = sha256Hex("file:STATE.md")
+      const prefixedOverrides = {
+        "src/engine.ts": `blob:${engineSha}`,
+        "src/service.ts": `blob:${serviceSha}`,
+        "STATE.md": `blob:${stateSha}`,
+      }
+      // First normalize file line_range ("all" -> "L1-L50") so baseline is settled
+      reconcileProvenanceStaleness(workDb, ROOT_SESSION_1)
+
+      const blobEval = evaluateProvenanceStaleness(workDb, ROOT_SESSION_1, {
+        currentDiskHashes: prefixedOverrides,
+      })
+      expect(blobEval.transitionedFilePaths).toEqual([])
+      expect(blobEval.transitionedChainIds).toEqual([])
+      expect(blobEval.chainRows[0]?.disk_blob_sha).toBe(engineSha)
+      expect(blobEval.chainRows[0]?.disk_blob_sha.startsWith("blob:")).toBe(false)
+
+      const blobRec = reconcileProvenanceStaleness(workDb, ROOT_SESSION_1, {
+        currentDiskHashes: prefixedOverrides,
+      })
+      expect(blobRec.transitionedChainIds).toEqual([])
+      expect(blobRec.chainRows[0]?.disk_blob_sha).toBe(engineSha)
+
+      // C. Non-finite and negative SQL limits are clamped and bound safely via ? without SQL failures
+      expect(queryIntentPivots(workDb, ROOT_SESSION_1, Number.NaN).length).toBeGreaterThan(0)
+      expect(queryIntentPivots(workDb, ROOT_SESSION_1, Number.POSITIVE_INFINITY).length).toBeGreaterThan(0)
+      expect(queryIntentPivots(workDb, ROOT_SESSION_1, -5)).toHaveLength(1)
+      expect(queryTopCodeFiles(workDb, Number.NaN).length).toBeGreaterThan(0)
+      expect(queryTopCodeFiles(workDb, Number.POSITIVE_INFINITY).length).toBeGreaterThan(0)
+      expect(queryCochangeAlerts(workDb, Number.NaN).length).toBeGreaterThan(0)
+      expect(queryCochangeAlerts(workDb, Number.POSITIVE_INFINITY).length).toBeGreaterThan(0)
+    } finally {
+      workDb.close()
     }
   })
 })

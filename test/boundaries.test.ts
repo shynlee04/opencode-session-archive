@@ -7,7 +7,6 @@ import ts from "typescript"
 export const HARD_LOC_CEILING = 1000
 
 export const LEGACY_MONOLITH_ALLOWLIST: Readonly<Record<string, string>> = {
-  "src/viewports/continuity.ts": "CTL2-02",
   "src/viewports/semantic-digest.ts": "CTL5-02",
 }
 
@@ -937,4 +936,21 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
       expect(countLoc(file!.content)).toBeLessThan(600)
     }
   })
+
+  test("CTL2-02: split src/viewports/{compaction-packet,continuity-queries,provenance-view}.ts and src/control/handoff.ts stay < 600 LOC and continuity barrel < 150 LOC", () => {
+    for (const relPath of [
+      "src/viewports/compaction-packet.ts",
+      "src/viewports/continuity-queries.ts",
+      "src/viewports/provenance-view.ts",
+      "src/control/handoff.ts",
+    ]) {
+      const file = activeFiles.find((f) => f.relPath === relPath)
+      expect(file).toBeDefined()
+      expect(countLoc(file!.content)).toBeLessThan(600)
+    }
+    const continuityBarrel = activeFiles.find((f) => f.relPath === "src/viewports/continuity.ts")
+    expect(continuityBarrel).toBeDefined()
+    expect(countLoc(continuityBarrel!.content)).toBeLessThan(150)
+  })
+
 })

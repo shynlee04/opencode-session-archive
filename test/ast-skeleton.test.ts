@@ -505,13 +505,13 @@ describe("CSG-01: Zero-Dependency Bun.Transpiler + Depth-2 AST Skeletonizer & SQ
     }
   })
 
-  test("CSG-R2 S2-2 / A4: compact export-first AstSkeleton caps signatures at <= 120 chars, eliminates duplicate span comments, keeps continuity.ts <= 700 tokens, and supports includePrivate", () => {
+  test("CSG-R2 S2-2 / A4: compact export-first AstSkeleton caps signatures at <= 120 chars, eliminates duplicate span comments, keeps provenance-view.ts <= 700 tokens, and supports includePrivate", () => {
     const db = new Database(":memory:")
     try {
       ensureCodeGraphSchema(db)
-      indexCodebase(db, SUBSTRATE_ROOT, ["src/viewports/continuity.ts"])
+      indexCodebase(db, SUBSTRATE_ROOT, ["src/viewports/provenance-view.ts"])
 
-      const absContinuity = path.join(SUBSTRATE_ROOT, "src/viewports/continuity.ts")
+      const absContinuity = path.join(SUBSTRATE_ROOT, "src/viewports/provenance-view.ts")
       const exportedSkel = queryAstSkeleton(db, absContinuity, { rootDir: SUBSTRATE_ROOT })
       expect(exportedSkel).not.toBeNull()
       expect(exportedSkel!.skeleton_tokens).toBeLessThanOrEqual(700)
@@ -519,7 +519,7 @@ describe("CSG-01: Zero-Dependency Bun.Transpiler + Depth-2 AST Skeletonizer & SQ
 
       // Every Depth-1 symbol in default queryAstSkeleton is exported
       const depth1InDefault = exportedSkel!.symbols.filter((s) => s.depth === 1)
-      expect(depth1InDefault.length).toBeGreaterThan(15)
+      expect(depth1InDefault.length).toBeGreaterThan(10)
       expect(depth1InDefault.every((s) => s.exported)).toBe(true)
 
       // Every signature has [Lstart-Lend] once at the end and header <= 120 chars
