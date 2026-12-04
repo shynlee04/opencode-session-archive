@@ -12,6 +12,7 @@
     "./server": "./index.ts",
     "./tui": "./tui.tsx",
     "./rpc": "./src/rpc.ts",
+    "./acp-contract": "./packages/acp-contract/index.ts",
     "./package.json": "./package.json"
   },
   "bin": {
@@ -21,6 +22,7 @@
     "index.ts",
     "tui.tsx",
     "src",
+    "packages",
     "bin",
     "README.md",
     "LICENSE",
