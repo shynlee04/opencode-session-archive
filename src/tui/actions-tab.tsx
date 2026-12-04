@@ -1,7 +1,7 @@
 /** @jsxImportSource @opentui/solid */
 import { For, Show, createMemo } from "solid-js"
 import type { CockpitActionItem, VerificationReceiptRecord } from "../rpc.ts"
-import { type SubstrateThemeColors, padRight, sanitizeHumanText, sliceVisibleWindow } from "./status.tsx"
+import { type SubstrateThemeColors, fitLine, padRight, sanitizeHumanText, sliceVisibleWindow } from "./status.tsx"
 
 export interface ActionsTabProps {
   readonly colors: () => SubstrateThemeColors
@@ -12,6 +12,25 @@ export interface ActionsTabProps {
   readonly lastReceipt: () => VerificationReceiptRecord | null
   readonly onSelectIndex?: (index: number) => void
   readonly compact?: boolean
+}
+
+function sanitizeActionCopy(raw: string | null | undefined, fallback = ""): string {
+  if (!raw) return fallback
+  const stripped = raw
+    .replace(/\bat\s+[^\s(]+\s+\([^)]*\)?/g, "")
+    .replace(/(?:^|\s)[A-Za-z0-9_./-]+\(\d+,\d+\):\s*/g, " ")
+    .replace(/\berror\s+TS\d{3,5}:\s*/gi, "")
+    .replace(/:\d+:\d+\b/g, "")
+  return sanitizeHumanText(stripped, fallback)
+}
+
+function resolveActionBadge(item: CockpitActionItem): { readonly label: string; readonly tone: "warning" | "primary" } {
+  if (item.kind === "permission") return { label: "[APPROVAL]", tone: "warning" }
+  if (item.id.startsWith("nudge:stale-tests")) return { label: padRight("[TESTS]", 10), tone: "warning" }
+  if (item.id.startsWith("nudge:gov-drift")) return { label: padRight("[DRIFT]", 10), tone: "warning" }
+  if (item.id.startsWith("nudge:pin-drift")) return { label: padRight("[PINS]", 10), tone: "primary" }
+  if (item.id.startsWith("nudge:error-pattern")) return { label: padRight("[PATTERN]", 10), tone: "warning" }
+  return { label: padRight("[NUDGE]", 10), tone: "primary" }
 }
 
 export function ActionsTab(props: ActionsTabProps) {
@@ -25,7 +44,7 @@ export function ActionsTab(props: ActionsTabProps) {
     const receipt = props.lastReceipt()
     if (!receipt || receipt.outcome === "pass") return null
     const rawExcerpt = receipt.stderrExcerpt || receipt.stdoutExcerpt
-    const detail = sanitizeHumanText(rawExcerpt, "")
+    const detail = sanitizeActionCopy(rawExcerpt, "")
     const label =
       receipt.outcome === "cancelled"
         ? "Check cancelled by operator"
@@ -64,8 +83,8 @@ export function ActionsTab(props: ActionsTabProps) {
           {(item, offset) => {
             const absIdx = () => windowSlice().start + offset()
             const isSelected = () => absIdx() === windowSlice().selected
-            const tag = () => (item.kind === "permission" ? "[APPROVAL]" : padRight("[NUDGE]", 10))
-            const tagColor = () => (item.kind === "permission" ? props.colors().warning : props.colors().primary)
+            const badge = () => resolveActionBadge(item)
+            const tagColor = () => (badge().tone === "warning" ? props.colors().warning : props.colors().primary)
             const hint = () =>
               item.kind === "permission"
                 ? "[a] Approve once  [A] Always  [d] Deny"
@@ -85,7 +104,7 @@ export function ActionsTab(props: ActionsTabProps) {
                     {isSelected() ? ">" : " "}
                   </text>
                   <text fg={tagColor()} wrapMode="none" flexShrink={0}>
-                    <b>{tag()}</b>
+                    <b>{badge().label}</b>
                   </text>
                   <text
                     fg={props.colors().textBase}
@@ -94,12 +113,12 @@ export function ActionsTab(props: ActionsTabProps) {
                     flexShrink={1}
                     minWidth={0}
                   >
-                    {sanitizeHumanText(item.title)}
+                    {fitLine(sanitizeActionCopy(item.title), 78)}
                   </text>
                 </box>
                 <box flexDirection="row" gap={2} paddingLeft={3} minWidth={0}>
                   <text fg={props.colors().textMuted} wrapMode="none" flexGrow={1} flexShrink={1} minWidth={0}>
-                    {sanitizeHumanText(item.detail)}
+                    {fitLine(sanitizeActionCopy(item.detail), 62)}
                   </text>
                   <text fg={props.colors().primary} wrapMode="none" flexShrink={0}>
                     {hint()}
@@ -119,7 +138,7 @@ export function ActionsTab(props: ActionsTabProps) {
             </text>
             <Show when={failure().detail.length > 0}>
               <text fg={props.colors().textMuted} wrapMode="none">
-                {`Output: ${failure().detail}`}
+                {`Summary: ${fitLine(failure().detail, 82)}`}
               </text>
             </Show>
           </box>
@@ -134,7 +153,7 @@ export function ActionsTab(props: ActionsTabProps) {
           <For each={resolvedItems().slice(-2)}>
             {(item) => (
               <text fg={props.colors().success} wrapMode="none">
-                {`  ✓ ${sanitizeHumanText(item.title)} -> ${sanitizeHumanText(item.resolution, "Done")}`}
+                {`  ✓ ${sanitizeActionCopy(item.title)} -> ${sanitizeActionCopy(item.resolution, "Done")}`}
               </text>
             )}
           </For>

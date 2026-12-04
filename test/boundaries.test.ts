@@ -964,4 +964,20 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
       expect(refs.filter((r) => !r.isStatementTypeOnly && r.specifier.startsWith("@opencode/"))).toEqual([])
     }
   })
+
+  test("CTL4-02: src/kb/*.ts and src/governance/closeout-gate.ts stay < 600 LOC with zero @opencode/* runtime imports", () => {
+    const kbFiles = activeFiles.filter((f) => f.relPath.startsWith("src/kb/"))
+    expect(kbFiles.map((f) => f.relPath).sort()).toEqual([
+      "src/kb/error-patterns.ts",
+      "src/kb/index.ts",
+      "src/kb/reference-pins.ts",
+    ])
+    const closeoutFile = activeFiles.find((f) => f.relPath === "src/governance/closeout-gate.ts")
+    expect(closeoutFile).toBeDefined()
+    for (const file of [...kbFiles, closeoutFile!]) {
+      expect(countLoc(file.content)).toBeLessThan(600)
+      const refs = extractModuleReferences(file.relPath, file.content)
+      expect(refs.filter((r) => !r.isStatementTypeOnly && r.specifier.startsWith("@opencode/"))).toEqual([])
+    }
+  })
 })

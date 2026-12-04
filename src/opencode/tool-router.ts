@@ -1,5 +1,4 @@
 import { existsSync } from "node:fs"
-import path from "node:path"
 import type { Database } from "bun:sqlite"
 import type { Plugin } from "@opencode/plugin"
 import { sqliteSource } from "../archive/index.ts"
@@ -9,16 +8,19 @@ import {
   ValidationError,
   buildCompactionPacketReadOnly,
   computeLiveFileReadRows,
-  hasTable,
   renderProvenanceReadOnly,
   renderRecallSearchReadOnly,
   renderStatusReadOnly,
   renderTimelineReadOnly,
   resolveSessionIdReadOnly,
-  safeQueryAll,
   withReadOnlyIndexDb,
   type OutputFormat,
 } from "../cli-renderers.ts"
+import {
+  dispatchGovernanceToolAction,
+  type GovernanceToolAction,
+  type GovernanceToolInput,
+} from "../governance/closeout-gate.ts"
 import { dispatchIntelQuery, type IntelActionVerb } from "../honeycomb/intel-queries.ts"
 import { renderCompactValveStatus, type PruningMode, type WorkingSetValve } from "../viewports/index.ts"
 import type { SubstrateBackgroundWorker } from "./background-worker.ts"
@@ -43,14 +45,14 @@ export type TraceAction = "package" | "leaf"
 export type RecallAction = "query" | "timeline" | "provenance" | "compaction" | "status"
 export type ResolveAction = "blob" | "ref"
 export type ValveAction = "prune" | "status" | "reset"
-export type GovAction = "audit" | "verify"
+export type GovAction = GovernanceToolAction
 
 const INTEL_ACTIONS = new Set<IntelAction>(["overview", "impact", "similar", "drift"])
 const TRACE_ACTIONS = new Set<TraceAction>(["package", "leaf"])
 const RECALL_ACTIONS = new Set<RecallAction>(["query", "timeline", "provenance", "compaction", "status"])
 const RESOLVE_ACTIONS = new Set<ResolveAction>(["blob", "ref"])
 const VALVE_ACTIONS = new Set<ValveAction>(["prune", "status", "reset"])
-const GOV_ACTIONS = new Set<GovAction>(["audit", "verify"])
+const GOV_ACTIONS = new Set<GovAction>(["audit", "readiness", "drift", "verify", "onboard", "kb", "pin_drift"])
 const VALVE_MODES = new Set<PruningMode>(["step-window", "recent", "initial", "all"])
 const OUTPUT_FORMATS = new Set<OutputFormat>(["markdown", "json", "both"])
 type RecallScope = "session" | "project" | "all-projects"
@@ -199,54 +201,9 @@ export function runGovernanceBaselineReadOnly(
   db: Database | null,
   worktreeRoot: string,
   action: GovAction,
-  input: { readonly scope?: string; readonly reqAnchors?: readonly string[] },
+  input: GovernanceToolInput,
 ): { readonly markdown: string; readonly metadata: Record<string, unknown> } {
-  if (action === "audit") {
-    const checks: ReadonlyArray<readonly [string, readonly string[]]> = [
-      ["AGENTS.md", ["AGENTS.md"]],
-      ["PROJECT.md", ["PROJECT.md", ".planning/PROJECT.md"]],
-      ["ROADMAP.md", ["ROADMAP.md", ".planning/ROADMAP.md"]],
-      ["STATE.md", ["STATE.md", ".planning/STATE.md"]],
-      ["STRUCTURE.md", ["STRUCTURE.md"]],
-      ["GLOSSARY.md", ["GLOSSARY.md"]],
-      ["docs/agents", ["docs/agents"]],
-      [".agents/rules.json", [".agents/rules.json"]],
-      [".agents/skills.json", [".agents/skills.json"]],
-      ["opencode.json", ["opencode.json", "opencode.jsonc"]],
-    ]
-    const present: string[] = []
-    const missing: string[] = []
-    for (const [label, cands] of checks) (cands.some((rel) => existsSync(path.join(worktreeRoot, rel))) ? present : missing).push(label)
-    const readiness = present.length === 0 ? "uninitialized" : missing.length === 0 ? "complete" : "partial"
-    return {
-      markdown: [`## Governance Audit · \`${readiness}\` (${present.length}/${checks.length} artifacts)`, `- **Present:** ${present.join(", ") || "none"}`, `- **Missing:** ${missing.join(", ") || "none"}`, "- _Read-only baseline readiness (full L2 frontmatter & hm:// graph lands in E2.4)._"].join("\n"),
-      metadata: { readiness, present, missing, scope: input.scope ?? "workspace" },
-    }
-  }
-  const reqAnchors = input.reqAnchors ?? []
-  const receipts = hasTable(db, "verification_receipt")
-    ? safeQueryAll<{ receipt_uri: string; command: string; exit_code: number }>(
-        db,
-        "SELECT receipt_uri, command, exit_code FROM verification_receipt ORDER BY executed_at DESC, rowid DESC LIMIT 5",
-      )
-    : []
-  const freshChains = hasTable(db, "provenance_chain")
-    ? safeQueryAll<{ chain_id: string }>(
-        db,
-        "SELECT chain_id FROM provenance_chain WHERE verification_exit_code = 0 AND staleness_status IN ('VERIFIED_FRESH','verified_fresh','SLICE_FRESH') LIMIT 5",
-      )
-    : []
-  const latestReceipt = receipts[0]
-  const hasPassingReceipt = receipts.some((r) => r.exit_code === 0)
-  const latestReceiptPassed = latestReceipt?.exit_code === 0
-  const latestReceiptFailed = latestReceipt !== undefined && latestReceipt.exit_code !== 0
-  const verified = reqAnchors.length > 0
-    ? hasPassingReceipt && latestReceiptPassed
-    : !latestReceiptFailed && (hasPassingReceipt || freshChains.length > 0)
-  return {
-    markdown: [`## Governance Verify · \`${verified ? "PASS" : "UNVERIFIED"}\``, `- **Receipts:** ${receipts.length} (${freshChains.length} fresh provenance chains)`, `- **Req Anchors:** ${reqAnchors.join(", ") || "none provided"}`].join("\n"),
-    metadata: { verified, receiptCount: receipts.length, freshChainCount: freshChains.length, reqAnchors },
-  }
+  return dispatchGovernanceToolAction(db, worktreeRoot, action, input)
 }
 
 export async function registerSubstrateTools(ctx: Plugin.Context, deps: ToolRouterDeps) {
@@ -472,7 +429,16 @@ export async function registerSubstrateTools(ctx: Plugin.Context, deps: ToolRout
     const t0 = performance.now()
     const action = requireAction("substrate.gov", input?.action, GOV_ACTIONS)
     const format = parseOptionalFormat(input?.format)
-    const scope = typeof input?.scope === "string" ? input.scope : undefined
+    const scope = parseOptionalString(input?.scope, "scope")
+    const receiptId = parseOptionalString(input?.receiptId, "receiptId")
+    const sessionId = parseOptionalString(input?.sessionID ?? input?.sessionId, "sessionId")
+    const activeSlice = parseOptionalString(input?.activeSlice, "activeSlice")
+    const activeTicketId = parseOptionalString(input?.activeTicketId, "activeTicketId")
+    const query = parseOptionalString(input?.query, "query")
+    const codeAnchor = parseOptionalString(input?.codeAnchor, "codeAnchor")
+    const minOccurrences = parseOptionalInt(input?.minOccurrences, "minOccurrences", 1)
+    const limit = parseOptionalInt(input?.limit, "limit", 1)
+    const maxTokens = parseOptionalInt(input?.maxTokens, "maxTokens", 1)
     let reqAnchors: string[] | undefined
     if (input?.reqAnchors !== undefined) {
       if (!Array.isArray(input.reqAnchors) || input.reqAnchors.some((a) => typeof a !== "string" || a.trim().length === 0)) {
@@ -480,7 +446,11 @@ export async function registerSubstrateTools(ctx: Plugin.Context, deps: ToolRout
       }
       reqAnchors = input.reqAnchors.map((a) => a.trim())
     }
-    const res = withReadOnlyIndexDb(deps.indexDbPath, (roDb) => runGovernanceBaselineReadOnly(roDb, deps.activeWorktreeRoot, action, { scope, reqAnchors }))
+    const res = withReadOnlyIndexDb(deps.indexDbPath, (roDb) =>
+      runGovernanceBaselineReadOnly(roDb, deps.activeWorktreeRoot, action, {
+        scope, receiptId, reqAnchors, sessionId, activeSlice, activeTicketId, query, codeAnchor, minOccurrences, limit, maxTokens,
+      }),
+    )
     return formatToolResult({ action, sessionID: context?.sessionID ?? null, markdown: res.markdown, metadata: res.metadata, format, elapsedMs: performance.now() - t0 })
   }
 
@@ -530,8 +500,22 @@ export async function registerSubstrateTools(ctx: Plugin.Context, deps: ToolRout
     },
     {
       name: "gov",
-      description: "Read-only governance readiness & closeout receipt verification (audit | verify).",
-      properties: { action: { type: "string", enum: ["audit", "verify"] }, scope: { type: "string" }, reqAnchors: { type: "array", items: { type: "string" } }, format: formatProp },
+      description: "Read-only L2/L3 governance readiness, drift audit, onboarding, grounded KB, pin-drift & tamper-evident closeout verification.",
+      properties: {
+        action: { type: "string", enum: ["audit", "readiness", "drift", "verify", "onboard", "kb", "pin_drift"] },
+        scope: { type: "string" },
+        receiptId: { type: "string" },
+        reqAnchors: { type: "array", items: { type: "string" } },
+        sessionID: { type: "string" },
+        activeSlice: { type: "string" },
+        activeTicketId: { type: "string" },
+        query: { type: "string" },
+        codeAnchor: { type: "string" },
+        minOccurrences: { type: "number" },
+        limit: { type: "number" },
+        maxTokens: { type: "number" },
+        format: formatProp,
+      },
       execute: executeGov as unknown as ToolExecute,
     },
   ]

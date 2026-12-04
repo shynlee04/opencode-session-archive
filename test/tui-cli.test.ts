@@ -11,6 +11,7 @@ import {
   runSubstrateCli,
 } from "../src/cli.ts"
 import { ensureCodeGraphSchema, indexCodebase } from "../src/honeycomb/ast-skeleton.ts"
+import { recordVerificationReceipt } from "../src/governance/closeout-gate.ts"
 import { ensureCochangeSchema } from "../src/honeycomb/cochange.ts"
 import { computeCodebasePageRank } from "../src/honeycomb/pagerank.ts"
 import { initSyncDatabase, openReadOnlyIndexDatabase } from "../src/honeycomb/schema-ddl.ts"
@@ -596,13 +597,33 @@ describe("Unit CTL1-02 / VSC-R5: Human Coordination Cockpit, Focus-Gated Panel, 
       expect(govFailJson.metadata.reqAnchors).toEqual(["REQ-CTL-03", "REQ-CTL-04"])
       expect(govFailJson.markdown).toContain("UNVERIFIED")
 
-      // Newer passing receipt switches verify to PASS
+      // Fake passing receipt with bogus worktree_tree_sha ('tree1') & 0 REQ anchors MUST be rejected
       limitDb.prepare(`
         INSERT INTO verification_receipt (
           receipt_uri, session_id, turn_index, command, cwd, exit_code, outcome,
           git_head_sha, worktree_tree_sha, test_files_sha256_json, output_blob_sha, duration_ms, executed_at
-        ) VALUES ('hm://receipt/pass1', 'ses_lim_1', 2, 'bun test', ?, 0, 'pass', 'head1', 'tree1', '{}', null, 45, 2000)
+        ) VALUES ('hm://receipt/fake_pass', 'ses_lim_1', 2, 'bun test', ?, 0, 'pass', 'head1', 'tree1', '{}', null, 45, 2000)
       `).run(limitRoot)
+
+      const govFake = await runSubstrateCli(
+        ["gov", "verify", "--req-anchors", "REQ-CTL-03", "--json"],
+        { projectRoot: limitRoot, archiveDir: limitArchive, db: limitDb },
+      )
+      expect(govFake.exitCode).toBe(0)
+      const govFakeJson = JSON.parse(govFake.stdout) as { markdown: string; metadata: { verified: boolean } }
+      expect(govFakeJson.metadata.verified).toBe(false)
+      expect(govFakeJson.markdown).toContain("UNVERIFIED")
+
+      // Real passing receipt via recordVerificationReceipt switches verify to PASS
+      recordVerificationReceipt(limitDb, {
+        receiptId: "pass1",
+        sessionId: "ses_lim_1",
+        canonicalRoot: limitRoot,
+        testCommand: "bun test",
+        exitCode: 0,
+        reqAnchors: ["REQ-CTL-03"],
+        executedAt: 3000,
+      })
 
       const govPass = await runSubstrateCli(
         ["gov", "verify", "--req-anchors", "REQ-CTL-03", "--json"],

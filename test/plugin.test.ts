@@ -5,6 +5,7 @@ import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import plugin, * as pluginExports from "../src/plugin.ts"
 import { JIT_SKELETON_MARKER, estimateTokens } from "../src/archive/primitives.ts"
+import { recordVerificationReceipt } from "../src/governance/closeout-gate.ts"
 import { writerLockPathForDb } from "../src/honeycomb/outbox-repo.ts"
 import { initSyncDatabase, openReadOnlyIndexDatabase } from "../src/honeycomb/schema-ddl.ts"
 import { NATIVE_CONSUMED_KEY, SUBSTRATE_ONBOARDING_ENTRY_KEY } from "../src/viewports/context-hook.ts"
@@ -715,14 +716,34 @@ describe("CTL0-06: Thin plugin shell, 6-tool router, zero sync-on-read, Steward-
     expect(govFail.metadata.verified).toBe(false)
     expect(String(govFail.content)).toContain("UNVERIFIED")
 
-    const rwDb2 = initSyncDatabase(indexDbPath)
+    // Tampered/fake hash passing receipt (worktree_tree_sha='t1', no REQ anchors) MUST STILL be rejected
+    const rwDbTampered = initSyncDatabase(indexDbPath)
     try {
-      rwDb2.prepare(`
+      rwDbTampered.prepare(`
         INSERT INTO verification_receipt (
           receipt_uri, session_id, turn_index, command, cwd, exit_code, outcome,
           git_head_sha, worktree_tree_sha, test_files_sha256_json, output_blob_sha, duration_ms, executed_at
-        ) VALUES ('hm://receipt/r_pass', 'ses_alpha_1', 2, 'bun test', ?, 0, 'pass', 'h1', 't1', '{}', null, 10, 2000)
+        ) VALUES ('hm://receipt/r_fake', 'ses_alpha_1', 2, 'bun test', ?, 0, 'pass', 'h1', 't1', '{}', null, 10, 2000)
       `).run(projectRoot)
+    } finally {
+      rwDbTampered.close()
+    }
+    const govFake = await gov.execute({ action: "verify", reqAnchors: ["REQ-CTL-03"] }, ctx1)
+    expect(govFake.metadata.verified).toBe(false)
+    expect(String(govFake.content)).toContain("UNVERIFIED")
+
+    // Genuine passing receipt with real worktree_tree_sha + REQ anchor passes tamper-evident verifyCloseoutReceipt
+    const rwDb2 = initSyncDatabase(indexDbPath)
+    try {
+      recordVerificationReceipt(rwDb2, {
+        receiptId: "r_pass",
+        sessionId: "ses_alpha_1",
+        canonicalRoot: projectRoot,
+        testCommand: "bun test",
+        exitCode: 0,
+        reqAnchors: ["REQ-CTL-03"],
+        executedAt: 3000,
+      })
     } finally {
       rwDb2.close()
     }

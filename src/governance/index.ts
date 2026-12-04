@@ -43,3 +43,26 @@ export {
   type SynthesizeL2OnboardingInput,
   type SynthesizedL2Onboarding,
 } from "./onboarding.ts"
+
+export {
+  buildWorkflowNudges,
+  computeCodeTreeHash,
+  computeExecutedTestFilesHash,
+  dispatchGovernanceToolAction,
+  isExcludedCodeTreePath,
+  normalizeReceiptUri,
+  recordVerificationReceipt,
+  verifyCloseoutReceipt,
+  type BuildWorkflowNudgesInput,
+  type CloseoutFailureReason,
+  type CloseoutVerificationResult,
+  type CodeTreeHashMode,
+  type CodeTreeHashSnapshot,
+  type ExecutedTestFilesHashResult,
+  type GovernanceToolAction,
+  type GovernanceToolInput,
+  type GovernanceToolOutput,
+  type RecordVerificationReceiptInput,
+  type RecordedVerificationReceipt,
+  type VerifyCloseoutReceiptInput,
+} from "./closeout-gate.ts"

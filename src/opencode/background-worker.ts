@@ -5,6 +5,7 @@ import { persist, persistProject, sqliteSource, type PersistReport } from "../ar
 import { normalizeRepoPath } from "../archive/primitives.ts"
 import { ensureTraceSchema, markSignalConsumed, persistTrace } from "../changes/store.ts"
 import { buildTrace } from "../changes/trace.ts"
+import { L2_DRIFT_AUDIT_EFFECT_TYPE, processL2DriftOutboxEffect } from "../governance/frontmatter-graph.ts"
 import {
   computeCodebasePageRank,
   ensureCochangeSchema,
@@ -22,6 +23,7 @@ import {
   type EffectOutboxRow,
 } from "../honeycomb/outbox-repo.ts"
 import { initSyncDatabase } from "../honeycomb/schema-ddl.ts"
+import { L3_REF_CHECK_EFFECT_TYPE, processL3RefCheckOutboxEffect } from "../kb/reference-pins.ts"
 import { SUBSTRATE_UPDATED_EVENT } from "../rpc.ts"
 import {
   ensureContinuitySchema,
@@ -179,6 +181,17 @@ export function createBackgroundWorker(config: BackgroundWorkerConfig): Substrat
                 db.close()
               }
             })
+          } else if (effect.effect_type === L2_DRIFT_AUDIT_EFFECT_TYPE) {
+            await withWriterLockAsync(writerLockPathForDb(config.indexDbPath), () => {
+              const db = initSyncDatabase(config.indexDbPath)
+              try {
+                processL2DriftOutboxEffect(db, effect, config.activeWorktreeRoot)
+              } finally {
+                db.close()
+              }
+            })
+          } else if (effect.effect_type === L3_REF_CHECK_EFFECT_TYPE) {
+            processL3RefCheckOutboxEffect(effect, config.activeWorktreeRoot)
           }
         },
         { leaseOwner },
