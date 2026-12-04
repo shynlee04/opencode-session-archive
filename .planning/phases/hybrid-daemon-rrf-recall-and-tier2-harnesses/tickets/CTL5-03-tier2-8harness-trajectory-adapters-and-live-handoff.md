@@ -4,7 +4,7 @@ id: CTL5-03
 uri: hm://coding-projects/hivemind-substrate/tickets/CTL5-03
 phase: hybrid-daemon-rrf-recall-and-tier2-harnesses
 title: "Tier-2 8-harness TrajectoryAdapters (Claude, Codex, Cursor, T3 Code) & live Tier-2 handoff automation"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -53,12 +53,12 @@ github_issue: null
 
 - **Automated command:** `bun test test/tier2-adapters.test.ts test/boundaries.test.ts && bun run typecheck`
 - **Failing direction (RED):** Fails if any Tier-2 adapter reads forbidden private stores (.jsonl / state.vscdb / ~/.codex/*.sqlite / userdata/secrets), writes to ~/.t3/userdata/statev2.sqlite, drops canonical trajectory_* normalization fields, or transplants foreign session IDs during Tier-2 handoff.
-- [ ] REQ-CTL-11: Claude Code, Codex, Cursor, T3 Code (strictly { readonly: true } statev2.sqlite), and generic ACP v1/v2 adapters project captured P0-5 wire fixtures cleanly into canonical trajectory_session, trajectory_turn, trajectory_item, and trajectory_edit_attribution.
-- [ ] REQ-CTL-07: Live Tier-2 handoff dispatches < 1,200-tok HandoffPacket via Codex thread/inject_items, Claude SDK/claude-acp, Cursor agent acp, and T3 RPC with transplantedForeignSessionId === false.
-- [ ] REQ-CTL-11 / REQ-CTL-04: Structural boundary test confirms zero references to forbidden private stores (.claude/projects/*.jsonl, state.vscdb, .codex/*.sqlite, userdata/secrets) across src/.
-- [ ] Verification: bun test test/tier2-adapters.test.ts test/boundaries.test.ts && bun run typecheck pass with 0 errors.
+- [x] REQ-CTL-11: Claude Code, Codex, Cursor, T3 Code (strictly { readonly: true } statev2.sqlite), and generic ACP v1/v2 adapters project captured P0-5 wire fixtures cleanly into canonical trajectory_session, trajectory_turn, trajectory_item, and trajectory_edit_attribution.
+- [x] REQ-CTL-07: Live Tier-2 handoff dispatches < 1,200-tok HandoffPacket via Codex thread/inject_items, Claude SDK/claude-acp, Cursor agent acp, and T3 RPC with transplantedForeignSessionId === false.
+- [x] REQ-CTL-11 / REQ-CTL-04: Structural boundary test confirms zero references to forbidden private stores (.claude/projects/*.jsonl, state.vscdb, .codex/*.sqlite, userdata/secrets) across src/.
+- [x] Verification: bun test test/tier2-adapters.test.ts test/boundaries.test.ts && bun run typecheck pass with 0 errors.
 
 ## Runtime / UAT
 
 - **Real journey:** Trajectories across all 8 supported harnesses appear unified in 1:Agents, 2:Timeline, and substrate.recall with one-keystroke cross-harness handoff.
-- **Gate status:** `NOT_STARTED` (ready for TDD once dependencies pass).
+- **Gate status:** `ENGINEERING_VERIFIED` (`84a838b`, `UAT_PENDING` in `../UAT.md`).

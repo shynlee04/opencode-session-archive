@@ -4,7 +4,7 @@ id: CTL5-02
 uri: hm://coding-projects/hivemind-substrate/tickets/CTL5-02
 phase: hybrid-daemon-rrf-recall-and-tier2-harnesses
 title: "Split semantic-digest.ts (< 600 LOC), incremental FTS5, 3-way RRF recall (< 25 ms) & hard-capped resolve"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -54,12 +54,12 @@ github_issue: null
 
 - **Automated command:** `bun test test/semantic-digest.test.ts test/rrf-recall.test.ts test/boundaries.test.ts && bun run typecheck`
 - **Failing direction (RED):** Fails if any FTS update executes full DELETE rebuilds, if hardcoded bug-string decision regexes remain, if a query matching only delegation_turn.response_blob misses in 1 recall call, if a child-targeted recall collapses to root, if offline mode throws instead of returning 2-way RRF + degradedCapabilities, if p95 exceeds 25 ms, or if any src/ file remains >= 1,000 LOC.
-- [ ] REQ-CTL-10: src/viewports/digest-incremental.ts updates FTS5 incrementally per session/doc (zero DELETE rebuilds, zero hardcoded bug-string regexes), indexing delegation_turn.response_blob, trajectory_item.summary, L1 code_symbol, L2 governance_doc, and L3 kb_error_pattern.
-- [ ] REQ-CTL-10: src/viewports/rrf-recall.ts fuses FTS5 BM25 + dense cosine + 1-2 hop graph/recency via RRF (k = 60) in < 25 ms p95, addresses child sessions directly (zero root collapse), degrades cleanly to 2-way (FTS5 + Graph) offline, and pairs with hard-capped substrate.resolve (<= maxTokens).
-- [ ] REQ-CTL-04: src/viewports/semantic-digest.ts (1,861 LOC) is replaced by < 600 LOC modules and test/boundaries.test.ts asserts 0 active files >= 1,000 LOC with an empty monolith allowlist.
-- [ ] Verification: bun test test/semantic-digest.test.ts test/rrf-recall.test.ts test/boundaries.test.ts && bun run typecheck pass with 0 errors.
+- [x] REQ-CTL-10: src/viewports/digest-incremental.ts updates FTS5 incrementally per session/doc (zero DELETE rebuilds, zero hardcoded bug-string regexes), indexing delegation_turn.response_blob, trajectory_item.summary, L1 code_symbol, L2 governance_doc, and L3 kb_error_pattern.
+- [x] REQ-CTL-10: src/viewports/rrf-recall.ts fuses FTS5 BM25 + dense cosine + 1-2 hop graph/recency via RRF (k = 60) in < 25 ms p95, addresses child sessions directly (zero root collapse), degrades cleanly to 2-way (FTS5 + Graph) offline, and pairs with hard-capped substrate.resolve (<= maxTokens).
+- [x] REQ-CTL-04: src/viewports/semantic-digest.ts (1,861 LOC) is replaced by < 600 LOC modules and test/boundaries.test.ts asserts 0 active files >= 1,000 LOC with an empty monolith allowlist.
+- [x] Verification: bun test test/semantic-digest.test.ts test/rrf-recall.test.ts test/boundaries.test.ts && bun run typecheck pass with 0 errors.
 
 ## Runtime / UAT
 
 - **Real journey:** Agent locates a buried delegate report body or prior error-repair pattern in <= 2 bounded calls (substrate.recall + substrate.resolve) in < 25 ms p95, online or offline.
-- **Gate status:** `NOT_STARTED` (ready for TDD once dependencies pass).
+- **Gate status:** `ENGINEERING_VERIFIED` (`1f9f01f`, `UAT_PENDING` in `../UAT.md`).

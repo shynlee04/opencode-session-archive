@@ -4,7 +4,7 @@ id: CTL5-01
 uri: hm://coding-projects/hivemind-substrate/tickets/CTL5-01
 phase: hybrid-daemon-rrf-recall-and-tier2-harnesses
 title: "Live Gate: substrate-daemon (setCustomSQLite/WAL/MCP/HTTP-WS replay), native engines & Tier-2 wire fixtures"
-status: todo
+status: engineering_verified
 type: gate
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -54,12 +54,12 @@ github_issue: null
 
 - **Automated command:** `bun test test/daemon-live-gate.test.ts && bun run typecheck`
 - **Failing direction (RED):** Fails if daemon hits SQLITE_BUSY under concurrent readonly readers, crashes when Homebrew sqlite/sqlite-vec/Ollama/web-tree-sitter is absent instead of degrading with degradedCapabilities metadata, loses WS events on reconnect cursor replay, lacks bearer auth on loopback routes, or leaks native imports into dist/session-archive.ts.
-- [ ] REQ-CTL-10: src/daemon/server.ts initializes setCustomSQLite before opening SQLite (falling back cleanly to Float32Array cosine), serves bearer-authenticated /rpc/*, /mcp, /hooks/{claude,cursor,codex}, and WebSocket replay cursor with 0 SQLITE_BUSY under 50 concurrent readonly readers.
-- [ ] REQ-CTL-10 / REQ-CTL-08: src/daemon/native-engines.ts loads Tier-1/2 web-tree-sitter / @ast-grep/napi / Ollama embeddings when present and degrades gracefully offline with explicit degradedCapabilities.
-- [ ] REQ-CTL-11: Live Tier-2 wire fixtures (P0-5) captured for Claude Code (PostToolBatch/FileChanged), Cursor (.cursor/hooks.json), and Codex (app-server thread/inject_items) under test/fixtures/tier2-wire/.
-- [ ] Verification: bun test test/daemon-live-gate.test.ts && bun run typecheck && bun run build pass with 0 errors.
+- [x] REQ-CTL-10: src/daemon/server.ts initializes setCustomSQLite before opening SQLite (falling back cleanly to Float32Array cosine), serves bearer-authenticated /rpc/*, /mcp, /hooks/{claude,cursor,codex}, and WebSocket replay cursor with 0 SQLITE_BUSY under 50 concurrent readonly readers.
+- [x] REQ-CTL-10 / REQ-CTL-08: src/daemon/native-engines.ts loads Tier-1/2 web-tree-sitter / @ast-grep/napi / Ollama embeddings when present and degrades gracefully offline with explicit degradedCapabilities.
+- [x] REQ-CTL-11: Live Tier-2 wire fixtures (P0-5) captured for Claude Code (PostToolBatch/FileChanged), Cursor (.cursor/hooks.json), and Codex (app-server thread/inject_items) under test/fixtures/tier2-wire/.
+- [x] Verification: bun test test/daemon-live-gate.test.ts && bun run typecheck && bun run build pass with 0 errors.
 
 ## Runtime / UAT
 
 - **Real journey:** Running substrate daemon start boots the single-writer control-plane daemon with MCP, HTTP/WS replay, and zero-stall concurrent readers.
-- **Gate status:** `NOT_STARTED` (ready for TDD once dependencies pass).
+- **Gate status:** `ENGINEERING_VERIFIED` (`a488784`, `UAT_PENDING` in `../UAT.md`).
