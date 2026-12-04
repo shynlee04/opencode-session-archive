@@ -232,6 +232,11 @@ function safeRealpath(p: string): string {
   }
 }
 
+function isPathInsideRoot(realRoot: string, realTarget: string): boolean {
+  const rel = path.relative(realRoot, realTarget)
+  return Boolean(rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+}
+
 export function readWorktrees(
   root: string,
   activeRootDirtyCount?: number,
@@ -279,8 +284,8 @@ export function readWorktrees(
     const aPrio = priorityRoots?.has(aReal) ? 0 : 1
     const bPrio = priorityRoots?.has(bReal) ? 0 : 1
     if (aPrio !== bPrio) return aPrio - bPrio
-    const aNested = aReal.startsWith(`${resolvedRoot}${path.sep}`) ? 0 : 1
-    const bNested = bReal.startsWith(`${resolvedRoot}${path.sep}`) ? 0 : 1
+    const aNested = isPathInsideRoot(resolvedRoot, aReal) ? 0 : 1
+    const bNested = isPathInsideRoot(resolvedRoot, bReal) ? 0 : 1
     return aNested - bNested
   })
 
@@ -342,15 +347,72 @@ export function readHistory(root: string, limit = 5): HistoryEntry[] {
   return entries
 }
 
-export function readFileDiffExcerpt(root: string, relPath: string, commit?: string, maxLines = 60): string | undefined {
+export function buildWorktreeRootMap(
+  root: string,
+  worktrees?: ReadonlyArray<{ root: string } | string>,
+): Map<string, string> {
+  const map = new Map<string, string>()
+  const realRoot = safeRealpath(root)
+  const items = worktrees ?? readWorktrees(realRoot)
+  for (const item of items) {
+    const wtPath = typeof item === "string" ? item : item.root
+    if (!wtPath) continue
+    const realWt = safeRealpath(wtPath)
+    if (realWt === realRoot || isPathInsideRoot(realRoot, realWt)) continue
+    const wtName = path.basename(realWt)
+    if (wtName && !map.has(wtName)) {
+      map.set(wtName, realWt)
+    }
+  }
+  return map
+}
+
+export function resolveWorktreePath(
+  root: string,
+  relPath: string,
+  worktreeRoots?: ReadonlyMap<string, string>,
+): { absPath: string; worktreeRoot: string; relInWorktree: string } {
+  const realRoot = safeRealpath(root)
+  if (relPath.startsWith("@")) {
+    const slash = relPath.indexOf("/")
+    if (slash > 1) {
+      const wtName = relPath.slice(1, slash)
+      const innerRel = relPath.slice(slash + 1)
+      const map = worktreeRoots ?? buildWorktreeRootMap(realRoot)
+      const wtRoot = map.get(wtName)
+      if (wtRoot) {
+        return {
+          absPath: safeRealpath(path.join(wtRoot, innerRel)),
+          worktreeRoot: wtRoot,
+          relInWorktree: innerRel,
+        }
+      }
+    }
+  }
+  return {
+    absPath: safeRealpath(path.join(realRoot, relPath)),
+    worktreeRoot: realRoot,
+    relInWorktree: relPath,
+  }
+}
+
+export function readFileDiffExcerpt(
+  root: string,
+  relPath: string,
+  commit?: string,
+  maxLines = 60,
+  worktreeRoots?: ReadonlyMap<string, string>,
+): string | undefined {
   if (!relPath || relPath.startsWith("-")) return undefined
   if (commit !== undefined && !isSafeCommitRef(commit)) return undefined
 
-  const absTarget = safeRealpath(path.join(root, relPath))
+  const realRoot = safeRealpath(root)
+  const resolved = resolveWorktreePath(realRoot, relPath, worktreeRoots)
+  const absTarget = resolved.absPath
   const targetDir = path.dirname(absTarget)
-  let effectiveRoot = safeRealpath(root)
-  let effectiveRel = relPath
-  if (existsSync(targetDir)) {
+  let effectiveRoot = resolved.worktreeRoot
+  let effectiveRel = resolved.relInWorktree
+  if (effectiveRoot === realRoot && existsSync(targetDir)) {
     const subTop = safeRealpath(runGitText(targetDir, ["rev-parse", "--show-toplevel"]).trim())
     if (subTop && subTop !== effectiveRoot) {
       effectiveRoot = subTop
@@ -393,7 +455,7 @@ export function readFileDiffExcerpt(root: string, relPath: string, commit?: stri
 
 export function augmentSnapshotWithWorktreesAndLedger(
   snapshot: GitSnapshot,
-  ledgerEntries: ReadonlyArray<{ path: string; op: Op; after: string | null; scope: string; t: number }>,
+  ledgerEntries: ReadonlyArray<{ path: string; op: Op; after: string | null; scope: string; t: number; newSnippet?: string }>,
   sessionDirs: ReadonlyArray<string>,
 ): Map<string, string | null> {
   const commitFiles = new Map<string, string | null>()
@@ -410,9 +472,9 @@ export function augmentSnapshotWithWorktreesAndLedger(
   for (const wt of snapshot.worktrees) {
     const wtRoot = safeRealpath(wt.root)
     if (wtRoot === root) continue
-    const relWt = path.relative(root, wtRoot).split(path.sep).join("/")
-    const isInsideRoot = Boolean(relWt && !relWt.startsWith("..") && !path.isAbsolute(relWt))
-    const prefix = isInsideRoot ? `${relWt}/` : `@${path.basename(wtRoot)}/`
+    const prefix = isPathInsideRoot(root, wtRoot)
+      ? `${path.relative(root, wtRoot).split(path.sep).join("/")}/`
+      : `@${path.basename(wtRoot)}/`
     if (ledgerEntries.some((e) => e.path.startsWith(prefix))) {
       priorityWorktreeRoots.add(wtRoot)
     }
@@ -429,9 +491,9 @@ export function augmentSnapshotWithWorktreesAndLedger(
     if (!priorityWorktreeRoots.has(wtRoot)) continue
     if (!existsSync(wtRoot)) continue
 
-    const relWt = path.relative(root, wtRoot).split(path.sep).join("/")
-    const isInsideRoot = Boolean(relWt && !relWt.startsWith("..") && !path.isAbsolute(relWt))
-    const prefix = isInsideRoot ? `${relWt}/` : `@${path.basename(wtRoot)}/`
+    const prefix = isPathInsideRoot(root, wtRoot)
+      ? `${path.relative(root, wtRoot).split(path.sep).join("/")}/`
+      : `@${path.basename(wtRoot)}/`
 
     const status = runGit(wtRoot, ["status", "--porcelain=v2", "-z", "--untracked-files=all"])
     const entries = parsePorcelainV2(status.stdout.toString("utf8"))
@@ -486,14 +548,15 @@ export function augmentSnapshotWithWorktreesAndLedger(
   // 2. Include session ledger-touched files that were committed (sealed) during the session
   //    so atomic commits inside main or linked worktrees never erase material work.
   const latestByPath = new Map<string, { path: string; op: Op; after: string | null; scope: string; t: number; newSnippet?: string }>()
-  for (const e of ledgerEntries as ReadonlyArray<{ path: string; op: Op; after: string | null; scope: string; t: number; newSnippet?: string }>) {
+  for (const e of ledgerEntries) {
     if (e.scope === "none") continue
     latestByPath.set(e.path, e)
   }
 
+  const worktreeRoots = buildWorktreeRootMap(root, snapshot.worktrees)
   for (const [relPath, entry] of latestByPath) {
     if (existingPaths.has(relPath)) continue
-    const absPath = path.join(root, relPath)
+    const { absPath } = resolveWorktreePath(root, relPath, worktreeRoots)
     const disk = readDiskFile(absPath)
     if (!disk.sha256) continue
     const matchesFull = entry.scope === "file" && Boolean(entry.after && disk.sha256 === entry.after)

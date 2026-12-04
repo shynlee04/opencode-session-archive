@@ -21,6 +21,7 @@ import {
   type CommitSnapshot,
   type GitSnapshot,
   augmentSnapshotWithWorktreesAndLedger,
+  buildWorktreeRootMap,
   readCommitSnapshot,
   readFileDiffExcerpt,
   readGitSnapshot,
@@ -201,7 +202,11 @@ export function renderTraceLeaf(
       file: { path: string; diffExcerpt?: string; blocked?: boolean; materiality?: string }
     }).file
     if (!fileObj.blocked && fileObj.materiality !== "blocked" && fileObj.diffExcerpt === undefined) {
-      const diff = readFileDiffExcerpt(result.root, fileObj.path, result.change.commit)
+      const wtMap =
+        result.change.worktrees.length > 0
+          ? buildWorktreeRootMap(result.root, result.change.worktrees)
+          : undefined
+      const diff = readFileDiffExcerpt(result.root, fileObj.path, result.change.commit, 60, wtMap)
       if (diff) fileObj.diffExcerpt = diff
     }
   }

@@ -1,10 +1,11 @@
 /**
- * Real ledger adapter (Iteration 2 — Seeded Hash-Chain, Verification Evidence & Actor Conclusions).
+ * Real ledger adapter (Seeded Hash-Chain, Verification Evidence & Actor Conclusions).
  *
  * Reads the host SQLite database read-only. The authoritative source for a
- * change is the tool-call chain in `session_message`:
+ * change is the tool-call chain in `session_part` (ordered by `ordinal`, with
+ * deduplicated fallback to legacy inline `session_message.data.content`):
  *   write(content) -> full file
- *   edit(oldString,newString) -> apply to the chain (seeded from full-file read or HEAD:<path>)
+ *   edit / apply_patch -> apply to the chain (seeded from full-file read or HEAD:<path>)
  *   read(full) -> establishes content for a later edit, never proof of a write
  *   shell(test/typecheck/build) -> verification evidence with pass/fail outcome
  */
@@ -13,13 +14,21 @@ import { existsSync, realpathSync } from "node:fs"
 import path from "node:path"
 import { Database } from "bun:sqlite"
 import { parseReadToolOutput } from "../archive/primitives.ts"
+import { SessionPartSchemaDriftError, validateHostSchema } from "../spine/source.ts"
+import { buildWorktreeRootMap, resolveWorktreePath } from "./git.ts"
 import {
   type Actor,
   type EvidenceState,
   type LedgerEntry,
   type LedgerScope,
   type ShellWrite,
+  applyEdit,
+  applyPatchBlock,
+  formatVerificationCommand,
   fullHash,
+  isVerificationCommand,
+  parseCommandVerification,
+  parsePatchBlocks,
 } from "./model.ts"
 
 export interface HostSession {
@@ -144,12 +153,6 @@ function readFullContent(
   }
 }
 
-function applyEdit(content: string, oldString: string, newString: string, replaceAll: boolean): string | null {
-  if (!oldString) return null
-  if (!content.includes(oldString)) return null
-  return replaceAll ? content.split(oldString).join(newString) : content.replace(oldString, newString)
-}
-
 function resolveTarget(input: Record<string, unknown>): string {
   return String(input.filePath ?? input.path ?? input.TargetFile ?? input.file ?? input.target ?? "")
 }
@@ -163,49 +166,6 @@ function isScratchTarget(raw: string, sessionDir: string): boolean {
     abs.startsWith("/var/folders/") ||
     abs.startsWith("/private/var/folders/")
   )
-}
-
-interface ParsedPatchBlock {
-  rawPath: string
-  op: "add" | "modify" | "delete"
-  newSnippet?: string
-}
-
-function parsePatchBlocks(patchText: string): ParsedPatchBlock[] {
-  const blocks: ParsedPatchBlock[] = []
-  const lines = patchText.split("\n")
-  let current: { rawPath: string; op: "add" | "modify" | "delete"; added: string[] } | null = null
-  const flush = () => {
-    if (!current) return
-    const snippet = current.added.join("\n").trim().slice(0, 200) || undefined
-    blocks.push({ rawPath: current.rawPath, op: current.op, newSnippet: snippet })
-    current = null
-  }
-  for (const line of lines) {
-    const addMatch = line.match(/^\*\*\*\s+Add File:\s+(.+)$/)
-    if (addMatch?.[1]) {
-      flush()
-      current = { rawPath: addMatch[1].trim(), op: "add", added: [] }
-      continue
-    }
-    const updateMatch = line.match(/^\*\*\*\s+Update File:\s+(.+)$/)
-    if (updateMatch?.[1]) {
-      flush()
-      current = { rawPath: updateMatch[1].trim(), op: "modify", added: [] }
-      continue
-    }
-    const deleteMatch = line.match(/^\*\*\*\s+Delete File:\s+(.+)$/)
-    if (deleteMatch?.[1]) {
-      flush()
-      current = { rawPath: deleteMatch[1].trim(), op: "delete", added: [] }
-      continue
-    }
-    if (current && line.startsWith("+") && !line.startsWith("+++")) {
-      current.added.push(line.slice(1))
-    }
-  }
-  flush()
-  return blocks
 }
 
 function effectiveShellDir(command: string, input: Record<string, unknown>, sessionDir: string): string {
@@ -223,100 +183,10 @@ function effectiveShellDir(command: string, input: Record<string, unknown>, sess
   return baseDir
 }
 
-const VERIFICATION_SEGMENT_RE =
-  /\b((?:bun\s+(?:run\s+)?(?:test|typecheck|build|check)|npm\s+(?:run\s+)?(?:test|typecheck|build|check|lint)|pnpm\s+(?:run\s+)?(?:test|typecheck|build|check|lint)|yarn\s+(?:run\s+)?(?:test|typecheck|build|check|lint)|npx\s+(?:tsc|vitest|jest|playwright)|tsc\b|vitest\b|jest\b|pytest\b|cargo\s+(?:test|check|clippy|build)|go\s+(?:test|vet|build)|make\s+(?:test|check|build))[^;&|\n]*)/i
-
-function formatVerificationCommand(command: string, shellDir: string, root: string): string {
-  const trimmed = command.replace(/\s+/g, " ").trim()
-  const hasLeadingSetup = /^\s*(?:cd\s+|set\s+|[A-Za-z_][A-Za-z0-9_]*=)/.test(trimmed) || trimmed.includes("&&") || trimmed.includes(";")
-  if (!hasLeadingSetup && trimmed.length <= 80) {
-    return trimmed
-  }
-  const cleaned = trimmed.replace(/\s+\d*>&\d+/g, "")
-  const segMatch = cleaned.match(VERIFICATION_SEGMENT_RE)
-  const coreCmd = (segMatch?.[1] ?? cleaned)
-    .replace(/\s*>\s*\S+.*$/, "")
-    .trim()
-  const relDir = path.relative(root, shellDir).split(path.sep).join("/")
-  if (relDir && relDir !== "." && !relDir.startsWith("..") && !path.isAbsolute(relDir)) {
-    const laneName = relDir.replace(/^\.worktree\//, "")
-    return `[${laneName}] ${coreCmd}`.slice(0, 160)
-  }
-  return coreCmd.slice(0, 160)
-}
-
 function isMutatingShell(command: string): boolean {
   return /(^|\s)(?:>|>>|tee\s|sed\s+-i|mv\s|cp\s|rm\s|touch\s|mkdir\s|git\s+(?:checkout|restore|apply|merge|commit)|bun\s+(?:install|add|remove)|npm\s+(?:install|i|ci)|pnpm\s+(?:install|add)|yarn\s+(?:install|add))\b/.test(
     command,
   ) || /(?:^|\s)(?:>|>>)\s*\S/.test(command) || /\b(?:write_text|write_bytes|writeFileSync)\s*\(/.test(command)
-}
-
-function stripQuotedLiterals(command: string): string {
-  return command.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, '""')
-}
-
-const VERIFICATION_CMD_RE =
-  /(?:^|[;&|\n]\s*|\b(?:&&|\|\|)\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:cd\s+\S+\s*&&\s*)?)(?:bun\s+(?:run\s+)?(?:test|typecheck|build|check)|npm\s+(?:run\s+)?(?:test|typecheck|build|check|lint)|pnpm\s+(?:run\s+)?(?:test|typecheck|build|check|lint)|yarn\s+(?:run\s+)?(?:test|typecheck|build|check|lint)|npx\s+(?:tsc|vitest|jest|playwright)|tsc\b|vitest\b|jest\b|pytest\b|cargo\s+(?:test|check|clippy|build)|go\s+(?:test|vet|build)|make\s+(?:test|check|build))\b/i
-
-function isVerificationCommand(command: string): boolean {
-  return VERIFICATION_CMD_RE.test(stripQuotedLiterals(command))
-}
-
-function parseCommandVerification(
-  command: string,
-  state: Record<string, unknown>,
-  outputText: string,
-): { exit: number; outcome: "pass" | "fail" | "unknown"; summary: string } {
-  const metadata = asObj(state.metadata)
-  const rawExit =
-    typeof metadata.exitCode === "number"
-      ? metadata.exitCode
-      : typeof metadata.exit === "number"
-        ? metadata.exit
-        : typeof state.exitCode === "number"
-          ? state.exitCode
-          : null
-
-  const exitMatch =
-    outputText.match(/Command exited with code\s+(-?\d+)/i) ??
-    outputText.match(/\bexit(?:\s+code)?[:=\s]+(-?\d+)/i)
-  const parsedExit = exitMatch ? Number.parseInt(exitMatch[1] ?? "0", 10) : null
-  const hasFailSignal = /\b(?:FAIL|FAILED|ERR!|error\s+TS\d+|[1-9]\d*\s+fail(?:ed|ures?)?)\b/.test(outputText)
-  const hasPassSignal = /\b(?:\d+\s+pass(?:ed)?|0\s+fail|All\s+tests\s+passed|OK)\b/i.test(outputText)
-
-  const knownExit = rawExit ?? parsedExit
-  const outcome: "pass" | "fail" | "unknown" =
-    knownExit !== null
-      ? knownExit !== 0 || hasFailSignal
-        ? "fail"
-        : "pass"
-      : hasFailSignal
-        ? "fail"
-        : hasPassSignal
-          ? "pass"
-          : "unknown"
-  const exit =
-    knownExit !== null
-      ? knownExit
-      : outcome === "fail"
-        ? 1
-        : outcome === "pass"
-          ? 0
-          : -1
-
-  const lines = outputText
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean)
-  const summaryLine =
-    lines.find((l) => /\b(?:\d+\s+pass|\d+\s+fail|error\s+TS|Ran\s+\d+\s+tests)/i.test(l)) ??
-    lines[lines.length - 1] ??
-    ""
-  return {
-    exit,
-    outcome,
-    summary: summaryLine.slice(0, 140),
-  }
 }
 
 function shellTargets(command: string): string[] {
@@ -361,21 +231,33 @@ function shellTargets(command: string): string[] {
   ]
 }
 
-function readGitHeadBlobAtPath(root: string, relPath: string): string | null {
-  const absTarget = safeRealpath(path.join(root, relPath))
-  const targetDir = path.dirname(absTarget)
-  if (!existsSync(targetDir)) return null
-  const topProc = Bun.spawnSync({
-    cmd: ["git", "-c", "core.quotePath=false", "-C", targetDir, "rev-parse", "--show-toplevel"],
-    stdout: "pipe",
-    stderr: "pipe",
-    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
-  })
-  if (topProc.exitCode !== 0) return null
-  const subTop = safeRealpath(Buffer.from(topProc.stdout ?? []).toString("utf8").trim())
-  if (!subTop) return null
-  const subRel = path.relative(subTop, absTarget).split(path.sep).join("/")
-  if (!subRel || subRel.startsWith("..")) return null
+function readGitHeadBlobAtPath(
+  root: string,
+  relPath: string,
+  worktreeRoots?: ReadonlyMap<string, string>,
+): string | null {
+  const realRoot = safeRealpath(root)
+  const resolved = resolveWorktreePath(realRoot, relPath, worktreeRoots)
+  let subTop: string
+  let subRel: string
+  if (resolved.worktreeRoot !== realRoot) {
+    subTop = resolved.worktreeRoot
+    subRel = resolved.relInWorktree.split(path.sep).join("/")
+  } else {
+    const targetDir = path.dirname(resolved.absPath)
+    if (!existsSync(targetDir)) return null
+    const topProc = Bun.spawnSync({
+      cmd: ["git", "-c", "core.quotePath=false", "-C", targetDir, "rev-parse", "--show-toplevel"],
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
+    })
+    if (topProc.exitCode !== 0) return null
+    subTop = safeRealpath(Buffer.from(topProc.stdout ?? []).toString("utf8").trim())
+    if (!subTop) return null
+    subRel = path.relative(subTop, resolved.absPath).split(path.sep).join("/")
+  }
+  if (!subRel || subRel === ".." || subRel.startsWith("../")) return null
   const showProc = Bun.spawnSync({
     cmd: ["git", "-c", "core.quotePath=false", "-C", subTop, "show", `HEAD:${subRel}`],
     stdout: "pipe",
@@ -413,6 +295,7 @@ export function readHostLedger(
   try {
     db = new Database(dbPath, { readonly: true })
     db.exec("PRAGMA busy_timeout = 5000;")
+    validateHostSchema(db)
     let resolvedID = sessionID
     if (!resolvedID) {
       const row = db
@@ -474,53 +357,9 @@ export function readHostLedger(
       return d
     }
 
-    const parts = db
-      .query(
-        `WITH RECURSIVE tree(id) AS (
-           SELECT ?
-           UNION ALL
-           SELECT s.id FROM session_v2 s JOIN tree t ON s.parent_id = t.id
-         )
-         SELECT
-           m.session_id,
-           m.seq,
-           m.time_created,
-           p.key AS part_key,
-           json_extract(p.value, '$.type') AS p_type,
-           LOWER(COALESCE(json_extract(p.value, '$.name'), '')) AS p_name,
-           json_extract(p.value, '$.id') AS p_id,
-           json_extract(p.value, '$.state.status') AS p_status,
-           json_extract(p.value, '$.state.input') AS p_input,
-           CASE
-             WHEN json_extract(p.value, '$.type') = 'text' THEN substr(json_extract(p.value, '$.text'), 1, 800)
-             WHEN LOWER(COALESCE(json_extract(p.value, '$.name'), '')) IN ('read', 'read_file', 'view_file')
-               THEN substr(COALESCE(json_extract(p.value, '$.state.content[0].text'), ''), 1, 262144)
-             WHEN LOWER(COALESCE(json_extract(p.value, '$.name'), '')) IN ('shell', 'bash', 'run_command', 'exec')
-               THEN substr(COALESCE(json_extract(p.value, '$.state.content[0].text'), json_extract(p.value, '$.state.output'), ''), -2000)
-             ELSE ''
-           END AS p_text,
-           json_extract(p.value, '$.state.metadata.exitCode') AS p_exit
-         FROM session_message m
-         JOIN tree t ON m.session_id = t.id
-         JOIN json_each(m.data, '$.content') p
-         WHERE m.type = 'assistant'
-           AND (
-             json_extract(p.value, '$.type') = 'text'
-             OR (
-               json_extract(p.value, '$.type') = 'tool'
-               AND json_extract(p.value, '$.state.status') = 'completed'
-               AND LOWER(COALESCE(json_extract(p.value, '$.name'), '')) IN (
-                 'write', 'write_to_file', 'create_file', 'replace_file_content', 'multi_replace_file_content',
-                 'edit', 'multi_edit', 'edit_file', 'apply_patch', 'patch',
-                 'read', 'read_file', 'view_file',
-                 'shell', 'bash', 'run_command', 'exec'
-               )
-             )
-           )
-         ORDER BY m.time_created ASC, m.seq ASC, p.key ASC`,
-      )
-      .all(treeRootID) as Array<{
+    type RawLedgerPartRow = {
       session_id: string
+      message_id: string
       seq: number
       time_created: number
       part_key: number
@@ -531,7 +370,102 @@ export function readHostLedger(
       p_input: string | null
       p_text: string | null
       p_exit: number | null
-    }>
+    }
+
+    const LEDGER_TOOL_NAMES = `'write','write_to_file','create_file','replace_file_content','multi_replace_file_content','edit','multi_edit','edit_file','apply_patch','patch','read','read_file','view_file','shell','bash','run_command','exec'`
+    const partTextExpr = (jsonCol: string, typeExpr: string, nameExpr: string) => `
+      CASE
+        WHEN ${typeExpr} = 'text' THEN substr(json_extract(${jsonCol}, '$.text'), 1, 800)
+        WHEN ${nameExpr} IN ('read', 'read_file', 'view_file')
+          THEN substr(COALESCE(json_extract(${jsonCol}, '$.state.content[0].text'), ''), 1, 262144)
+        WHEN ${nameExpr} IN ('shell', 'bash', 'run_command', 'exec')
+          THEN substr(COALESCE(json_extract(${jsonCol}, '$.state.content[0].text'), json_extract(${jsonCol}, '$.state.output'), ''), -2000)
+        ELSE ''
+      END`
+
+    // OpenCode v2.4.x stores assistant tool/text parts in `session_part` ordered by
+    // (session_id, message_id, ordinal), leaving `session_message.data.content = []`.
+    const spType = `COALESCE(json_extract(sp.data, '$.type'), sp.type)`
+    const spName = `LOWER(COALESCE(json_extract(sp.data, '$.name'), ''))`
+    const spStatus = `COALESCE(json_extract(sp.data, '$.state.status'), CASE WHEN json_extract(sp.data, '$.executed') = 1 THEN 'completed' END)`
+    const sessionPartRows = db
+      .query(
+        `WITH RECURSIVE tree(id) AS (
+           SELECT ? UNION ALL SELECT s.id FROM session_v2 s JOIN tree t ON s.parent_id = t.id
+         )
+         SELECT
+           sp.session_id, sp.message_id, m.seq, m.time_created, sp.ordinal AS part_key,
+           ${spType} AS p_type, ${spName} AS p_name, COALESCE(json_extract(sp.data, '$.id'), sp.call_id) AS p_id,
+           ${spStatus} AS p_status, json_extract(sp.data, '$.state.input') AS p_input,
+           ${partTextExpr("sp.data", spType, spName)} AS p_text,
+           json_extract(sp.data, '$.state.metadata.exitCode') AS p_exit
+         FROM session_part sp
+         JOIN session_message m ON m.id = sp.message_id AND m.session_id = sp.session_id
+         JOIN tree t ON sp.session_id = t.id
+         WHERE m.type = 'assistant'
+           AND (${spType} = 'text' OR (${spType} = 'tool' AND ${spStatus} = 'completed' AND ${spName} IN (${LEDGER_TOOL_NAMES})))
+         ORDER BY sp.session_id ASC, sp.message_id ASC, sp.ordinal ASC`,
+      )
+      .all(treeRootID) as RawLedgerPartRow[]
+
+    const inType = `json_extract(p.value, '$.type')`
+    const inName = `LOWER(COALESCE(json_extract(p.value, '$.name'), ''))`
+    const inlinePartRows = db
+      .query(
+        `WITH RECURSIVE tree(id) AS (
+           SELECT ? UNION ALL SELECT s.id FROM session_v2 s JOIN tree t ON s.parent_id = t.id
+         )
+         SELECT
+           m.session_id, m.id AS message_id, m.seq, m.time_created, CAST(p.key AS INTEGER) AS part_key,
+           ${inType} AS p_type, ${inName} AS p_name, json_extract(p.value, '$.id') AS p_id,
+           json_extract(p.value, '$.state.status') AS p_status, json_extract(p.value, '$.state.input') AS p_input,
+           ${partTextExpr("p.value", inType, inName)} AS p_text,
+           json_extract(p.value, '$.state.metadata.exitCode') AS p_exit
+         FROM session_message m
+         JOIN tree t ON m.session_id = t.id
+         JOIN json_each(m.data, '$.content') p
+         WHERE m.type = 'assistant'
+           AND (${inType} = 'text' OR (${inType} = 'tool' AND json_extract(p.value, '$.state.status') = 'completed' AND ${inName} IN (${LEDGER_TOOL_NAMES})))
+         ORDER BY m.time_created ASC, m.seq ASC, CAST(p.key AS INTEGER) ASC`,
+      )
+      .all(treeRootID) as RawLedgerPartRow[]
+
+    const seenToolIdsByMsg = new Map<string, Set<string>>()
+    const seenTextsByMsg = new Map<string, Set<string>>()
+    const mergedParts: Array<RawLedgerPartRow & { sourceOrder: number }> = []
+    for (const row of sessionPartRows) {
+      const msgKey = `${row.session_id}:${row.message_id}`
+      if (row.p_type === "tool" && row.p_id) {
+        let ids = seenToolIdsByMsg.get(msgKey)
+        if (!ids) {
+          ids = new Set()
+          seenToolIdsByMsg.set(msgKey, ids)
+        }
+        ids.add(row.p_id)
+      } else if (row.p_type === "text" && row.p_text) {
+        let texts = seenTextsByMsg.get(msgKey)
+        if (!texts) {
+          texts = new Set()
+          seenTextsByMsg.set(msgKey, texts)
+        }
+        texts.add(row.p_text)
+      }
+      mergedParts.push({ ...row, sourceOrder: 0 })
+    }
+    for (const row of inlinePartRows) {
+      const msgKey = `${row.session_id}:${row.message_id}`
+      if (row.p_type === "tool" && row.p_id && seenToolIdsByMsg.get(msgKey)?.has(row.p_id)) continue
+      if (row.p_type === "text" && row.p_text && seenTextsByMsg.get(msgKey)?.has(row.p_text)) continue
+      mergedParts.push({ ...row, sourceOrder: 1 })
+    }
+    const parts = mergedParts.sort(
+      (a, b) =>
+        a.time_created - b.time_created ||
+        a.seq - b.seq ||
+        a.message_id.localeCompare(b.message_id) ||
+        a.sourceOrder - b.sourceOrder ||
+        a.part_key - b.part_key,
+    )
 
     const stateByPath = new Map<string, ChainState>()
     const entries: LedgerEntry[] = []
@@ -543,6 +477,7 @@ export function readHostLedger(
 
     const rootID = rootSession.id
     const runStart = Number(rootSession.time_created ?? 0)
+    const worktreeRootMap = externalWorktrees ? buildWorktreeRootMap(root, externalWorktrees) : undefined
     let skippedOutsideRoot = 0
     let fragments = 0
 
@@ -647,28 +582,111 @@ export function readHostLedger(
               if (!isScratchTarget(block.rawPath, sessionDir)) skippedOutsideRoot++
               continue
             }
-            const prev = stateByPath.get(rel)
-            const diskText = diskContents?.get(rel)
-            const after = diskText !== undefined ? fullHash(diskText) : fullHash(block.newSnippet ?? rawPatchText)
-            const scope: LedgerScope = diskText !== undefined ? "file" : "fragment"
-            entries.push({
-              session: row.session_id,
-              root: rootID,
-              parent: session?.parent_id ?? undefined,
-              path: rel,
-              op: block.op,
-              tool: "patch",
-              before: prev?.after ?? null,
-              after,
-              scope,
-              t,
-              callId,
-              newSnippet: block.newSnippet,
-            })
-            if (diskText !== undefined) {
-              stateByPath.set(rel, { content: diskText, after, scope: "file" })
+            let prev = stateByPath.get(rel)
+            if (block.op === "modify" && !prev) {
+              const seeded = seedContents?.get(rel) ?? readGitHeadBlobAtPath(root, rel, worktreeRootMap)
+              if (seeded != null) {
+                prev = { content: seeded, after: fullHash(seeded), scope: "file" }
+                stateByPath.set(rel, prev)
+              }
             }
-            recordActorPath(row.session_id, rel)
+            const patchRes = applyPatchBlock(block, prev?.content ?? null)
+            const moveRel = block.movePath
+              ? normalizeToRoot(block.movePath, sessionDir, root, externalWorktrees)
+              : null
+
+            if (patchRes.ok) {
+              const after = patchRes.content !== null ? fullHash(patchRes.content) : null
+              if (moveRel && moveRel !== rel) {
+                entries.push({
+                  session: row.session_id,
+                  root: rootID,
+                  parent: session?.parent_id ?? undefined,
+                  path: rel,
+                  op: "delete",
+                  tool: "patch",
+                  before: prev?.after ?? null,
+                  after: null,
+                  scope: "file",
+                  t,
+                  callId,
+                })
+                stateByPath.set(rel, { content: null, after: null, scope: "file" })
+                recordActorPath(row.session_id, rel)
+
+                entries.push({
+                  session: row.session_id,
+                  root: rootID,
+                  parent: session?.parent_id ?? undefined,
+                  path: moveRel,
+                  op: "rename",
+                  tool: "patch",
+                  before: prev?.after ?? null,
+                  after,
+                  scope: "file",
+                  t,
+                  callId,
+                  newSnippet: block.newSnippet,
+                })
+                stateByPath.set(moveRel, { content: patchRes.content, after, scope: "file" })
+                recordActorPath(row.session_id, moveRel)
+              } else if (block.movePath && !moveRel) {
+                entries.push({
+                  session: row.session_id,
+                  root: rootID,
+                  parent: session?.parent_id ?? undefined,
+                  path: rel,
+                  op: "delete",
+                  tool: "patch",
+                  before: prev?.after ?? null,
+                  after: null,
+                  scope: "file",
+                  t,
+                  callId,
+                })
+                stateByPath.set(rel, { content: null, after: null, scope: "file" })
+                recordActorPath(row.session_id, rel)
+                if (!isScratchTarget(block.movePath, sessionDir)) skippedOutsideRoot++
+              } else {
+                entries.push({
+                  session: row.session_id,
+                  root: rootID,
+                  parent: session?.parent_id ?? undefined,
+                  path: rel,
+                  op: block.op,
+                  tool: "patch",
+                  before: prev?.after ?? null,
+                  after,
+                  scope: "file",
+                  t,
+                  callId,
+                  newSnippet: block.newSnippet,
+                })
+                stateByPath.set(rel, { content: patchRes.content, after, scope: "file" })
+                recordActorPath(row.session_id, rel)
+              }
+            } else {
+              fragments++
+              const targetRel = moveRel ?? rel
+              const fragmentAfter = fullHash(block.newSnippet ?? rawPatchText)
+              entries.push({
+                session: row.session_id,
+                root: rootID,
+                parent: session?.parent_id ?? undefined,
+                path: targetRel,
+                op: moveRel ? "rename" : block.op,
+                tool: "patch",
+                before: prev?.after ?? null,
+                after: fragmentAfter,
+                scope: "fragment",
+                t,
+                callId,
+                newSnippet: block.newSnippet,
+              })
+              stateByPath.set(targetRel, { content: null, after: null, scope: "fragment" })
+              if (targetRel !== rel) stateByPath.set(rel, { content: null, after: null, scope: "fragment" })
+              recordActorPath(row.session_id, targetRel)
+            }
           }
           continue
         }
@@ -680,9 +698,9 @@ export function readHostLedger(
           continue
         }
         let prev = stateByPath.get(rel)
-        // Seed from git HEAD blob (including linked worktree HEAD) when the agent edited after a partial line-range read or rg
-        if (!prev?.content) {
-          const seeded = seedContents?.get(rel) ?? readGitHeadBlobAtPath(root, rel)
+        // Seed from git HEAD blob (including linked worktree HEAD) only when no prior chain state exists
+        if (!prev) {
+          const seeded = seedContents?.get(rel) ?? readGitHeadBlobAtPath(root, rel, worktreeRootMap)
           if (seeded != null) {
             prev = { content: seeded, after: fullHash(seeded), scope: "file" }
             stateByPath.set(rel, prev)
@@ -770,6 +788,7 @@ export function readHostLedger(
             callId,
             newSnippet: lastNewSnippet,
           })
+          stateByPath.set(rel, { content: null, after: null, scope: "fragment" })
         }
         continue
       }
@@ -857,6 +876,7 @@ export function readHostLedger(
       fragments,
     }
   } catch (err) {
+    if (err instanceof SessionPartSchemaDriftError) throw err
     return { ...empty, error: err instanceof Error ? err.message : String(err) }
   } finally {
     db?.close()

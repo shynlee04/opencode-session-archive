@@ -3,7 +3,7 @@
 import { Database } from "bun:sqlite"
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import {
@@ -87,15 +87,35 @@ describe("Prototype B — agent-intel-daemon evidential spikes", () => {
     }
     expect(impact.impactedTests).toContain("test/primitives.test.ts")
 
-    const similar = dispatchIntelAction("similar", { symbolName: "estimateTokens" }, index) as {
-      matches: Array<{ path: string }>
-    }
-    const paths = similar.matches.map((m) => m.path)
-    expect(paths).toContain("src/archive/primitives.ts")
-    expect(paths).toContain("src/changes/model.ts")
+    const syntheticRoot = mkdtempSync(path.join(tmpdir(), "substrate-proto-intel-"))
+    try {
+      mkdirSync(path.join(syntheticRoot, "src/a"), { recursive: true })
+      mkdirSync(path.join(syntheticRoot, "src/b"), { recursive: true })
+      writeFileSync(
+        path.join(syntheticRoot, "src/a/tokens.ts"),
+        "export function estimateTokens(text: string): number {\n  return Math.ceil(text.length / 4)\n}\n",
+      )
+      writeFileSync(
+        path.join(syntheticRoot, "src/b/copy.ts"),
+        "export function estimateTokens(input: string): number {\n  return Math.ceil(input.length / 4)\n}\n",
+      )
+      writeFileSync(
+        path.join(syntheticRoot, "src/b/monolith.ts"),
+        `${Array.from({ length: 1050 }, (_, i) => `export const line${i} = ${i}`).join("\n")}\n`,
+      )
+      const synthIndex = buildReadOnlyRepoIndex(syntheticRoot)
+      const similar = dispatchIntelAction("similar", { symbolName: "estimateTokens" }, synthIndex) as {
+        matches: Array<{ path: string }>
+      }
+      const paths = similar.matches.map((m) => m.path)
+      expect(paths).toContain("src/a/tokens.ts")
+      expect(paths).toContain("src/b/copy.ts")
 
-    const drift = dispatchIntelAction("drift", {}, index) as { monolithCount: number }
-    expect(drift.monolithCount).toBeGreaterThanOrEqual(8)
+      const drift = dispatchIntelAction("drift", {}, synthIndex) as { monolithCount: number }
+      expect(drift.monolithCount).toBe(1)
+    } finally {
+      rmSync(syntheticRoot, { recursive: true, force: true })
+    }
 
     const footer = formatJitReadFooter("src/changes/model.ts", true, index)
     expect(estimateTokens(footer)).toBeLessThanOrEqual(180)
