@@ -1,377 +1,222 @@
 /** @jsxImportSource @opentui/solid */
 import type { Plugin } from "@opencode/plugin/tui"
-import { useKeyboard } from "@opentui/solid"
-import { For, type JSX, Show, createMemo, createSignal } from "solid-js"
-import type {
-  SubstrateActionInput,
-  SubstrateActionKind,
-  SubstrateActionOutput,
-  SubstrateCentralFileSummary,
-  SubstrateSnapshotOutput,
-} from "../rpc.ts"
-import { SPLIT_BORDER_CHARS, resolveSubstrateColors } from "./status.tsx"
-import { cleanSymbolSignatureTail } from "./view.tsx"
+import type { BoxRenderable } from "@opentui/core"
+import { useKeyboard, useRenderer } from "@opentui/solid"
+import { type JSX, Show, createEffect, createMemo, onCleanup } from "solid-js"
+import type { CockpitControllerState } from "../control/cockpit-state.ts"
+import type { CockpitSnapshot } from "../rpc.ts"
+import { ActionsTab } from "./actions-tab.tsx"
+import { AgentInspectOverlay, AgentsTab } from "./agents-tab.tsx"
+import {
+  HandoffPreviewOverlay,
+  handleCockpitKeyboardEvent,
+  handleCockpitPromptKeyboardEvent,
+} from "./cockpit-view.tsx"
+import {
+  type CockpitActionHandlers,
+  buildCockpitKeymapHandlers,
+  createCockpitKeymapLayer,
+} from "./commands.tsx"
+import { HarnessesTab } from "./harnesses-tab.tsx"
+import {
+  CockpitTabStrip,
+  SPLIT_BORDER_CHARS,
+  isInsideRoot,
+  isPanelHostFocus,
+  resolveClarifyHint,
+  resolveSubstrateColors,
+  sanitizeHumanText,
+  selectRowIndex,
+} from "./status.tsx"
+import { TimelineTab } from "./timeline-tab.tsx"
 
-export type SubstratePanelTab = "status" | "provenance" | "repomap" | "compaction" | "brief"
-
-const PANEL_TABS: readonly { readonly id: SubstratePanelTab; readonly key: string; readonly label: string }[] = [
-  { id: "status", key: "1", label: "1:Status" },
-  { id: "provenance", key: "2", label: "2:Provenance" },
-  { id: "repomap", key: "3", label: "3:RepoMap" },
-  { id: "compaction", key: "4", label: "4:Compaction" },
-  { id: "brief", key: "5", label: "5:Brief" },
-]
-
-export interface SubstratePanelProps {
+export interface SubstratePanelProps extends CockpitActionHandlers {
   readonly context?: Pick<Plugin.Context, "theme" | "keymap">
   readonly focused?: boolean | (() => boolean)
-  readonly snapshot: () => SubstrateSnapshotOutput | null
-  readonly lastActionOutput: () => SubstrateActionOutput | null
-  readonly loading: () => boolean
-  readonly error: () => string | null
-  readonly onRefresh: () => void | Promise<void>
-  readonly onAction: (input: SubstrateActionInput) => void | Promise<void>
+  readonly sessionID?: () => string | undefined
+  readonly onSessionID?: (sessionID: string | undefined) => void
+  readonly state: () => CockpitControllerState
+  readonly snapshot: () => CockpitSnapshot | null
+  readonly loading?: () => boolean
+  readonly error?: () => string | null
+  readonly runningCheck?: () => boolean
+  readonly runningCheckCommand?: () => string | null
   readonly onOpenFullScreen?: () => void
 }
 
 export function SubstratePanel(props: SubstratePanelProps) {
   const colors = createMemo(() => resolveSubstrateColors(props.context))
-  const [activeTab, setActiveTab] = createSignal<SubstratePanelTab>("status")
-  const [scrollOffset, setScrollOffset] = createSignal(0)
-  const [selectedFileIdx, setSelectedFileIdx] = createSignal(0)
+  const renderer = useRenderer()
+  let panelBox: BoxRenderable | undefined
 
   const isFocused = (): boolean => {
     const raw = typeof props.focused === "function" ? props.focused() : props.focused
     return raw !== false
   }
 
-  const files = createMemo<readonly SubstrateCentralFileSummary[]>(
-    () => props.snapshot()?.topCentralFiles ?? [],
-  )
-
-  const selectedFile = createMemo<SubstrateCentralFileSummary | null>(() => {
-    const list = files()
-    if (list.length === 0) return null
-    const clamped = Math.min(Math.max(0, selectedFileIdx()), list.length - 1)
-    return list[clamped] ?? null
+  createEffect(() => {
+    props.onSessionID?.(props.sessionID?.())
+  })
+  onCleanup(() => {
+    props.onSessionID?.(undefined)
   })
 
-  const switchTab = (tab: SubstratePanelTab) => {
-    setActiveTab(tab)
-    setScrollOffset(0)
-    const actionMap: Record<SubstratePanelTab, SubstrateActionKind> = {
-      status: "status",
-      provenance: "provenance",
-      repomap: "repomap",
-      compaction: "compaction",
-      brief: "brief",
-    }
-    void props.onAction({ action: actionMap[tab] })
-  }
+  const hasHostKeymap = typeof props.context?.keymap?.layer === "function"
+  const keymapHandlers = buildCockpitKeymapHandlers(() => props.state(), props)
 
-  if (typeof props.context?.keymap?.layer === "function") {
-    props.context.keymap.layer(() => ({
-      enabled: () => Boolean(typeof props.focused === "function" ? props.focused() : props.focused),
-      commands: [
-        {
-          id: "substrate.panel.provenance",
-          title: "Substrate Panel: Provenance",
-          bind: "2",
-          run: () => switchTab("provenance"),
-        },
-        {
-          id: "substrate.panel.repomap",
-          title: "Substrate Panel: RepoMap",
-          bind: "3",
-          run: () => switchTab("repomap"),
-        },
-        {
-          id: "substrate.panel.compaction",
-          title: "Substrate Panel: Compaction Preview",
-          bind: "4",
-          run: () => switchTab("compaction"),
-        },
-        {
-          id: "substrate.panel.prune",
-          title: "Substrate Panel: Prune Working Set",
-          bind: "p",
-          run: () => void props.onAction({ action: "prune", mode: "manual" }),
-        },
-      ],
-    }))
+  if (hasHostKeymap) {
+    props.context!.keymap.layer(() =>
+      createCockpitKeymapLayer({
+        enabled: isFocused,
+        promptActive: () => props.state().promptMode,
+        overlayOpen: () => Boolean(props.state().handoffDraft || props.state().inspectingAgentId),
+        handoffOpen: () => Boolean(props.state().handoffDraft),
+        handlers: keymapHandlers,
+      }),
+    )
   }
 
   useKeyboard((evt) => {
     if (!isFocused()) return
-    if (evt.ctrl || evt.meta) return
-    if (evt.name === "1") {
-      evt.preventDefault()
-      switchTab("status")
+    const focused = renderer.currentFocusedRenderable
+    if (focused && !isInsideRoot(focused, panelBox) && !isPanelHostFocus(focused, panelBox)) return
+    const st = props.state()
+    if (hasHostKeymap) {
+      if (!st.promptMode) return
+      handleCockpitPromptKeyboardEvent(evt, st, props)
       return
     }
-    if (evt.name === "2") {
-      evt.preventDefault()
-      switchTab("provenance")
-      return
-    }
-    if (evt.name === "3") {
-      evt.preventDefault()
-      switchTab("repomap")
-      return
-    }
-    if (evt.name === "4" || evt.name === "c") {
-      evt.preventDefault()
-      switchTab("compaction")
-      return
-    }
-    if (evt.name === "5") {
-      evt.preventDefault()
-      switchTab("brief")
-      return
-    }
-    if (evt.name === "tab") {
-      evt.preventDefault()
-      const idx = PANEL_TABS.findIndex((t) => t.id === activeTab())
-      const next = PANEL_TABS[(idx + 1) % PANEL_TABS.length]!
-      switchTab(next.id)
-      return
-    }
-    if (evt.name === "return" || evt.name === "enter") {
-      evt.preventDefault()
-      const sel = selectedFile()
-      if (sel) {
-        void props.onAction({ action: "skeleton", path: sel.path })
-      }
-      return
-    }
-    if (evt.name === "r") {
-      evt.preventDefault()
-      void props.onRefresh()
-      return
-    }
-    if (evt.name === "p") {
-      evt.preventDefault()
-      void props.onAction({ action: "prune", mode: "manual" })
-      return
-    }
-    if (evt.name === "s") {
-      evt.preventDefault()
-      void props.onAction({ action: "sync" })
-      return
-    }
-    if (evt.name === "b") {
-      evt.preventDefault()
-      switchTab("brief")
-      return
-    }
-    if (evt.name === "j" || evt.name === "down") {
-      evt.preventDefault()
-      if (files().length > 0) {
-        setSelectedFileIdx((v) => (v + 1) % files().length)
-      }
-      setScrollOffset((v) => v + 1)
-      return
-    }
-    if (evt.name === "k" || evt.name === "up") {
-      evt.preventDefault()
-      if (files().length > 0) {
-        setSelectedFileIdx((v) => (v - 1 + files().length) % files().length)
-      }
-      setScrollOffset((v) => Math.max(0, v - 1))
-    }
+    handleCockpitKeyboardEvent(evt, st, props)
   })
 
-  const markdownLines = createMemo(() => {
-    const out = props.lastActionOutput()
-    if (out?.markdown) {
-      return out.markdown.split("\n").slice(scrollOffset(), scrollOffset() + 12)
-    }
-    if (activeTab() === "compaction" && props.snapshot()?.compactionPreview) {
-      return props.snapshot()!.compactionPreview!.split("\n").slice(scrollOffset(), scrollOffset() + 12)
-    }
-    return []
+  const openActionsCount = createMemo(
+    () => props.state().actions.filter((item) => !item.resolved).length,
+  )
+
+  const agentsList = createMemo(() => props.snapshot()?.agents ?? props.state().agents)
+  const inspectedAgent = createMemo(() => {
+    const id = props.state().inspectingAgentId
+    return id ? agentsList().find((a) => a.id === id) ?? null : null
   })
+  const clarifyHint = createMemo(() => resolveClarifyHint(props.state()))
 
   return (
     <box
+      ref={(el: BoxRenderable) => {
+        panelBox = el
+      }}
+      focusable={true}
       flexDirection="column"
       border={["left"]}
       customBorderChars={SPLIT_BORDER_CHARS}
       borderColor={isFocused() ? colors().primary : colors().border}
       backgroundColor={colors().raisedBg}
-      paddingLeft={2}
-      paddingRight={2}
-      paddingTop={1}
-      paddingBottom={1}
+      paddingLeft={1}
+      paddingRight={1}
     >
-      <box flexDirection="row" justifyContent="space-between" gap={2}>
-        <text fg={colors().primary} wrapMode="none">
-          <b>Hivemind Substrate Inspector</b>
+      <box flexDirection="row" justifyContent="space-between" gap={2} minWidth={0}>
+        <text fg={colors().primary} wrapMode="none" flexShrink={0}>
+          <b>Hivemind Coordination Panel</b>
         </text>
-        <text fg={colors().textMuted} wrapMode="none">
-          [1-5/Tab] View · [j/k] Nav · [Enter] Skel · [p] Prune · [s] Sync
+        <text fg={colors().textMuted} wrapMode="none" flexShrink={0}>
+          [1-4] Tabs · [a/A/d] Allow · [y] Tests · [p] Ask
         </text>
       </box>
 
-      <box flexDirection="row" gap={1} paddingBottom={1}>
-        <For each={PANEL_TABS}>
-          {(tab) => {
-            const isActive = () => activeTab() === tab.id
-            return (
-              <box
-                paddingLeft={1}
-                paddingRight={1}
-                backgroundColor={isActive() ? colors().focusBg : undefined}
-                onMouseUp={() => switchTab(tab.id)}
-              >
-                <text fg={isActive() ? colors().textBase : colors().textMuted} wrapMode="none">
-                  {isActive() ? `[${tab.label}]` : ` ${tab.label} `}
-                </text>
-              </box>
-            )
-          }}
-        </For>
-      </box>
+      <CockpitTabStrip
+        colors={colors}
+        activeTab={() => props.state().activeTab}
+        openActionsCount={openActionsCount}
+        harnessCount={() => props.state().harnesses.length}
+        onSelectTab={(tab) => props.onDispatch({ type: "select_tab", tab })}
+        compact={true}
+      />
 
-      <Show when={props.error()}>
+      <Show when={props.error?.()}>
         {(err) => (
           <text fg={colors().error} wrapMode="none">
-            Error: {err()}
+            {`Error: ${sanitizeHumanText(err())}`}
           </text>
         )}
       </Show>
 
       <Show
-        when={props.snapshot()}
+        when={!props.state().handoffDraft}
+        fallback={<HandoffPreviewOverlay colors={colors} packet={() => props.state().handoffDraft} />}
+      >
+        <Show
+          when={!props.state().inspectingAgentId}
+          fallback={<AgentInspectOverlay colors={colors} agent={inspectedAgent} />}
+        >
+          <Show when={props.state().activeTab === "agents"}>
+            <AgentsTab
+              colors={colors}
+              agents={agentsList}
+              selectedIndex={() => props.state().selectedIndices.agents}
+              onSelectIndex={(idx) =>
+                selectRowIndex(props.state().selectedIndices.agents, idx, props.onDispatch)
+              }
+              compact={true}
+            />
+          </Show>
+          <Show when={props.state().activeTab === "timeline"}>
+            <TimelineTab
+              colors={colors}
+              entries={() => props.state().timeline}
+              selectedIndex={() => props.state().selectedIndices.timeline}
+              onSelectIndex={(idx) =>
+                selectRowIndex(props.state().selectedIndices.timeline, idx, props.onDispatch)
+              }
+              compact={true}
+            />
+          </Show>
+          <Show when={props.state().activeTab === "actions"}>
+            <ActionsTab
+              colors={colors}
+              actions={() => props.state().actions}
+              selectedIndex={() => props.state().selectedIndices.actions}
+              runningCheck={() => Boolean(props.runningCheck?.())}
+              runningCheckCommand={props.runningCheckCommand}
+              lastReceipt={() => props.state().lastReceipt}
+              onSelectIndex={(idx) =>
+                selectRowIndex(props.state().selectedIndices.actions, idx, props.onDispatch)
+              }
+              compact={true}
+            />
+          </Show>
+          <Show when={props.state().activeTab === "harnesses"}>
+            <HarnessesTab
+              colors={colors}
+              harnesses={() => props.state().harnesses}
+              selectedIndex={() => props.state().selectedIndices.harnesses}
+              onSelectIndex={(idx) =>
+                selectRowIndex(props.state().selectedIndices.harnesses, idx, props.onDispatch)
+              }
+              compact={true}
+            />
+          </Show>
+        </Show>
+      </Show>
+
+      <Show
+        when={props.state().promptMode}
         fallback={
-          <text fg={colors().textMuted}>
-            {props.loading() ? "Loading substrate snapshot…" : "No substrate snapshot available."}
+          <text fg={colors().textMuted} wrapMode="none">
+            {`[/] ${sanitizeHumanText(props.state().lastNotice)}`}
           </text>
         }
       >
-        {(snap) => (
-          <box flexDirection="column">
-            <box flexDirection="row" justifyContent="space-between" gap={2}>
-              <text fg={colors().textBase} wrapMode="none" flexGrow={1} minWidth={0}>
-                <b>Session:</b> {snap().resolvedSessionID} · {snap().sessionTitle}
-              </text>
-              <text fg={colors().textMuted} wrapMode="none" flexShrink={0}>
-                <b>Gate:</b> {snap().gateLabel ?? snap().verificationState}
-              </text>
-            </box>
-
-            <box flexDirection="row" justifyContent="space-between" gap={2}>
-              <text fg={colors().textBase} wrapMode="none" flexGrow={1} minWidth={0}>
-                Working Memory: {snap().counts.freshFiles} FRESH · {snap().counts.sliceFiles} SLICE ·{" "}
-                {snap().counts.staleFiles} STALE · {snap().counts.activeSkills} ACTIVE skills
-              </text>
-              <text fg={colors().textMuted} wrapMode="none" flexShrink={0}>
-                {snap().counts.codeFiles} files · {snap().counts.codeSymbols} syms ({snap().counts.hiddenCochangePairs} HIDDEN)
-              </text>
-            </box>
-
-            <Show when={snap().tokenEconomics}>
-              {(econ) => (
-                <text fg={colors().success} wrapMode="none">
-                  Token Economics: AST estimate {econ().rawTokensTotal}-&gt;{econ().skeletonTokensTotal}t ({
-                    econ().compressionPct
-                  }% smaller) · Pruned: {econ().valveSavedTokens}t
-                </text>
-              )}
-            </Show>
-
-            <Show when={snap().staleAlerts.length > 0}>
-              <box flexDirection="column" paddingTop={1}>
-                <text fg={colors().warning} wrapMode="none">
-                  <b>Stale Ledger Alerts ({snap().staleAlerts.length})</b>
-                </text>
-                <For each={snap().staleAlerts.slice(0, 2)}>
-                  {(alert) => (
-                    <text fg={colors().warning} wrapMode="none">
-                      - {alert.path}#{alert.lineRange} → {alert.status}
-                    </text>
-                  )}
-                </For>
-              </box>
-            </Show>
-
-            <Show when={markdownLines().length === 0}>
-              <Show when={snap().topCentralFiles.length > 0}>
-                <box flexDirection="column" paddingTop={1}>
-                  <text fg={colors().primary} wrapMode="none">
-                    <b>Top PageRank RepoMap Files</b>
-                  </text>
-                  <For each={snap().topCentralFiles.slice(0, 3)}>
-                    {(file, idx) => (
-                      <box
-                        flexDirection="row"
-                        justifyContent="space-between"
-                        gap={1}
-                        backgroundColor={idx() === selectedFileIdx() ? colors().focusBg : undefined}
-                      >
-                        <text
-                          fg={idx() === selectedFileIdx() ? colors().textBase : colors().textMuted}
-                          wrapMode="none"
-                          flexGrow={1}
-                          minWidth={0}
-                        >
-                          {idx() === selectedFileIdx() ? "▸ " : "  "}
-                          {file.path}
-                        </text>
-                        <text fg={colors().textMuted} wrapMode="none" flexShrink={0}>
-                          {`PR=${file.pagerank.toFixed(3)} · ${file.loc}L`}
-                        </text>
-                      </box>
-                    )}
-                  </For>
-                </box>
-              </Show>
-
-              <Show when={(selectedFile()?.exportedSymbols?.length ?? 0) > 0}>
-                <box flexDirection="column" paddingTop={1}>
-                  <text fg={colors().primary} wrapMode="none">
-                    <b>Selected File Symbol Outline ({selectedFile()?.path})</b>
-                  </text>
-                  <For each={(selectedFile()?.exportedSymbols ?? []).slice(0, 3)}>
-                    {(sym) => {
-                      const tail = cleanSymbolSignatureTail(sym)
-                      return (
-                        <box flexDirection="row" justifyContent="space-between" gap={1}>
-                          <text fg={colors().textBase} wrapMode="none" flexGrow={1} minWidth={0}>
-                            <span style={{ fg: colors().primary }}>{`${sym.kind} `}</span>
-                            <b>{sym.name}</b>
-                            <span style={{ fg: colors().textMuted }}>{tail ? ` ${tail}` : ""}</span>
-                          </text>
-                          <text fg={colors().textMuted} wrapMode="none" flexShrink={0}>
-                            {`[L${sym.startLine}-L${sym.endLine}] (${sym.lineSpan}L)`}
-                          </text>
-                        </box>
-                      )
-                    }}
-                  </For>
-                </box>
-              </Show>
-            </Show>
-          </box>
-        )}
+        <text fg={colors().primary} wrapMode="none">
+          <b>{`Prompt> ${props.state().promptBuffer}_`}</b>
+        </text>
       </Show>
 
-      <Show when={markdownLines().length > 0}>
-        <box flexDirection="column" paddingTop={1}>
-          <text fg={colors().primary} wrapMode="none">
-            <b>
-              Active Viewport Output ({props.lastActionOutput()?.action ?? activeTab()} ·{" "}
-              {props.lastActionOutput()?.tokenEstimate ?? 0} tok):
-            </b>
+      <Show when={!props.state().promptMode && clarifyHint()}>
+        {(hint) => (
+          <text fg={colors().warning} wrapMode="none">
+            {hint()}
           </text>
-          <For each={markdownLines()}>
-            {(line) => (
-              <text fg={colors().textBase} wrapMode="none">
-                {line || " "}
-              </text>
-            )}
-          </For>
-        </box>
+        )}
       </Show>
     </box>
   )

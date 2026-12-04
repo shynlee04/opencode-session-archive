@@ -50,14 +50,37 @@ const bundledServerCode = header + code
 
 const distDir = path.join(root, "dist")
 mkdirSync(path.join(distDir, "src/tui"), { recursive: true })
+mkdirSync(path.join(distDir, "src/control"), { recursive: true })
 const target = path.join(distDir, "session-archive.ts")
 writeFileSync(target, bundledServerCode)
 
-const tuiFiles = ["view.tsx", "panel.tsx", "sidebar.tsx", "status.tsx", "commands.tsx"] as const
+const tuiFiles = [
+  "cockpit-view.tsx",
+  "agents-tab.tsx",
+  "timeline-tab.tsx",
+  "actions-tab.tsx",
+  "harnesses-tab.tsx",
+  "host-bridge.tsx",
+  "sidebar.tsx",
+  "status.tsx",
+  "commands.tsx",
+  "view.tsx",
+  "panel.tsx",
+] as const
+
+const controlFiles = [
+  "cockpit-state.ts",
+  "intent-router.ts",
+  "action-dispatch.ts",
+] as const
+
 copyFileSync(path.join(root, "tui.tsx"), path.join(distDir, "tui.tsx"))
 copyFileSync(path.join(root, "src/rpc.ts"), path.join(distDir, "src/rpc.ts"))
 for (const f of tuiFiles) {
   copyFileSync(path.join(root, "src/tui", f), path.join(distDir, "src/tui", f))
+}
+for (const f of controlFiles) {
+  copyFileSync(path.join(root, "src/control", f), path.join(distDir, "src/control", f))
 }
 
 const legacySingleFilePlugin = path.join(root, ".opencode/plugins/session-archive.ts")
@@ -70,4 +93,3 @@ if (existsSync(legacyDirPlugin)) {
 }
 
 console.log(`wrote ${path.relative(root, target)} (${Buffer.byteLength(bundledServerCode)} bytes)`)
-

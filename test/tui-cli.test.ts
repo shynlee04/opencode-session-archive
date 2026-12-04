@@ -15,6 +15,11 @@ import { ensureCochangeSchema } from "../src/honeycomb/cochange.ts"
 import { computeCodebasePageRank } from "../src/honeycomb/pagerank.ts"
 import { initSyncDatabase, openReadOnlyIndexDatabase } from "../src/honeycomb/schema-ddl.ts"
 import {
+  MAX_FOOTER_PILL_CHARS,
+  buildCockpitSnapshot,
+  createCockpitState,
+} from "../src/control/cockpit-state.ts"
+import {
   SUBSTRATE_RPC_ID,
   SUBSTRATE_UPDATED_EVENT,
   type SubstrateActionInput,
@@ -27,6 +32,8 @@ import {
   ensureSemanticDigestSchema,
   materializeSemanticDigests,
 } from "../src/viewports/semantic-digest.ts"
+import type { KeymapLayer } from "@opencode/plugin/tui/context"
+import type { KeyEvent } from "@opentui/core"
 import { addMessage, addProject, addSession, makeDbFile } from "./helpers.ts"
 
 await import("@opentui/solid/preload" as string)
@@ -34,9 +41,54 @@ const { testRender } = await import("@opentui/solid")
 const tuiExports = await import("../tui.tsx")
 const { setup: setupTuiPlugin } = tuiExports
 
+async function waitUntil(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 2000,
+  label = "condition",
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await predicate()) return
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  throw new Error(`waitUntil timed out after ${timeoutMs}ms waiting for ${label}`)
+}
+
+function attachHostKeymapForTest(
+  renderer: { readonly keyInput: { on: (ev: string, cb: (evt: KeyEvent) => void) => void; off: (ev: string, cb: (evt: KeyEvent) => void) => void } },
+  layers: ReadonlyArray<() => KeymapLayer>,
+): () => void {
+  const onKeypress = (event: KeyEvent) => {
+    if (event.defaultPrevented) return
+    const stroke =
+      event.shift && event.name.length === 1 && /^[a-z]$/.test(event.name)
+        ? `shift+${event.name}`
+        : (event.name || event.sequence)
+    for (let i = layers.length - 1; i >= 0; i -= 1) {
+      const layer = layers[i]!()
+      if (layer.mode === "global") continue
+      if (!(typeof layer.enabled === "function" ? layer.enabled() : (layer.enabled ?? true))) continue
+      if (layer.target) {
+        const target = layer.target()
+        if (!target || !target.focused) continue
+      }
+      for (const cmd of layer.commands ?? []) {
+        if (typeof cmd.bind !== "string") continue
+        if (!(typeof cmd.enabled === "function" ? cmd.enabled() : (cmd.enabled ?? true)) || cmd.bind !== stroke) continue
+        if (cmd.run(undefined, event) !== false) {
+          event.preventDefault()
+          return
+        }
+      }
+    }
+  }
+  renderer.keyInput.on("keypress", onKeypress)
+  return () => renderer.keyInput.off("keypress", onKeypress)
+}
+
 const TEST_SESSION_ID = "ses_vsc_r5_root"
 
-describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cross-Project CLI & Package Build", () => {
+describe("Unit CTL1-02 / VSC-R5: Human Coordination Cockpit, Focus-Gated Panel, Cross-Project CLI & Package Build", () => {
   let tmpRoot: string
   let siblingRoot: string
   let archiveDir: string
@@ -275,23 +327,32 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
     expect(snap.gateLabel).toBe("UNVERIFIED (no passing verification receipt)")
   })
 
-  test("the footer preserves unverified state and separates estimated AST reduction from pruning", async () => {
-    const snapshot = {
-      ...buildSubstrateSnapshot(db, { projectRoot: tmpRoot, archiveDir, sessionID: TEST_SESSION_ID }),
-      gateLabel: "UNVERIFIED (no passing verification receipt)",
-    }
+  test("the footer renders a <= 65-char zero-leak Cockpit pill preserving pending check state", async () => {
+    const cockpitSnap = buildCockpitSnapshot(
+      createCockpitState({
+        leadHarness: "OpenCode",
+        currentGoal: "Verify auth redirect changes",
+        checksFresh: false,
+      }),
+    )
     const screen = await testRender(
-      () => tuiExports.SubstrateStatusPill({ snapshot: () => snapshot }),
-      { width: 170, height: 4 },
+      () => (tuiExports.SubstrateStatusPill as any)({ snapshot: () => cockpitSnap }),
+      { width: 100, height: 4, nativeSceneVerify: true },
     )
     try {
       await screen.renderOnce()
       const frame = screen.captureCharFrame()
-      expect(frame).toContain("Gate: UNVERIFIED")
-      expect(frame).not.toContain("Gate: PASS")
-      expect(frame).toContain("AST est.")
-      expect(frame).toContain("Pruned: 4200 tok")
-      expect(frame).not.toContain("Saved: -")
+      const line = frame.split("\n").map((l) => l.trim()).find((l) => l.length > 0) ?? ""
+      expect(line).toContain("Hivemind")
+      expect(line).toContain("Checks pending")
+      expect(line.length).toBeLessThanOrEqual(MAX_FOOTER_PILL_CHARS)
+      expect(frame).not.toContain("AST est.")
+      expect(frame).not.toContain("AST estimate")
+      expect(frame).not.toContain("PageRank")
+      expect(frame).not.toContain("FRESH")
+      expect(frame).not.toContain("SLICE")
+      expect(frame).not.toContain("STALE")
+      expect(frame).not.toContain("ses_")
     } finally {
       await screen.dispose()
     }
@@ -573,7 +634,28 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
     }
   })
 
-  test("3. tui.tsx registers full-screen route (substrate), app slot commands, location-scoped RPC calls, events.on subscription, SubstrateView, and focus-gated SubstratePanel", async () => {
+  test("3. tui.tsx registers full-screen Cockpit route (substrate), app slot commands, location-scoped RPC calls, events.on subscription, zero-leak CockpitView, 4-row sidebar, <= 65-char pill, and focus-gated SubstratePanel", async () => {
+    const BANNED_STRINGS = [
+      "PageRank",
+      "GOD FILE",
+      "GOD SYMBOL",
+      "HIDDEN COUPLING",
+      "AST estimate",
+      "AST est.",
+      "MUDBALL",
+      "Mudball",
+      "FRESH",
+      "SLICE",
+      "STALE",
+      "interface ",
+      "ses_",
+    ] as const
+    const assertZeroLeak = (frame: string) => {
+      for (const banned of BANNED_STRINGS) {
+        expect(frame.includes(banned)).toBe(false)
+      }
+    }
+
     const registeredSlots = new Map<string, (input: any) => any>()
     const registeredRoutes = new Map<string, (input: any) => any>()
     const navigatedDestinations: any[] = []
@@ -582,8 +664,7 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
     const keymapLayers: Array<() => any> = []
     const eventBusHandlers = new Map<string, (evt: any) => void>()
     const snapshotCalls: Array<{ input: SubstrateSnapshotInput; options?: any }> = []
-    const actionCalls: Array<{ input: SubstrateActionInput; options?: any }> = []
-    let failNextAction = false
+    const permissionReplies: Array<{ sessionID: string; requestID: string; decision: string }> = []
     const currentRoute: any = { type: "session", sessionID: TEST_SESSION_ID }
     const toasts: Array<{ message: string; variant?: string }> = []
 
@@ -644,8 +725,28 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
         on(_type: string, _handler: (evt: any) => void) {
           return () => {}
         },
+        session: {
+          permission: {
+            list(_sessionID: string) {
+              return [
+                {
+                  id: "perm_r5_1",
+                  sessionID: TEST_SESSION_ID,
+                  action: "bash",
+                  resources: ["bun test test/tui-cli.test.ts"],
+                  message: "Run verification test command",
+                },
+              ]
+            },
+          },
+        },
       },
       client: {
+        permission: {
+          async reply(input: { sessionID: string; requestID: string; decision: string }) {
+            permissionReplies.push(input)
+          },
+        },
         rpc(_def: typeof substrateRpcContract) {
           return {
             async snapshot(input: SubstrateSnapshotInput, options?: any) {
@@ -657,19 +758,7 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
                 sessionID: input?.sessionID ?? TEST_SESSION_ID,
               })
             },
-            async action(input: SubstrateActionInput, options?: any) {
-              actionCalls.push({ input, options })
-              if (failNextAction) {
-                failNextAction = false
-                return {
-                  ok: false,
-                  action: input.action,
-                  summary: "action failed: test",
-                  markdown: "action failed: test",
-                  tokenEstimate: 0,
-                  latencyMs: 1,
-                }
-              }
+            async action(input: SubstrateActionInput, _options?: any) {
               return executeSubstrateAction(db, input, {
                 projectRoot: tmpRoot,
                 archiveDir,
@@ -688,7 +777,7 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
       },
     }
 
-    await setupTuiPlugin(fakeContext as any)
+    const cleanup = await setupTuiPlugin(fakeContext as any)
 
     // Verify RPC location option passing and events.on registration
     expect(snapshotCalls.length).toBeGreaterThanOrEqual(1)
@@ -699,17 +788,14 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
     expect(registeredRoutes.has(`${SUBSTRATE_RPC_ID}/substrate`)).toBe(true)
     expect(registeredSlots.has("app")).toBe(true)
 
-    // Mount the app slot to register SubstrateCommands
+    // Mount the app slot to register Cockpit global launcher commands (zero legacy Mudball/PageRank commands)
     registeredSlots.get("app")!({})
     const globalLayer = keymapLayers.map((fn) => fn()).find((l) => l.mode === "global")
     expect(globalLayer).toBeDefined()
     const cmdIds = (globalLayer.commands ?? []).map((c: any) => c.id)
     expect(cmdIds).toContain("substrate.open")
     expect(cmdIds).toContain("substrate.panel")
-    expect(cmdIds).toContain("substrate.prune")
-    expect(cmdIds).toContain("substrate.repomap")
-    expect(cmdIds).toContain("substrate.provenance")
-    expect(cmdIds).toContain("substrate.compaction")
+    expect(cmdIds).not.toContain("substrate.repomap")
 
     const openCmd = globalLayer.commands.find((c: any) => c.id === "substrate.open")
     openCmd.run()
@@ -721,46 +807,56 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
     expect(openedPanels).toHaveLength(0)
     expect(snapshotCalls[0]!.input.sessionID).toBe(TEST_SESSION_ID)
 
+    const callsBeforeEvent = snapshotCalls.length
     eventBusHandlers.get(SUBSTRATE_UPDATED_EVENT)!({ data: { sessionID: "ses_unrelated_child" } })
-    await new Promise((resolve) => setTimeout(resolve, 10))
+    await waitUntil(() => snapshotCalls.length > callsBeforeEvent, 2000, "snapshot refresh after event")
     expect(snapshotCalls.at(-1)!.input.sessionID).toBe(TEST_SESSION_ID)
 
     const renderRoute = registeredRoutes.get(`${destination.id}/${destination.name}`)!
     expect(renderRoute).toBeDefined()
     const viewScreen = await testRender(
       () => renderRoute({ data: destination.data }),
-      { width: 130, height: 44 },
+      { width: 100, height: 32, nativeSceneVerify: true },
     )
+    const detachViewKeymap = attachHostKeymapForTest(viewScreen.renderer, keymapLayers)
     try {
       await viewScreen.renderOnce()
       const viewFrame1 = viewScreen.captureCharFrame()
-      expect(viewFrame1).toContain("HIVEMIND SUBSTRATE — MUDBALL & ARCHITECTURE ADVISOR")
-      expect(viewFrame1).toContain("PASS (all verified files fresh)")
-      expect(viewFrame1).toContain("Valve: 4200 tok saved")
-      expect(viewFrame1).toContain("src/core.ts")
-      expect(viewFrame1).toContain("orchestrateMegaWorkflow")
-      expect(viewFrame1).toContain("HIDDEN COUPLING")
+      assertZeroLeak(viewFrame1)
+      expect(viewFrame1).toContain("HIVEMIND COORDINATION COCKPIT")
+      expect(viewFrame1).toContain("1:Agents")
+      expect(viewFrame1).toContain("2:Timeline")
+      expect(viewFrame1).toContain("3:Actions")
+      expect(viewFrame1).toContain("4:Harnesses")
+      expect(viewFrame1).toContain("Lead & Harnesses:")
+      expect(viewFrame1).toContain("Current Goal:")
+      expect(viewFrame1).toContain("Attention Needed:")
+      expect(viewFrame1).toContain("Latest Outcome:")
 
-      // Press Enter in Tab 1 to load full live AST skeleton for selected file
-      if (typeof (viewScreen.mockInput as any).pressEnter === "function") {
-        await (viewScreen.mockInput as any).pressEnter()
-      } else {
-        await viewScreen.mockInput.pressKey("\r")
-      }
-      await new Promise((r) => setTimeout(r, 25))
+      // Switch to 3:Actions and approve permission via 'a'
+      viewScreen.mockInput.pressKey("3")
       await viewScreen.renderOnce()
-      expect(actionCalls.some((c) => c.input.action === "skeleton" && c.options?.location?.directory === tmpRoot)).toBe(true)
+      const viewFrame3 = viewScreen.captureCharFrame()
+      assertZeroLeak(viewFrame3)
+      expect(viewFrame3).toContain("Run verification test command")
 
-      // Press 4 to view Compaction Continuity Preview tab
-      await viewScreen.mockInput.pressKey("4")
-      await new Promise((r) => setTimeout(r, 25))
+      viewScreen.mockInput.pressKey("a")
+      await waitUntil(() => permissionReplies.length === 1, 2000, "permission reply")
       await viewScreen.renderOnce()
-      const viewFrame4 = viewScreen.captureCharFrame()
-      expect(viewFrame4).toContain("Headline & Gate")
+      expect(permissionReplies).toEqual([
+        { sessionID: TEST_SESSION_ID, requestID: "perm_r5_1", decision: "once" },
+      ])
+
+      // Press Escape to return to session route
       await viewScreen.mockInput.pressEscape()
-      await new Promise((resolve) => setTimeout(resolve, 30))
+      await waitUntil(
+        () => navigatedDestinations.at(-1)?.type === "session",
+        2000,
+        "Escape return to session route",
+      )
       expect(navigatedDestinations.at(-1)).toEqual({ type: "session", sessionID: TEST_SESSION_ID })
     } finally {
+      detachViewKeymap()
       await viewScreen.dispose()
     }
 
@@ -770,18 +866,9 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
     panelCmd.run()
     expect(panelClosedCount).toBe(1)
 
-    await globalLayer.commands.find((c: any) => c.id === "substrate.brief").run()
-    await new Promise((resolve) => setTimeout(resolve, 25))
-    expect(actionCalls.at(-1)!.input.sessionID).toBe(TEST_SESSION_ID)
-    expect(toasts.some((toast) => toast.variant === "success" && toast.message.includes("brief"))).toBe(true)
-
-    failNextAction = true
-    await globalLayer.commands.find((c: any) => c.id === "substrate.prune").run()
-    await new Promise((resolve) => setTimeout(resolve, 25))
-    expect(toasts.some((toast) => toast.variant === "error" && toast.message.includes("action failed: test"))).toBe(true)
-
-    // Verify Focus-Gated Panel: when focused=false, keys do NOT trigger panel actions!
-    const countBeforeUnfocused = actionCalls.length
+    // Verify Focus-Gated Panel: when focused=false, keys do NOT trigger panel permission replies or tab changes!
+    const repliesBeforeUnfocused = permissionReplies.length
+    const unfocusedLayersStart = keymapLayers.length
     const unfocusedScreen = await testRender(
       () =>
         registeredSlots.get("session.panel")!({
@@ -789,19 +876,26 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
           sessionID: TEST_SESSION_ID,
           focused: false,
         }),
-      { width: 110, height: 38 },
+      { width: 100, height: 32, nativeSceneVerify: true },
+    )
+    const detachUnfocusedKeymap = attachHostKeymapForTest(
+      unfocusedScreen.renderer,
+      keymapLayers.slice(unfocusedLayersStart),
     )
     try {
       await unfocusedScreen.renderOnce()
-      await unfocusedScreen.mockInput.pressKey("2")
-      await unfocusedScreen.mockInput.pressKey("p")
-      await new Promise((r) => setTimeout(r, 20))
-      expect(actionCalls.length).toBe(countBeforeUnfocused)
+      const beforeUnfocused = unfocusedScreen.captureCharFrame()
+      assertZeroLeak(beforeUnfocused)
+      unfocusedScreen.mockInput.pressKey("3")
+      unfocusedScreen.mockInput.pressKey("a")
+      await unfocusedScreen.renderOnce()
+      expect(permissionReplies.length).toBe(repliesBeforeUnfocused)
     } finally {
+      detachUnfocusedKeymap()
       await unfocusedScreen.dispose()
     }
 
-    // Verify sidebar and footer status show Gate, Files: <fresh>F <slice>P <stale>S, Mudball alerts, and Saved tokens
+    // Verify 4-row sidebar and <= 65-char footer pill render cleanly with ZERO mechanical telemetry
     const statusAndSidebarScreen = await testRender(
       () =>
         tuiExports.renderSubstrateSlotHarness({
@@ -810,17 +904,28 @@ describe("Unit VSC-R5: Full-Screen Mudball Advisor View, Focus-Gated Panel, Cros
             registeredSlots.get("sidebar.content")!({ sessionID: TEST_SESSION_ID }),
           panelRender: () => null as any,
         }),
-      { width: 110, height: 24 },
+      { width: 100, height: 24, nativeSceneVerify: true },
     )
     try {
       await statusAndSidebarScreen.renderOnce()
       const statusFrame = statusAndSidebarScreen.captureCharFrame()
-      expect(statusFrame).toContain("Gate: PASS")
-      expect(statusFrame).toContain("Files: 1F 1P 0S")
-      expect(statusFrame).toContain("Mudball alerts:")
-      expect(statusFrame).toContain("AST est.")
+      assertZeroLeak(statusFrame)
+      expect(statusFrame).toContain("Lead & Harnesses:")
+      expect(statusFrame).toContain("Current Goal:")
+      expect(statusFrame).toContain("Attention Needed:")
+      expect(statusFrame).toContain("Latest Outcome:")
+      const pillLine = statusFrame.split("\n").map((l) => l.trim()).find((l) => l.includes("● Hivemind"))
+      expect(pillLine).toBeDefined()
+      expect(pillLine!.length).toBeLessThanOrEqual(MAX_FOOTER_PILL_CHARS)
+      expect(toasts.filter((t) => t.variant === "error")).toEqual([])
+
+      // Opening the side panel outside a session route emits an actionable info toast
+      fakeContext.ui.router.navigate({ type: "home" })
+      panelCmd.run()
+      expect(toasts.some((t) => t.variant === "info" && t.message.includes("Open a session"))).toBe(true)
     } finally {
       await statusAndSidebarScreen.dispose()
+      cleanup()
     }
   })
 
