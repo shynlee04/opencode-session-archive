@@ -1,0 +1,301 @@
+export type ChangeSector = "code" | "test" | "docs" | "config" | "infra" | "generated"
+export type DeltaMateriality = "material" | "context" | "noise" | "blocked"
+export type ProjectInitStage = "A_deterministic" | "B_enriched"
+export type ModuleKind = "workspace" | "app" | "service" | "package" | "domain" | "shared" | "infra"
+export type ModuleSource = "deterministic" | "agent_enriched"
+export type RepoDocKind =
+  | "constitution"
+  | "architecture"
+  | "adr"
+  | "spec"
+  | "plan"
+  | "ticket"
+  | "runbook"
+  | "ci"
+  | "readme"
+  | "notes"
+  | "unknown"
+export type RepoDocFreshness = "current" | "code_drifted" | "stale"
+export type WorkUnitKind = "epic" | "milestone" | "pr" | "ticket" | "branch_goal" | "adhoc"
+export type WorkUnitStatus =
+  | "discovered"
+  | "active"
+  | "blocked"
+  | "engineering_verified"
+  | "uat_pending"
+  | "done"
+  | "superseded"
+export type ExecutionRunMode = "interactive" | "teamwork" | "boost" | "swarm" | "subagent" | "headless"
+export type ExecutionRunStatus =
+  | "running"
+  | "waiting_human"
+  | "compacting"
+  | "idle"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "stale_snapshot"
+export type GitFileOp = "A" | "M" | "D" | "R"
+export type CompactionEpochKind = "auto" | "manual" | "checkpoint" | "handoff"
+export type StalenessVerdict = "VALID" | "BEHIND_CLEAN" | "PARTIAL_DRIFT" | "SUPERSEDED"
+export type ReceiptOutcome = "pass" | "fail" | "timeout" | "cancelled"
+export type ReceiptOrigin = "cli" | "hook" | "ci"
+export type ReceiptBadgeStatus = "PASS" | "STALE" | "NO_RECEIPT"
+export type LearnedPatternCategory = "pitfall" | "build" | "test" | "contract" | "tool_quirk"
+export type RetrospectiveNoteKind = "decision" | "retrospective"
+export type RetrospectiveNoteScope = "project" | "module" | "harness"
+export type RetrospectiveNoteStatus = "active" | "promoted" | "superseded" | "obsolete"
+export type AutoSplitVerdict = "stay" | "suggest_split" | "strong_split"
+export type AutoSplitSignalKind =
+  | "STALE_RESUMPTION"
+  | "WINDOW_FATIGUE"
+  | "TOPIC_SWITCH"
+  | "MULTI_SLICE_SPLIT"
+
+export interface ProjectRecord {
+  readonly project_id: string
+  readonly canonical_root: string
+  readonly name: string
+  readonly git_remote_fp: string | null
+  readonly default_branch: string
+  readonly init_stage: ProjectInitStage
+  readonly last_head_sha: string | null
+  readonly updated_at: number
+}
+
+export interface WorktreeRecord {
+  readonly worktree_id: string
+  readonly project_id: string
+  readonly path: string
+  readonly branch: string | null
+  readonly head_sha: string | null
+  readonly upstream_ref: string | null
+  readonly ahead_count: number
+  readonly behind_count: number
+  readonly material_dirty_count: number
+  readonly noise_dirty_count: number
+  readonly tree_digest: string | null
+  readonly updated_at: number
+}
+
+export interface CommitBatchRecord {
+  readonly batch_id: string
+  readonly project_id: string
+  readonly work_unit_id: string | null
+  readonly commit_sha: string
+  readonly parent_shas_json: string
+  readonly tree_sha: string
+  readonly patch_id: string | null
+  readonly seq_order: number
+  readonly sector: ChangeSector
+  readonly module_id: string | null
+  readonly author_name: string
+  readonly author_email: string
+  readonly pr_number: number | null
+  readonly trailers_json: string
+  readonly attributed_harness: string
+  readonly attributed_run_id: string | null
+  readonly file_count: number
+  readonly additions: number
+  readonly deletions: number
+  readonly paths_json: string
+  readonly summary: string
+  readonly is_reachable: 0 | 1
+  readonly superseded_by_sha: string | null
+  readonly committed_at: number
+}
+
+export interface GitFileEventRecord {
+  readonly project_id: string
+  readonly rel_path: string
+  readonly commit_sha: string
+  readonly op: GitFileOp
+  readonly old_path: string | null
+  readonly sector: ChangeSector
+  readonly module_id: string | null
+  readonly additions: number
+  readonly deletions: number
+  readonly committed_at: number
+}
+
+export interface WorkingTreeDeltaRecord {
+  readonly worktree_id: string
+  readonly rel_path: string
+  readonly base_head_sha: string | null
+  readonly op: string
+  readonly sector: ChangeSector
+  readonly module_id: string | null
+  readonly materiality: DeltaMateriality
+  readonly attribution_kind: string
+  readonly attributing_run_id: string | null
+  readonly content_sha256: string | null
+  readonly updated_at: number
+}
+
+export interface ModuleNodeRecord {
+  readonly module_id: string
+  readonly project_id: string
+  readonly root_path: string
+  readonly name: string
+  readonly kind: ModuleKind
+  readonly language_primary: string
+  readonly manifest_path: string | null
+  readonly entrypoints_json: string
+  readonly test_commands_json: string
+  readonly owner_hint: string | null
+  readonly loc_approx: number
+  readonly source: ModuleSource
+  readonly updated_commit_sha: string | null
+}
+
+export interface RepoDocRecord {
+  readonly doc_id: string
+  readonly project_id: string
+  readonly rel_path: string
+  readonly inferred_kind: RepoDocKind
+  readonly title: string
+  readonly headings_json: string
+  readonly summary_1line: string
+  readonly content_sha256: string
+  readonly last_commit_sha: string | null
+  readonly linked_modules_json: string
+  readonly freshness_state: RepoDocFreshness
+  readonly updated_at: number
+}
+
+export interface CoChangeEdgeRecord {
+  readonly project_id: string
+  readonly path_a: string
+  readonly path_b: string
+  readonly co_commits: number
+  readonly prob_a_given_b: number
+  readonly prob_b_given_a: number
+  readonly updated_at: number
+}
+
+export interface WorkUnitRecord {
+  readonly work_unit_id: string
+  readonly project_id: string
+  readonly slug: string
+  readonly title: string
+  readonly kind: WorkUnitKind
+  readonly external_ref: string | null
+  readonly status: WorkUnitStatus
+  readonly branch: string | null
+  readonly base_commit_sha: string | null
+  readonly latest_commit_sha: string | null
+  readonly target_modules_json: string
+  readonly updated_at: number
+}
+
+export interface ExecutionRunRecord {
+  readonly run_id: string
+  readonly project_id: string
+  readonly work_unit_id: string | null
+  readonly root_run_id: string
+  readonly parent_run_id: string | null
+  readonly supersedes_run_id: string | null
+  readonly depth: number
+  readonly harness: string
+  readonly driver: string
+  readonly mode: ExecutionRunMode
+  readonly role: string
+  readonly model_ref: string | null
+  readonly worktree_id: string | null
+  readonly title: string
+  readonly status: ExecutionRunStatus
+  readonly native_uri: string
+  readonly start_head_sha: string | null
+  readonly last_head_sha: string | null
+  readonly step_count: number
+  readonly tok_in: number
+  readonly tok_cache_read: number
+  readonly tok_out: number
+  readonly started_at: number
+  readonly last_active_at: number
+}
+
+export interface ForeignRunLinkRecord {
+  readonly host_run_id: string
+  readonly foreign_run_id: string
+  readonly harness: string
+  readonly link_kind: string
+  readonly observed_at: number
+}
+
+export interface CompactionEpochRecord {
+  readonly epoch_id: string
+  readonly run_id: string
+  readonly project_id: string
+  readonly seq: number
+  readonly kind: CompactionEpochKind
+  readonly git_head_sha: string
+  readonly worktree_tree_sha: string
+  readonly summary_md: string
+  readonly touched_paths_json: string
+  readonly decisions_json: string
+  readonly open_blockers_json: string
+  readonly raw_source_ref: string | null
+  readonly created_at: number
+}
+
+export interface GraphEdgeRecord {
+  readonly src_id: string
+  readonly dst_id: string
+  readonly edge_kind: string
+  readonly weight: number
+  readonly confidence: number
+  readonly evidence_ref: string | null
+  readonly updated_at: number
+}
+
+export interface VerificationReceiptRecord {
+  readonly receipt_id: string
+  readonly project_id: string
+  readonly work_unit_id: string | null
+  readonly run_id: string | null
+  readonly module_id: string | null
+  readonly command: string
+  readonly exit_code: number
+  readonly outcome: ReceiptOutcome
+  readonly git_head_sha: string
+  readonly dirty_tree_digest: string
+  readonly covered_paths_sha256_json: string
+  readonly duration_ms: number
+  readonly error_sig_normalized: string | null
+  readonly output_excerpt: string
+  readonly origin: ReceiptOrigin
+  readonly executed_at: number
+  readonly is_stale: 0 | 1
+}
+
+export interface LearnedPatternRecord {
+  readonly pattern_id: string
+  readonly project_id: string
+  readonly module_id: string | null
+  readonly category: LearnedPatternCategory
+  readonly trigger_glob: string
+  readonly normalized_sig: string
+  readonly symptom: string
+  readonly root_cause: string
+  readonly failing_receipt_id: string | null
+  readonly repair_diff_summary: string
+  readonly repair_commit_sha: string | null
+  readonly passing_receipt_id: string | null
+  readonly fix_rule: string
+  readonly occurrences: number
+  readonly last_seen_at: number
+}
+
+export interface RetrospectiveNoteRecord {
+  readonly retro_id: string
+  readonly project_id: string
+  readonly kind: RetrospectiveNoteKind
+  readonly scope: RetrospectiveNoteScope
+  readonly target_ref: string
+  readonly category: string
+  readonly summary: string
+  readonly evidence_ref: string
+  readonly status: RetrospectiveNoteStatus
+  readonly updated_at: number
+}

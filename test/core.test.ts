@@ -1,0 +1,772 @@
+import { describe, expect, test } from "bun:test"
+import { readdirSync, readFileSync } from "node:fs"
+import path from "node:path"
+import {
+  type AutoSplitEvaluation,
+  CANONICAL_ID_PREFIXES,
+  NotAGitRepoError,
+  SchemaDriftError,
+  SecretRedactionRefusalError,
+  StoreLockError,
+  ValidationError,
+  budgetPromptSection,
+  buildGitContinuityPacket,
+  buildHandoffPacket,
+  containsForeignSessionId,
+  estimateTokens,
+  evaluateAutoSplit,
+  evaluateStalenessVerdict,
+  formatFreshnessPillHuman,
+  formatReceiptBadgeHuman,
+  isCanonicalId,
+  mintCommitBatchId,
+  mintDecisionId,
+  mintDocId,
+  mintEpochId,
+  mintModuleId,
+  mintPatternId,
+  mintProjectId,
+  mintReceiptId,
+  mintRetroId,
+  mintRunId,
+  mintWorkUnitId,
+  mintWorktreeId,
+  normalizeErrorSignature,
+  normalizeRepoPath,
+  sanitizeActionCopy,
+  sanitizeHumanText,
+  scrubPortableRecord,
+  scrubPortableText,
+  validateHandoffPacket,
+  validateLearnedPatternChain,
+  verifyCloseoutReceipts,
+  type VerificationReceiptRecord,
+} from "../src/core/index.ts"
+import {
+  randomTokenHex32,
+  sha256Bytes,
+  sha256Hex,
+  timingSafeTokenEqual,
+} from "../src/core/crypto.ts"
+
+const REPO_ROOT = path.resolve(import.meta.dir, "..")
+
+function makeReceipt(overrides: Partial<VerificationReceiptRecord> = {}): VerificationReceiptRecord {
+  return {
+    receipt_id: "rcpt_0123456789ab",
+    project_id: "prj_hivemind_01234567",
+    work_unit_id: "wu_core_89abcdef",
+    run_id: "run_opencode_0123456789ab",
+    module_id: "mod_0123456789ab",
+    command: "bun test test/core.test.ts",
+    exit_code: 0,
+    outcome: "pass",
+    git_head_sha: "1111111111111111111111111111111111111111",
+    dirty_tree_digest: "a".repeat(64),
+    covered_paths_sha256_json: JSON.stringify({
+      "test/core.test.ts": "b".repeat(64),
+    }),
+    duration_ms: 42,
+    error_sig_normalized: null,
+    output_excerpt: "10 pass, 0 fail",
+    origin: "cli",
+    executed_at: 2_000_000,
+    is_stale: 0,
+    ...overrides,
+  }
+}
+
+describe("E31-02 src/core/: browser-safety, crypto isolation, typed errors & ID minters", () => {
+  test("src/core/index.ts and src/core/lib/* have zero node:*, bun:*, @opencode/*, or sibling src/* references", () => {
+    const indexSrc = readFileSync(path.join(REPO_ROOT, "src/core/index.ts"), "utf8")
+    const libDir = path.join(REPO_ROOT, "src/core/lib")
+    const libFiles = readdirSync(libDir).filter((f) => f.endsWith(".ts"))
+    expect(libFiles.length).toBeGreaterThanOrEqual(8)
+
+    for (const [name, content] of [
+      ["src/core/index.ts", indexSrc],
+      ...libFiles.map((f) => [`src/core/lib/${f}`, readFileSync(path.join(libDir, f), "utf8")] as const),
+    ]) {
+      expect(content).not.toMatch(/from\s+["'](?:node:|bun:|@opencode\/|@opentui\/)/)
+      expect(content).not.toMatch(/\brequire\s*\(/)
+      expect(content).not.toMatch(/\bprocess\./)
+      expect(content).not.toMatch(/\bBun\./)
+      expect(name.length).toBeGreaterThan(0)
+    }
+  })
+
+  test("src/core/crypto.ts provides sha256Hex, sha256Bytes, timingSafeTokenEqual, and randomTokenHex32", () => {
+    const hex = sha256Hex("hivemind")
+    expect(hex).toMatch(/^[0-9a-f]{64}$/)
+    expect(hex).toBe(sha256Hex("hivemind"))
+
+    const bytes = sha256Bytes("hivemind")
+    expect(bytes).toBeInstanceOf(Uint8Array)
+    expect(bytes.byteLength).toBe(32)
+
+    expect(timingSafeTokenEqual("secret-token-123", "secret-token-123")).toBe(true)
+    expect(timingSafeTokenEqual("secret-token-123", "secret-token-124")).toBe(false)
+    expect(timingSafeTokenEqual("short", "much-longer-secret")).toBe(false)
+    expect(timingSafeTokenEqual("", "")).toBe(false)
+
+    const tok1 = randomTokenHex32()
+    const tok2 = randomTokenHex32()
+    expect(tok1).toMatch(/^[0-9a-f]{64}$/)
+    expect(tok2).toMatch(/^[0-9a-f]{64}$/)
+    expect(tok1).not.toBe(tok2)
+  })
+
+  test("exports all 5 typed error classes with distinct names and Error prototypes", () => {
+    const e1 = new ValidationError("invalid input", "repo")
+    const e2 = new NotAGitRepoError("/tmp/not-git")
+    const e3 = new StoreLockError("lock held", "/tmp/daemon.lock")
+    const e4 = new SchemaDriftError("missing column", "session_part")
+    const e5 = new SecretRedactionRefusalError("secret only", ["AWS_KEY"])
+
+    for (const err of [e1, e2, e3, e4, e5]) {
+      expect(err).toBeInstanceOf(Error)
+      expect(err.message.length).toBeGreaterThan(0)
+    }
+    expect(e1.name).toBe("ValidationError")
+    expect(e1.field).toBe("repo")
+    expect(e2.name).toBe("NotAGitRepoError")
+    expect(e2.path).toBe("/tmp/not-git")
+    expect(e3.name).toBe("StoreLockError")
+    expect(e4.name).toBe("SchemaDriftError")
+    expect(e5.name).toBe("SecretRedactionRefusalError")
+    expect(e5.classes).toEqual(["AWS_KEY"])
+  })
+
+  test("mints all 8 canonical IDs and 4 internal deterministic keys with strict validation", () => {
+    const digest = sha256Hex("sample-canonical-input")
+    const prj = mintProjectId(digest, "Hivemind Substrate!")
+    const wu = mintWorkUnitId("E31 Core", digest)
+    const run = mintRunId("Claude-ACP", digest)
+    const ep = mintEpochId(run, 7)
+    const rcpt = mintReceiptId(digest)
+    const pat = mintPatternId("tool_quirk", digest)
+    const dec = mintDecisionId(digest)
+    const retro = mintRetroId(digest)
+
+    expect(prj).toBe(`prj_hivemind-substrate_${digest.slice(0, 8)}`)
+    expect(wu).toBe(`wu_e31-core_${digest.slice(0, 8)}`)
+    expect(run).toBe(`run_claude-acp_${digest.slice(0, 12)}`)
+    expect(ep).toBe(`ep_${digest.slice(0, 8)}_007`)
+    expect(rcpt).toBe(`rcpt_${digest.slice(0, 12)}`)
+    expect(pat).toBe(`pat_tool_quirk_${digest.slice(0, 10)}`)
+    expect(dec).toBe(`dec_${digest.slice(0, 12)}`)
+    expect(retro).toBe(`retro_${digest.slice(0, 12)}`)
+
+    for (const id of [prj, wu, run, ep, rcpt, pat, dec, retro]) {
+      expect(isCanonicalId(id)).toBe(true)
+    }
+    expect(CANONICAL_ID_PREFIXES).toEqual(["prj_", "wu_", "run_", "ep_", "rcpt_", "pat_", "dec_", "retro_"])
+
+    expect(mintWorktreeId(digest)).toBe(`wt_${digest.slice(0, 12)}`)
+    expect(mintCommitBatchId(digest)).toBe(`cb_${digest.slice(0, 12)}`)
+    expect(mintModuleId(digest)).toBe(`mod_${digest.slice(0, 12)}`)
+    expect(mintDocId(digest)).toBe(`doc_${digest.slice(0, 12)}`)
+
+    expect(() => mintProjectId("not-hex", "repo")).toThrow(ValidationError)
+    expect(() => mintProjectId("abcd123", "repo")).toThrow(ValidationError)
+    expect(() => mintRunId("opencode", "short")).toThrow(ValidationError)
+    expect(() => mintEpochId("bad", 1)).toThrow(ValidationError)
+    expect(() => mintEpochId(digest, -1)).toThrow(ValidationError)
+    expect(() => mintPatternId("unknown_cat" as never, digest)).toThrow(ValidationError)
+  })
+})
+
+describe("E31-02 evaluateStalenessVerdict: exact 0%/1%/79%/80% + superseded transitions", () => {
+  test("classifies VALID, BEHIND_CLEAN, PARTIAL_DRIFT, and SUPERSEDED across exact boundary thresholds", () => {
+    const files100 = Array.from({ length: 100 }, (_, i) => `src/mod/file-${i}.ts`)
+
+    // 0 newer commits, 0% overlap -> VALID
+    const valid = evaluateStalenessVerdict({
+      newerCommits: 0,
+      touchedPaths: files100,
+      externallyChangedPaths: [],
+    })
+    expect(valid.verdict).toBe("VALID")
+    expect(valid.externalOverlapRatio).toBe(0)
+    expect(valid.touchedFilesChanged).toEqual([])
+
+    // >0 newer commits, 0% overlap -> BEHIND_CLEAN
+    const behind = evaluateStalenessVerdict({
+      newerCommits: 4,
+      touchedPaths: files100,
+      externallyChangedPaths: ["README.md"],
+    })
+    expect(behind.verdict).toBe("BEHIND_CLEAN")
+    expect(behind.newerCommits).toBe(4)
+    expect(behind.externalOverlapRatio).toBe(0)
+
+    // 1% overlap (1/100) -> PARTIAL_DRIFT
+    const onePct = evaluateStalenessVerdict({
+      newerCommits: 1,
+      touchedPaths: files100,
+      externallyChangedPaths: files100.slice(0, 1),
+    })
+    expect(onePct.verdict).toBe("PARTIAL_DRIFT")
+    expect(onePct.touchedOverlapCount).toBe(1)
+    expect(onePct.externalOverlapRatio).toBeCloseTo(0.01, 5)
+
+    // 79% overlap (79/100) -> PARTIAL_DRIFT
+    const seventyNinePct = evaluateStalenessVerdict({
+      newerCommits: 2,
+      touchedPaths: files100,
+      externallyChangedPaths: files100.slice(0, 79),
+    })
+    expect(seventyNinePct.verdict).toBe("PARTIAL_DRIFT")
+    expect(seventyNinePct.externalOverlapRatio).toBeCloseTo(0.79, 5)
+
+    // 80% overlap (80/100) -> SUPERSEDED
+    const eightyPct = evaluateStalenessVerdict({
+      newerCommits: 2,
+      touchedPaths: files100,
+      externallyChangedPaths: files100.slice(0, 80),
+    })
+    expect(eightyPct.verdict).toBe("SUPERSEDED")
+    expect(eightyPct.externalOverlapRatio).toBeCloseTo(0.8, 5)
+
+    // superseded=true overrides even 0% overlap -> SUPERSEDED
+    const forcedSuperseded = evaluateStalenessVerdict({
+      newerCommits: 0,
+      touchedPaths: files100,
+      externallyChangedPaths: [],
+      superseded: true,
+    })
+    expect(forcedSuperseded.verdict).toBe("SUPERSEDED")
+    expect(forcedSuperseded.superseded).toBe(true)
+
+    // Uncommitted external overlap with newerCommits=0 -> PARTIAL_DRIFT
+    const uncommittedDrift = evaluateStalenessVerdict({
+      newerCommits: 0,
+      touchedPaths: ["src/a.ts", "src/b.ts"],
+      externallyChangedPaths: ["src/a.ts"],
+    })
+    expect(uncommittedDrift.verdict).toBe("PARTIAL_DRIFT")
+    expect(uncommittedDrift.externalOverlapRatio).toBe(0.5)
+  })
+})
+
+describe("E31-02 evaluateAutoSplit: total 4-signal scorer, safe limits, < 5ms, bounded packets", () => {
+  test("returns stay when clean and never divides by zero or falls back to 200_000 on missing/zero/NaN context limit", () => {
+    for (const badLimit of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const res: AutoSplitEvaluation = evaluateAutoSplit({
+        repoName: "hivemind-substrate",
+        headSha: "1111111111111111111111111111111111111111",
+        goal: "Continue core refactor",
+        newerCommits: 2,
+        externalOverlapRatio: 0.1,
+        compactionEpochs: 1,
+        liveTokens: 500_000,
+        activeModelContextLimit: badLimit,
+        consecutiveFailingToolLoops: 1,
+      })
+      expect(res.verdict).toBe("stay")
+      expect(res.tokenRatio).toBeNull()
+      expect(res.activeSignals).toEqual([])
+      expect(res.gitContinuityPacket.tokenEstimate).toBeLessThan(600)
+      expect(res.afkPacket.tokenEstimate).toBeLessThan(1200)
+    }
+  })
+
+  test("evaluates token ratio accurately against diverse active model context limits (128k, 200k, 300k, 1M)", () => {
+    // 190k / 1M = 0.19 -> stay (proves no 200k fallback!)
+    const stay1M = evaluateAutoSplit({
+      goal: "Large window task",
+      liveTokens: 190_000,
+      activeModelContextLimit: 1_000_000,
+    })
+    expect(stay1M.verdict).toBe("stay")
+    expect(stay1M.tokenRatio).toBeCloseTo(0.19, 5)
+
+    // 750k / 1M = 0.75 -> strong_split
+    const split1M = evaluateAutoSplit({
+      goal: "Large window fatigue",
+      liveTokens: 750_000,
+      activeModelContextLimit: 1_000_000,
+    })
+    expect(split1M.verdict).toBe("strong_split")
+    expect(split1M.activeSignals).toContain("WINDOW_FATIGUE")
+
+    // 96k / 128k = 0.75 -> strong_split
+    expect(
+      evaluateAutoSplit({
+        goal: "128k window",
+        liveTokens: 96_000,
+        activeModelContextLimit: 128_000,
+      }).verdict,
+    ).toBe("strong_split")
+
+    // 225k / 300k = 0.75 -> strong_split
+    expect(
+      evaluateAutoSplit({
+        goal: "300k window",
+        liveTokens: 225_000,
+        activeModelContextLimit: 300_000,
+      }).verdict,
+    ).toBe("strong_split")
+
+    // compactionEpochs >= 2 or consecutiveFailingToolLoops >= 4 -> strong_split
+    expect(evaluateAutoSplit({ goal: "Compactions", compactionEpochs: 2 }).verdict).toBe("strong_split")
+    expect(evaluateAutoSplit({ goal: "Failing loops", consecutiveFailingToolLoops: 4 }).verdict).toBe("strong_split")
+  })
+
+  test("enforces STALE_RESUMPTION, TOPIC_SWITCH, MULTI_SLICE_SPLIT, and >= 2 signals -> strong_split", () => {
+    // Moderate STALE_RESUMPTION alone -> suggest_split
+    expect(
+      evaluateAutoSplit({ goal: "Catch up", newerCommits: 5, externalOverlapRatio: 0.1 }).verdict,
+    ).toBe("suggest_split")
+    expect(
+      evaluateAutoSplit({ goal: "Catch up", newerCommits: 1, externalOverlapRatio: 0.3 }).verdict,
+    ).toBe("suggest_split")
+
+    // Hard STALE_RESUMPTION (>= 0.50 overlap) -> strong_split
+    expect(
+      evaluateAutoSplit({ goal: "Heavy conflict", newerCommits: 1, externalOverlapRatio: 0.5 }).verdict,
+    ).toBe("strong_split")
+
+    // TOPIC_SWITCH only when explicit paths/modules named
+    const noTargets = evaluateAutoSplit({
+      goal: "Explain the architecture",
+      draftText: "can you summarize our plan so far?",
+      sessionAndCochangePaths: ["src/core/index.ts"],
+    })
+    expect(noTargets.verdict).toBe("stay")
+
+    const topicSwitch = evaluateAutoSplit({
+      goal: "Switch slice",
+      draftTargets: ["src/billing/invoice.ts"],
+      sessionAndCochangePaths: ["src/core/index.ts", "src/store/index.ts"],
+    })
+    expect(topicSwitch.verdict).toBe("suggest_split")
+    expect(topicSwitch.activeSignals).toEqual(["TOPIC_SWITCH"])
+
+    // MULTI_SLICE_SPLIT alone (>= 3 modules) -> suggest_split
+    const multiSlice = evaluateAutoSplit({
+      goal: "Cross-cutting",
+      draftDistinctTargetModules: 3,
+    })
+    expect(multiSlice.verdict).toBe("suggest_split")
+    expect(multiSlice.activeSignals).toEqual(["MULTI_SLICE_SPLIT"])
+
+    // >= 2 moderate signals combined -> strong_split
+    const combined = evaluateAutoSplit({
+      goal: "Multi-signal",
+      newerCommits: 6,
+      externalOverlapRatio: 0.2,
+      draftTargets: ["src/billing/invoice.ts"],
+      sessionAndCochangePaths: ["src/core/index.ts"],
+    })
+    expect(combined.activeSignals).toEqual(["STALE_RESUMPTION", "TOPIC_SWITCH"])
+    expect(combined.verdict).toBe("strong_split")
+  })
+
+  test("runs in < 5 ms and strips banned telemetry tokens from reasons & packets", () => {
+    const t0 = performance.now()
+    const res = evaluateAutoSplit({
+      repoName: "corp-monorepo",
+      branch: "feat/e3",
+      headSha: "abcdef1234567890abcdef1234567890abcdef12",
+      goal: `Refactor ${"module ".repeat(300)}`,
+      newerCommits: 8,
+      externalOverlapRatio: 0.6,
+      compactionEpochs: 2,
+      draftTargets: ["src/a/1.ts", "src/b/2.ts", "src/c/3.ts"],
+      sessionAndCochangePaths: ["src/d/4.ts"],
+      draftDistinctTargetModules: 3,
+      verifiedFiles: Array.from({ length: 40 }, (_, i) => `src/v/file-${i}.ts`),
+      unverifiedFiles: Array.from({ length: 40 }, (_, i) => `src/u/file-${i}.ts`),
+      blockers: ["ses_secret_999 failed PageRank [GOD FILE]"],
+    })
+    const elapsedMs = performance.now() - t0
+    expect(elapsedMs).toBeLessThan(5)
+    expect(res.gitContinuityPacket.tokenEstimate).toBeLessThan(600)
+    expect(res.afkPacket.tokenEstimate).toBeLessThan(1200)
+    expect(res.gitContinuityPacket.markdown).not.toContain("ses_secret_999")
+    expect(res.reasons.join(" ")).not.toMatch(/PageRank|\[GOD FILE\]|FRESH|SLICE|STALE|ses_/)
+  })
+})
+
+describe("E31-02 scrubPortableText & scrubPortableRecord: fail-closed secret & PII scrubber", () => {
+  test("redacts provider keys, JWTs, auth headers, private keys, URL creds, .env pairs, high-entropy secrets, home paths, and emails", () => {
+    const fakeAws = ["AKIA", "IOSFODNN7EXAMPLE"].join("")
+    const fakeGh = ["ghp_", "1234567890abcdef1234567890"].join("")
+    const fakeOpenAi = ["sk-proj-", "AbCdEfGhIjKlMnOpQrStUvWxYz123456"].join("")
+    const fakeGoogle = ["AIza", "SyDaBcDeFgHiJkLmNoPqRsTuVwXyZ12345"].join("")
+    const fakeSlack = ["xoxb-", "123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUvWx"].join("")
+    const fakeJwt = [
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+      "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+      "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+    ].join(".")
+    const fakePem = [
+      ["-----BEGIN RSA", "PRIVATE KEY-----"].join(" "),
+      "MIIBOgIBAAJBALeFakeKeyMaterial1234567890",
+      ["-----END RSA", "PRIVATE KEY-----"].join(" "),
+    ].join("\n")
+    const fakeDbPass = ["DB_PASSWORD", '"super-secret-password"'].join("=")
+    const fakeApiKey = ["API_KEY", "custom_secret_val"].join("=")
+    const highEntropy = "K7mP9xQ2vR4nL8wZ1jF5tB3cY6hN0pD8sA2eG4uV9"
+
+    const sample = [
+      `aws=${fakeAws}`,
+      `gh=${fakeGh}`,
+      `oai=${fakeOpenAi}`,
+      `goog=${fakeGoogle}`,
+      `slack=${fakeSlack}`,
+      `jwt=${fakeJwt}`,
+      `Bearer mySecretBearerToken12345`,
+      `Basic dXNlcjpwYXNzMTIz`,
+      `Authorization: Bearer anotherSecretToken999`,
+      `url=https://deployuser:hunter2@git.internal.corp/org/repo.git`,
+      fakeDbPass,
+      fakeApiKey,
+      `COOKIE=sess_cookie_99`,
+      `unassigned=${highEntropy}`,
+      `mac=/Users/alice/Documents/coding-projects/app/src/index.ts`,
+      `linux=/home/bob/work/repo/main.ts`,
+      `win=C:\\Users\\charlie\\code\\repo\\app.ts`,
+      `contact=alice.dev@example.com`,
+      fakePem,
+    ].join("\n")
+
+    const scrubbed = scrubPortableText(sample)
+    expect(scrubbed).not.toContain(fakeAws)
+    expect(scrubbed).not.toContain(fakeGh)
+    expect(scrubbed).not.toContain(fakeOpenAi)
+    expect(scrubbed).not.toContain(fakeGoogle)
+    expect(scrubbed).not.toContain(fakeSlack)
+    expect(scrubbed).not.toContain(fakeJwt)
+    expect(scrubbed).not.toContain("mySecretBearerToken12345")
+    expect(scrubbed).not.toContain("dXNlcjpwYXNzMTIz")
+    expect(scrubbed).not.toContain("hunter2")
+    expect(scrubbed).not.toContain("super-secret-password")
+    expect(scrubbed).not.toContain("custom_secret_val")
+    expect(scrubbed).not.toContain("sess_cookie_99")
+    expect(scrubbed).not.toContain(highEntropy)
+    expect(scrubbed).not.toContain("/Users/alice/")
+    expect(scrubbed).not.toContain("/home/bob/")
+    expect(scrubbed).not.toContain("C:\\Users\\charlie\\")
+    expect(scrubbed).not.toContain("alice.dev@example.com")
+    expect(scrubbed).not.toContain("MIIBOgIBAAJBALeFakeKeyMaterial1234567890")
+
+    expect(scrubbed).toContain("[REDACTED:AWS_KEY]")
+    expect(scrubbed).toContain("[REDACTED:GITHUB_TOKEN]")
+    expect(scrubbed).toContain("[REDACTED:API_KEY]")
+    expect(scrubbed).toContain("[REDACTED:GOOGLE_KEY]")
+    expect(scrubbed).toContain("[REDACTED:SLACK_TOKEN]")
+    expect(scrubbed).toContain("[REDACTED:JWT]")
+    expect(scrubbed).toContain("[REDACTED:URL_CREDENTIALS]")
+    expect(scrubbed).toContain("[REDACTED:PRIVATE_KEY]")
+    expect(scrubbed).toContain("[REDACTED:EMAIL]")
+    expect(scrubbed).toContain("~/Documents/coding-projects/app/src/index.ts")
+    expect(scrubbed).toContain("~/work/repo/main.ts")
+    expect(scrubbed).toContain("~/code/repo/app.ts")
+  })
+
+  test("exempts 40-char Git SHAs, 64-char SHA-256 checksum fields, all 8 canonical IDs, and harmless token/author keys", () => {
+    const gitSha = "e00d212abcdef0123456789abcdef0123456789a"
+    const sha256 = "f".repeat(64)
+    const ids = [
+      "prj_hivemind-substrate_e00d212a",
+      "wu_core-scrubber_12345678",
+      "run_opencode_abcdef012345",
+      "ep_abcdef01_003",
+      "rcpt_0123456789ab",
+      "pat_tool_quirk_0123456789",
+      "dec_fedcba987654",
+      "retro_112233445566",
+    ]
+    const record = {
+      project_id: ids[0],
+      work_unit_id: ids[1],
+      run_id: ids[2],
+      epoch_id: ids[3],
+      receipt_id: ids[4],
+      pattern_id: ids[5],
+      decision_id: ids[6],
+      retro_id: ids[7],
+      commit_sha: gitSha,
+      content_sha256: sha256,
+      dirty_tree_digest: sha256,
+      covered_paths_sha256_json: JSON.stringify({
+        "/Users/alice/repo/test/core.test.ts": sha256,
+      }),
+      max_tokens: 600,
+      tokenEstimate: 120,
+      summary: `Verified commit ${gitSha} for ${ids.join(" ")} with max_tokens: 600`,
+    }
+
+    const scrubbed = scrubPortableRecord(record)
+    expect(scrubbed.commit_sha).toBe(gitSha)
+    expect(scrubbed.content_sha256).toBe(sha256)
+    expect(scrubbed.dirty_tree_digest).toBe(sha256)
+    expect(scrubbed.covered_paths_sha256_json).toBe(
+      JSON.stringify({ "~/repo/test/core.test.ts": sha256 }),
+    )
+    expect(scrubbed.summary).toContain(gitSha)
+    for (const id of ids) {
+      expect(scrubbed.summary).toContain(id)
+    }
+    expect(scrubbed.summary).toContain("max_tokens: 600")
+  })
+
+  test("throws SecretRedactionRefusalError when payload is secret-only", () => {
+    const fakeAws = ["AKIA", "IOSFODNN7EXAMPLE"].join("")
+    expect(() => scrubPortableText(fakeAws)).toThrow(SecretRedactionRefusalError)
+    expect(() => scrubPortableText(`Bearer ${["sk-proj-", "AbCdEfGhIjKlMnOpQrStUvWxYz123456"].join("")}`)).toThrow(
+      SecretRedactionRefusalError,
+    )
+    expect(() => scrubPortableText(["API_KEY", "super_secret_token_value"].join("="))).toThrow(SecretRedactionRefusalError)
+    expect(() => scrubPortableRecord({ summary: fakeAws })).toThrow(SecretRedactionRefusalError)
+  })
+})
+
+describe("E31-02 sanitizeHumanText, handoff packets, error normalizer & closeout verifier", () => {
+  test("sanitizeHumanText & formatters strip banned tokens/stack traces and emit plain-English badges/pills", () => {
+    const dirty =
+      "PageRank score high on [GOD FILE] src/foo.ts (GOD SYMBOL bar) with HIDDEN COUPLING and AST estimate 42; FRESH SLICE STALE in ses_abc123\n    at evalFoo (/Users/alice/src/foo.ts:12:4)"
+    const clean = sanitizeHumanText(dirty)
+    expect(clean).not.toMatch(/PageRank|GOD FILE|GOD SYMBOL|HIDDEN COUPLING|AST estimate|FRESH|SLICE|STALE|ses_abc123/)
+    expect(clean).not.toContain("at evalFoo")
+
+    const actionClean = sanitizeActionCopy("src/core/index.ts(14,3): error TS2345: Type mismatch at runTest (test.ts:10:2)")
+    expect(actionClean).not.toContain("TS2345")
+    expect(actionClean).not.toContain("runTest")
+
+    expect(formatReceiptBadgeHuman("PASS", "abcdef1234567890")).toBe("Verified @ abcdef1")
+    expect(formatReceiptBadgeHuman("STALE", "abcdef1234567890")).toBe("Outdated")
+    expect(formatReceiptBadgeHuman("NO_RECEIPT")).toBe("No receipt")
+
+    expect(formatFreshnessPillHuman("VALID")).toBe("Up to date")
+    expect(formatFreshnessPillHuman("BEHIND_CLEAN")).toBe("Behind (clean)")
+    expect(formatFreshnessPillHuman("PARTIAL_DRIFT")).toBe("Drifted")
+    expect(formatFreshnessPillHuman("SUPERSEDED")).toBe("Superseded")
+  })
+
+  test("buildGitContinuityPacket (<= 600 tok) & buildHandoffPacket (<= 1,200 tok) enforce bounds and reject foreign session IDs", () => {
+    const continuity = buildGitContinuityPacket({
+      repoName: "hivemind-substrate",
+      branch: "main",
+      headSha: "1111111111111111111111111111111111111111",
+      goal: `Continue work from thr_12345 and ses_abc999 ${"extra ".repeat(300)}`,
+      verifiedFiles: Array.from({ length: 30 }, (_, i) => `src/v/${i}.ts`),
+      unverifiedFiles: Array.from({ length: 30 }, (_, i) => `src/u/${i}.ts`),
+      blockers: ["Blocked by thread_999 and cursor_888"],
+    })
+    expect(continuity.tokenEstimate).toBeLessThanOrEqual(600)
+    expect(continuity.transplantedForeignSessionId).toBe(false)
+    expect(containsForeignSessionId(continuity.markdown)).toBe(false)
+
+    const handoff = buildHandoffPacket({
+      targetHarnessId: "devin",
+      sourceHarnessId: "opencode",
+      repoName: "hivemind-substrate",
+      headSha: "1111111111111111111111111111111111111111",
+      goal: `Transfer WorkUnit from conv_abc123 and claude_xyz789 ${"context ".repeat(500)}`,
+      verifiedFiles: ["src/core/index.ts"],
+      unverifiedFiles: ["src/core/index.ts", "src/store/index.ts"], // unverified wins on conflict
+      blockers: ["Wait on thr_55555"],
+      focusSpans: [{ path: "src/store/index.ts", startLine: 10, endLine: 45, symbol: "openStore" }],
+    })
+    expect(handoff.tokenEstimate).toBeLessThanOrEqual(1200)
+    expect(handoff.transplantedForeignSessionId).toBe(false)
+    expect(handoff.freshNativeTrajectory).toBe(true)
+    expect(handoff.verifiedFiles).not.toContain("src/core/index.ts")
+    expect(handoff.unverifiedFiles).toContain("src/core/index.ts")
+    expect(containsForeignSessionId(handoff.markdown)).toBe(false)
+    expect(validateHandoffPacket(handoff).ok).toBe(true)
+
+    expect(() =>
+      buildHandoffPacket({
+        targetHarnessId: "devin",
+        goal: "Illegal transplant",
+        transplantedForeignSessionId: true,
+      } as never),
+    ).toThrow(ValidationError)
+
+    expect(() =>
+      buildHandoffPacket({
+        targetHarnessId: "devin",
+        goal: "Reject prose ID",
+        rejectForeignSessionIdsInProse: true,
+        blockers: ["Check thr_abc123"],
+      }),
+    ).toThrow(ValidationError)
+
+    const forged = { ...handoff, goal: "See claude_session_42" }
+    expect(validateHandoffPacket(forged).ok).toBe(false)
+
+    const budgeted = budgetPromptSection("line1\nline2\n" + "word ".repeat(200), 40)
+    expect(budgeted.tokens).toBeLessThanOrEqual(40)
+    expect(budgeted.truncated).toBe(true)
+    expect(estimateTokens("")).toBe(0)
+    expect(normalizeRepoPath("/repo/src\\core/index.ts", "/repo")).toBe("src/core/index.ts")
+  })
+
+  test("normalizeErrorSignature & validateLearnedPatternChain enforce bounded repair chain", () => {
+    const sig1 = normalizeErrorSignature(
+      "\u001b[31mTypeError: cannot read x at /Users/alice/src/a.ts:12:5 (2026-12-06T01:02:03Z) 123e4567-e89b-12d3-a456-426614174000 (14ms)\u001b[0m",
+    )
+    const sig2 = normalizeErrorSignature(
+      "TypeError: cannot read x at /home/bob/src/a.ts:99:1 (2026-12-07T11:22:33Z) ffffffff-ffff-4fff-8fff-ffffffffffff (88ms)",
+    )
+    expect(sig1.errorClass).toBe("TypeError")
+    expect(sig1.normalizedSignature).toBe(sig2.normalizedSignature)
+    expect(sig1.errorSignatureHash).toBe(sig2.errorSignatureHash)
+    expect(sig1.errorSignatureHash).toBe(sha256Hex(`${sig1.errorClass}\0${sig1.normalizedSignature}`))
+
+    const failR = makeReceipt({
+      receipt_id: "rcpt_fail00000001",
+      exit_code: 1,
+      outcome: "fail",
+      dirty_tree_digest: "1".repeat(64),
+      executed_at: 1000,
+    })
+    const passR = makeReceipt({
+      receipt_id: "rcpt_pass00000002",
+      exit_code: 0,
+      outcome: "pass",
+      dirty_tree_digest: "2".repeat(64),
+      executed_at: 2000,
+    })
+
+    const okChain = validateLearnedPatternChain({
+      failingReceipt: failR,
+      passingReceipt: passR,
+      rawErrorOutput: "TypeError: missing guard",
+      changedFiles: ["src/core/lib/ids.ts"],
+      changedLoc: 12,
+      repairDiffSummary: "Added non-empty check",
+      failingBranch: "main",
+      passingBranch: "main",
+    })
+    expect(okChain.valid).toBe(true)
+
+    // > 15 files refused
+    const tooManyFiles = validateLearnedPatternChain({
+      failingReceipt: failR,
+      passingReceipt: passR,
+      rawErrorOutput: "TypeError: missing guard",
+      changedFiles: Array.from({ length: 16 }, (_, i) => `src/f${i}.ts`),
+      changedLoc: 20,
+      repairDiffSummary: "Too many files",
+    })
+    expect(tooManyFiles).toMatchObject({ valid: false, reason: "diff_exceeds_file_limit" })
+
+    // > 400 LOC refused
+    const tooManyLoc = validateLearnedPatternChain({
+      failingReceipt: failR,
+      passingReceipt: passR,
+      rawErrorOutput: "TypeError: missing guard",
+      changedFiles: ["src/a.ts"],
+      changedLoc: 401,
+      repairDiffSummary: "Too many lines",
+    })
+    expect(tooManyLoc).toMatchObject({ valid: false, reason: "diff_exceeds_loc_limit" })
+
+    // Different WorkUnit refused
+    const diffWu = validateLearnedPatternChain({
+      failingReceipt: { ...failR, work_unit_id: "wu_a_11111111" },
+      passingReceipt: { ...passR, work_unit_id: "wu_b_22222222" },
+      rawErrorOutput: "TypeError: missing guard",
+      changedFiles: ["src/a.ts"],
+      changedLoc: 5,
+      repairDiffSummary: "Fix",
+    })
+    expect(diffWu).toMatchObject({ valid: false, reason: "mismatched_branch_or_work_unit" })
+
+    // Inverted timestamps refused
+    const inverted = validateLearnedPatternChain({
+      failingReceipt: { ...failR, executed_at: 3000 },
+      passingReceipt: passR,
+      rawErrorOutput: "TypeError: missing guard",
+      changedFiles: ["src/a.ts"],
+      changedLoc: 5,
+      repairDiffSummary: "Fix",
+    })
+    expect(inverted).toMatchObject({ valid: false, reason: "inverted_receipt_order" })
+
+    // Identical dirty_tree_digest refused (flaky retry)
+    const flaky = validateLearnedPatternChain({
+      failingReceipt: failR,
+      passingReceipt: { ...passR, dirty_tree_digest: failR.dirty_tree_digest },
+      rawErrorOutput: "TypeError: missing guard",
+      changedFiles: ["src/a.ts"],
+      changedLoc: 5,
+      repairDiffSummary: "Retry",
+    })
+    expect(flaky).toMatchObject({ valid: false, reason: "unchanged_tree_digest" })
+  })
+
+  test("verifyCloseoutReceipts enforces fresh pass, matching HEAD/digest, and intact test file SHA-256s", () => {
+    const head = "1111111111111111111111111111111111111111"
+    const digest = "a".repeat(64)
+    const testSha = "b".repeat(64)
+    const fresh = makeReceipt({ git_head_sha: head, dirty_tree_digest: digest })
+
+    expect(
+      verifyCloseoutReceipts({
+        receipts: [fresh],
+        liveHeadSha: head,
+        liveDirtyDigest: digest,
+        liveCoveredPathsSha256: { "test/core.test.ts": testSha },
+        requiredTestPaths: ["test/core.test.ts"],
+      }).ok,
+    ).toBe(true)
+
+    expect(
+      verifyCloseoutReceipts({
+        receipts: [],
+        liveHeadSha: head,
+        liveDirtyDigest: digest,
+      }).reason,
+    ).toBe("no_receipt")
+
+    expect(
+      verifyCloseoutReceipts({
+        receipts: [{ ...fresh, is_stale: 1 }],
+        liveHeadSha: head,
+        liveDirtyDigest: digest,
+      }).reason,
+    ).toBe("stale_receipt")
+
+    expect(
+      verifyCloseoutReceipts({
+        receipts: [{ ...fresh, git_head_sha: "2".repeat(40) }],
+        liveHeadSha: head,
+        liveDirtyDigest: digest,
+      }).reason,
+    ).toBe("stale_head_sha")
+
+    expect(
+      verifyCloseoutReceipts({
+        receipts: [{ ...fresh, dirty_tree_digest: "9".repeat(64) }],
+        liveHeadSha: head,
+        liveDirtyDigest: digest,
+      }).reason,
+    ).toBe("stale_dirty_tree_digest")
+
+    const tampered = verifyCloseoutReceipts({
+      receipts: [fresh],
+      liveHeadSha: head,
+      liveDirtyDigest: digest,
+      liveCoveredPathsSha256: { "test/core.test.ts": "c".repeat(64) },
+    })
+    expect(tampered.ok).toBe(false)
+    expect(tampered.reason).toBe("tampered_test_files")
+    expect(tampered.tamperedTestFiles).toEqual(["test/core.test.ts"])
+
+    const missingLive = verifyCloseoutReceipts({
+      receipts: [fresh],
+      liveHeadSha: head,
+      liveDirtyDigest: digest,
+      liveCoveredPathsSha256: {},
+    })
+    expect(missingLive.ok).toBe(false)
+    expect(missingLive.reason).toBe("tampered_test_files")
+    expect(missingLive.missingTestFiles).toEqual(["test/core.test.ts"])
+  })
+})
