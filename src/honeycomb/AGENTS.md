@@ -1,23 +1,23 @@
 <!-- agents-md: class=subsystem -->
-# src/honeycomb — L1 Structural Graph, WAL Storage & Agent Intelligence
+# src/honeycomb — Legacy L1 Structural Graph & E2 WAL Storage
 
-**Generated:** 2026-12-04
+> **E3 Disposition (`FREEZE -> DELETE W2`):** Frozen against new inbound imports in `E3.1` (`.dependency-cruiser.cjs` 3-Wave Ratchet) and hard-deleted in `E3.2`. Salvage polyglot `cochange.ts` (minus TypeScript symbol edges) into `git-intel` during `E3.1`; do not add new features here. Full E2 history is preserved at local Git ref `archive/e2-baseline` (`e00d212`).
+
+Canonical domain terms: [GLOSSARY.md](../../GLOSSARY.md)
 
 ## OVERVIEW
-Pure-Bun Tier-0 structural intelligence, SQLite WAL schema/outbox owner, and agent-only `substrate.intel` query engine exposed via [`index.ts`](./index.ts). Domain terms live in [`GLOSSARY.md`](../../GLOSSARY.md); module map lives in [`STRUCTURE.md`](../../STRUCTURE.md).
+Legacy E2 pure-Bun Tier-0 structural intelligence, E2 15-table SQLite WAL schema/outbox owner, and agent-only `substrate.intel` engine exposed via [`index.ts`](./index.ts). Superseded in `E3.1`–`E3.2` by zero-YAML polyglot manifest/co-change intelligence in `git-intel` and the 16-table + `hivemind_fts` `~/.hivemind/control-plane.sqlite` schema in `store`.
 
 ## MEMBER CATALOG
-| Member | Source File | Responsibility |
+| Member | Source File | E3 Salvage / Retirement Status |
 |---|---|---|
-| Schema & WAL repos | `schema-ddl.ts`, `outbox-repo.ts`, `watermark-repo.ts` | 15-table E2 DDL, `BEGIN IMMEDIATE`, atomic `.writer.lock`, coalesced outbox, watermarks |
-| Analyzer & skeletons | `analyzer-contract.ts`, `ts-bun-analyzer.ts`, `skeleton-renderer.ts`, `ast-skeleton.ts` | Tier-0 `CodeLanguageAnalyzer` (`Bun.Transpiler`), 3-sector parity, compact skeletons (81-LOC barrel) |
-| Agent `intel.*` | `intel-queries.ts`, `intel-drift.ts` | Strictly read-only `overview`, ranked `impact`, behavioral MinHash `similar`, and Blueprint §5 `drift` |
-| Graph & co-change | `pagerank.ts`, `cochange.ts`, `index.ts` | CSR `Float64Array` PageRank RepoMap and 3-sector `git log` temporal co-change miner |
+| Polyglot co-change miner | `cochange.ts` | Salvage 3-sector `git log` temporal co-change logic (without TS symbol edges) into `git-intel` (`E3.1`), then delete in `E3.2` |
+| E2 schema & WAL repos | `schema-ddl.ts`, `outbox-repo.ts`, `watermark-repo.ts` | Superseded by `store` (`~/.hivemind/control-plane.sqlite`); frozen in `E3.1`, hard-deleted in `E3.2` |
+| TS-only AST, PageRank & `intel.*` | `analyzer-contract.ts`, `ts-bun-analyzer.ts`, `skeleton-renderer.ts`, `ast-skeleton.ts`, `intel-queries.ts`, `intel-drift.ts`, `pagerank.ts`, `index.ts` | Retired under `ADR-007` (`D2`); frozen in `E3.1`, hard-deleted in `E3.2` |
 
-## INVARIANTS
-- **Agent-Only Persona Rule:** All PageRank, AST symbol outline, similarity, and coupling outputs route exclusively to agent tools (`substrate.intel`), never human TUI views.
-- **Zero Native Addons in Plugin Path:** Keep `src/honeycomb/` 100% pure Bun (`bun:sqlite`, `Bun.Transpiler`, `node:*`); optional native Tier-1/2 analyzers live in `src/daemon/native-engines.ts`.
-- **Single-Writer WAL & Read-Only Queries:** All writes use `runImmediateTransaction` (`BEGIN IMMEDIATE`); `intel-queries.ts` and `intel-drift.ts` stay strictly `{ readonly: true }`.
+## SUBTREE INVARIANTS (UNTIL WAVE 2 DELETION)
+- **Freeze Rule:** Never add new imports from `core`, `store`, `git-intel`, `observers`, `cli`, or `surfaces` into `src/honeycomb/`.
+- **Keep Green Until Cutover:** Preserve existing pure-Bun isolation, `BEGIN IMMEDIATE` transactions, and read-only `intel-queries.ts` / `intel-drift.ts` behavior until the `E3.2` deletion ticket retires this subtree and its legacy tests cleanly.
 
 ## COMMANDS
 ```sh

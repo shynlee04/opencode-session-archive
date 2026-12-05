@@ -1,24 +1,25 @@
 <!-- agents-md: class=subsystem -->
-# src/viewports — Valve, Continuity, Incremental FTS5 & 3-Way RRF Recall
+# src/viewports — Legacy Valve, Continuity, FTS5 & RRF Recall
 
-**Generated:** 2026-12-04
+> **E3 Disposition (`FREEZE -> DELETE W2`):** Frozen against new inbound imports in `E3.1` (`.dependency-cruiser.cjs` 3-Wave Ratchet) and hard-deleted in `E3.2`. Wave 0 (`9995c7d`) already disabled `WorkingSetValve` auto-arming and expanded `STEWARD_OWNED_PROVIDERS` to all 7 Steward providers; extract only cache-safe Steward skip/yield helpers into the thin OpenCode surface in `E3.2`, then delete this directory.
+
+Canonical domain terms: [GLOSSARY.md](../../GLOSSARY.md)
 
 ## OVERVIEW
-Context-valve, compaction-continuity, incremental FTS5, `< 25 ms` 3-way RRF `recall`, and implementor-brief subsystem exposed via [`index.ts`](./index.ts). All legacy monoliths (`valve.ts`, `continuity.ts`, `semantic-digest.ts`) are decomposed into `< 600` LOC deep modules with `< 150` LOC compatibility barrels.
+Legacy E2 context-valve, compaction-continuity, incremental FTS5, 3-way RRF `recall`, and implementor-brief subsystem exposed via [`index.ts`](./index.ts). Superseded in `E3.2` by KV-prefix-cache-safe Hop-0 orientation and the 4 universal `hivemind_*` MCP/CLI tools backed by `store` and `daemon`.
 
 ## MEMBER CATALOG
-| Member | Source File | Responsibility |
+| Member | Source File | E3 Salvage / Retirement Status |
 |---|---|---|
-| Working-set valve & hook | `valve-state.ts`, `context-hook.ts`, `blob-resolver.ts` | Steward-scoped `< 2 ms` `context` hook, byte-identical `system[0]`, `@L<n>:C<offset>` `resolveBlob` |
-| Continuity & compaction | `compaction-packet.ts`, `continuity-queries.ts`, `provenance-view.ts`, `continuity.ts` | Read-only `< 1,200`-tok compaction packets, child-preserving resolution, `BEGIN IMMEDIATE` provenance |
-| Incremental FTS5 & RRF | `digest-incremental.ts`, `rrf-recall.ts`, `digest-vibe.ts`, `semantic-digest.ts` | Per-entity FTS5 (`delegation_turn.response_blob` + L1–L3), 3-way RRF (`k = 60`), offline 2-way fallback |
-| Implementor brief & barrel | `brief.ts`, `index.ts` | Read-only `buildImplementorViewportBrief` and subsystem facade |
+| Steward skip & yield helpers | `context-hook.ts` | Extract `STEWARD_OWNED_PROVIDERS`, `shouldYieldCompaction`, and async `instructions.entry.put` patterns into the thin OpenCode surface (`E3.2`); retire mid-session `context` mutation |
+| Working-set valve & blobs | `valve-state.ts`, `blob-resolver.ts` | Retired under `ADR-007` (`D2`, KV-cache protection); frozen in `E3.1`, hard-deleted in `E3.2` |
+| Continuity, FTS5, RRF & brief | `compaction-packet.ts`, `continuity-queries.ts`, `provenance-view.ts`, `continuity.ts`, `digest-incremental.ts`, `digest-vibe.ts`, `rrf-recall.ts`, `semantic-digest.ts`, `brief.ts`, `index.ts` | Superseded by Git-anchored `CompactionEpoch`, `StalenessVerdict`, and `hivemind_traverse`; frozen in `E3.1`, hard-deleted in `E3.2` |
 
-## INVARIANTS
-- **Read-Only Queries & Contained Blobs:** `compaction-packet.ts`, `continuity-queries.ts`, `rrf-recall.ts`, `digest-vibe.ts`, and `brief.ts` open SQLite strictly `{ readonly: true }` with zero DB creation; blob and transcript reads enforce hex/root containment inside `.session-archive/`.
-- **No Unscoped Rebuilds or Child Collapse:** Incremental FTS5 never runs unscoped `DELETE` rebuilds or hardcoded bug-string regexes; `rrf-recall.ts` addresses child sessions directly without root collapse and fails closed on `scope: "session"` without `sessionId`.
+## SUBTREE INVARIANTS (UNTIL WAVE 2 DELETION)
+- **Zero KV-Prefix Regression:** Never re-enable `WorkingSetValve` auto-arming by default or reintroduce mid-turn `event.messages` / `event.system[0]` mutation.
+- **Freeze Rule:** Never add new imports from E3 modules into `src/viewports/`; keep existing read-only query containment and legacy tests green until `E3.2` retires the subtree.
 
 ## COMMANDS
 ```sh
-bun test test/continuity.test.ts test/compaction-continuity.test.ts test/semantic-digest.test.ts test/rrf-recall.test.ts test/brief.test.ts
+bun test test/valve.test.ts test/continuity.test.ts test/compaction-continuity.test.ts test/semantic-digest.test.ts test/rrf-recall.test.ts test/brief.test.ts
 ```

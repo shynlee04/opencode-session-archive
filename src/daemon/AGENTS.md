@@ -1,22 +1,24 @@
 <!-- agents-md: class=subsystem -->
 # src/daemon — Single-Writer WAL Daemon, MCP Server & Tier-2 Adapters
 
-**Generated:** 2026-12-04
+> **E3 Disposition (`MIGRATE/SPLIT` — `E3.2`):** Refactor in place during Wave 2 (`E3.2`) into multi-project `~/.hivemind/` daemon entrypoints (`index.ts`, `client.ts`) + private `lib/` (`/health`, `/mcp` 4 `hivemind_*` tools, `/api/*`, `/hooks/*`, `/events` SSE, `0600` `daemon.lock`/`daemon.json`/`token`, strict `Host` `403`). Delete `native-engines.ts` and relocate `src/daemon/adapters/` into the `observers` module in `E3.2`.
+
+Canonical domain terms: [GLOSSARY.md](../../GLOSSARY.md)
 
 ## OVERVIEW
-Phase `E2.5` standalone control-plane daemon (`substrate-daemon`) owning single-writer SQLite WAL serialization, macOS `setCustomSQLite`, optional native analyzers/embeddings with offline fallbacks, bearer-authenticated loopback HTTP/WS replay, 6-tool JSON-RPC 2.0 MCP parity, and Tier-2 8-harness `TrajectoryAdapter`s.
+Currently hosts the E2 single-writer WAL daemon (`substrate-daemon`), bearer-authenticated loopback HTTP/WS replay, 6-tool MCP server, optional native engine hooks, and Tier-2 harness adapters. In `E3.2` this subtree becomes the thin multi-project daemon shell over `store`, `git-intel`, and `observers`.
 
 ## MEMBER CATALOG
-| Member | Source File | Responsibility |
+| Member | Source File | Responsibility & E3 Disposition |
 |---|---|---|
-| Core daemon runtime | `server.ts`, `effect-worker.ts`, `daemon-ctl.ts`, `index.ts` | Loopback + `0o600` Unix socket, constant-time bearer auth, `.writer.lock` heartbeat, WS cursor replay, CLI lifecycle |
-| Native engines & MCP | `native-engines.ts`, `mcp.ts` | `setCustomSQLite`, `Float32Array` cosine & Ollama fallback, Tier-1/2 `CodeLanguageAnalyzer`, 6-tool MCP + stdio |
-| Tier-2 adapters | `adapters/{index,claude-code,codex,cursor,t3code,acp-generic}.ts` | Canonical `trajectory_*` projection & `< 1,200`-tok live handoff across Claude Code, Codex, Cursor, T3 Code, ACP v1/v2 |
+| Core daemon runtime | `server.ts`, `effect-worker.ts`, `daemon-ctl.ts`, `index.ts` | `MIGRATE/SPLIT` (`E3.2`) -> multi-project `~/.hivemind/` HTTP/SSE/lock/token runtime + typed daemon client |
+| MCP & native engines | `mcp.ts`, `native-engines.ts` | `mcp.ts` migrates to 4 universal `hivemind_*` tools (`alwaysLoad: true`); `native-engines.ts` deleted in `E3.2` |
+| Tier-2 adapters | `adapters/index.ts`, `adapters/claude-code.ts`, `adapters/codex.ts`, `adapters/cursor.ts`, `adapters/t3code.ts`, `adapters/acp-generic.ts` | Relocate to `observers` module in `E3.2` (`t3code.ts` adopts `Adaptive Read-Only Opener`); delete `src/daemon/adapters/` |
 
-## INVARIANTS
-- **Pure Plugin Bundle Isolation:** `dist/session-archive.ts` must NEVER import `src/daemon/**`, `setCustomSQLite`, `web-tree-sitter`, `@ast-grep/napi`, or `sqlite-vec` (locked by `test/boundaries.test.ts`).
-- **Forbidden Private Stores & T3 Read-Only:** Reject all reads/paths targeting `.claude/projects/*.jsonl`, `state.vscdb`, `.codex/*.sqlite`, `.codex/sessions/*.jsonl`, `userdata/secrets`, and `userdata/clerk` (including symlinks/percent-encoding); `adapters/t3code.ts` opens `statev2.sqlite` strictly `{ readonly: true }`.
-- **Safe Process & Socket Boundaries:** Never unlink non-socket paths at `socketPath`; verify PID ownership before `SIGTERM`/`SIGKILL`; enforce `1 MiB` HTTP body cap and `transplantedForeignSessionId = false` on all handoffs.
+## SUBTREE INVARIANTS
+- **Pure Server Plugin Bundle Isolation:** `dist/session-archive.ts` must never import `src/daemon/`, `setCustomSQLite`, `web-tree-sitter`, `@ast-grep/napi`, or `sqlite-vec` (enforced by `test/boundaries.test.ts`).
+- **Loopback Auth & DNS-Rebinding Guard (`E3.2`):** Bind strictly `127.0.0.1`, enforce `0600` `daemon.lock`/`daemon.json`/`token`, verify Bearer tokens with `crypto.timingSafeEqual`, return HTTP `403` on non-loopback `Host` headers, forbid wildcard CORS, and stream SSE via `fetch` Bearer headers (never query tokens).
+- **Safe Process & Socket Hygiene:** Verify PID ownership before signaling or reclaiming stale `daemon.lock`/`daemon.json`, never unlink non-socket paths, enforce `1 MiB` HTTP body cap, and keep `transplantedForeignSessionId = false` on handoffs.
 
 ## COMMANDS
 ```sh
