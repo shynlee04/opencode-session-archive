@@ -4,7 +4,7 @@ kind: project
 uri: hm://coding-projects/hivemind-substrate/project
 title: "Hivemind Substrate (`hivemind-substrate`)"
 status: active
-updated: 2026-12-04
+updated: 2026-12-06
 ---
 
 # Hivemind Substrate (`hivemind-substrate`)
@@ -13,38 +13,38 @@ updated: 2026-12-04
 
 ## What it is
 
-`hivemind-substrate` is a **cross-agent-harness, four-layer context-management and trajectory orchestration control plane** (`FF3`: Hybrid Local Daemon + Thin OpenCode Plugin + Standalone Inspector UI, Phased Path A). It pairs a plain-English **Human Coordination Cockpit** (active agents/subagents in charge, plain-language timeline, interactive approvals & workflow nudges, NL steering/handoff routing, and ACP Registry catalog) with **agent-centric expert tooling** across **Layer 1** (Code & Test Intelligence: `intel.*`, `src/changes/` attribution), **Layer 2** (Living Core Governance & gated closeout), **Layer 3** (Project Synthesis KB & `kb_error_pattern`), and **Layer 4** (Cross-Harness Trajectory Control Plane & 3-way RRF hybrid recall).
+`hivemind-substrate` is a **Repo/Git-first, multi-project Trajectory Control Plane** (`Epic E3`, `SPEC-E3-01`) backed by a single out-of-repo local daemon (`~/.hivemind/`), **4 universal loopback HTTP/stdio MCP + CLI tools**, a thin cache-safe OpenCode V2 server plugin, and a truthful **OpenCode Desktop Multi-Project Control Center**. It anchors all intelligence on **Layer 0** (immutable Git identity, linked `Worktree`s, `CommitBatch`es with `patch-id` rebase/squash survival, and SHA-256 `WorkingTreeDelta`), **Layer 1** (zero-YAML polyglot `ModuleNode`s, `RepoDoc` freshness, and `CoChangeEdge`s), **Layer 2** (cross-harness `ExecutionRun` trees deduplicated via `ForeignRunLink`, fail-soft `CompactionEpoch`s, and deterministic `StalenessVerdict`s), and **Layer 3** (tamper-evident `VerificationReceipt`s, `Closeout Receipt Gate`, and bounded `LearnedPattern`s).
 
 ## Core value
 
-Human operators coordinate multi-harness agents effortlessly without deciphering raw PageRank floats, AST symbol outlines, `[GOD FILE]` alerts, or token-math dumps — while AI agents and subagents receive surgical, cache-prefix-safe, token-budgeted code, governance, and trajectory memory across OpenCode, Steward-hosted Devin/Antigravity, generic ACP Registry peers, Claude Code, Codex, Cursor, and T3 Code.
+Every human lead and every AI coding harness shares one truthful, KV-prefix-cache-safe source of live repository and cross-harness trajectory truth across corporate-scale polyglot repos (`500k+` LOC) without polluting repositories, mutating prompt caches, or fabricating telemetry.
 
-## Dual personas & journeys
+## Users and journeys
 
-- **Human operator (End-User Cockpit):** Sees active agents in charge, honest verified vs. claimed outcomes, plain-English timeline milestones, pending permission/drift actions, and routes natural-language steering or cross-harness handoffs in 1–2 keystrokes or 1 sentence (`VS-1`, `VS-2`, `VS-4`, `VS-5`).
-- **Session agent & subagents (Expert Tooling):** Receives `< 2 ms` provider-scoped `context` hook & `<= 600`-tok keyed `ctx.session.instructions.entry` onboarding (zero `event.system[0]` cache busting), `<= 180`-tok `execute.after` JIT skeleton footers, `<= 600–800`-tok `intel.{overview,impact,similar,drift}`, 2-call `src/changes/` `trace`, 3-way RRF `recall` + hard-capped `resolve`, and non-colliding `valve`/`compaction` (`VS-1..VS-5`).
+- **Human operator (OpenCode Desktop Control Center & `hivemind` CLI):** Opens the global `TitlebarItem` / `Slot["window.bottom"]` / Multi-Project Dialog on Home, Draft, or Active screens to inspect real multi-repo status, deduplicated cross-harness `ExecutionRun` trees, typed `CommitBatch`es, honest `VerificationReceipt`s, and live streaming Stage B bootstrap sessions, and acts on quiet `ComposerPill` split suggestions (`suggest` default) without competing composers or mechanical telemetry.
+- **Orchestrator & role subagents (OpenCode, Antigravity, Claude Code, Codex, Cursor, Devin, Copilot):** Receive cache-safe Hop-0 orientation (`<= 300` tok via async `instructions.entry.put`, zero `event.messages` / `event.system[0]` mutation), invoke the same 4 universal tools (`hivemind_orient`, `hivemind_traverse`, `hivemind_impact`, `hivemind_record`) over loopback HTTP MCP or `hivemind mcp-stdio` in `< 20 ms` p95, and rely on native disk tools for Hop-2 inspection.
+- **External teammates & CI/CD:** Work on clean repositories with zero `.hivemind/` footprint and untouched `core.hooksPath` by default; opt-in `--portable` teams share secret/PII-scrubbed `.hivemind/{map.md, decisions.jsonl, patterns.jsonl}` (`merge=union`) and Git trailers.
 
 ## Constraints
 
-- **Host & runtime:** OpenCode V2 (`@opencode/{plugin,client,theme}@2.4.4`, `@opentui/{core,solid}@0.9.12`, `solid-js@1.9.17`, `Bun 1.4.5` / `bun-types@1.4.5`, `TypeScript 5.9.3`, `bun:sqlite`). Thin OpenCode server plugin keeps zero native addons; `substrate-daemon` isolates `Database.setCustomSQLite()` (`sqlite-vec`), `web-tree-sitter`, `@ast-grep/napi`, and `tsgo`/LSP (`ADR-004`, `ADR-006`).
-- **Strict read-only host sources:** `~/.local/share/opencode/opencode.db` (`session_part`, `kv`, `session_v2`), `snapshot/`, `tool-output/`, `shell/`, `~/.t3/userdata/statev2.sqlite`, and `~/.local/share/opencode/repos/**` are strictly `{ readonly: true }`. Never couple to `UNKNOWN / UNVERIFIED` private stores (`~/.claude/.../*.jsonl`, Cursor `state.vscdb`, `~/.codex/*.sqlite`).
-- **Single-writer SQLite WAL:** Only `CommandHandler` / `EffectWorker` opens `index.sqlite` / `substrate.sqlite` read-write (`PRAGMA journal_mode = WAL; busy_timeout = 5000`); all read tools, CLI queries, and UI snapshots open `{ readonly: true }`.
-- **Steward boundary:** `hivemind-steward-oc-devin-dev` remains a separate co-plugin owning `Harness-as-Model` ACP execution (`REQ-HM-01..24`, zero Settings UI). Substrate skips Steward-owned providers in `context`, yields `compaction` on `event.result`, and reads Steward `kv` read-only.
-- **Hook latency & archive locality:** `context` hook stays strictly in-memory (`< 2 ms`); `.session-archive/` stays at `<canonicalRoot>/.session-archive/` (never inside `.opencode/`).
+- **Ratified E3 decisions (`D1`–`D6`):** Out-of-repo `~/.hivemind/` + passive `.git/` watch default and opt-in `--portable` (`D1`, `ADR-007`); 3-wave hard-deletion of retired `~28k` LOC E1/E2 bloat behind local Git ref `archive/e2-baseline` `e00d212` (`D2`, `ADR-007`); fail-soft read-only observation of `~/.gemini/{antigravity, antigravity-cli, antigravity-acp}/` and bounded Steward `accounts/*/*/antigravity-acp/` via `Adaptive Read-Only Opener` (`D3`, `ADR-007`); total deterministic 4-signal `Auto-Split Decision Engine` with `suggest` default + opt-in AFK `auto-fork` (`D4`, `ADR-008`); native harness MCP wiring in Wave 2 plus deferred post-Plan 05 Steward `~15`-LOC loopback MCP passthrough (`D5`, `ADR-004`/`ADR-008`); OpenCode Desktop GUI (`./gui-experimental`) + `hivemind` CLI MVP retiring all `15` OpenTUI files (`D6`, `ADR-008`).
+- **Host & runtime:** `@opencode/{plugin,client,theme}@2.4.4`, `solid-js@1.9.17`, `Bun 1.4.5` (`bun-types@1.4.5`), `TypeScript 5.9.3`, `bun:sqlite`. Single-writer WAL at `~/.hivemind/control-plane.sqlite` (`16` tables + `hivemind_fts`), `daemon.lock`/`daemon.json`/`token` (`0600`), strict loopback `127.0.0.1` binding with `Host` `403` DNS-rebinding guard and `timingSafeEqual` Bearer auth.
+- **Strict read-only host sources & forbidden stores:** Never write, `VACUUM`, or create `-shm`/`-wal` sidecars in `~/.local/share/opencode/**`, `~/.gemini/**`, `~/.t3/**`, or `~/.local/share/opencode/repos/**`. Permanently AST-ban `.claude/projects/*.jsonl`, `state.vscdb`, `.codex/*.sqlite`, `.codex/sessions/*.jsonl`, `userdata/{secrets,clerk}`, and Steward OAuth/credential/auth-state files.
+- **Disjoint Steward boundary (`ADR-004` `DEC-02`, `ADR-005`):** `hivemind-steward-oc-devin-dev` remains a separate co-plugin owning ACP `Harness-as-Model` execution and OAuth custody; `packages/acp-contract/` remains zero-dependency and `ADR-005` Hybrid ACP Registry invariants stay intact.
 
 ## Non-goals
 
-- Rebuilding a full Electron desktop IDE, chat composer, or PTY multiplexer (`FF2` rejected).
-- Replacing `hivemind-steward`'s ACP `Harness-as-Model` execution, `WireDialect`, or `OAuth/authEpoch` custody.
-- Exposing raw PageRank, AST outlines, `[GOD FILE]`, or token-compression telemetry on human UI surfaces.
-- External LLM API spend during ingestion or indexing.
+- In-place prompt pruning (`WorkingSetValve`), opaque SHA blob paging (`substrate.resolve`), or `JIT_SKELETON_MARKER` read footers.
+- Language-specific AST/PageRank/`[GOD FILE]` telemetry, OpenCode-only `codemode` tool routers, or raw 200+ MB transcript mirroring.
+- Mandatory YAML frontmatter, rigid `.planning/` layouts, silent `core.hooksPath` takeover, or default in-repo `.hivemind/` files.
+- OpenTUI maintenance (`15` OpenTUI files retired in `E3.3`), standalone Electron IDE builds, or background LLM indexing spend.
 
 ## Decisions and terms
 
-Glossary: [`GLOSSARY.md`](../GLOSSARY.md) · Structure: [`STRUCTURE.md`](../STRUCTURE.md) · Spec: [`.planning/SPEC.md`](./SPEC.md) · Blueprint: [`.planning/architecture/CONTROL-PLANE-BLUEPRINT.md`](./architecture/CONTROL-PLANE-BLUEPRINT.md) · Decisions & ADRs: [`.planning/decisions.tsv`](./decisions.tsv) and [`.planning/architecture/`](./architecture/).
+Glossary: [`GLOSSARY.md`](../GLOSSARY.md) · Structure: [`STRUCTURE.md`](../STRUCTURE.md) · Spec: [`.planning/SPEC.md`](./SPEC.md) (`SPEC-E3-01`) · UI Spec: [`.planning/UI-SPEC.md`](./UI-SPEC.md) (`UI-SPEC-E3-01`) · Blueprint: [`.planning/architecture/CONTROL-PLANE-BLUEPRINT.md`](./architecture/CONTROL-PLANE-BLUEPRINT.md) · ADRs & Decision Log: [`.planning/architecture/`](./architecture/) (`ADR-004`, `ADR-005`, `ADR-007`, `ADR-008`) and [`.planning/decisions.tsv`](./decisions.tsv) (`#1..23`).
 
 ## Gates
 
-- Agent gate: `bun test` + `bun run typecheck` + structural boundary gate (`< 600` LOC target, `0` files `>= 1,000` LOC)
-- Build for install: `bun run build` / `bun run local-build`
-- Runtime proof: Wave 2 prototype verification (`prototype/human-cockpit/` + `prototype/agent-intel-daemon/`), live OpenCode + Steward co-load dogfooding, and owner UAT (`UAT_PENDING` -> `DONE` only on human acceptance).
+- **Agent gate:** `bun test` + `bun run typecheck` + `tsc -p tsconfig.gui.json --noEmit` *(Wave 3)* + `bun run lint:boundaries` *(`.dependency-cruiser.cjs` 3-Wave Ratchet, Wave 1+)* + `test/boundaries.test.ts` (`< 1,000` LOC ceiling, acyclic 7-module DAG, read-only & forbidden-store AST guards).
+- **Build for install:** `bun run build` (`dist/session-archive.ts` & `dist/gui-experimental.cjs`) + `node scripts/local-build.mjs list`.
+- **Runtime proof:** Opt-in read-only live host check (`ARCHIVE_REAL_DB=1 bun test test/realdb.test.ts`), Wave 1–3 Nyquist live gates (`opencode@v2` `< 5 s` Stage A init, loopback HTTP MCP `< 20 ms` p95, OpenCode Desktop visual walkthrough), and human owner UAT (`UAT_PENDING` -> `DONE` only on owner acceptance).

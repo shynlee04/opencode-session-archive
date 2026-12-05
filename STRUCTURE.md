@@ -3,70 +3,85 @@ id: STRUCTURE
 kind: structure
 uri: hm://coding-projects/hivemind-substrate/structure
 title: "Structure — hivemind-substrate"
-status: epic_e2_engineering_verified_uat_pending
-updated: 2026-12-04
+status: epic_e3_pre_wave1_aligned
+updated: 2026-12-06
 ---
 
 # Structure — `hivemind-substrate`
 
-Maps the completed **Epic `E2` deep-module codebase** (`39,030` LOC across `99` active TypeScript/TSX source files in `index.ts`, `tui.tsx`, `src/**`, and `packages/acp-contract/**`, aligned on `@opencode/*@2.4.4`, `@opentui/*@0.9.12`, `solid-js@1.9.17`, `bun@1.4.5`, and `typescript@5.9.3`). All **9 / 9** legacy monoliths are split (`LEGACY_MONOLITH_ALLOWLIST = {}` — **`0` active files `>= 1,000` LOC** across `src/`, enforced by [`test/boundaries.test.ts`](./test/boundaries.test.ts)).
+Maps the **clean as-built pre-Wave 1 codebase** (`100` active TS/TSX source files / `39,483` LOC; `30` TS files / `29,117` LOC in `test/`, `34` total incl. `4` fixtures; `17` TS files / `6,127` LOC in `prototype/`, `21` total / `6,269` lines; `4` files / `1,166` LOC in `scripts/` + `bin/`; `39` pre-E3 Desktop GUI/TUI WIP files archived at local Git ref `archive/e2-gui-wip` `1150534`) and the **target Epic `E3` 7-module acyclic topology**. Full seam contracts, SQLite DDL (`16` tables + `hivemind_fts`), and the `.dependency-cruiser.cjs` 3-Wave Ratchet live in [`.planning/architecture/CONTROL-PLANE-BLUEPRINT.md`](./.planning/architecture/CONTROL-PLANE-BLUEPRINT.md).
 
-## 1. Completed Epic `E2` Deep-Module Architecture
+## 1. As-Built Pre-Wave 1 Inventory & Wave 1–3 Disposition
+
+Active TypeScript/TSX source tree on clean `main` before Wave 1 (`E3.1`) coding, aligned to `@opencode/{client,plugin,theme}@2.4.4`, `@opentui/{core,solid}@0.9.12`, `solid-js@1.9.17`, `bun@1.4.5`, and `typescript@5.9.3` (local rollback refs `archive/e2-baseline` `e00d212` and `archive/e2-gui-wip` `1150534`):
+
+| Path | Files | LOC | Wave 1–3 Disposition | Migration / Deletion Notes |
+|---|---:|---:|---|---|
+| `index.ts` | 1 | 11 | `KEEP` | Server composition root; cuts over in `E3.2` to `src/surfaces/opencode.ts` |
+| `packages/acp-contract/` | 5 | 1,011 | `KEEP` | Zero-runtime-dep shared ACP/Steward seam (`events`, `registry-types`, `spellings`, `steward-kv`, `index`) |
+| `src/daemon/` (core) | 6 | 2,299 | `MIGRATE/SPLIT` | Refactored in place in `E3.2` into `src/daemon/{index.ts,client.ts}` + private `lib/`; delete `native-engines.ts` (554) |
+| `src/daemon/adapters/` | 6 | 2,661 | `MIGRATE/SPLIT` | Relocate `t3code`, `claude-code`, `cursor`, `codex`, `acp-generic`, `index` into `src/observers/lib/` (`E3.2`); delete dir in W2 |
+| `src/cli.ts`, `src/cli-renderers.ts` | 2 | 1,169 | `MIGRATE/SPLIT` | Replaced by `src/cli/index.ts` + `lib/` for `"hivemind"` binary (`E3.1`–`E3.2`); delete legacy root files in W2 |
+| `src/archive/` | 10 | 2,154 | `FREEZE -> DELETE W2` | Salvage needed pure primitives into `src/core/` & `src/store/` (`E3.1`); hard-delete E1 archive mirror/valve/spills in W2 |
+| `src/changes/` | 8 | 3,960 | `FREEZE -> DELETE W2` | Salvage SHA-256 hash-chain solver & materiality classifier into `src/git-intel/` (`E3.1`); delete dir in W2 |
+| `src/honeycomb/` | 12 | 6,241 | `FREEZE -> DELETE W2` | Salvage polyglot `cochange.ts` (minus TS symbols) into `src/git-intel/` (`E3.1`); hard-delete AST/PageRank/E2 DDL in W2 |
+| `src/spine/` | 5 | 2,002 | `FREEZE -> DELETE W2` | Salvage UTF-16BE Steward `kv` decoder, `part-normalizer`, `delegation-extractor` into `src/observers/` (`E3.2`); delete `blob-sink.ts` |
+| `src/registry/` | 2 | 1,146 | `FREEZE -> DELETE W2` | Relocate `acp-registry.ts` + `dialect-router.ts` into `src/observers/` (`E3.2`, preserving `ADR-005`); delete dir in W2 |
+| `src/governance/` | 5 | 1,902 | `FREEZE -> DELETE W2` | Salvage `closeout-gate.ts` into `src/core/` (`E3.2`); delete hardcoded readiness, YAML frontmatter graph, and onboarding |
+| `src/kb/` | 3 | 896 | `FREEZE -> DELETE W2` | Salvage `error-patterns.ts` normalization into `src/core/` (`E3.2`); retire `reference-pins.ts` and delete dir in W2 |
+| `src/viewports/` | 13 | 6,048 | `FREEZE -> DELETE W2` | Extract `STEWARD_OWNED_PROVIDERS`, `shouldYieldCompaction`, async `instructions.entry.put` into `src/surfaces/opencode.ts`; delete valve/RRF/continuity/brief in W2 |
+| `src/opencode/` | 4 | 1,899 | `FREEZE -> DELETE W2` | Replace with thin cache-safe `src/surfaces/opencode.ts` (`E3.2`); delete `tool-router`, `cockpit-rpc`, `background-worker`, `lifecycle-hooks` |
+| `src/plugin.ts` | 1 | 146 | `FREEZE -> DELETE W2` | Replaced by `src/surfaces/opencode.ts` on `index.ts` & server bundle cutover (`E3.2`) |
+| `tui.tsx` | 1 | 555 | `FREEZE -> DELETE W3` | Retired with OpenTUI (`D2`/`D6`; `12` tracked OpenTUI files / `3,102` LOC on `main` deleted in `E3.3`) |
+| `src/tui/` | 11 | 2,547 | `FREEZE -> DELETE W3` | All `11` tracked OpenTUI views/tabs retired in `E3.3` along with `"./tui"` package export |
+| `src/rpc.ts` | 1 | 576 | `FREEZE -> DELETE W3` | Retired in `E3.3`; replaced by daemon HTTP/SSE + `Ipc.define` in `src/surfaces/gui.tsx` |
+| `src/control/` | 4 | 2,260 | `FREEZE -> DELETE W3` | Salvage fresh-trajectory handoff formatting + `archive/e2-gui-wip:src/control/sanitize-human.ts` into `src/core/`; delete legacy cockpit/intent files in W3 |
+| **Total Active TS/TSX** | **100** | **39,483** | **Wave 1–3 Cutover** | **12 legacy backend dirs/files deleted in `E3.2`; 4 remaining UI dirs/files deleted in `E3.3` (pre-E3 GUI WIP preserved at `archive/e2-gui-wip` `1150534`)** |
+
+Non-production & support trees (as-built on clean `main`):
+- `test/` (`30` TS files / `29,117` LOC; `34` total files incl. `4` tier-2 wire fixtures) — unit, integration, and AST boundary gates (`test/boundaries.test.ts` migrates across Waves 1–3).
+- `prototype/` (`17` TS files / `6,127` LOC; `21` total files / `6,269` lines) — historical Wave 2 E2 evidential spikes (`prototype/human-cockpit/`, `prototype/agent-intel-daemon/`), not imported by production code.
+- `scripts/` + `bin/` (`4` files / `1,166` LOC) — `scripts/build.ts`, `scripts/local-build.mjs`, `scripts/trace-live.ts`, `bin/install.mjs` (cut over in `E3.2`–`E3.3`; Solid-DOM Babel bundler + `scripts/babel.d.ts` + CSS tokens retrievable from `archive/e2-gui-wip` `1150534`).
+- Working tree status: `0` uncommitted code/test/config WIP files on `main`; `16` explicitly protected untracked owner/forensic artifacts remain untouched on disk (`2` `session-*.md`, `7` `.planning/human-used-prompting/**`, `7` untracked `.planning/screenshots/**`).
+
+## 2. Target Epic `E3` 7-Module Acyclic Deep-Module Topology
+
+Depth-2 public entrypoints with private `lib/` internals (zero cycles; `300–700` LOC target per file, `< 1,000` LOC hard ceiling):
 
 ```text
-index.ts (11)                             # Server composition root
-tui.tsx (527)                             # OpenTUI @0.9.12 Human Coordination Cockpit root
-packages/acp-contract/                    # Zero-runtime-dep shared ACP/Steward seam (./acp-contract)
-├── index.ts (4), registry-types.ts (189), events.ts (273), spellings.ts (176), steward-kv.ts (369)
+packages/acp-contract/                    # 5 files / 1,011 LOC, zero deps (shared ACP/Steward contract)
 src/
-├── plugin.ts (124)                       # Thin OpenCode V2 server plugin shell
-├── rpc.ts (576)                          # Zero-dep StandardSchemaV1 RPC contracts (SUBSTRATE + COCKPIT IDs)
-├── cli.ts (574), cli-renderers.ts (595)  # Strict read-only CLI, daemon lifecycle, loud ValidationError
-├── opencode/                             # OpenCode V2 wiring (type-only @opencode/* imports)
-│   ├── tool-router.ts (569)              # 6 canonical codemode tools: substrate.{intel,trace,recall,resolve,valve,gov}
-│   ├── lifecycle-hooks.ts (517)          # Steward-scoped hooks, <= 180-tok JIT footer, shared WeakMap onboarding
-│   └── background-worker.ts (415)        # Async .writer.lock outbox drainer + Plugin.Cleanup abort
-├── spine/                                # L4 host DB ingestion (read-only session_part + UTF-16BE Steward kv)
-│   ├── index.ts (73), source.ts (581), part-normalizer.ts (482), delegation-extractor.ts (499), blob-sink.ts (367)
-├── archive/                              # Core primitives, types, layout & compatibility barrels
-│   ├── index.ts (964), types.ts (545), primitives.ts (439), layout.ts (17), snapshots.ts (1), spills.ts (1)
-│   └── barrels: index-db.ts (33), normalize.ts (32), source.ts (27), valve.ts (95)
-├── changes/                              # Live git + host-ledger SHA-256 attribution & 2-call trace
-│   ├── host-ledger.ts (884), git.ts (803), hash-chain-solver.ts (579), model.ts (467)
-│   └── evidence-classifier.ts (434), store.ts (287), changes-types.ts (286), trace.ts (220)
-├── honeycomb/                            # L1 WAL DDL, outbox-repo, CodeLanguageAnalyzer, agent intel.*
-│   ├── schema-ddl.ts (552), outbox-repo.ts (593), watermark-repo.ts (448), index.ts (10)
-│   ├── analyzer-contract.ts (559), ts-bun-analyzer.ts (582), skeleton-renderer.ts (593), ast-skeleton.ts (81)
-│   └── intel-queries.ts (495), intel-drift.ts (398), cochange.ts (986), pagerank.ts (944)
-├── viewports/                            # Valve, context hook, compaction, provenance, 3-way RRF recall, brief
-│   ├── valve-state.ts (593), context-hook.ts (587), blob-resolver.ts (591), brief.ts (586), index.ts (187)
-│   ├── compaction-packet.ts (532), continuity-queries.ts (572), provenance-view.ts (582), continuity.ts (82)
-│   └── digest-incremental.ts (581), digest-vibe.ts (568), rrf-recall.ts (518), semantic-digest.ts (64)
-├── control/                              # Human Cockpit state, NL intent router, action dispatch, HandoffPacket
-│   ├── cockpit-state.ts (563), intent-router.ts (545), action-dispatch.ts (582), handoff.ts (570)
-├── registry/                             # Hybrid ACP Registry resolver (quarantine, 3-state integrity, dialects)
-│   └── acp-registry.ts (594), dialect-router.ts (552)
-├── governance/                           # L2 GovernanceReadiness, frontmatter hm:// graph, onboarding, closeout gate
-│   ├── readiness.ts (390), frontmatter-graph.ts (586), onboarding.ts (299), closeout-gate.ts (559), index.ts (68)
-├── kb/                                   # L3 grounded kb_error_pattern & opencode.json(c) reference pin-drift
-│   └── error-patterns.ts (421), reference-pins.ts (452), index.ts (23)
-├── tui/                                  # Zero-leak 4-tab Human Coordination Cockpit (zero bun:sqlite, zero any)
-│   ├── cockpit-view.tsx (505), status.tsx (437), commands.tsx (323), panel.tsx (237), sidebar.tsx (224)
-│   └── agents-tab.tsx (192), actions-tab.tsx (164), host-bridge.tsx (163), harnesses-tab.tsx (160), timeline-tab.tsx (132), view.tsx (10)
-└── daemon/                               # Phase E2.5 single-writer WAL daemon, MCP, HTTP/WS replay, Tier-2 adapters
-    ├── native-engines.ts (554), effect-worker.ts (390), server.ts (453), mcp.ts (467), daemon-ctl.ts (430), index.ts (5)
-    └── adapters/: index.ts (541), t3code.ts (496), acp-generic.ts (464), codex.ts (422), claude-code.ts (400), cursor.ts (338)
+├── core/                                 # Zero-I/O domain logic, IDs, staleness, 4-signal auto-split, scrubber
+│   ├── index.ts                          # 100% browser-safe public seam (zero bun:*/node:* imports)
+│   ├── crypto.ts                         # Node/Bun SHA-256 & timing-safe helpers
+│   └── lib/                              # Private pure reducers, sanitizer, closeout gate, error normalizer
+├── store/                                # ~/.hivemind/control-plane.sqlite (16 tables + hivemind_fts)
+│   ├── index.ts                          # Single-writer WAL (BEGIN IMMEDIATE) + atomic markdown views
+│   ├── readonly.ts                       # Strictly { readonly: true } query seam for CLI/UI/MCP reads
+│   └── lib/                              # Private schema DDL, migrations, FTS5 queries, rebuild projection
+├── git-intel/                            # Layer 0 & Layer 1 Git truth + zero-YAML polyglot intelligence
+│   ├── index.ts                          # Passive .git/ watch, CommitBatch, patch-id, O(dirty) digest, modules, co-change
+│   └── lib/                              # Private git runners, hash-chain solver, manifests, --portable writer
+├── observers/                            # Layer 2 read-only cross-harness observers + Hybrid ACP Registry
+│   ├── index.ts                          # Adaptive Read-Only Opener, OpenCode, Antigravity, T3, Tier-2 hooks, ACP Registry
+│   └── lib/                              # Private SQLite openers, Steward FK join, step_type=23 decoder, dialects
+├── daemon/                               # Multi-project ~/.hivemind/ single-writer HTTP/MCP/SSE daemon
+│   ├── index.ts                          # daemon.lock/daemon.json/token (0600), Host 403, /health, /mcp (4 tools), /api/*, /hooks/*, /events SSE
+│   ├── client.ts                         # Typed authenticated daemon client + auto-start/reclaim
+│   └── lib/                              # Private MCP router, SSE hub, outbox scheduler, hook ingress
+├── cli/                                  # Universal `hivemind` CLI binary
+│   ├── index.ts                          # init, orient, traverse, impact, record, run, ingest-map, rebuild, mcp-stdio, daemon
+│   └── lib/                              # Private command parsers and formatters
+└── surfaces/                             # Thin host adapters (zero business logic duplication)
+    ├── opencode.ts                       # Cache-safe OpenCode V2 server plugin -> dist/session-archive.ts
+    ├── gui.tsx                           # Desktop Control Center: main(ctx) Ipc.define("hivemind-substrate.daemon") + sync setup(ctx) -> dist/gui-experimental.cjs
+    └── lib/                              # Private Solid DOM views (1:Hub, 2:Graph & DB, 3:Setup & Harnesses, ComposerPill)
 ```
 
-## 2. Validated Wave 2 Evidential Prototypes (`prototype/`)
+## 3. Structural Enforcement Gates
 
-- `prototype/human-cockpit/` — Isolated spike validating the zero-leak 4-tab Human Coordination Cockpit, dynamic catalog NL router, `< 1,200`-tok handoff packet, and ACP Registry catalog (`8 pass`).
-- `prototype/agent-intel-daemon/` — Isolated spike validating `session_part` + Steward `kv` ingestion, `< 2 ms` Steward-scoped context hook, agent-only `intel.*` + closeout gate, `setCustomSQLite` WAL + 50-reader stress, and ACP Registry security (`8 pass`).
-
-## 3. Structural Boundary Invariants (Enforced by `test/boundaries.test.ts`)
-
-1. **Zero monoliths:** `LEGACY_MONOLITH_ALLOWLIST = {}` — `0` active files `>= 1,000` LOC across `src/`; all new Epic `E2` modules stay strictly `< 600` LOC (barrels `< 150` LOC).
-2. **Dual-persona UI isolation:** `tui.tsx` and `src/tui/**` NEVER import `bun:sqlite`, `src/archive/**`, `src/honeycomb/**`, or `src/plugin.ts`, and forbid mechanical telemetry tokens (`PageRank`, `GOD FILE`, `AST estimate`, `FRESH`/`SLICE`/`STALE`).
-3. **Read-only query isolation:** Read-only query modules NEVER import writable SQLite initializers; all read queries open `{ readonly: true }` with zero cold-repo DB creation.
-4. **Pure server plugin bundle:** `dist/session-archive.ts` contains `0` non-builtin runtime imports and `0` references to `src/daemon/`, `setCustomSQLite`, `web-tree-sitter`, `@ast-grep/napi`, or `sqlite-vec`.
-5. **Host & forbidden-store protection:** Host stores (`~/.local/share/opencode/opencode.db`, `~/.t3/userdata/statev2.sqlite`, `~/.local/share/opencode/repos/**`) are strictly read-only (`t3code.ts` AST-locked to `{ readonly: true }`), and zero production files read forbidden `UNKNOWN / UNVERIFIED` private stores (`.claude/projects/*.jsonl`, `state.vscdb`, `.codex/*.sqlite`, `.codex/sessions/*.jsonl`, `userdata/secrets`, `userdata/clerk`).
+Enforced across Waves 1–3 by `.dependency-cruiser.cjs` (`bun run lint:boundaries`, 3-Wave Ratchet added in `E3.1` and removed in `E3.3` once legacy dirs are gone) and `test/boundaries.test.ts`:
+1. **Acyclic 7-module DAG:** `packages/acp-contract` + `src/core/` <- `src/store/`, `src/git-intel/`, `src/observers/` <- `src/daemon/` <- `src/cli/`, `src/surfaces/`; external callers import only depth-2 entrypoints, never `**/lib/**`.
+2. **Browser-safe & UI isolation:** `src/core/index.ts` and `src/surfaces/gui.tsx` (`src/surfaces/lib/**`) never import `bun:sqlite`, `node:*` FS/process APIs (in GUI renderer), or `@opentui/*`; `src/surfaces/gui.tsx` bridges the daemon solely via `main(ctx)` `Ipc.define({ id: "hivemind-substrate.daemon" })` and authenticated loopback HTTP/SSE.
+3. **Pure server bundle & LOC ceiling:** `dist/session-archive.ts` ships zero non-builtin runtime imports and zero daemon/native leaks; every active `src/` file stays `< 1,000` LOC.
+4. **Read-only host & forbidden-store locks:** All external SQLite opens in `src/observers/` use `Adaptive Read-Only Opener` (`{ readonly: true }`, zero `-shm` sidecar creation); AST guards permanently ban `.claude/projects/*.jsonl`, `state.vscdb`, `.codex/*.sqlite`, `.codex/sessions/*.jsonl`, `userdata/{secrets,clerk}`, and Steward OAuth/credential/auth-state files.
