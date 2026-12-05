@@ -9,6 +9,8 @@ date: 2026-12-04
 
 # ADR-004: Hybrid Local Daemon (`FF3` Path A), Single-Writer Outbox & Steward Co-Plugin Boundary
 
+> **Disposition Note (2026-12-06):** Partially superseded in Epic `E3` by [`ADR-007`](./ADR-007-repo-git-first-control-plane-and-out-of-repo-storage.md) (retires `DEC-01` native AST/vector engines, `EffectOutbox`, and per-repo `.session-archive/` custody); `DEC-02` Option A Steward co-plugin isolation and single-writer WAL discipline are preserved by `ADR-007` and [`ADR-008`](./ADR-008-desktop-control-center-steward-cosurface-and-auto-split.md).
+
 - **Status:** `accepted` (settled via `DEC-01` Option C, `DEC-02` Option A, `DEC-06` Option C; grounded in `RF-SUB-04..09` and `prototype/agent-intel-daemon/`)
 - **Date:** 2026-12-04
 - **Spec Linkage:** [`.planning/SPEC.md`](../SPEC.md) (`REQ-CTL-01`, `REQ-CTL-02`, `REQ-CTL-03`, `REQ-CTL-10`) · [`CONTROL-PLANE-BLUEPRINT.md`](./CONTROL-PLANE-BLUEPRINT.md)

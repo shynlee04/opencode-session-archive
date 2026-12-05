@@ -10,6 +10,7 @@ date: 2026-10-18
 # ADR-001: Unify Session Archive, Context Prune & Compaction Continuity into a Three-Layer Context Substrate
 
 > **Disposition Note (2026-12-04):** Historical `E1` baseline decision. Extended and superseded at the control-plane/daemon boundary by [`ADR-004`](./ADR-004-hybrid-daemon-and-steward-coplugin-boundary.md) (`DEC-01` `FF3`, `DEC-02` Steward co-plugin isolation, `DEC-06` Targeted Fold) and [`SPEC.md`](../SPEC.md) (`SPEC-CTL-01`). Read-only host store isolation and content-addressed `.session-archive/blobs/` remain foundational invariants.
+> **Disposition Note (2026-12-06):** Superseded in Epic `E3` by [`ADR-007`](./ADR-007-repo-git-first-control-plane-and-out-of-repo-storage.md) (retires raw E1 session-archive blob mirroring and per-repo `.session-archive/` custody in favor of out-of-repo `~/.hivemind/control-plane.sqlite`).
 
 - **Status:** `accepted` (historical `E1` baseline; extended by `ADR-004`) (approved in [`WF-SUB-08`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/wayfinder/tickets/WF-SUB-08-substrate-surface-and-cross-harness-switching-grill.md), verified by [`WF-SUB-01..07`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/wayfinder/MAP-HIVEMIND-SUBSTRATE.md) and [`SPEC-REVIEW`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/phases/trajectory-working-memory/reviews/SPEC-REVIEW.md))
 - **Date:** 2026-10-18

@@ -9,6 +9,8 @@ date: 2026-12-04
 
 # ADR-006: Dual-Persona UX Split, Agent-Only `intel.*`, and Progressive L1–L3 Budget (`DEC-04`, `DEC-05`)
 
+> **Disposition Note (2026-12-06):** Superseded in Epic `E3` by [`ADR-007`](./ADR-007-repo-git-first-control-plane-and-out-of-repo-storage.md) (retires AST/PageRank `intel.*`, YAML `hm://` readiness gating, and OpenCode-only `codemode`) and [`ADR-008`](./ADR-008-desktop-control-center-steward-cosurface-and-auto-split.md) (retires OpenTUI Human Coordination Cockpit in favor of the OpenCode Desktop Multi-Project Control Center while preserving human-surface sanitization).
+
 - **Status:** `accepted` (settled via `R2` Dual-Persona redesign, `DEC-04` Option C, `DEC-05` Option C, `DEC-06` Option C; grounded in `RF-SUB-07`, `RF-SUB-09`, `prototype/human-cockpit/`, `prototype/agent-intel-daemon/`)
 - **Date:** 2026-12-04
 - **Spec Linkage:** [`.planning/SPEC.md`](../SPEC.md) (`REQ-CTL-05`, `REQ-CTL-06`, `REQ-CTL-08`, `REQ-CTL-09`) · [`CONTROL-PLANE-BLUEPRINT.md`](./CONTROL-PLANE-BLUEPRINT.md)

@@ -10,6 +10,7 @@ date: 2026-10-18
 # ADR-002: Assistant Step-Watermark Pruning with Content-Addressed `FactBreadcrumb` Handles
 
 > **Disposition Note (2026-12-04):** Historical `E1` baseline decision. Step-watermark pruning and `FactBreadcrumb` handles carry forward into `E2`, amended by [`ADR-004`](./ADR-004-hybrid-daemon-and-steward-coplugin-boundary.md) (Steward provider `context` hook exclusion) and [`ADR-006`](./ADR-006-dual-persona-ux-and-progressive-l1-l3-budget.md) (retiring `KEEP_RESULT`, `persistBlobsToDisk: false`, mid-turn `event.system[0]` unshifts, and human UI `FRESH/SLICE/STALE` leaks).
+> **Disposition Note (2026-12-06):** Superseded in Epic `E3` by [`ADR-007`](./ADR-007-repo-git-first-control-plane-and-out-of-repo-storage.md) (retires `WorkingSetValve` in-place `event.messages` pruning, `FactBreadcrumb` tombstones, and `substrate.resolve`).
 
 - **Status:** `accepted` (historical `E1` baseline; amended by `ADR-004` & `ADR-006`) (approved in [`WF-SUB-08`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/wayfinder/tickets/WF-SUB-08-substrate-surface-and-cross-harness-switching-grill.md), verified by [`WF-SUB-02`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/wayfinder/tickets/WF-SUB-02-intra-turn-step-watermark-and-breadcrumb-valve.md) and [`SPEC-REVIEW`](file:///Users/MAC/Documents/coding-projects/hivemind-substrate/.planning/phases/trajectory-working-memory/reviews/SPEC-REVIEW.md))
 - **Date:** 2026-10-18
