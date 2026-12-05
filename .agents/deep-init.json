@@ -1,13 +1,13 @@
 {
-  "commitSha": "0a7b780e7ee9113c4b20ecbdc9c5834aaa522345",
-  "fileCount": 318,
-  "loc": 74033,
-  "timestamp": 1796374580528,
+  "commitSha": "2da8929aac9c62b6ec05dacab86b83d16411924d",
+  "fileCount": 327,
+  "loc": 74972,
+  "timestamp": 1796510130807,
   "mode": "committed",
   "agentsFiles": [
     {
       "path": "AGENTS.md",
-      "lines": 57
+      "lines": 62
     },
     {
       "path": "prototype/agent-intel-daemon/AGENTS.md",
@@ -19,7 +19,7 @@
     },
     {
       "path": "src/daemon/AGENTS.md",
-      "lines": 25
+      "lines": 27
     },
     {
       "path": "src/honeycomb/AGENTS.md",
@@ -27,7 +27,7 @@
     },
     {
       "path": "src/viewports/AGENTS.md",
-      "lines": 25
+      "lines": 26
     }
   ]
 }
