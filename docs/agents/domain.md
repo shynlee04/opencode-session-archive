@@ -1,21 +1,23 @@
 # Domain context
 
-This repo (`hivemind-substrate`) is a **single context**: one bounded domain covering the Cross-Harness, Four-Layer Context-Management & Trajectory Control Plane (L1 Code & Test Intelligence, L2 Living Core Governance, L3 Project Synthesis KB, L4 Cross-Harness Trajectory & Hybrid Recall, plus the Human Coordination Cockpit), one `GLOSSARY.md`, and ADRs under `.planning/architecture/`.
+This repo (`hivemind-substrate`) is a **single context**: one bounded domain covering the Repo/Git-first, multi-project Trajectory Control Plane (`Repository & Change Truth (Layer 0)`, `Project-Wide Intelligence & Custody (Layer 1)`, `Work, Cross-Harness Trajectories & Continuity (Layer 2)`, `Verification Receipts & Self-Learning (Layer 3)`, plus `Human Surfaces, Auto-Split & ACP Interoperability`), one root `GLOSSARY.md` (no `GLOSSARY-MAP.md` split per `domain-modeling`), and ADRs under `.planning/architecture/`.
 
 ## Canonical artifacts
 
-- `GLOSSARY.md` - canonical domain terms grouped by cluster (`Memory Boundaries & The Box of Context`, `The Four-Layer Control Plane`, `Dual-Persona Surfaces & Human Coordination`, `Cross-Harness Ingestion, ACP Registry & Daemon Outbox`, `Trajectory, Delegation & Provenance`, `Working-Set Valve & Code Intelligence`). Read it before naming anything.
-- `STRUCTURE.md` - frozen `E1` baseline inventory, Wave 2 prototype paths, target `E2` `< 600` LOC deep-module tree, and structural boundary invariants.
-- `.planning/SPEC.md` - sole authoritative specification (`SPEC-CTL-01`, `REQ-CTL-01..11`, `VS-1..VS-5`).
-- `.planning/architecture/CONTROL-PLANE-BLUEPRINT.md` - `E2` decomposition map, SQLite DDL delta, RPC/daemon IPC contracts, and structural boundary test rules (superseding historical `DEEP-MODULE-DESIGN.md` for `E2`).
-- `.planning/architecture/ADR-NNN-slug.md` - architecture decisions (`ADR-001..003` historical `E1`, `ADR-004..006` active `E2`).
-- `.planning/decisions.tsv` - append-only decision trail (`#1..14`).
-- `.planning/research/INDEX.md` - indexed research dossiers (`RF-SUB-01..09`) and Wave 2 evidential prototypes.
-- `.planning/wayfinder/` - discovery maps (`REDIRECTION-DECISION-MAP.md`, `WF-SUB-12-redirection-directives.md`, `MAP-HIVEMIND-SUBSTRATE.md`).
-- `docs/teach-me/` - foundational architecture dossiers.
+- `GLOSSARY.md` — single root glossary grouped into 5 clusters (`Repository & Change Truth (Layer 0)`, `Project-Wide Intelligence & Custody (Layer 1)`, `Work, Cross-Harness Trajectories & Continuity (Layer 2)`, `Verification Receipts & Self-Learning (Layer 3)`, `Human Surfaces, Auto-Split & ACP Interoperability`). Read it before naming anything.
+- `STRUCTURE.md` — clean as-built pre-Wave 1 inventory (`100` TS/TSX source files / `39,483` LOC with Wave 1–3 disposition tags; `39` pre-E3 GUI/TUI WIP files archived at `archive/e2-gui-wip` `1150534`) and target Epic `E3` 7-module acyclic deep-module topology.
+- `.planning/SPEC.md` — sole authoritative product and architecture specification (`SPEC-E3-01`, `approved_ready_for_ticketing`, `REQ-E3-01..12`, `VS-1..VS-4`, superseding `SPEC-CTL-01`).
+- `.planning/UI-SPEC.md` — authoritative Epic `E3` human-surface specification (`UI-SPEC-E3-01`: OpenCode Desktop Multi-Project Control Center, 3-tab side panel, Steward-aware `ComposerPill`, and 4-signal `Auto-Split`).
+- `.planning/architecture/CONTROL-PLANE-BLUEPRINT.md` — Epic `E3` technical blueprint detailing the 7 depth-2 deep modules (`packages/acp-contract/` + `src/{core,store,git-intel,observers,daemon,cli,surfaces}/`), `~/.hivemind/control-plane.sqlite` (`16` tables + `hivemind_fts`), loopback HTTP/MCP/SSE + Electron IPC contracts, and `.dependency-cruiser.cjs` 3-Wave Ratchet + `test/boundaries.test.ts` AST gates.
+- `.planning/architecture/ADR-NNN-slug.md` — architecture decisions: `ADR-007` & `ADR-008` (`accepted` E3), `ADR-004` (`preserved`, partially superseded by `ADR-007`) & `ADR-005` (`preserved`), plus historical `ADR-001..003` & `ADR-006`.
+- `.planning/decisions.tsv` — append-only decision trail (`#1..23`).
+- `.planning/research/INDEX.md` — indexed research dossiers (`RF-SUB-01..10`), Wave 0 / Spikes `S1`–`S4` evidence, and historical Wave 2 prototypes.
+- `.planning/wayfinder/` — discovery packets (`DECISION-PACKET-E3-REDESIGN.md` plus historical E1/E2 maps).
+- `docs/teach-me/` — foundational architecture dossiers.
 
 ## Working rules
 
-- Amend, never fork: one authoritative `.planning/SPEC.md`, one ADR per seam, one glossary term per concept.
-- Requirements live in `.planning/SPEC.md` (`REQ-CTL-*`); `E2` tickets cite `REQ-CTL-*` and `VS-*` IDs rather than restating behavior.
-- New domain terms land in `GLOSSARY.md` in the right cluster without code paths or requirements.
+- **Amend, never fork:** One authoritative `.planning/SPEC.md`, one `.planning/UI-SPEC.md`, one root `GLOSSARY.md`, and one ADR per architectural seam.
+- **Cite requirements, never restate:** Requirements live in `.planning/SPEC.md` (`REQ-E3-*`); E3 tickets cite `REQ-E3-*`, `VS-*`, and `ADR-*` anchors rather than copying spec prose.
+- **Glossary hygiene:** New domain terms land in `GLOSSARY.md` under the matching cluster without source file paths, shell commands, or implementation details.
+- **Flag decision conflicts:** If a design or diff contradicts an accepted ADR (`ADR-004`, `ADR-005`, `ADR-007`, `ADR-008`), call it out explicitly before editing.
