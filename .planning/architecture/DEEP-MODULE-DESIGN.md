@@ -1,10 +1,10 @@
 # Deep module design for `hivemind-substrate`
 
-> **Disposition Banner (2026-12-04):** This document records the historical `E1` deep-module design (`REQ-SUB-01..18`). Under `DEC-06` (`Option C`), `E1.1..E1.3` are superseded by **Epic `E2`** (`SPEC-CTL-01`, `REQ-CTL-01..11`). For the active `E2` `< 600` LOC monolith decomposition map, SQLite `trajectory_*` / `effect_outbox` / `code_*` / `governance_*` DDL, RPC/daemon contracts, and structural boundary rules, see **[`CONTROL-PLANE-BLUEPRINT.md`](./CONTROL-PLANE-BLUEPRINT.md)**.
+> **Disposition Banner (2026-12-06, Epic E3):** This document records the historical `E1` deep-module design (`REQ-SUB-01..18`). Superseded by **Epic `E3`** ([`.planning/SPEC.md`](../SPEC.md) `SPEC-E3-01`, `REQ-E3-01..12`). For the active `E3` 7-module acyclic topology, 16-table + `hivemind_fts` SQLite DDL, loopback HTTP/MCP/SSE/CLI/Electron `Ipc` contracts, 3-wave cutover, and structural gates, see **[`CONTROL-PLANE-BLUEPRINT.md`](./CONTROL-PLANE-BLUEPRINT.md)**. Historical body preserved untouched for `ADR-001..003` provenance.
 
 - **Artifact:** `.planning/architecture/DEEP-MODULE-DESIGN.md`
-- **Scope:** Historical `E1.1 trajectory-working-memory`, `E1.2 codebase-structural-graph`, `E1.3 viewport-synthesis-compaction` (superseded by `E2` in `CONTROL-PLANE-BLUEPRINT.md`)
-- **Status:** `superseded_by_CONTROL-PLANE-BLUEPRINT` (historical `approved-in-WF-SUB-08`)
+- **Scope:** Historical `E1.1 trajectory-working-memory`, `E1.2 codebase-structural-graph`, `E1.3 viewport-synthesis-compaction` (superseded by `SPEC-E3-01` & `CONTROL-PLANE-BLUEPRINT.md`)
+- **Status:** `superseded_by_SPEC-E3-01_and_CONTROL-PLANE-BLUEPRINT` (historical `approved-in-WF-SUB-08`)
 - **Date:** `2026-10-18`
 - **Author:** Architect & Codebase-Design Specialist (`0fb5917a-3b5d-4f8e-a7a3-2bfdf37c94c2`)
 - **Requirements:** `REQ-SUB-01..18`

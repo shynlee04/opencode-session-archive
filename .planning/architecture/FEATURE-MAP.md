@@ -9,7 +9,7 @@ date: 2026-10-19
 
 # Feature Map — `hivemind-substrate`
 
-> **Disposition Banner (2026-12-04, DEC-06 Option C):** Historical `E1` forensic capability map (`2026-10-19`). Under `DEC-06`, `E1.1..E1.3` are superseded by **Epic `E2`** ([`.planning/SPEC.md`](../SPEC.md) `SPEC-CTL-01`, [`CONTROL-PLANE-BLUEPRINT.md`](./CONTROL-PLANE-BLUEPRINT.md)). Preserved as primary evidence for retired `E1` defects.
+> **Disposition Banner (2026-12-06, Epic E3):** Historical `E1` forensic capability map (`2026-10-19`). Superseded by **Epic `E3`** ([`.planning/SPEC.md`](../SPEC.md) `SPEC-E3-01`, [`CONTROL-PLANE-BLUEPRINT.md`](./CONTROL-PLANE-BLUEPRINT.md), and [`hivemind-substrate-first-principles-redesign.md`](./hivemind-substrate-first-principles-redesign.md)). Preserved as primary evidence for retired `E1` defects.
 
 Every distinct capability the plugin actually performs, decomposed so each can be judged on its own.
 Each card answers: **what context** it operates on, **what for**, **what purpose** it serves, **when** it is
