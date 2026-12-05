@@ -22,6 +22,10 @@ export type BoundaryRuleId =
   | "stale-readonly-allowlist"
   | "forbidden-private-store-access"
   | "t3code-readonly-sqlite-required"
+  | "e3-import-cycle"
+  | "e3-empty-catch"
+  | "steward-credential-path-forbidden"
+  | "doc-consistency-violation"
 
 export interface BoundaryViolation {
   readonly rule: BoundaryRuleId
@@ -539,20 +543,28 @@ export function checkForbiddenPrivateStoreBoundaries(
     let t3DbOpens = 0
     const sqliteBindings = relPath === "src/daemon/adapters/t3code.ts" ? collectBunSqliteBindings(sf) : null
 
+    const isPlusChild = (n: ts.Node): boolean =>
+      Boolean(
+        n.parent &&
+          ts.isBinaryExpression(n.parent) &&
+          n.parent.operatorToken.kind === ts.SyntaxKind.PlusToken,
+      )
+
     const visit = (node: ts.Node): void => {
       if (
-        ts.isStringLiteral(node) ||
-        ts.isNoSubstitutionTemplateLiteral(node) ||
-        ts.isRegularExpressionLiteral(node)
+        (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
+        !isPlusChild(node)
       ) {
         checkText(node, node.text)
-      } else if (ts.isTemplateExpression(node)) {
+      } else if (ts.isRegularExpressionLiteral(node)) {
+        checkText(node, node.text)
+      } else if (ts.isTemplateExpression(node) && !isPlusChild(node)) {
         const joined = node.head.text + node.templateSpans.map((s) => `\${_}${s.literal.text}`).join("")
         checkText(node, joined)
       } else if (
         ts.isBinaryExpression(node) &&
         node.operatorToken.kind === ts.SyntaxKind.PlusToken &&
-        !(node.parent && ts.isBinaryExpression(node.parent) && node.parent.operatorToken.kind === ts.SyntaxKind.PlusToken)
+        !isPlusChild(node)
       ) {
         checkText(node, foldPlusStringExpr(node))
       } else if (ts.isCallExpression(node)) {
@@ -1352,5 +1364,498 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
     }
 
     expect(checkForbiddenPrivateStoreBoundaries(activeFiles)).toEqual([])
+  })
+})
+
+// =============================================================================
+// Epic E3 Wave 1 Structural Gates (REQ-E3-12)
+// Scoped to active E3 modules (^src/(?:core|store|git-intel|cli)/ + ^packages/acp-contract/)
+// during Wave 1 so frozen legacy E2 directories stay untouched until Waves 2-3.
+// =============================================================================
+
+export const E3_WAVE1_MODULE_RE = /^(?:src\/(?:core|store|git-intel|cli)\/|packages\/acp-contract\/)/
+
+export const CANONICAL_E3_SCHEMA_OBJECTS = [
+  "cochange_edge",
+  "commit_batch",
+  "compaction_epoch",
+  "execution_run",
+  "foreign_run_link",
+  "git_file_event",
+  "graph_edge",
+  "hivemind_fts",
+  "learned_pattern",
+  "module_node",
+  "project",
+  "repo_doc",
+  "retrospective_note",
+  "verification_receipt",
+  "work_unit",
+  "working_tree_delta",
+  "worktree",
+] as const
+
+export function isWave1E3Module(relPath: string): boolean {
+  return E3_WAVE1_MODULE_RE.test(normalizePosix(relPath))
+}
+
+export function collectActiveE3SourceFiles(repoRoot: string): SourceFileSnapshot[] {
+  const results = collectActiveSourceFiles(repoRoot)
+  const packagesDir = path.join(repoRoot, "packages")
+  if (existsSync(packagesDir)) {
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const abs = path.join(dir, entry.name)
+        if (entry.isDirectory()) {
+          walk(abs)
+        } else if (entry.isFile() && /\.(?:[cm]?ts|tsx)$/.test(entry.name)) {
+          const relPath = normalizePosix(path.relative(repoRoot, abs))
+          results.push({ relPath, content: readFileSync(abs, "utf8") })
+        }
+      }
+    }
+    walk(packagesDir)
+  }
+  return results.sort((a, b) => a.relPath.localeCompare(b.relPath))
+}
+
+function resolveSnapshotImport(
+  resolvedPath: string | null,
+  knownFiles: ReadonlySet<string>,
+): string | null {
+  if (!resolvedPath) return null
+  if (knownFiles.has(resolvedPath)) return resolvedPath
+  const exts = [".ts", ".tsx", ".mts", ".cts"]
+  for (const ext of exts) {
+    if (knownFiles.has(`${resolvedPath}${ext}`)) return `${resolvedPath}${ext}`
+  }
+  for (const ext of exts) {
+    if (knownFiles.has(`${resolvedPath}/index${ext}`)) return `${resolvedPath}/index${ext}`
+  }
+  return null
+}
+
+function tarjanSccs(nodes: readonly string[], edges: ReadonlyMap<string, ReadonlySet<string>>): string[][] {
+  let index = 0
+  const indices = new Map<string, number>()
+  const lowlink = new Map<string, number>()
+  const stack: string[] = []
+  const onStack = new Set<string>()
+  const cycles: string[][] = []
+
+  const strongConnect = (v: string): void => {
+    indices.set(v, index)
+    lowlink.set(v, index)
+    index += 1
+    stack.push(v)
+    onStack.add(v)
+
+    const neighbors = edges.get(v)
+    if (neighbors) {
+      for (const w of neighbors) {
+        if (!indices.has(w)) {
+          strongConnect(w)
+          lowlink.set(v, Math.min(lowlink.get(v)!, lowlink.get(w)!))
+        } else if (onStack.has(w)) {
+          lowlink.set(v, Math.min(lowlink.get(v)!, indices.get(w)!))
+        }
+      }
+    }
+
+    if (lowlink.get(v) === indices.get(v)) {
+      const scc: string[] = []
+      while (stack.length > 0) {
+        const w = stack.pop()!
+        onStack.delete(w)
+        scc.push(w)
+        if (w === v) break
+      }
+      scc.sort()
+      const isSelfLoop = scc.length === 1 && (edges.get(scc[0]!)?.has(scc[0]!) ?? false)
+      if (scc.length > 1 || isSelfLoop) {
+        cycles.push(scc)
+      }
+    }
+  }
+
+  for (const node of nodes) {
+    if (!indices.has(node)) strongConnect(node)
+  }
+
+  return cycles.sort((a, b) => a[0]!.localeCompare(b[0]!))
+}
+
+export function checkE3ImportCycles(files: readonly SourceFileSnapshot[]): readonly BoundaryViolation[] {
+  const normalized = files.map((f) => ({ relPath: normalizePosix(f.relPath), content: f.content }))
+  const knownFiles = new Set(normalized.map((f) => f.relPath))
+  const fileEdges = new Map<string, Set<string>>()
+  const dirEdges = new Map<string, Set<string>>()
+  const dirs = new Set<string>()
+
+  for (const f of normalized) {
+    fileEdges.set(f.relPath, new Set())
+    const dir = path.posix.dirname(f.relPath)
+    dirs.add(dir)
+    if (!dirEdges.has(dir)) dirEdges.set(dir, new Set())
+  }
+
+  for (const f of normalized) {
+    const fromDir = path.posix.dirname(f.relPath)
+    const refs = extractModuleReferences(f.relPath, f.content)
+    for (const ref of refs) {
+      const target = resolveSnapshotImport(ref.resolvedPath, knownFiles)
+      if (!target) continue
+      fileEdges.get(f.relPath)!.add(target)
+      const toDir = path.posix.dirname(target)
+      if (toDir !== fromDir) {
+        dirEdges.get(fromDir)!.add(toDir)
+      }
+    }
+  }
+
+  const violations: BoundaryViolation[] = []
+  for (const scc of tarjanSccs([...knownFiles].sort(), fileEdges)) {
+    violations.push({
+      rule: "e3-import-cycle",
+      file: scc[0]!,
+      detail: `File-level Tarjan SCC cycle detected: ${scc.join(" <-> ")}`,
+    })
+  }
+  for (const scc of tarjanSccs([...dirs].sort(), dirEdges)) {
+    violations.push({
+      rule: "e3-import-cycle",
+      file: scc[0]!,
+      detail: `Directory-level Tarjan SCC cycle detected: ${scc.join(" <-> ")}`,
+    })
+  }
+  return violations
+}
+
+export function checkE3EmptyCatchBlocks(files: readonly SourceFileSnapshot[]): readonly BoundaryViolation[] {
+  const violations: BoundaryViolation[] = []
+
+  for (const file of files) {
+    const relPath = normalizePosix(file.relPath)
+    const scriptKind = relPath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+    const sf = ts.createSourceFile(relPath, file.content, ts.ScriptTarget.Latest, true, scriptKind)
+
+    const visit = (node: ts.Node): void => {
+      if (ts.isCatchClause(node) && node.block.statements.length === 0) {
+        const blockText = file.content.slice(node.block.getStart(sf), node.block.getEnd())
+        if (!/\/\/\s*intentional:/.test(blockText)) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+          violations.push({
+            rule: "e3-empty-catch",
+            file: relPath,
+            line,
+            detail: "Empty catch {} block is forbidden in active E3 modules unless annotated with // intentional: <reason>",
+          })
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+
+    visit(sf)
+  }
+
+  return violations
+}
+
+const STEWARD_ROOT_RE = /hivemind-steward-oc-devin(?:\/|\\|\[\\\\\/\])/i
+const STEWARD_ACCOUNTS_RE = /hivemind-steward-oc-devin(?:\/|\\|\[\\\\\/\])accounts(?:\/|\\|$)/i
+const STEWARD_FORBIDDEN_SEGMENT_RE = /(?:^|\/|\\)(?:auth-state[^/\\]*|oauth[^/\\]*|credentials?[^/\\]*|tokens?[^/\\]*|secrets?[^/\\]*)(?:\/|\\|$|\.)/i
+const STEWARD_ALLOWED_ACP_SUBPATH_RE =
+  /hivemind-steward-oc-devin(?:\/|\\)accounts(?:\/|\\)[^/\\]+(?:\/|\\)[^/\\]+(?:\/|\\)antigravity-acp(?:$|\/|\\)(?:$|conversation_summaries\.db|conversations(?:$|\/|\\)|transcript\.jsonl|scratch(?:$|\/|\\)teamwork|\$\{_\})/i
+
+function isForbiddenStewardCredentialLiteral(text: string): string | null {
+  if (!STEWARD_ROOT_RE.test(text)) return null
+  if (STEWARD_FORBIDDEN_SEGMENT_RE.test(text)) {
+    return "Steward on-disk OAuth/credential/auth-state path is forbidden"
+  }
+  if (STEWARD_ACCOUNTS_RE.test(text) && !STEWARD_ALLOWED_ACP_SUBPATH_RE.test(text)) {
+    return "Steward accounts/ path outside bounded antigravity-acp/{conversation_summaries.db,conversations/,transcript.jsonl,scratch/teamwork/} allowlist is forbidden"
+  }
+  return null
+}
+
+export function checkStewardCredentialBoundaries(
+  files: readonly SourceFileSnapshot[],
+): readonly BoundaryViolation[] {
+  const violations: BoundaryViolation[] = []
+
+  for (const file of files) {
+    const relPath = normalizePosix(file.relPath)
+    const scriptKind = relPath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+    const sf = ts.createSourceFile(relPath, file.content, ts.ScriptTarget.Latest, true, scriptKind)
+    const lineOf = (node: ts.Node): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+
+    const checkText = (node: ts.Node, text: string): void => {
+      if (isInsideAllowedDenylistRegex(relPath, node)) return
+      const reason = isForbiddenStewardCredentialLiteral(text)
+      if (reason) {
+        violations.push({
+          rule: "steward-credential-path-forbidden",
+          file: relPath,
+          line: lineOf(node),
+          detail: `${reason} (matched: ${text})`,
+        })
+      }
+    }
+
+    const isPlusChild = (n: ts.Node): boolean =>
+      Boolean(
+        n.parent &&
+          ts.isBinaryExpression(n.parent) &&
+          n.parent.operatorToken.kind === ts.SyntaxKind.PlusToken,
+      )
+
+    const visit = (node: ts.Node): void => {
+      if (
+        (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
+        !isPlusChild(node)
+      ) {
+        checkText(node, node.text)
+      } else if (ts.isRegularExpressionLiteral(node)) {
+        checkText(node, node.text)
+      } else if (ts.isTemplateExpression(node) && !isPlusChild(node)) {
+        const joined = node.head.text + node.templateSpans.map((s) => `\${_}${s.literal.text}`).join("")
+        checkText(node, joined)
+      } else if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.PlusToken &&
+        !isPlusChild(node)
+      ) {
+        checkText(node, foldPlusStringExpr(node))
+      } else if (ts.isCallExpression(node)) {
+        const callee = node.expression.getText(sf)
+        if (callee === "join" || callee === "resolve" || callee.endsWith(".join") || callee.endsWith(".resolve")) {
+          const litParts = node.arguments.map((arg) =>
+            ts.isStringLiteralLike(arg) ? arg.text : "${_}",
+          )
+          if (litParts.length > 0) checkText(node, litParts.join("/"))
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+
+    visit(sf)
+  }
+
+  return violations
+}
+
+export interface E3DocInputs {
+  readonly glossary: string
+  readonly spec: string
+  readonly blueprint: string
+  readonly adr007: string
+  readonly adr008: string
+  readonly storeDdl?: string
+}
+
+export function extractSqlSchemaObjectNames(sqlSource: string): string[] {
+  const names = new Set<string>()
+  const tableRe = /CREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-z_][a-z0-9_]*)/gi
+  let match: RegExpExecArray | null
+  while ((match = tableRe.exec(sqlSource)) !== null) {
+    names.add(match[1]!.toLowerCase())
+  }
+  return [...names].sort()
+}
+
+export function checkE3DocConsistency(docs: E3DocInputs): readonly BoundaryViolation[] {
+  const violations: BoundaryViolation[] = []
+
+  const glossaryChecks: ReadonlyArray<{ readonly label: string; readonly re: RegExp }> = [
+    { label: "repo source file path", re: /\b(?:src|packages|test|scripts)\/[a-zA-Z0-9_./-]+/ },
+    { label: "code/db filename extension", re: /\b[a-zA-Z0-9_-]+\.(?:tsx?|c?js|sqlite)\b/ },
+    { label: "CLI flag", re: /(?:^|[\s`(])(--[a-z][a-z0-9-]+)\b/ },
+    { label: "programmatic ID prefix", re: /\b(?:prj|wu|run|ep|rcpt|pat|dec|retro)_\*?\b/ },
+  ]
+  for (const check of glossaryChecks) {
+    const hit = check.re.exec(docs.glossary)
+    if (hit) {
+      violations.push({
+        rule: "doc-consistency-violation",
+        file: "GLOSSARY.md",
+        detail: `GLOSSARY.md purity violation (${check.label}: "${(hit[1] ?? hit[0]).trim()}")`,
+      })
+    }
+  }
+
+  const blueprintTables = extractSqlSchemaObjectNames(docs.blueprint)
+  if (JSON.stringify(blueprintTables) !== JSON.stringify([...CANONICAL_E3_SCHEMA_OBJECTS])) {
+    violations.push({
+      rule: "doc-consistency-violation",
+      file: ".planning/architecture/CONTROL-PLANE-BLUEPRINT.md",
+      detail: `Blueprint DDL table set mismatch: got [${blueprintTables.join(", ")}]`,
+    })
+  }
+
+  for (const tableName of CANONICAL_E3_SCHEMA_OBJECTS) {
+    const tableMentionRe = new RegExp(`\\\`${tableName}\\\``)
+    if (!tableMentionRe.test(docs.spec)) {
+      violations.push({
+        rule: "doc-consistency-violation",
+        file: ".planning/SPEC.md",
+        detail: `SPEC.md missing canonical schema object \`${tableName}\``,
+      })
+    }
+  }
+
+  if (docs.storeDdl !== undefined) {
+    const storeTables = extractSqlSchemaObjectNames(docs.storeDdl)
+    if (JSON.stringify(storeTables) !== JSON.stringify([...CANONICAL_E3_SCHEMA_OBJECTS])) {
+      violations.push({
+        rule: "doc-consistency-violation",
+        file: "src/store/lib/ddl.ts",
+        detail: `src/store/lib/ddl.ts schema object mismatch: got [${storeTables.join(", ")}]`,
+      })
+    }
+  }
+
+  const volatileCitationRe = /hivemind-steward-oc-devin-dev\/[^\s`)]+:[0-9]+/
+  for (const [docPath, content] of [
+    [".planning/architecture/CONTROL-PLANE-BLUEPRINT.md", docs.blueprint],
+    [".planning/architecture/ADR-007-repo-git-first-control-plane-and-out-of-repo-storage.md", docs.adr007],
+    [".planning/architecture/ADR-008-desktop-control-center-steward-cosurface-and-auto-split.md", docs.adr008],
+  ] as const) {
+    const m = volatileCitationRe.exec(content)
+    if (m) {
+      violations.push({
+        rule: "doc-consistency-violation",
+        file: docPath,
+        detail: `Volatile sibling line citation found: ${m[0]}`,
+      })
+    }
+  }
+
+  return violations
+}
+
+describe("E31-01 Wave 1 E3 structural gates (RED proof + live checks)", () => {
+  const e3AllFiles = collectActiveE3SourceFiles(REPO_ROOT)
+  const wave1Files = e3AllFiles.filter((f) => isWave1E3Module(f.relPath))
+
+  test("Tarjan SCC synthetic negative proof: rejects file-level and directory-level import cycles in active E3 modules", () => {
+    const cyclic: SourceFileSnapshot[] = [
+      {
+        relPath: "src/core/lib/a.ts",
+        content: 'import { b } from "./b.ts"\nexport const a = () => b()\n',
+      },
+      {
+        relPath: "src/core/lib/b.ts",
+        content: 'import { a } from "./a.ts"\nexport const b = () => a()\n',
+      },
+      {
+        relPath: "src/store/index.ts",
+        content: 'import { g } from "../git-intel/index.ts"\nexport const s = () => g()\n',
+      },
+      {
+        relPath: "src/git-intel/index.ts",
+        content: 'import { s } from "../store/index.ts"\nexport const g = () => s()\n',
+      },
+    ]
+
+    const violations = checkE3ImportCycles(cyclic)
+    expect(violations.filter((v) => v.rule === "e3-import-cycle").length).toBeGreaterThanOrEqual(3)
+    expect(violations.some((v) => v.detail.includes("src/core/lib/a.ts <-> src/core/lib/b.ts"))).toBe(true)
+    expect(violations.some((v) => v.detail.includes("src/git-intel <-> src/store"))).toBe(true)
+
+    const acyclic: SourceFileSnapshot[] = [
+      { relPath: "src/core/lib/impl.ts", content: "export const impl = 1\n" },
+      { relPath: "src/core/index.ts", content: 'import { impl } from "./lib/impl.ts"\nexport { impl }\n' },
+      { relPath: "src/store/index.ts", content: 'import { impl } from "../core/index.ts"\nexport const s = impl\n' },
+    ]
+    expect(checkE3ImportCycles(acyclic)).toEqual([])
+  })
+
+  test("Empty catch {} synthetic negative proof: rejects bare empty catch while allowing // intentional: and non-empty recovery", () => {
+    const synthetic: SourceFileSnapshot[] = [
+      {
+        relPath: "src/core/lib/bad.ts",
+        content: [
+          "export function bad1() { try { return 1 } catch {} }",
+          "export function bad2() { try { return 1 } catch (err) { /* swallowed */ } }",
+          "export function okIntentional() { try { return 1 } catch {\n  // intentional: fail-soft protobuf decode fallback\n} }",
+          "export function okReturning() { try { return JSON.parse('{}') } catch { return undefined } }",
+        ].join("\n"),
+      },
+    ]
+
+    const violations = checkE3EmptyCatchBlocks(synthetic)
+    expect(violations.map((v) => `${v.file}:${v.line}`)).toEqual([
+      "src/core/lib/bad.ts:1",
+      "src/core/lib/bad.ts:2",
+    ])
+  })
+
+  test("Steward OAuth/credential/auth-state synthetic negative proof: rejects on-disk credentials while permitting kv 'auth-state/' logical prefix & bounded antigravity-acp trajectories", () => {
+    const synthetic: SourceFileSnapshot[] = [
+      {
+        relPath: "src/observers/lib/bad-steward.ts",
+        content: [
+          'import path from "node:path"',
+          'export const p1 = "/Users/x/.local/share/opencode/hivemind-steward-oc-devin/accounts/a1/devin/oauth.json"',
+          'export const p2 = `${dataDir}/hivemind-steward-oc-devin/accounts/${acct}/antigravity/auth-state.json`',
+          'export const p3 = path.join(dataDir, "hivemind-steward-oc-devin", "accounts", acct, "antigravity-acp", "credentials.json")',
+          'export const p4 = dataDir + "/hivemind-steward-oc-devin/auth-state/devin.json"',
+          'export const p5 = path.join(dataDir, "hivemind-steward-oc-devin", "accounts", acct, "devin", "session.db")',
+        ].join("\n"),
+      },
+      {
+        relPath: "src/observers/lib/good-steward.ts",
+        content: [
+          'import path from "node:path"',
+          'export const kvPrefix = "auth-state/"',
+          'export const ok1 = `${dataDir}/hivemind-steward-oc-devin/accounts/${acct}/${prov}/antigravity-acp/conversation_summaries.db`',
+          'export const ok2 = path.join(dataDir, "hivemind-steward-oc-devin", "accounts", acct, prov, "antigravity-acp", "conversations")',
+          'export const ok3 = `${dataDir}/hivemind-steward-oc-devin/accounts/${acct}/${prov}/antigravity-acp/transcript.jsonl`',
+        ].join("\n"),
+      },
+    ]
+
+    const violations = checkStewardCredentialBoundaries(synthetic)
+    expect(violations.map((v) => `${v.file}:${v.line}`)).toEqual([
+      "src/observers/lib/bad-steward.ts:2",
+      "src/observers/lib/bad-steward.ts:3",
+      "src/observers/lib/bad-steward.ts:4",
+      "src/observers/lib/bad-steward.ts:5",
+      "src/observers/lib/bad-steward.ts:6",
+    ])
+  })
+
+  test("GLOSSARY.md & schema doc-consistency synthetic negative proof: catches leaked paths/flags/IDs, schema drift, and volatile line citations", () => {
+    const badViolations = checkE3DocConsistency({
+      glossary: "- **Bad:** `src/core/index.ts` via `--portable` with `prj_*`\n",
+      spec: "`project` `worktree`",
+      blueprint: "CREATE TABLE IF NOT EXISTS project (project_id TEXT PRIMARY KEY);",
+      adr007: "clean",
+      adr008: "see ../hivemind-steward-oc-devin-dev/src/opencode/runtime/mcp-bridge-session.ts:42",
+    })
+    expect(badViolations.some((v) => v.file === "GLOSSARY.md" && v.detail.includes("src/core/index.ts"))).toBe(true)
+    expect(badViolations.some((v) => v.file === "GLOSSARY.md" && v.detail.includes("--portable"))).toBe(true)
+    expect(badViolations.some((v) => v.file === "GLOSSARY.md" && v.detail.includes("prj_"))).toBe(true)
+    expect(badViolations.some((v) => v.file.includes("CONTROL-PLANE-BLUEPRINT.md"))).toBe(true)
+    expect(badViolations.some((v) => v.file === ".planning/SPEC.md")).toBe(true)
+    expect(badViolations.some((v) => v.file.includes("ADR-008") && v.detail.includes(":42"))).toBe(true)
+  })
+
+  test("Live Wave 1 E3 gate: zero import cycles, zero bare empty catch {}, zero Steward credential leaks, and GLOSSARY/schema docs consistent", () => {
+    expect(wave1Files.some((f) => f.relPath === "packages/acp-contract/steward-kv.ts")).toBe(true)
+    expect(checkE3ImportCycles(wave1Files)).toEqual([])
+    expect(checkE3EmptyCatchBlocks(wave1Files)).toEqual([])
+    expect(checkStewardCredentialBoundaries(e3AllFiles)).toEqual([])
+
+    const storeDdlPath = path.join(REPO_ROOT, "src/store/lib/ddl.ts")
+    const docViolations = checkE3DocConsistency({
+      glossary: readFileSync(path.join(REPO_ROOT, "GLOSSARY.md"), "utf8"),
+      spec: readFileSync(path.join(REPO_ROOT, ".planning/SPEC.md"), "utf8"),
+      blueprint: readFileSync(path.join(REPO_ROOT, ".planning/architecture/CONTROL-PLANE-BLUEPRINT.md"), "utf8"),
+      adr007: readFileSync(path.join(REPO_ROOT, ".planning/architecture/ADR-007-repo-git-first-control-plane-and-out-of-repo-storage.md"), "utf8"),
+      adr008: readFileSync(path.join(REPO_ROOT, ".planning/architecture/ADR-008-desktop-control-center-steward-cosurface-and-auto-split.md"), "utf8"),
+      ...(existsSync(storeDdlPath) ? { storeDdl: readFileSync(storeDdlPath, "utf8") } : {}),
+    })
+    expect(docViolations).toEqual([])
   })
 })

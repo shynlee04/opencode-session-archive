@@ -4,7 +4,7 @@ id: E31-01
 uri: hm://coding-projects/hivemind-substrate/tickets/E31-01
 phase: repo-git-first-core-and-zero-yaml-intel
 title: ".dependency-cruiser.cjs Wave 1 Ratchet & test/boundaries.test.ts E3 Structural Gates"
-status: todo
+status: engineering_verified
 type: gate
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -57,11 +57,11 @@ github_issue: null
 
 - **Automated command:** `bun run lint:boundaries && bun test test/boundaries.test.ts && bun run typecheck`
 - **Failing direction (RED):** Fails if `bun run lint:boundaries` misses external imports into a Wave 1 probe `src/core/_probe/lib/impl.ts` (`entrypoint-boundary-*`), if `.dependency-cruiser.cjs` flags frozen legacy E2 directories during Wave 1, if `test/boundaries.test.ts` permits an empty `catch {}` without `// intentional:` or a synthetic Steward credential literal inside active E3 scope, or if existing E2 `CTL*` assertions regress in Wave 1.
-- [ ] `REQ-E3-12`: `.dependency-cruiser.cjs` (`ACTIVE_WAVE = 1`) installs `dependency-cruiser@18.9.0` via Node-invoked `lint:boundaries`, passes on clean tree, and fails RED when a temporary probe file outside `src/core/` imports `src/core/_probe/lib/impl.ts` (and returns PASS after probe removal).
-- [ ] `REQ-E3-12`: `test/boundaries.test.ts` adds active-E3-scoped Tarjan SCC, `< 1,000` LOC guard, scoped empty-`catch {}` ban (`// intentional:` exempt), `GLOSSARY.md`/schema consistency check, and Steward OAuth/credential path ban while keeping all E2 `CTL*` assertions green.
-- [ ] Verification: `bun run lint:boundaries && bun test test/boundaries.test.ts && bun run typecheck` passes with 0 errors.
+- [x] `REQ-E3-12`: `.dependency-cruiser.cjs` (`ACTIVE_WAVE = 1`) installs `dependency-cruiser@18.9.0` via Node-invoked `lint:boundaries`, passes on clean tree, and fails RED when a temporary probe file outside `src/core/` imports `src/core/_probe/lib/impl.ts` (and returns PASS after probe removal).
+- [x] `REQ-E3-12`: `test/boundaries.test.ts` adds active-E3-scoped Tarjan SCC, `< 1,000` LOC guard, scoped empty-`catch {}` ban (`// intentional:` exempt), `GLOSSARY.md`/schema consistency check, and Steward OAuth/credential path ban while keeping all E2 `CTL*` assertions green.
+- [x] Verification: `bun run lint:boundaries && bun test test/boundaries.test.ts && bun run typecheck` passes with 0 errors.
 
 ## Runtime / UAT
 
 - **Real journey:** Structural boundary ratchet prevents mudballs, circular imports, and `lib/` reach-ins from Wave 1 day one while keeping the pre-cutover E2 suite green.
-- **Gate status:** `todo`.
+- **Gate status:** `engineering_verified` (`bun run lint:boundaries` -> 0 violations across 151 modules / 864 deps + Step 6 probe pass -> `entrypoint-boundary-from-app` fail -> pass; `bun test test/boundaries.test.ts` -> 37 pass, 0 fail, 260 expect(); `bun run typecheck` -> exit 0; `bun run test` -> 355 pass, 1 skip, 0 fail, 5852 expect(); `node scripts/local-build.mjs list` -> exit 0; independent review `PASS`).

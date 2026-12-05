@@ -36,10 +36,11 @@
     "test:external": "SUBSTRATE_EXTERNAL=1 bun test test/",
     "test:all": "bun test test/ prototype/human-cockpit/ prototype/agent-intel-daemon/verify.test.ts",
     "typecheck": "tsc --noEmit",
+    "lint:boundaries": "node ./node_modules/.bin/depcruise --config .dependency-cruiser.cjs src packages index.ts test",
     "build": "bun scripts/build.ts",
     "substrate": "bun src/cli.ts",
     "trace": "bun scripts/trace-live.ts",
-    "prepublishOnly": "bun run test && bun run typecheck && bun run build"
+    "prepublishOnly": "bun run typecheck && bun run lint:boundaries && bun run build && bun run test"
   },
   "publishConfig": {
     "access": "public"
@@ -71,6 +72,7 @@
     "@opentui/core": "0.9.12",
     "@opentui/solid": "0.9.12",
     "bun-types": "1.4.5",
+    "dependency-cruiser": "18.9.0",
     "solid-js": "1.9.17",
     "typescript": "5.9.3"
   },
