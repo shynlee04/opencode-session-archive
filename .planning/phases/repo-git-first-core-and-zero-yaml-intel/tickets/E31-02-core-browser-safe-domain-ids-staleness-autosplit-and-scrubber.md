@@ -4,7 +4,7 @@ id: E31-02
 uri: hm://coding-projects/hivemind-substrate/tickets/E31-02
 phase: repo-git-first-core-and-zero-yaml-intel
 title: "src/core/ Pure Browser-Safe Domain, IDs, Staleness, 4-Signal Auto-Split, Scrubber & Human Sanitizer"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -57,12 +57,12 @@ github_issue: null
 
 - **Automated command:** `bun test test/core.test.ts && bun run lint:boundaries && bun run typecheck`
 - **Failing direction (RED):** Fails if `src/core/index.ts` or `src/core/lib/*` imports `node:*`/`bun:*`; if any of the 8 ID prefixes misformats; if `StalenessVerdict` misses `0%`/`1%`/`79%`/`80%` transitions; if `Auto-Split` divides by zero or falls back to `200,000` on unknown/zero/`NaN` `activeModelContextLimit`, or fails `>= 2` signals -> `strong_split`; if scrubber leaks credentials/JWTs/emails/home paths or corrupts 40-char SHAs / 64-char SHA-256 digests / canonical IDs; if `sanitizeHumanText` leaks `PageRank`/`[GOD FILE]`/`FRESH`/`SLICE`/`STALE`/`ses_*`; or if `buildHandoffPacket` exceeds `1,200` tok or leaks foreign session IDs.
-- [ ] `REQ-E3-01` / `REQ-E3-06`: `src/core/index.ts` exports all domain records, 5 typed errors, all 8 canonical ID generators (`prj_*`, `wu_*`, `run_*`, `ep_*`, `rcpt_*`, `pat_*`, `dec_*`, `retro_*`), `evaluateStalenessVerdict` (`VALID|BEHIND_CLEAN|PARTIAL_DRIFT|SUPERSEDED`), and `< 1,200`-tok `buildHandoffPacket` (`transplantedForeignSessionId: false`) with zero `node:*`/`bun:*` imports.
-- [ ] `REQ-E3-11`: `evaluateAutoSplit` implements all 4 signals (`STALE_RESUMPTION`, `WINDOW_FATIGUE`, `TOPIC_SWITCH`, `MULTI_SLICE_SPLIT`), safely skips token ratio when `activeModelContextLimit` is `undefined`/`NaN`/`<= 0`, enforces `>= 2` concurrent signals -> `strong_split`, and emits `< 600`-tok interactive / `< 1,200`-tok AFK packets in `< 5 ms`.
-- [ ] `REQ-E3-04` / `REQ-E3-07`: `scrubPortableText`/`scrubPortableRecord` fails closed (`SecretRedactionRefusalError` on secret-only payloads, `[REDACTED:<CLASS>]` + `~/` + `[REDACTED:EMAIL]`, exempting 40-char SHAs, structured 64-char SHA-256 digests, and canonical IDs); `normalizeErrorSignature`, `validateLearnedPatternChain` (`<= 15` files / `<= 400` LOC), `verifyCloseoutReceipts`, and `sanitizeHumanText` pass adversarial suites.
-- [ ] Verification: `bun test test/core.test.ts && bun run lint:boundaries && bun run typecheck` passes with 0 errors.
+- [x] `REQ-E3-01` / `REQ-E3-06`: `src/core/index.ts` exports all domain records, 5 typed errors, all 8 canonical ID generators (`prj_*`, `wu_*`, `run_*`, `ep_*`, `rcpt_*`, `pat_*`, `dec_*`, `retro_*`), `evaluateStalenessVerdict` (`VALID|BEHIND_CLEAN|PARTIAL_DRIFT|SUPERSEDED`), and `< 1,200`-tok `buildHandoffPacket` (`transplantedForeignSessionId: false`) with zero `node:*`/`bun:*` imports.
+- [x] `REQ-E3-11`: `evaluateAutoSplit` implements all 4 signals (`STALE_RESUMPTION`, `WINDOW_FATIGUE`, `TOPIC_SWITCH`, `MULTI_SLICE_SPLIT`), safely skips token ratio when `activeModelContextLimit` is `undefined`/`NaN`/`<= 0`, enforces `>= 2` concurrent signals -> `strong_split`, and emits `< 600`-tok interactive / `< 1,200`-tok AFK packets in `< 5 ms`.
+- [x] `REQ-E3-04` / `REQ-E3-07`: `scrubPortableText`/`scrubPortableRecord` fails closed (`SecretRedactionRefusalError` on secret-only payloads, `[REDACTED:<CLASS>]` + `~/` + `[REDACTED:EMAIL]`, exempting 40-char SHAs, structured 64-char SHA-256 digests, and canonical IDs); `normalizeErrorSignature`, `validateLearnedPatternChain` (`<= 15` files / `<= 400` LOC), `verifyCloseoutReceipts`, and `sanitizeHumanText` pass adversarial suites.
+- [x] Verification: `bun test test/core.test.ts && bun run lint:boundaries && bun run typecheck` passes with 0 errors.
 
 ## Runtime / UAT
 
 - **Real journey:** Pure domain engine powers CLI, daemon, and browser-isolated Desktop GUI identically without Node/SQLite leakage or secret leaks.
-- **Gate status:** `todo`.
+- **Gate status:** `engineering_verified` (`bun test test/core.test.ts` -> 16 pass, 0 fail, 274 expect(); `bun run lint:boundaries` -> 0 violations across 164 modules / 897 deps; `bun run typecheck` -> exit 0; `bun test test/boundaries.test.ts` -> 37 pass, 0 fail, 260 expect(); independent review `PASS`).
