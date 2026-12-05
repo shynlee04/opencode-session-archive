@@ -3,24 +3,36 @@ id: STATE
 kind: state
 uri: hm://coding-projects/hivemind-substrate/state
 title: "State — hivemind-substrate"
-status: EPIC_E3_SPEC_APPROVED_READY_FOR_TICKETING
+status: EPIC_E3_FULLY_ALIGNED_READY_FOR_TEAMWORK
 updated: 2026-12-06
 ---
 
 # State — `hivemind-substrate`
 
-## Current Position
+Updated: 2026-12-06. Rewritten in place (`<= 60` lines strict).
 
-- **Stage:** **Epic `E3` Wave 0 landed & `SPEC-E3-01` approved (`PASS`)** — `ADR-007` and `ADR-008` accepted by owner (`2026-12-06`); local safety ref `archive/e2-baseline` pinned at `e00d212`; `WorkingSetValve` auto-arming disabled by default in `src/opencode/lifecycle-hooks.ts` and `STEWARD_OWNED_PROVIDERS` expanded in `src/viewports/context-hook.ts`.
-- **Wave 0 Verification Receipt (`2026-12-06`):** `bun test test/valve.test.ts test/boundaries.test.ts` (`54 pass, 0 fail, 729 expects`), `bun run typecheck` (`0` errors), independent `spec-review` Pass #2 **`PASS`** (`0` blocking, `0` major).
-- **Empirical Spikes (`S1`–`S4`):** Loopback HTTP MCP (`0.269 ms` seq / `7.237 ms` 50x conc p50, 5/5 harnesses); `@opencode/plugin@2.4.4/gui` types (`tsc@5.9.3` exit `0`, `0 any`, `0` casts); `Adaptive Read-Only Opener` (`50/50` OK, `0` busy, `0` `-shm`, `97.58%` Steward FK join); `949,780` code LOC Stage A init (`1.32 s`, `6.53 MB` WAL DB, `0.928 ms` orient p95, `47.8–49.6 ms` parallel `O(dirty)` receipt).
-- **Preserved Workspace WIP:** `48` pre-existing Desktop GUI WIP files and protected owner files (`session-*.md`, `.planning/human-used-prompting/`, `.planning/screenshots/`) remain untouched and unstaged.
+## Position
 
-## Authoritative Artifacts
+- **Epic / phase:** `E3` (`E3.0` `done`; `E3.1`–`E3.3` `planned`, zero open decisions, ready for `/to-tickets` + Waves 1–3 execution)
+- **Status:** `EPIC_E3_FULLY_ALIGNED_READY_FOR_TEAMWORK`
+- **Git anchors:** `main` (clean working tree) · Wave 0 `9995c7d` · rollback refs `archive/e2-baseline` (`e00d212`) & `archive/e2-gui-wip` (`1150534`)
+- **Frontier:** Slice `SPEC-E3-01` & `CONTROL-PLANE-BLUEPRINT.md` into `E31`, `E32`, `E33` tickets and execute Waves 1–3 (`VS-1..VS-4`)
 
-- Spec, Review & Decision Packet: [`.planning/SPEC.md`](./SPEC.md) (`SPEC-E3-01`, `approved_ready_for_ticketing`) · [`.planning/reviews/SPEC-REVIEW-E3.md`](./reviews/SPEC-REVIEW-E3.md) (`PASS`) · [`.planning/wayfinder/DECISION-PACKET-E3-REDESIGN.md`](./wayfinder/DECISION-PACKET-E3-REDESIGN.md)
-- Settled ADRs, Glossary & Log: [`.planning/decisions.tsv`](./decisions.tsv) (`#1..22`) · [`ADR-004`](./architecture/ADR-004-hybrid-daemon-and-steward-coplugin-boundary.md) (`DEC-02` preserved) · [`ADR-005`](./architecture/ADR-005-acp-registry-hybrid-and-tiered-harness-rollout.md) (preserved) · [`ADR-007`](./architecture/ADR-007-repo-git-first-control-plane-and-out-of-repo-storage.md) (`accepted`) · [`ADR-008`](./architecture/ADR-008-desktop-control-center-steward-cosurface-and-auto-split.md) (`accepted`) · [`GLOSSARY.md`](../GLOSSARY.md)
+## Last Landed & Aligned Governance Suite
+
+- Decisions `#1..23` (`D1`–`D6` + `D7-1`–`D7-6` fully signed off: Wave 3 MVP `mod+shift+h`/shortcuts, bundled `skills/hivemind-project-init/SKILL.md` + `hivemind setup-skills`, auto-Stage-A cold-repo `hivemind_orient`, `dependency-cruiser@18.9.0` waiver for `E31-01`)
+- Aligned E3 suite committed atomically: [`.planning/SPEC.md`](./SPEC.md), [`.planning/UI-SPEC.md`](./UI-SPEC.md), [`CONTROL-PLANE-BLUEPRINT.md`](./architecture/CONTROL-PLANE-BLUEPRINT.md), [`RF-SUB-10`](./research/RF-SUB-10-e3-architecture-remediation-and-patterns.md), `ADR-001..008`, [`GLOSSARY.md`](../GLOSSARY.md) (`38` terms / `66` lines), [`STRUCTURE.md`](../STRUCTURE.md), [`PROJECT.md`](./PROJECT.md), [`ROADMAP.md`](./ROADMAP.md), `docs/agents/*`, and `AGENTS.md` hierarchy (`6/6` `PASS` in `verify.sh`)
+
+## Clean Pre-Wave 1 Baseline
+
+- Clean `main`: `100` active TS/TSX files (`39,483` LOC); `test/` `30` TS (`29,117` LOC, `34` total); `prototype/` `17` TS (`6,127` LOC); `scripts/`+`bin/` `4` (`1,166` LOC)
+- Uncommitted residual: **`0` dirty code/test/config files** (`39` pre-E3 WIP files archived at `archive/e2-gui-wip` `1150534`; `16` protected untracked owner/forensic artifacts untouched on disk)
+
+## Blockers & Human Gates
+
+- **Technical blockers:** `0` · **Open design decisions:** `0`
+- **External / protected gates still requiring explicit authorization:** remote `git push`, GitHub tracker writes, global `opencode.json` promotion, sibling `../hivemind-steward-oc-devin-dev` edits (strictly after Steward Plan 05 UAT per `D5`), and final human UAT acceptance (`UAT_PENDING` -> `DONE`)
 
 ## Next Action
 
-- Run `SR-E3-A7` governance doc sync (`docs/agents/{domain,artifacts}.md`, `AGENTS.md`, `.planning/ROADMAP.md`) and slice `SPEC-E3-01` (`VS-1`–`VS-4`, `REQ-E3-01`–`REQ-E3-12`) into Wave 1–3 tracer-bullet tickets via `/to-tickets` for owner frontier approval. Do not push remotes or promote global OpenCode config until explicitly approved.
+- Run `/to-tickets` over `.planning/SPEC.md` and `.planning/architecture/CONTROL-PLANE-BLUEPRINT.md` to generate `E31`/`E32`/`E33` tickets, then execute Wave 1 (`E31-01` `.dependency-cruiser.cjs` ratchet + `core`/`store`/`git-intel`/`cli`), Wave 2 (`observers`/`daemon`/`surfaces/opencode.ts` + 12 backend deletes), and Wave 3 (`surfaces/gui.tsx` + 4 UI deletes) cleanly to `ENGINEERING_VERIFIED` + `UAT_PENDING` (owner: `orchestrator` / `planner` + `executor` + `reviewer`).
