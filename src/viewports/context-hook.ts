@@ -22,6 +22,9 @@ export const STEWARD_OWNED_PROVIDERS: ReadonlySet<string> = new Set([
   "antigravity-native",
   "devin",
   "antigravity",
+  "claude-acp",
+  "cursor",
+  "github-copilot",
 ])
 export const NATIVE_CONSUMED_KEY = "nd-consumed"
 export const SUBSTRATE_ONBOARDING_ENTRY_KEY = "substrate.onboarding"
@@ -82,6 +85,7 @@ export interface ContextHookEventLike extends ProviderScopedEventLike {
 
 export interface ContextHookApplyOptions extends Omit<ComputeStepWatermarkOptions, "mode" | "keepRecentSteps"> {
   readonly tailSignal?: string
+  readonly allowAutoArm?: boolean
 }
 
 export interface ContextHookApplyResult {
@@ -487,13 +491,14 @@ export function applyContextHookInMemory(
   const thresholdRatio = options?.autoPruneThresholdRatio ?? defaults.autoPruneThresholdRatio
   const autoK = options?.autoKeepRecentSteps ?? options?.autoPruneKeepRecentSteps ?? defaults.autoKeepRecentSteps
 
+  const allowAutoArm = options?.allowAutoArm ?? true
   let ledger: ValveContextLedgerLike | null = host ? host.getLedger(event.sessionID) : (valveOrLedger as ValveContextLedgerLike | null) ?? null
   let trigger: "explicit-armed" | "auto-watermark-65pct" | "noop" = ledger ? "explicit-armed" : "noop"
-  if (!ledger || (host !== null && event.messages.length > ledger.watermark.anchorIndex + ledger.keepRecentSteps + 4)) {
+  if (!ledger || (allowAutoArm && host !== null && event.messages.length > ledger.watermark.anchorIndex + ledger.keepRecentSteps + 4)) {
     const candidate = computeStepWatermark(event.messages, {
       mode: "auto", modelContextWindowTokens: windowTokens, autoPruneThresholdRatio: thresholdRatio, autoKeepRecentSteps: autoK,
     })
-    if (candidate.autoActivated && candidate.anchorIndex > (ledger ? ledger.watermark.anchorIndex : candidate.activeStartIndex) && host) {
+    if (allowAutoArm && candidate.autoActivated && candidate.anchorIndex > (ledger ? ledger.watermark.anchorIndex : candidate.activeStartIndex) && host) {
       ledger = host.armValveInMemory({ sessionID: event.sessionID, keepRecentSteps: autoK, messages: event.messages, modelContextWindowTokens: windowTokens, autoPruneThresholdRatio: thresholdRatio })
       trigger = "auto-watermark-65pct"
     } else if (!ledger) {

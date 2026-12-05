@@ -370,13 +370,17 @@ export function createHostOnboardingPublisher(
 
 export async function registerLifecycleHooks(ctx: Plugin.Context, deps: LifecycleHooksDeps): Promise<void> {
   if (typeof ctx.session?.hook === "function") {
-    // 1. < 2 ms in-memory provider-scoped context hook (0 I/O, skips Steward, keeps system[0] byte-identical)
+    // 1. < 2 ms in-memory provider-scoped context hook (0 I/O, skips Steward, auto-arm disabled by default to preserve KV cache)
+    const allowAutoArm = ctx.options?.enableLegacyValveAutoArm === true
     await ctx.session.hook("context", (event) => {
       const hookEvent = event as unknown as ContextHookEventLike
       const sessionID = typeof hookEvent.sessionID === "string" ? hookEvent.sessionID : undefined
       const pending = sessionID ? deps.pendingSignals.get(sessionID) : undefined
       const tailSignal = pending && !pending.consumed ? pending.text : undefined
-      const res = deps.valve.applyContextHookInMemory(hookEvent, tailSignal ? { tailSignal } : undefined)
+      const res = deps.valve.applyContextHookInMemory(hookEvent, {
+        allowAutoArm,
+        ...(tailSignal ? { tailSignal } : {}),
+      })
       if (!res.skipped && pending && tailSignal) {
         pending.consumed = true
       }

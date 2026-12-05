@@ -1364,6 +1364,89 @@ describe("CTL0-05: Steward-scoped context hook, cache-prefix invariance, retired
     expect(hookEvent.messages[1]!.content[1].result.value).not.toContain("DETAIL_BODY_LINE_99")
     expect(valve.getPendingBlobs().length).toBeGreaterThanOrEqual(1)
   })
+
+  test("Wave 0: allowAutoArm=false preserves KV prefix cache and messages above 65% window and skips all Steward providers", async () => {
+    const valve = new WorkingSetValve({ modelContextWindowTokens: 10_000, autoPruneThresholdRatio: 0.65 })
+    const messages: Array<Record<string, any>> = [
+      { id: "u0", type: "user", content: [{ type: "text", text: "audit repo" }] },
+    ]
+    for (let i = 1; i <= 15; i++) {
+      messages.push({
+        id: `a${i}`,
+        type: "assistant",
+        content: [
+          {
+            type: "tool",
+            id: `call_w0_${i}`,
+            name: "read",
+            state: {
+              status: "completed",
+              input: { path: `src/w0_${i}.ts` },
+              content: [{ type: "text", text: `export const w${i} = "${"x".repeat(2500)}"\n` }],
+            },
+          },
+        ],
+      })
+    }
+
+    const originalSnapshot = JSON.stringify(messages)
+    const event = {
+      sessionID: "ses_wave0_no_auto",
+      providerID: "openai",
+      messages: cloneMessagesForHook(messages),
+      system: ["immutable-system-prefix"],
+    }
+
+    const res = valve.applyContextHookInMemory(event, { allowAutoArm: false })
+    expect(res.applied).toBe(false)
+    expect(res.trigger).toBe("noop")
+    expect(res.thinnedParts).toBe(0)
+    expect(event.system).toEqual(["immutable-system-prefix"])
+    expect(JSON.stringify(event.messages)).toBe(originalSnapshot)
+
+    for (const providerID of ["claude-acp", "cursor", "github-copilot"]) {
+      const skipped = valve.applyContextHookInMemory({
+        sessionID: `ses_skip_${providerID}`,
+        providerID,
+        messages: cloneMessagesForHook(messages),
+        system: ["steward-prefix"],
+      })
+      expect(skipped.skipped).toBe(true)
+      expect(skipped.trigger).toBe("steward-skipped")
+    }
+
+    // Verify registerLifecycleHooks defaults to allowAutoArm=false in live plugin setup
+    const { registerLifecycleHooks } = await import("../src/opencode/lifecycle-hooks.ts")
+    let contextHandler: ((ev: unknown) => void) | undefined
+    const fakeCtx = {
+      options: {},
+      session: {
+        hook: async (name: string, fn: (ev: unknown) => void) => {
+          if (name === "context") contextHandler = fn
+        },
+      },
+    } as unknown as Parameters<typeof registerLifecycleHooks>[0]
+    await registerLifecycleHooks(fakeCtx, {
+      activeWorktreeRoot: process.cwd(),
+      indexDbPath: "/tmp/nonexistent-wave0-index.sqlite",
+      valve,
+      pendingSignals: new Map(),
+      backgroundWorker: {
+        scheduleBlobFlush: () => {},
+        enqueueFileReindex: () => {},
+      } as unknown as Parameters<typeof registerLifecycleHooks>[1]["backgroundWorker"],
+    })
+    expect(contextHandler).toBeDefined()
+    const liveEvent = {
+      sessionID: "ses_live_default",
+      providerID: "openai",
+      messages: cloneMessagesForHook(messages),
+      system: ["live-prefix"],
+    }
+    contextHandler!(liveEvent)
+    expect(liveEvent.system).toEqual(["live-prefix"])
+    expect(JSON.stringify(liveEvent.messages)).toBe(originalSnapshot)
+  })
 })
 
 
