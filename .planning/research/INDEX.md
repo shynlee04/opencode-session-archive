@@ -4,12 +4,12 @@ kind: research-index
 uri: hm://coding-projects/hivemind-substrate/research/INDEX
 title: "Hivemind Substrate Research & Evidential Prototype Index"
 status: current
-updated: 2026-12-04
+updated: 2026-12-06
 ---
 
 # Research & Prototype Evidence Index (`hivemind-substrate`)
 
-Master index linking all primary-source research dossiers (`RF-SUB-01..09`), Wave 2 runnable validation prototypes, and external primary references backing [`SPEC.md`](../SPEC.md) (`SPEC-CTL-01`) and [`ADR-004..006`](../architecture/ADR-004-hybrid-daemon-and-steward-coplugin-boundary.md).
+Master index linking all primary-source research dossiers (`RF-SUB-01..10`), Wave 2 runnable validation prototypes, and external primary references backing [`SPEC.md`](../SPEC.md) (`SPEC-E3-01`, superseding `SPEC-CTL-01`), [`CONTROL-PLANE-BLUEPRINT.md`](../architecture/CONTROL-PLANE-BLUEPRINT.md), and [`ADR-004..008`](../architecture/ADR-007-repo-git-first-control-plane-and-out-of-repo-storage.md).
 
 ## 1. Research Dossiers
 
@@ -24,6 +24,7 @@ Master index linking all primary-source research dossiers (`RF-SUB-01..09`), Wav
 | `RF-SUB-07` | `2026-12-04` | Four-layer architecture (`L1–L4`), `Command -> Outbox` SQLite DDL (`trajectory_*`, `code_*`, `governance_*`, `kb_error_pattern`), 8-harness normalization matrix, `hm://` URIs, 3-way RRF (`k=60`). | [`RF-SUB-07-four-layer-substrate-architecture-and-directives.md`](./RF-SUB-07-four-layer-substrate-architecture-and-directives.md) |
 | `RF-SUB-08` | `2026-12-04` | ACP Agents Registry (`46` agents, `41/41` matrix `v1-verified` under `PROTOCOL_VERSION = 1`, `98/135` `sha256` pins, `quarantine.json` client merge, `agy 1.5.23` vs `1.5.2 .par`) vs quantified Steward audit (`148` `src/` files / `39,569` LOC, ~40% load-bearing vs ~60% bloat); Hybrid complement + `@hivemind/acp-contract` verdict. | [`RF-SUB-08-acp-registry-vs-steward.md`](./RF-SUB-08-acp-registry-vs-steward.md) |
 | `RF-SUB-09` | `2026-12-04` | PM/UX baseline audit (`.planning/screenshots/Screenshot 2026-12-04 at 03.31.20.png`, `tui.tsx`, `src/tui/*`), Dual-Persona redesign, vertical slices `VS-1..VS-5`, `DEC-01..DEC-06` settlement & Wave 2 prototype plan. | [`RF-SUB-09-pm-ux-pivot-and-dec-settlement.md`](./RF-SUB-09-pm-ux-pivot-and-dec-settlement.md) |
+| `RF-SUB-10` | `2026-12-06` | Epic `E3` architecture remediation & patterns: `dependency-cruiser@18.9.0` Rule 1 (`^src/[^/]+/`) + 5 Bun/ESM/TS fixes, OpenCode `v2.4.4` `oc://renderer` sandbox & `main(ctx)` `Ipc.define` (4 bundler/runtime traps, Steward symbol anchors), clean-room `t3code`/`hivemind-steward`/`opencode-v2` patterns, `111`-file TS/TSX + `38`-file `test/` + `57`-file WIP inventory & `BR-1..BR-10` blast-radius ledger, single `GLOSSARY.md` verdict, `verify.sh` `.local-builds/` diagnosis, and 6 structural enforcement rules. | [`RF-SUB-10-e3-architecture-remediation-and-patterns.md`](./RF-SUB-10-e3-architecture-remediation-and-patterns.md) |
 
 ## 2. Wave 2 Evidential Prototypes (Verified)
 
