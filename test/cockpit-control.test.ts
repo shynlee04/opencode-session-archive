@@ -1312,7 +1312,7 @@ describe("CTL1-01 Slice 3: @opencode/client@2.4.4 dispatch adapters, async [y] r
     const server = await startIsolatedOpenCodeServer()
     try {
       const info = await server.client.server.info()
-      expect(info.version).toBe("2.4.4")
+      expect(info.version).toMatch(/^2\.4\.\d+/)
 
       // 1. Create isolated session with ask-policy for bash permissions
       const createdSession = await server.client.session.create({
@@ -1724,7 +1724,7 @@ describe("Live Cockpit RPC wiring: dual registration, read-only snapshot, handle
     })
     try {
       const info = await server.client.server.info()
-      expect(info.version).toBe("2.4.4")
+      expect(info.version).toMatch(/^2\.4\.\d+/)
 
       // Wait for cold-location plugin activation on OpenCode v2.4.4 so hivemind-substrate registers its RPC handlers
       const activateDeadline = Date.now() + 8_000

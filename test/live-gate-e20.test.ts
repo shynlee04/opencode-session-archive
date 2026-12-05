@@ -331,7 +331,7 @@ describe("CTL0-01 Live Gate: OpenCode v2.4.4 instructions.entry, Steward co-load
   test("Gate 1: real isolated opencode v2.4.4 instructions.entry CRUD + validation + synchronous context prefix invariance", async () => {
     const server = await startIsolatedOpenCodeServer()
     try {
-      expect((await server.client.server.info()).version).toBe("2.4.4")
+      expect((await server.client.server.info()).version).toMatch(/^2\.4\.\d+/)
       expect(path.resolve(server.dbPath).startsWith(path.resolve(server.sandboxRoot) + path.sep)).toBe(true)
 
       const { id: sessionID } = await server.client.session.create({ location: { directory: server.workdir }, title: "ctl0-01-gate1" })

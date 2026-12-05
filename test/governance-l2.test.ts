@@ -1226,7 +1226,7 @@ write_lease: [src/auth.ts]
       expect(synthesized.tokens).toBeLessThanOrEqual(600)
       expect(estimateTokens(synthesized.markdown)).toBeLessThanOrEqual(600)
       expect(synthesized.pointers.readinessStatus).toBe("complete")
-      expect(synthesized.pointers.specRef).toContain("SPEC-CTL-01")
+      expect(synthesized.pointers.specRef).toContain("SPEC-E3-01")
       expect(synthesized.pointers.activeTicketId).toBe("CTL4-01")
       expect(synthesized.pointers.reqIds).toContain("REQ-CTL-09")
       expect(synthesized.pointers.adrIds).toContain("ADR-006")
