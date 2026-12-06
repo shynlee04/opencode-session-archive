@@ -15,7 +15,7 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "hivemind": "src/cli/index.ts",
+    "hivemind": "bin/hivemind.mjs",
     "hivemind-substrate": "bin/install.mjs"
   },
   "files": [

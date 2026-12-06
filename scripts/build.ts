@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { builtinModules, isBuiltin } from "node:module"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
@@ -281,3 +281,32 @@ function loadCjsText(filePath: string, reqFn: (id: string) => unknown): unknown 
 const guiTarget = path.join(distDir, "gui-experimental.cjs")
 writeFileSync(guiTarget, guiCode)
 console.log(`wrote ${path.relative(root, guiTarget)} (${Buffer.byteLength(guiCode)} bytes)`)
+
+// ---------------------------------------------------------------------------
+// 3. Packaging parity verification (launchers + 4-skill pack)
+// ---------------------------------------------------------------------------
+
+const launcherTargets = ["bin/hivemind.mjs", "bin/install.mjs"]
+for (const rel of launcherTargets) {
+  const abs = path.join(root, rel)
+  if (!existsSync(abs)) {
+    console.error(`build: missing CLI launcher ${rel}`)
+    process.exit(1)
+  }
+  chmodSync(abs, 0o755)
+}
+
+const bundledSkills = [
+  "skills/hivemind-workflow-init/SKILL.md",
+  "skills/hivemind-project-init/SKILL.md",
+  "skills/hivemind-breakdown-and-spec/SKILL.md",
+  "skills/hivemind-loop-and-memory/SKILL.md",
+]
+for (const rel of bundledSkills) {
+  const abs = path.join(root, rel)
+  if (!existsSync(abs)) {
+    console.error(`build: missing bundled skill ${rel}`)
+    process.exit(1)
+  }
+}
+

@@ -563,6 +563,10 @@ interface RealBridgeImpl {
   runImpactedTests(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
   stageHandoffPacket(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
   getOrientChip(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
+  reassignWorkstream(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
+  installSkills(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
+  wireHarnesses(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
+  getEcosystemDiagnostics(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
 }
 
 async function mountRealGuiWithLiveBridge(opts: {
@@ -694,6 +698,12 @@ async function mountRealGuiWithLiveBridge(opts: {
     stageHandoffPacket: (input: unknown, extra?: { signal?: AbortSignal }) =>
       impl.stageHandoffPacket(input, callOpts(extra)),
     getOrientChip: (input: unknown, extra?: { signal?: AbortSignal }) => impl.getOrientChip(input, callOpts(extra)),
+    reassignWorkstream: (input: unknown, extra?: { signal?: AbortSignal }) =>
+      impl.reassignWorkstream(input, callOpts(extra)),
+    installSkills: (input: unknown, extra?: { signal?: AbortSignal }) => impl.installSkills(input, callOpts(extra)),
+    wireHarnesses: (input: unknown, extra?: { signal?: AbortSignal }) => impl.wireHarnesses(input, callOpts(extra)),
+    getEcosystemDiagnostics: (input: unknown, extra?: { signal?: AbortSignal }) =>
+      impl.getEcosystemDiagnostics(input, callOpts(extra)),
   }
 
   const [draftText, setDraftText] = solid.createSignal("")
@@ -1132,7 +1142,7 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     const unrelatedView = gui.pillDef.show({ session: gui.sessionObj, screen: gui.screenObj })
     expect(unrelatedView).toBeDefined()
     expect(unrelatedView!.tone).toBe("warning")
-    expect(unrelatedView!.label).toContain("infra/billing/ledger.ts")
+    expect(unrelatedView!.label).toContain("0% overlap")
 
     const pillMenuRoot = new MiniElement("div")
     const disposePillMenu = gui.solidWeb.render(
@@ -1176,16 +1186,20 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     expect(decHit).toBeDefined()
     expect(decHit!.rank).toBeGreaterThan(0)
 
-    // Verify rendered 2:Graph & DB tab surfaces the FTS hit cleanly
-    clickElement(gui.doc, queryByTestId(panelRoot, "tab-btn-graph")!)
-    await waitFor(() => Boolean(queryByTestId(panelRoot, "graph-tab-body")), 3000)
-    const searchInput = queryAll(panelRoot, (el) => el.tagName === "INPUT")[0]
-    expect(searchInput).toBeDefined()
-    inputElement(searchInput!, "atomic WAL checkpoint")
-    await waitFor(() => panelRoot.textContent.includes("atomic WAL checkpoint"), 3000)
+    // Verify E4 2-tab GUI (1:Workstreams + 2:Setup & Harnesses, zero 2:Graph & DB primary tab) + diagnostics IPC
+    expect(queryByTestId(panelRoot, "tab-btn-graph")).toBeUndefined()
+    clickElement(gui.doc, queryByTestId(panelRoot, "tab-btn-setup")!)
+    await waitFor(() => Boolean(queryByTestId(panelRoot, "setup-tab-body") && queryByTestId(panelRoot, "btn-ecosystem-diagnostics")), 3000)
 
-    // Return to 1:Hub tab before verifying receipt lifecycle
-    clickElement(gui.doc, queryByTestId(panelRoot, "tab-btn-hub")!)
+    const diagRes = (await gui.liveIpcClient.getEcosystemDiagnostics({
+      projectId,
+      strict: true,
+    })) as { ok: boolean; healthy: boolean; total_objects: number; summary: string }
+    expect(diagRes.total_objects).toBe(25)
+    expect(diagRes.summary.length).toBeGreaterThan(0)
+
+    // Return to 1:Workstreams tab before verifying multi-lane receipt lifecycle
+    clickElement(gui.doc, queryByTestId(panelRoot, "tab-btn-workstreams")!)
     await waitFor(() => Boolean(queryByTestId(panelRoot, "hub-receipt-badge")), 3000)
 
     // 2d. Live Dirty-Tree Receipt Invalidation: passing run -> Verified @ <sha> -> unstaged edit -> Outdated everywhere
@@ -1235,18 +1249,18 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     expect(orientAfter.ok).toBe(true)
     expect(orientAfter.receipt).toBe("Outdated")
 
-    // Trigger panel refresh button and verify rendered Solid-DOM 1:Hub reports "Outdated" without raw enum leakage
+    // Trigger panel refresh button and verify rendered Solid-DOM 1:Workstreams reports multi-lane "Stale (new edits/commits)" without raw enum leakage
     const refreshBtn = queryAll(panelRoot, (el) => el.getAttribute("aria-label") === "Refresh control center")[0]
     expect(refreshBtn).toBeDefined()
     clickElement(gui.doc, refreshBtn!)
 
     await waitFor(() => {
       const badge = queryByTestId(panelRoot, "hub-receipt-badge")
-      return Boolean(badge && badge.textContent === "Outdated")
+      return Boolean(badge && badge.textContent === "Stale (new edits/commits)")
     }, 4000)
 
     const hubDomText = queryByTestId(panelRoot, "hub-tab-body")!.textContent
-    expect(hubDomText).toContain("Outdated")
+    expect(hubDomText).toContain("Stale (new edits/commits)")
     expect(hubDomText).not.toContain("Verified @")
     expect(hubDomText).not.toContain("stale_dirty_tree_digest")
   })

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { estimateTokens } from "../src/core/index.ts"
@@ -92,12 +92,18 @@ describe("E31-05 Wave 1 CLI & bundled skill", () => {
     const mode = statSync(CLI_ENTRY).mode & 0o777
     expect(mode & 0o111).toBeGreaterThan(0)
 
+    const launcherBin = path.join(REPO_ROOT, "bin/hivemind.mjs")
+    expect(existsSync(launcherBin)).toBe(true)
+    expect(readFileSync(launcherBin, "utf8").split(/\r?\n/)[0]).toBe("#!/usr/bin/env node")
+    expect(statSync(launcherBin).mode & 0o111).toBeGreaterThan(0)
+
     const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as {
       bin?: Record<string, string>
       files?: string[]
     }
-    expect(pkg.bin?.hivemind).toBe("src/cli/index.ts")
+    expect(pkg.bin?.hivemind).toBe("bin/hivemind.mjs")
     expect(pkg.bin?.["hivemind-substrate"]).toBe("bin/install.mjs")
+    expect(pkg.files).toContain("bin")
     expect(pkg.files).toContain("skills")
 
     expect(existsSync(BUNDLED_SKILL_PATH)).toBe(true)
@@ -1410,4 +1416,145 @@ describe("E31-05 Wave 1 CLI & bundled skill", () => {
       db.close()
     }
   }, 20_000)
+
+  test("E45-03: bin/hivemind.mjs outside-repo smoke check (--help, symlink resolution, setup-skills --check, doctor --ecosystem --strict, and missing-Bun error)", () => {
+    const externalCwd = makeTempDir("hm-ext-cwd-")
+    const hivemindHome = makeTempDir("hm-ext-home-")
+    const projDir = makeTempDir("hm-ext-proj-")
+    const launcherBin = path.join(REPO_ROOT, "bin/hivemind.mjs")
+
+    // 1. Direct Node invocation from outside repo checkout
+    const helpProc = Bun.spawnSync(["node", launcherBin, "--help"], {
+      cwd: externalCwd,
+      env: process.env,
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    expect(helpProc.exitCode).toBe(0)
+    const helpOut = helpProc.stdout.toString("utf8")
+    expect(helpOut).toContain("hivemind search")
+    expect(helpOut).toContain("hivemind warmup")
+    expect(helpOut).toContain("hivemind models")
+    expect(helpOut).toContain("hivemind doctor")
+    expect(helpOut).toContain("hivemind setup-skills")
+
+    // 2. Symlinked bin invocation from outside repo checkout
+    const symlinkBin = path.join(externalCwd, "hivemind")
+    symlinkSync(launcherBin, symlinkBin)
+    const skillsCheck = Bun.spawnSync(
+      ["node", symlinkBin, "setup-skills", "--project", projDir, "--check", "--json"],
+      { cwd: externalCwd, env: process.env, stdout: "pipe", stderr: "pipe" },
+    )
+    expect(skillsCheck.exitCode).toBe(0)
+    const skillsJson = JSON.parse(skillsCheck.stdout.toString("utf8")) as {
+      ok: boolean
+      installed: boolean
+      skills_count: number
+    }
+    expect(skillsJson.ok).toBe(true)
+    expect(skillsJson.installed).toBe(false)
+    expect(skillsJson.skills_count).toBe(4)
+
+    // 3. doctor --ecosystem --strict works from external cwd
+    const docProc = Bun.spawnSync(
+      ["node", symlinkBin, "doctor", "--ecosystem", "--strict", "--stage", "schema_only", "--json"],
+      {
+        cwd: externalCwd,
+        env: { ...process.env, HIVEMIND_HOME: hivemindHome },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    )
+    expect(docProc.exitCode).toBe(0)
+    const docJson = JSON.parse(docProc.stdout.toString("utf8")) as { ok: boolean; checked_objects: number }
+    expect(docJson.ok).toBe(true)
+    expect(docJson.checked_objects).toBe(25)
+
+    // 4. Clear actionable error when Bun is absent
+    const missingBunProc = Bun.spawnSync(["node", launcherBin, "--help"], {
+      cwd: externalCwd,
+      env: { ...process.env, HIVEMIND_BUN_BIN: "" },
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    expect(missingBunProc.exitCode).toBe(1)
+    const missingStderr = missingBunProc.stderr.toString("utf8")
+    expect(missingStderr).toContain("Bun runtime")
+    expect(missingStderr).toContain("https://bun.sh/")
+  })
+
+  test("E45-03: bin/install.mjs unifies opencode.json(c) + setup + 4-skill setup-skills (0 eager: true), honors --only-opencode/--check, and local-build includes bin/hivemind.mjs", () => {
+    const installBin = path.join(REPO_ROOT, "bin/install.mjs")
+    const fakeHome = makeTempDir("hm-inst-home-")
+    const projUnified = makeTempDir("hm-inst-unified-")
+    const projOnlyOc = makeTempDir("hm-inst-onlyoc-")
+    const snapshotRoot = makeTempDir("hm-inst-snaproot-")
+
+    // 1. --check is strictly read-only
+    const checkBefore = Bun.spawnSync(["node", installBin, "--project", projUnified, "--check"], {
+      cwd: REPO_ROOT,
+      env: { ...process.env, HOME: fakeHome },
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    expect(checkBefore.exitCode).toBe(0)
+    expect(checkBefore.stdout.toString("utf8")).toContain("not wired")
+    expect(existsSync(path.join(projUnified, "opencode.json"))).toBe(false)
+    expect(existsSync(path.join(projUnified, ".agents"))).toBe(false)
+
+    // 2. Unified install wires opencode.json (no eager: true), standalone harnesses, and all 4 skills
+    const unified = Bun.spawnSync(["node", installBin, "--project", projUnified], {
+      cwd: REPO_ROOT,
+      env: { ...process.env, HOME: fakeHome },
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    expect(unified.exitCode).toBe(0)
+    const ocRaw = readFileSync(path.join(projUnified, "opencode.json"), "utf8")
+    expect(ocRaw).toContain('"package": "hivemind-substrate"')
+    expect(ocRaw).not.toContain("eager")
+    expect(existsSync(path.join(projUnified, ".cursor", "mcp.json"))).toBe(true)
+    expect(existsSync(path.join(projUnified, ".agents", "mcp_config.json"))).toBe(true)
+    for (const skillName of [
+      "hivemind-workflow-init",
+      "hivemind-project-init",
+      "hivemind-breakdown-and-spec",
+      "hivemind-loop-and-memory",
+    ]) {
+      expect(existsSync(path.join(projUnified, ".agents", "skills", skillName, "SKILL.md"))).toBe(true)
+    }
+
+    // 3. Re-running is idempotent
+    const repeat = Bun.spawnSync(["node", installBin, "--project", projUnified], {
+      cwd: REPO_ROOT,
+      env: { ...process.env, HOME: fakeHome },
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    expect(repeat.exitCode).toBe(0)
+    expect(repeat.stdout.toString("utf8")).toContain("already wired")
+    expect(repeat.stdout.toString("utf8")).toContain("skills (4): unchanged")
+
+    // 4. --only-opencode skips standalone harnesses & skills
+    const onlyOc = Bun.spawnSync(["node", installBin, "--project", projOnlyOc, "--only-opencode"], {
+      cwd: REPO_ROOT,
+      env: { ...process.env, HOME: fakeHome },
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    expect(onlyOc.exitCode).toBe(0)
+    expect(existsSync(path.join(projOnlyOc, "opencode.json"))).toBe(true)
+    expect(existsSync(path.join(projOnlyOc, ".agents"))).toBe(false)
+
+    // 5. local-build completeness + build passes with bin/hivemind.mjs & 4 skills
+    const lbBuild = Bun.spawnSync(
+      ["node", path.join(REPO_ROOT, "scripts/local-build.mjs"), "build", "--checkout", REPO_ROOT, "--root", snapshotRoot],
+      { cwd: REPO_ROOT, env: process.env, stdout: "pipe", stderr: "pipe" },
+    )
+    expect(lbBuild.exitCode).toBe(0)
+    const lbJson = JSON.parse(lbBuild.stdout.toString("utf8")) as { status: string; path: string }
+    expect(lbJson.status).toBe("created")
+    expect(existsSync(path.join(lbJson.path, "bin", "hivemind.mjs"))).toBe(true)
+    expect(existsSync(path.join(lbJson.path, "skills", "hivemind-loop-and-memory", "SKILL.md"))).toBe(true)
+  })
 })

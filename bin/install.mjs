@@ -1,21 +1,23 @@
 #!/usr/bin/env node
 // Installer for hivemind-substrate.
 //
-//   npx hivemind-substrate                   # wire ./opencode.json(c) (project scope)
-//   npx hivemind-substrate --project <dir>   # wire <dir>/opencode.json(c)
-//   npx hivemind-substrate --project=<dir>   # wire <dir>/opencode.json(c)
-//   npx hivemind-substrate --global          # wire ~/.config/opencode/opencode.json(c)
+//   npx hivemind-substrate                   # wire ./opencode.json(c) + setup harnesses & 4 skills (project scope)
+//   npx hivemind-substrate --project <dir>   # wire <dir>/opencode.json(c) + setup harnesses & 4 skills
+//   npx hivemind-substrate --project=<dir>   # wire <dir>/opencode.json(c) + setup harnesses & 4 skills
+//   npx hivemind-substrate --global          # wire ~/.config/opencode/opencode.json(c) + global setup & skills
+//   npx hivemind-substrate --only-opencode   # wire opencode.json(c) only (skip standalone harnesses & skills)
 //   npx hivemind-substrate --check           # report only, no writes
 //
 // Adds a { "package": "hivemind-substrate" } entry to the config's
-// "plugins" array, preserving JSONC comments. Idempotent. After the next
-// OpenCode reload, the Desktop Control Center (`Ctrl/Cmd+Shift+H` / `/hivemind`),
-// cache-safe plugin hooks, and `hivemind` CLI / MCP tools are ready.
+// "plugins" array, preserving JSONC comments (never sets eager: true),
+// and runs idempotent `hivemind setup` + `hivemind setup-skills` (4 skills).
 //
 // Exit codes: 0 ok · 1 usage/io error
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
+import { fileURLToPath } from "node:url"
 import { applyEdits, modify, parse } from "jsonc-parser"
 
 const PKG = "hivemind-substrate"
@@ -67,8 +69,43 @@ function writeFileAtomic(dstPath, content) {
   }
 }
 
+function resolveHivemindLauncherPath() {
+  const defaultPath = fileURLToPath(new URL("./hivemind.mjs", import.meta.url))
+  try {
+    const selfReal = realpathSync(fileURLToPath(import.meta.url))
+    const sibling = path.resolve(path.dirname(selfReal), "hivemind.mjs")
+    if (existsSync(sibling)) return realpathSync(sibling)
+  } catch {
+    // intentional: fall back to import.meta.url sibling path
+  }
+  return defaultPath
+}
+
+function runHivemindSubcommand(launcherPath, subArgs) {
+  const res = spawnSync(process.execPath, [launcherPath, ...subArgs], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  })
+  const stdout = typeof res.stdout === "string" ? res.stdout : ""
+  const stderr = typeof res.stderr === "string" ? res.stderr : ""
+  const missingBun =
+    stderr.includes("Bun runtime") ||
+    stderr.includes("HIVEMIND_BUN_BIN") ||
+    Boolean(res.error)
+  if (res.status !== 0) {
+    return { ok: false, missingBun, stdout, stderr }
+  }
+  try {
+    return { ok: true, missingBun: false, json: JSON.parse(stdout), stdout, stderr }
+  } catch {
+    return { ok: true, missingBun: false, json: null, stdout, stderr }
+  }
+}
+
 if (flag("--help") || flag("-h")) {
-  console.log(`Usage: npx ${PKG} [--project <dir> | --project=<dir>] [--global] [--check]`)
+  console.log(
+    `Usage: npx ${PKG} [--project <dir> | --project=<dir>] [--global] [--only-opencode] [--check]`,
+  )
   process.exit(0)
 }
 if (flag("--version")) {
@@ -111,14 +148,14 @@ function isMatchingPluginSpec(spec) {
   return false
 }
 
-const baseDir = isGlobal
-  ? path.join(homedir(), ".config", "opencode")
-  : path.resolve(projectArg ?? ".")
+const projectRoot = path.resolve(projectArg ?? ".")
+const baseDir = isGlobal ? path.join(homedir(), ".config", "opencode") : projectRoot
 const jsoncCandidate = path.join(baseDir, "opencode.jsonc")
 const jsonCandidate = path.join(baseDir, "opencode.json")
 const configPath = existsSync(jsoncCandidate) ? jsoncCandidate : jsonCandidate
 
 const check = flag("--check")
+const onlyOpencode = flag("--only-opencode")
 const scope = isGlobal ? "global" : `project ${path.dirname(configPath)}`
 
 const existed = existsSync(configPath)
@@ -146,31 +183,79 @@ const installed = plugins.some((entry) =>
   isMatchingPluginSpec(typeof entry === "string" ? entry : entry?.package),
 )
 
+const scopeArgs = isGlobal ? ["--global"] : ["--project", projectRoot]
+const launcherPath = resolveHivemindLauncherPath()
+
+if (check) {
+  if (installed) {
+    console.log(`${PKG}: already wired in ${configPath}`)
+  } else {
+    console.log(`${PKG}: not wired in ${configPath} (${scope}); run without --check to install`)
+  }
+  if (!onlyOpencode && existsSync(launcherPath)) {
+    const setupCheck = runHivemindSubcommand(launcherPath, ["setup", ...scopeArgs, "--check", "--json"])
+    const skillsCheck = runHivemindSubcommand(launcherPath, ["setup-skills", ...scopeArgs, "--check", "--json"])
+    if (setupCheck.ok && setupCheck.json) {
+      const targets = Array.isArray(setupCheck.json.targets) ? setupCheck.json.targets : []
+      const upToDate = targets.filter((t) => t?.up_to_date === true).length
+      console.log(`${PKG}: harness MCP/hooks check (${scope}): ${upToDate}/${targets.length} up to date`)
+    }
+    if (skillsCheck.ok && skillsCheck.json) {
+      const count = Number(skillsCheck.json.skills_count ?? 0)
+      console.log(
+        `${PKG}: 4-skill pack check (${scope}): installed=${Boolean(skillsCheck.json.installed)}, up_to_date=${Boolean(skillsCheck.json.up_to_date)} (${count} skills)`,
+      )
+    }
+  }
+  process.exit(0)
+}
+
 if (installed) {
   console.log(`${PKG}: already wired in ${configPath}`)
-  process.exit(0)
-}
-if (check) {
-  console.log(`${PKG}: not wired in ${configPath} (${scope}); run without --check to install`)
-  process.exit(0)
+} else {
+  const entry = { package: PKG }
+  const after =
+    before.trim().length === 0
+      ? JSON.stringify({ $schema: "https://opencode.ai/config.json", plugins: [entry] }, null, 2) + "\n"
+      : applyEdits(
+          before,
+          modify(before, ["plugins", plugins.length], entry, {
+            formattingOptions: { tabSize: 2, insertSpaces: true },
+          }),
+        )
+
+  if (existed) {
+    writeFileAtomic(`${configPath}.bak`, before)
+  }
+  writeFileAtomic(configPath, after)
+  console.log(`${PKG}: added plugin entry to ${configPath}`)
 }
 
-const entry = { package: PKG }
-const after =
-  before.trim().length === 0
-    ? JSON.stringify({ $schema: "https://opencode.ai/config.json", plugins: [entry] }, null, 2) + "\n"
-    : applyEdits(
-        before,
-        modify(before, ["plugins", plugins.length], entry, {
-          formattingOptions: { tabSize: 2, insertSpaces: true },
-        }),
+if (!onlyOpencode && existsSync(launcherPath)) {
+  const setupRes = runHivemindSubcommand(launcherPath, ["setup", ...scopeArgs, "--json"])
+  const skillsRes = runHivemindSubcommand(launcherPath, ["setup-skills", ...scopeArgs, "--json"])
+
+  if (!setupRes.ok || !skillsRes.ok) {
+    if (setupRes.missingBun || skillsRes.missingBun) {
+      console.warn(
+        `${PKG}: Bun runtime unavailable; skipped standalone harness MCP and 4-skill pack setup. Install Bun and run \`hivemind setup\` + \`hivemind setup-skills\`.`,
       )
-
-if (existed) {
-  writeFileAtomic(`${configPath}.bak`, before)
+    } else {
+      const reason = (!setupRes.ok ? setupRes.stderr : skillsRes.stderr).trim()
+      console.error(`${PKG}: unified setup failed: ${reason || "unknown error"}`)
+      process.exit(1)
+    }
+  } else {
+    const targets = Array.isArray(setupRes.json?.targets) ? setupRes.json.targets : []
+    const changed = targets.filter((t) => t?.action === "installed" || t?.action === "updated").length
+    const skillsCount = Number(skillsRes.json?.skills_count ?? 4)
+    const skillsAction = String(skillsRes.json?.action ?? "installed")
+    console.log(
+      `${PKG}: harness setup (${scope}): ${changed} updated, ${targets.length - changed} unchanged; skills (${skillsCount}): ${skillsAction}`,
+    )
+  }
 }
-writeFileAtomic(configPath, after)
-console.log(`${PKG}: added plugin entry to ${configPath}`)
+
 console.log(
   `Reload OpenCode (or restart it), then open Hivemind Control Center (Ctrl/Cmd+Shift+H or /hivemind) or use the \`hivemind\` CLI & MCP tools.`,
 )

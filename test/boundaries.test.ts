@@ -1894,12 +1894,27 @@ describe("E33-03 Global Wave 3 E3 structural gates (RED proof + live global chec
     expect(pkg.exports?.["./acp-contract"]).toBe("./packages/acp-contract/index.ts")
     expect(pkg.exports?.["./tui"]).toBeUndefined()
     expect(pkg.exports?.["./rpc"]).toBeUndefined()
-    expect(pkg.bin?.hivemind).toBe("src/cli/index.ts")
+    expect(pkg.bin?.hivemind).toBe("bin/hivemind.mjs")
     expect(pkg.bin?.["hivemind-substrate"]).toBe("bin/install.mjs")
+    expect(pkg.files).toContain("bin")
     expect(pkg.files).toContain("dist/session-archive.ts")
     expect(pkg.files).toContain("dist/gui-experimental.cjs")
     expect(pkg.files).toContain("skills")
     expect(pkg.files).not.toContain("tui.tsx")
+    const localBuildOut = execFileSync("node", ["scripts/local-build.mjs", "list"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    })
+    const localBuildJson = JSON.parse(localBuildOut) as { sources?: string[]; missing?: string[] }
+    expect(localBuildJson.missing).toBeUndefined()
+    expect(localBuildJson.sources).toContain("bin/hivemind.mjs")
+    expect(localBuildJson.sources).toContain("bin/install.mjs")
+    expect(localBuildJson.sources).toContain("skills/hivemind-workflow-init/SKILL.md")
+    expect(localBuildJson.sources).toContain("skills/hivemind-project-init/SKILL.md")
+    expect(localBuildJson.sources).toContain("skills/hivemind-breakdown-and-spec/SKILL.md")
+    expect(localBuildJson.sources).toContain("skills/hivemind-loop-and-memory/SKILL.md")
+    expect(localBuildJson.sources).toContain("dist/gui-experimental.cjs")
+    expect(localBuildJson.sources).toContain("dist/session-archive.ts")
     expect(pkg.scripts?.typecheck).toContain("tsc -p tsconfig.gui.json --noEmit")
     expect(pkg.scripts?.prepublishOnly).toContain("typecheck")
     expect(pkg.scripts?.prepublishOnly).toContain("lint:boundaries")
@@ -1923,15 +1938,6 @@ describe("E33-03 Global Wave 3 E3 structural gates (RED proof + live global chec
 
     const depcruiseSrc = readFileSync(path.join(REPO_ROOT, ".dependency-cruiser.cjs"), "utf8")
     expect(depcruiseSrc).toContain("const ACTIVE_WAVE = 3;")
-
-    const localBuildOut = execFileSync("node", ["scripts/local-build.mjs", "list"], {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-    })
-    const localBuildJson = JSON.parse(localBuildOut) as { sources?: string[]; missing?: string[] }
-    expect(localBuildJson.missing).toBeUndefined()
-    expect(localBuildJson.sources).toContain("dist/gui-experimental.cjs")
-    expect(localBuildJson.sources).toContain("dist/session-archive.ts")
   })
 })
 
