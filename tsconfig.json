@@ -20,5 +20,9 @@
     "tui.tsx",
     "test",
     "scripts"
+  ],
+  "exclude": [
+    "src/surfaces/gui.tsx",
+    "src/surfaces/lib/gui"
   ]
 }

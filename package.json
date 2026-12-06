@@ -38,7 +38,7 @@
     "test:prototypes": "bun test prototype/human-cockpit/ prototype/agent-intel-daemon/verify.test.ts",
     "test:external": "SUBSTRATE_EXTERNAL=1 bun test test/",
     "test:all": "bun test test/ prototype/human-cockpit/ prototype/agent-intel-daemon/verify.test.ts",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.gui.json --noEmit",
     "lint:boundaries": "node ./node_modules/.bin/depcruise --config .dependency-cruiser.cjs src packages index.ts test",
     "build": "bun scripts/build.ts",
     "substrate": "bun src/cli/index.ts",
@@ -68,13 +68,17 @@
     "solid-js": ">=1.9.0"
   },
   "devDependencies": {
+    "@babel/core": "7.29.7",
+    "@babel/preset-typescript": "7.27.1",
     "@opencode/client": "2.4.4",
     "@opencode/plugin": "2.4.4",
     "@opencode/theme": "2.4.4",
     "@opentui/core": "0.9.12",
     "@opentui/solid": "0.9.12",
+    "babel-preset-solid": "1.9.16",
     "bun-types": "1.4.5",
     "dependency-cruiser": "18.9.0",
+    "effect": "4.1.0",
     "solid-js": "1.9.17",
     "typescript": "5.9.3"
   },
