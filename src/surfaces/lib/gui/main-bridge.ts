@@ -6,11 +6,17 @@ import {
   type DaemonStatus,
   type EvaluateAutoSplitInput,
   type EvaluateAutoSplitResponse,
+  type GetEcosystemDiagnosticsInput,
+  type GetEcosystemDiagnosticsResponse,
   type GetOrientChipInput,
   type GetOrientChipResponse,
   type HubResponse,
+  type InstallSkillsInput,
+  type InstallSkillsResponse,
   type QueryGraphInput,
   type QueryGraphResponse,
+  type ReassignWorkstreamInput,
+  type ReassignWorkstreamResponse,
   type RunImpactedTestsInput,
   type RunImpactedTestsResponse,
   type RunStageAInitInput,
@@ -19,6 +25,8 @@ import {
   type StageHandoffPacketInput,
   type StageHandoffPacketResponse,
   type StartDaemonResponse,
+  type WireHarnessesInput,
+  type WireHarnessesResponse,
 } from "./ipc-contract.ts"
 import {
   resolveDaemonSpawnSpec,
@@ -32,23 +40,32 @@ import {
   type SpawnedProcessLike,
 } from "./launcher.ts"
 import {
+  buildStageHandoffBody,
+  execCliSubprocessJson,
   extractProjectId,
+  inspectLocalSkillsReadiness,
+  isAttentionReceiptBadge,
   isRecord,
   makeEmptyHub,
   makeOfflineSetup,
   mapAutoSplitResponse,
+  mapEcosystemDiagnosticsResponse,
   mapGraphResponse,
-  mapHandoffResponse,
+  mapHandoffFromDaemon,
   mapHubResponse,
+  mapInstallSkillsResponse,
   mapOrientChipResponse,
+  mapReassignWorkstreamResponse,
   mapRunTestsResponse,
   mapSetupReadinessResponse,
   mapStageAResponse,
+  mapWireHarnessesResponse,
   nstr,
   num,
   recs,
   str,
   toAutoSplitInput,
+  type ExecFileChildProcessLike,
 } from "./response-mappers.ts"
 
 export type {
@@ -74,7 +91,7 @@ declare const process: MainProcessLike
 declare function require(id: "node:fs"): FsLike
 declare function require(id: "node:os"): OsLike
 declare function require(id: "node:path"): PathLike
-declare function require(id: "node:child_process"): ChildProcessLike
+declare function require(id: "node:child_process"): ExecFileChildProcessLike
 
 export interface DaemonMainBridgeHandle {
   readonly provider: IpcProvider<typeof DaemonIpc.spec>
@@ -108,7 +125,7 @@ export function createDaemonMainBridge(
   const fsMod: FsLike = options.deps?.fs ?? require("node:fs")
   const osMod: OsLike = options.deps?.os ?? require("node:os")
   const pathMod: PathLike = options.deps?.path ?? require("node:path")
-  const childProcMod: ChildProcessLike = options.deps?.childProcess ?? require("node:child_process")
+  const childProcMod: ExecFileChildProcessLike = options.deps?.childProcess ?? require("node:child_process")
   const fetchFn = options.deps?.fetch ?? globalThis.fetch
   const isPidAliveFn = options.deps?.isPidAlive ?? defaultIsPidAlive
   const nowFn = options.deps?.now ?? Date.now
@@ -335,7 +352,7 @@ export function createDaemonMainBridge(
       runningCount += num(proj, "active_runs_count") ?? 0
       const dirty = num(proj, "material_dirty_count") ?? 0
       const badge = str(proj, "receipt_badge")
-      if (dirty > 0 || badge === "Outdated" || badge === "Failed") {
+      if (dirty > 0 || isAttentionReceiptBadge(badge)) {
         attentionCount += 1
       }
     }
@@ -454,6 +471,46 @@ export function createDaemonMainBridge(
         await sleepInterruptible(Math.min(maxDelayMs, baseDelayMs * Math.pow(2, Math.min(attempt - 1, 4))))
       }
     }
+  }
+
+  const runCliJson = async (
+    cliArgs: readonly string[],
+    opts: { readonly signal?: AbortSignal; readonly allowNonZeroJson?: boolean } = {},
+  ) => {
+    const homeDir = resolveHomeDir()
+    const spec = resolveDaemonSpawnSpec({
+      homeDir,
+      userHome: osMod.homedir(),
+      env: envObj,
+      versions: versionsObj,
+      execPath: execPathStr,
+      fsMod,
+      pathMod,
+      spawnCommand: options.spawnCommand,
+    })
+    const daemonIdx = spec.args.indexOf("daemon")
+    const prefixArgs = daemonIdx >= 0 ? spec.args.slice(0, daemonIdx) : []
+    return await execCliSubprocessJson({
+      childProcMod,
+      cmd: spec.cmd,
+      args: [...prefixArgs, ...cliArgs],
+      env: spec.env,
+      signal: opts.signal,
+      allowNonZeroJson: opts.allowNonZeroJson,
+    })
+  }
+
+  const resolveProjectRootForAction = async (
+    explicitDir: string | null | undefined,
+    projectId: string | null | undefined,
+    signal?: AbortSignal,
+  ): Promise<string | null> => {
+    if (explicitDir && explicitDir.trim()) return explicitDir.trim()
+    if (!projectId || !projectId.trim()) return null
+    const projRes = await requestDaemonJson("/api/projects", { signal })
+    if (!projRes.ok || !projRes.data) return null
+    const match = recs(projRes.data, "projects").find((p) => str(p, "project_id") === projectId.trim())
+    return match ? (str(match, "canonical_root") ?? null) : null
   }
 
   const provider = ctx.provide(DaemonIpc, {
@@ -590,7 +647,14 @@ export function createDaemonMainBridge(
           selectedProject = recs(projRes.data, "projects").find((p) => str(p, "project_id") === requestedId) ?? null
         }
       }
-      return mapSetupReadinessResponse(setupRes.data, selectedProject)
+      const projectRoot = selectedProject ? (str(selectedProject, "canonical_root") ?? null) : null
+      const localSkills = inspectLocalSkillsReadiness({
+        userHome: osMod.homedir(),
+        projectRoot,
+        fsMod,
+        pathMod,
+      })
+      return mapSetupReadinessResponse(setupRes.data, selectedProject, localSkills)
     },
 
     async runImpactedTests(input: RunImpactedTestsInput, caller): Promise<RunImpactedTestsResponse> {
@@ -612,22 +676,23 @@ export function createDaemonMainBridge(
     },
 
     async stageHandoffPacket(input: StageHandoffPacketInput, caller): Promise<StageHandoffPacketResponse> {
-      const res = await requestDaemonJson(`/api/projects/${encodeURIComponent(input.projectId)}/handoff`, {
+      const stageBody = buildStageHandoffBody(input)
+      let res = await requestDaemonJson(`/api/projects/${encodeURIComponent(input.projectId)}/handoffs/stage`, {
         method: "POST",
-        body: {
-          ...(input.workUnitId ? { work_unit_id: input.workUnitId } : {}),
-          ...(input.targetHarness ? { target_harness_id: input.targetHarness } : {}),
-          ...(input.createSuccessorRun !== undefined ? { create_successor_run: input.createSuccessorRun } : {}),
-          ...(input.sourceRunId ? { source_run_id: input.sourceRunId } : {}),
-          ...(input.goal ? { goal: input.goal } : {}),
-          ...(input.modelRef ? { model_ref: input.modelRef } : {}),
-        },
+        body: stageBody,
         signal: caller.signal,
       })
-      if (!res.ok || !res.data) {
-        return { ok: false, error: res.error ?? "Handoff packet staging failed", packet: null }
+      if (!res.ok && res.status === 404) {
+        res = await requestDaemonJson(`/api/projects/${encodeURIComponent(input.projectId)}/handoff`, {
+          method: "POST",
+          body: stageBody,
+          signal: caller.signal,
+        })
       }
-      return mapHandoffResponse(res.data)
+      if (!res.ok || !res.data) {
+        return { ok: false, error: res.error ?? "Handoff packet staging failed", packet: null, manifest_markdown: null, bundle_path: null, attachments: [] }
+      }
+      return mapHandoffFromDaemon(res.data, input, fsMod, pathMod)
     },
 
     async getOrientChip(input: GetOrientChipInput, caller): Promise<GetOrientChipResponse> {
@@ -636,13 +701,58 @@ export function createDaemonMainBridge(
       if (input.paths && input.paths.length > 0) params.set("paths", input.paths.join(","))
       if (input.maxTokens !== undefined) params.set("max_tokens", String(input.maxTokens))
       const qs = params.toString()
-      const res = await requestDaemonJson(`/api/projects/${encodeURIComponent(input.projectId)}/orient${qs ? `?${qs}` : ""}`, {
+      const res = await requestDaemonJson(`/api/projects/${encodeURIComponent(input.projectId)}/orient${qs ? `?${qs}` : ""}`, { signal: caller.signal })
+      if (!res.ok || !res.data) return { ok: false, error: res.error ?? "Failed to fetch orient chip", payload: null }
+      return mapOrientChipResponse(res.data)
+    },
+
+    async reassignWorkstream(input: ReassignWorkstreamInput, caller): Promise<ReassignWorkstreamResponse> {
+      const res = await requestDaemonJson(`/api/projects/${encodeURIComponent(input.projectId)}/workstreams/reassign`, {
+        method: "POST",
+        body: { run_id: input.runId, workstream_id: input.targetWorkstreamId },
         signal: caller.signal,
       })
-      if (!res.ok || !res.data) {
-        return { ok: false, error: res.error ?? "Failed to fetch orient chip", payload: null }
+      if (!res.ok || !res.data) return { ok: false, error: res.error ?? "Failed to reassign workstream" }
+      void refreshCounts()
+      return mapReassignWorkstreamResponse(res.data)
+    },
+
+    async installSkills(input: InstallSkillsInput, caller): Promise<InstallSkillsResponse> {
+      const targetDir = input.scope === "project" ? await resolveProjectRootForAction(input.projectDir, input.projectId, caller.signal) : null
+      if (input.scope === "project" && !targetDir) {
+        return { ok: false, error: "Project directory is required for project-scoped skill installation", scope: input.scope, installed_count: 0, skills: [] }
       }
-      return mapOrientChipResponse(res.data)
+      const cliArgs = input.scope === "global" ? ["setup-skills", "--global", "--json"] : ["setup-skills", "--project", targetDir!, "--json"]
+      const cliRes = await runCliJson(cliArgs, { signal: caller.signal })
+      if (!cliRes.ok || !cliRes.data) {
+        return { ok: false, error: cliRes.error ?? "Skill installation failed", scope: input.scope, installed_count: 0, skills: [] }
+      }
+      return mapInstallSkillsResponse(cliRes.data, input.scope)
+    },
+
+    async wireHarnesses(input: WireHarnessesInput, caller): Promise<WireHarnessesResponse> {
+      const scope = input.scope ?? "global"
+      const targetDir = scope === "project" ? await resolveProjectRootForAction(input.projectDir, input.projectId, caller.signal) : null
+      if (scope === "project" && !targetDir) {
+        return { ok: false, error: "Project directory is required for project-scoped harness wiring", updated_count: 0, targets: [] }
+      }
+      const cliArgs = ["setup", ...(scope === "global" ? ["--global"] : ["--project", targetDir!]), ...(input.includeOpencode ? ["--include-opencode"] : []), "--json"]
+      const cliRes = await runCliJson(cliArgs, { signal: caller.signal })
+      if (!cliRes.ok || !cliRes.data) {
+        return { ok: false, error: cliRes.error ?? "Harness wiring failed", updated_count: 0, targets: [] }
+      }
+      void refreshCounts()
+      return mapWireHarnessesResponse(cliRes.data)
+    },
+
+    async getEcosystemDiagnostics(input: GetEcosystemDiagnosticsInput, caller): Promise<GetEcosystemDiagnosticsResponse> {
+      const cliArgs = ["doctor", "--ecosystem", ...(input.strict ? ["--strict"] : []), "--home", resolveHomeDir(), "--json"]
+      const cliRes = await runCliJson(cliArgs, { signal: caller.signal, allowNonZeroJson: true })
+      if (!cliRes.ok || !cliRes.data) {
+        const msg = cliRes.error ?? "Ecosystem diagnostics failed"
+        return { ok: false, error: msg, healthy: false, total_objects: 0, checks: [], summary: msg, report: null }
+      }
+      return mapEcosystemDiagnosticsResponse(cliRes.data)
     },
   })
 

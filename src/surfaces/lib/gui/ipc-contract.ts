@@ -40,7 +40,13 @@ export const HubResponseSchema = Schema.Struct({
   projects: Schema.Array(AnyRecordSchema),
   project: Schema.NullOr(AnyRecordSchema),
   worktrees: Schema.Array(AnyRecordSchema),
+  workstreams: Schema.Array(AnyRecordSchema),
   work_units: Schema.Array(AnyRecordSchema),
+  workflow_loops: Schema.Array(AnyRecordSchema),
+  living_artifacts: Schema.Array(AnyRecordSchema),
+  turn_anchors: Schema.Array(AnyRecordSchema),
+  task_dispatches: Schema.Array(AnyRecordSchema),
+  handoff_bundles: Schema.Array(AnyRecordSchema),
   runs: Schema.Array(AnyRecordSchema),
   foreign_run_links: Schema.Array(AnyRecordSchema),
   commit_batches: Schema.Array(AnyRecordSchema),
@@ -50,6 +56,10 @@ export const HubResponseSchema = Schema.Struct({
   receipts: Schema.Array(AnyRecordSchema),
   latest_receipt: Schema.NullOr(AnyRecordSchema),
   receipt_badge: Schema.String,
+  receipt_health: Schema.NullOr(AnyRecordSchema),
+  active_staleness: Schema.String,
+  active_count: Schema.Number,
+  active_only: Schema.Boolean,
   closeout_gate: Schema.NullOr(AnyRecordSchema),
   patterns: Schema.Array(AnyRecordSchema),
   notes: Schema.Array(AnyRecordSchema),
@@ -203,6 +213,23 @@ export const StartDaemonResponseSchema = Schema.Struct({
 })
 export type StartDaemonResponse = typeof StartDaemonResponseSchema.Type
 
+export const SkillPackItemSchema = Schema.Struct({
+  name: Schema.String,
+  installed: Schema.Boolean,
+  up_to_date: Schema.Boolean,
+  target_path: Schema.String,
+})
+export type SkillPackItem = typeof SkillPackItemSchema.Type
+
+export const SkillsReadinessSchema = Schema.Struct({
+  scope: Schema.Literals(["global", "project"]),
+  installed: Schema.Boolean,
+  up_to_date: Schema.Boolean,
+  skills_count: Schema.Number,
+  skills: Schema.Array(SkillPackItemSchema),
+})
+export type SkillsReadiness = typeof SkillsReadinessSchema.Type
+
 export const SetupReadinessResponseSchema = Schema.Struct({
   ok: Schema.Boolean,
   daemonStatus: DaemonStatusSchema,
@@ -225,6 +252,8 @@ export const SetupReadinessResponseSchema = Schema.Struct({
     v1_verified_count: Schema.Number,
     entries: Schema.Array(AnyRecordSchema),
   }),
+  skills: Schema.NullOr(SkillsReadinessSchema),
+  diagnostics: Schema.optional(Schema.NullOr(AnyRecordSchema)),
 })
 export type SetupReadinessResponse = typeof SetupReadinessResponseSchema.Type
 
@@ -248,14 +277,37 @@ export const RunImpactedTestsResponseSchema = Schema.Struct({
 })
 export type RunImpactedTestsResponse = typeof RunImpactedTestsResponseSchema.Type
 
+export const StageHandoffAttachmentInputSchema = Schema.Struct({
+  name: Schema.optional(Schema.String),
+  mime: Schema.optional(Schema.NullOr(Schema.String)),
+  path: Schema.String,
+})
+export type StageHandoffAttachmentInput = typeof StageHandoffAttachmentInputSchema.Type
+
+export const StageHandoffAttachmentSchema = Schema.Struct({
+  sha256: Schema.String,
+  fileUri: Schema.String,
+  filename: Schema.String,
+  mime: Schema.String,
+  exists: Schema.Boolean,
+  supported: Schema.Boolean,
+})
+export type StageHandoffAttachment = typeof StageHandoffAttachmentSchema.Type
+
 export const StageHandoffPacketInputSchema = Schema.Struct({
   projectId: Schema.String,
   workUnitId: Schema.optional(Schema.NullOr(Schema.String)),
+  workstreamId: Schema.optional(Schema.NullOr(Schema.String)),
   targetHarness: Schema.optional(Schema.NullOr(Schema.String)),
   createSuccessorRun: Schema.optional(Schema.Boolean),
   sourceRunId: Schema.optional(Schema.NullOr(Schema.String)),
   goal: Schema.optional(Schema.NullOr(Schema.String)),
   modelRef: Schema.optional(Schema.NullOr(Schema.String)),
+  attachments: Schema.optional(Schema.Array(StageHandoffAttachmentInputSchema)),
+  draftText: Schema.optional(Schema.NullOr(Schema.String)),
+  stageFrom: Schema.optional(Schema.NullOr(Schema.String)),
+  stageTo: Schema.optional(Schema.NullOr(Schema.String)),
+  triggerSignal: Schema.optional(Schema.NullOr(Schema.String)),
 })
 export type StageHandoffPacketInput = typeof StageHandoffPacketInputSchema.Type
 
@@ -263,7 +315,11 @@ export const StageHandoffPacketResponseSchema = Schema.Struct({
   ok: Schema.Boolean,
   error: Schema.optional(Schema.NullOr(Schema.String)),
   project_id: Schema.optional(Schema.String),
+  handoff_id: Schema.optional(Schema.NullOr(Schema.String)),
   packet: Schema.NullOr(AnyRecordSchema),
+  manifest_markdown: Schema.NullOr(Schema.String),
+  bundle_path: Schema.NullOr(Schema.String),
+  attachments: Schema.Array(StageHandoffAttachmentSchema),
   successor_run_id: Schema.optional(Schema.NullOr(Schema.String)),
   supersedes_run_id: Schema.optional(Schema.NullOr(Schema.String)),
 })
@@ -289,6 +345,76 @@ export const GetOrientChipResponseSchema = Schema.Struct({
   payload: Schema.optional(Schema.NullOr(AnyRecordSchema)),
 })
 export type GetOrientChipResponse = typeof GetOrientChipResponseSchema.Type
+
+export const ReassignWorkstreamInputSchema = Schema.Struct({
+  projectId: Schema.String,
+  runId: Schema.String,
+  targetWorkstreamId: Schema.String,
+})
+export type ReassignWorkstreamInput = typeof ReassignWorkstreamInputSchema.Type
+
+export const ReassignWorkstreamResponseSchema = Schema.Struct({
+  ok: Schema.Boolean,
+  error: Schema.optional(Schema.NullOr(Schema.String)),
+  project_id: Schema.optional(Schema.String),
+  run_id: Schema.optional(Schema.String),
+  workstream_id: Schema.optional(Schema.String),
+  canonical_namespace: Schema.optional(Schema.String),
+  assignment_state: Schema.optional(Schema.String),
+  updated_loops: Schema.optional(Schema.Number),
+  updated_commits: Schema.optional(Schema.Number),
+  updated_receipts: Schema.optional(Schema.Number),
+})
+export type ReassignWorkstreamResponse = typeof ReassignWorkstreamResponseSchema.Type
+
+export const InstallSkillsInputSchema = Schema.Struct({
+  scope: Schema.Literals(["global", "project"]),
+  projectId: Schema.optional(Schema.NullOr(Schema.String)),
+  projectDir: Schema.optional(Schema.NullOr(Schema.String)),
+})
+export type InstallSkillsInput = typeof InstallSkillsInputSchema.Type
+
+export const InstallSkillsResponseSchema = Schema.Struct({
+  ok: Schema.Boolean,
+  error: Schema.optional(Schema.NullOr(Schema.String)),
+  scope: Schema.Literals(["global", "project"]),
+  installed_count: Schema.Number,
+  skills: Schema.Array(AnyRecordSchema),
+})
+export type InstallSkillsResponse = typeof InstallSkillsResponseSchema.Type
+
+export const WireHarnessesInputSchema = Schema.Struct({
+  scope: Schema.optional(Schema.Literals(["global", "project"])),
+  projectId: Schema.optional(Schema.NullOr(Schema.String)),
+  projectDir: Schema.optional(Schema.NullOr(Schema.String)),
+  includeOpencode: Schema.optional(Schema.Boolean),
+})
+export type WireHarnessesInput = typeof WireHarnessesInputSchema.Type
+
+export const WireHarnessesResponseSchema = Schema.Struct({
+  ok: Schema.Boolean,
+  error: Schema.optional(Schema.NullOr(Schema.String)),
+  updated_count: Schema.Number,
+  targets: Schema.Array(AnyRecordSchema),
+})
+export type WireHarnessesResponse = typeof WireHarnessesResponseSchema.Type
+
+export const GetEcosystemDiagnosticsInputSchema = Schema.Struct({
+  projectId: Schema.optional(Schema.NullOr(Schema.String)),
+  strict: Schema.optional(Schema.Boolean),
+})
+export type GetEcosystemDiagnosticsInput = typeof GetEcosystemDiagnosticsInputSchema.Type
+
+export const GetEcosystemDiagnosticsResponseSchema = Schema.Struct({
+  ok: Schema.Boolean,
+  error: Schema.optional(Schema.NullOr(Schema.String)),
+  healthy: Schema.Boolean,
+  total_objects: Schema.Number,
+  checks: Schema.Array(AnyRecordSchema),
+  summary: Schema.String,
+  report: Schema.NullOr(AnyRecordSchema),
+})
+export type GetEcosystemDiagnosticsResponse = typeof GetEcosystemDiagnosticsResponseSchema.Type
 
 export const DaemonIpc = Ipc.define({
   id: "hivemind-substrate.daemon",
@@ -328,6 +454,22 @@ export const DaemonIpc = Ipc.define({
     getOrientChip: {
       input: GetOrientChipInputSchema,
       output: GetOrientChipResponseSchema,
+    },
+    reassignWorkstream: {
+      input: ReassignWorkstreamInputSchema,
+      output: ReassignWorkstreamResponseSchema,
+    },
+    installSkills: {
+      input: InstallSkillsInputSchema,
+      output: InstallSkillsResponseSchema,
+    },
+    wireHarnesses: {
+      input: WireHarnessesInputSchema,
+      output: WireHarnessesResponseSchema,
+    },
+    getEcosystemDiagnostics: {
+      input: GetEcosystemDiagnosticsInputSchema,
+      output: GetEcosystemDiagnosticsResponseSchema,
     },
   },
   events: {
