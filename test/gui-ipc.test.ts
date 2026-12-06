@@ -60,9 +60,14 @@ interface TestDaemonIpc extends Ipc<IpcSpec> {
   }
 }
 
-type TestBridgeImpl = {
+interface TestBridgeImpl {
   state(window: number): TestDaemonBridgeState
-  getHub(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; daemonStatus: string; project?: { project_id?: string } | null }>
+  getHub(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{
+    ok: boolean
+    daemonStatus: string
+    projects: Array<Record<string, unknown>>
+    project?: { project_id?: string } | null
+  }>
   queryGraph(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; nodes: unknown[]; tableCounts: { totalRows: number } }>
   runStageAInit(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; project_id?: string }>
   evaluateAutoSplit(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; verdict: string; activeSignals: string[] }>
@@ -463,14 +468,28 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
         if (url.pathname === "/api/projects") {
           return Response.json({
             ok: true,
-            projects: [{ project_id: projectId, name: "demo", canonical_root: "/tmp/demo", active_runs_count: 1, material_dirty_count: 0, init_stage: "B_enriched", receipt_badge: "Verified @ 12345678" }],
+            projects: [
+              {
+                project_id: projectId,
+                name: "demo",
+                canonical_root: "/tmp/demo",
+                default_branch: "main",
+                head_sha: "abcdef123456",
+                active_runs_count: 1,
+                material_dirty_count: 2,
+                noise_dirty_count: 1,
+                init_stage: "B_enriched",
+                latest_receipt: { receipt_id: "rcpt_123456789012", outcome: "pass" },
+                receipt_badge: "Verified @ abcdef12",
+              },
+            ],
           })
         }
         if (url.pathname === `/api/projects/${projectId}/hub`) {
           return Response.json({
             ok: true,
             project: { project_id: projectId, name: "demo", default_branch: "main", last_head_sha: "abcdef123456" },
-            projects: [{ project_id: projectId, name: "demo" }],
+            projects: [{ project_id: projectId, name: "demo", canonical_root: "/tmp/demo", default_branch: "main", last_head_sha: "abcdef123456", init_stage: "B_enriched" }],
             worktrees: [],
             work_units: [],
             runs: [],
@@ -643,6 +662,12 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     const hub = await impl.getHub({ projectId }, caller)
     expect(hub.ok).toBe(true)
     expect(hub.project?.project_id).toBe(projectId)
+    expect(hub.projects.length).toBe(1)
+    expect(hub.projects[0]?.active_runs_count).toBe(1)
+    expect(hub.projects[0]?.receipt_badge).toBe("Verified @ abcdef12")
+    expect(hub.projects[0]?.latest_receipt).toEqual({ receipt_id: "rcpt_123456789012", outcome: "pass" })
+    expect(hub.projects[0]?.head_sha).toBe("abcdef123456")
+    expect(hub.projects[0]?.last_head_sha).toBe("abcdef123456")
 
     const graph = await impl.queryGraph({ projectId, query: "Demo", depth: 2 }, caller)
     expect(graph.ok).toBe(true)

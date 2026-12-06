@@ -211,6 +211,32 @@ function mapAutoSplitResponse(
   }
 }
 
+function mergeProjectSummaries(
+  summaryProjects: readonly Record<string, unknown>[],
+  rawProjects: readonly Record<string, unknown>[],
+): Record<string, unknown>[] {
+  const rawById = new Map<string, Record<string, unknown>>()
+  for (const raw of rawProjects) {
+    const id = str(raw, "project_id")
+    if (id) rawById.set(id, raw)
+  }
+  const seen = new Set<string>()
+  const merged: Record<string, unknown>[] = []
+  for (const sp of summaryProjects) {
+    const id = str(sp, "project_id")
+    const raw = id ? rawById.get(id) : undefined
+    if (id) seen.add(id)
+    merged.push(raw ? { ...raw, ...sp } : sp)
+  }
+  for (const raw of rawProjects) {
+    const id = str(raw, "project_id")
+    if (!id || !seen.has(id)) {
+      merged.push(raw)
+    }
+  }
+  return merged
+}
+
 function formatOrientMarkdown(payload: Record<string, unknown>): string {
   const repo = str(payload, "repo") ?? "repository"
   const branch = str(payload, "branch") ?? "HEAD"
@@ -602,7 +628,7 @@ export function createDaemonMainBridge(
       return {
         ok: true,
         daemonStatus: "running",
-        projects: recs(d, "projects"),
+        projects: mergeProjectSummaries(resolved.projects, recs(d, "projects")),
         project: isRecord(d.project) ? d.project : null,
         worktrees: recs(d, "worktrees"),
         work_units: recs(d, "work_units"),
