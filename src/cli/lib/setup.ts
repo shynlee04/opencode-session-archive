@@ -40,7 +40,7 @@ alwaysApply: true
 # Hivemind Substrate Control Plane
 
 - Call \`hivemind_orient\` at session start (\`mode: "main"\` or \`"subagent"\`) for L0/L1 warm-up with live Git pulse, active workstreams, pitfalls, and rejections.
-- Call \`hivemind_search\` for relevance-gated 4-signal natural-language hybrid recall across Palace Wings, Rooms, and Halls.
+- Call \`hivemind_search\` for relevance-gated hybrid recall across indexed project decisions, sessions, artifacts, and learned patterns.
 - Call \`hivemind_traverse\` (\`mode: "impact"\`) before editing shared modules to check owning contracts, nested AGENTS/GLOSSARY constraints, co-change neighbors, and module test commands.
 - Call \`hivemind_record\` to persist verified checkpoints, architectural decisions, learned patterns, receipts, loop gates, and workstreams.
 `
@@ -599,8 +599,8 @@ interface PlannedSetupWrite {
 }
 
 export function runSetupCommand(args: ParsedCliArgs, homeDirOverride?: string): CliCommandOutcome {
-  if (args.global && args.projectDir) {
-    throw new ValidationError("Specify either --global or --project <dir>, not both", "scope")
+  if (args.global && (args.projectDir || args.local)) {
+    throw new ValidationError("Specify either --global or --local / --project <dir>, not both", "scope")
   }
   if (!args.includeOpencode && args.harnesses.some((h) => h.trim().toLowerCase() === "opencode")) {
     throw new ValidationError(
@@ -610,7 +610,9 @@ export function runSetupCommand(args: ParsedCliArgs, homeDirOverride?: string): 
   }
 
   const homeDir = homeDirOverride?.trim() || process.env.HOME?.trim() || os.homedir()
-  const scope = args.global ? "global" : "project"
+  // Default strictly to global scope so running `hivemind setup` never dirties a Git repo unless --local/--project is requested.
+  const isGlobalScope = !args.projectDir && !args.local
+  const scope = isGlobalScope ? "global" : "project"
   const projectRoot = path.resolve(args.projectDir ?? ".")
   const launcher = resolveLaunchdLauncher(homeDir)
   const { harnesses, explicitDevin } = normalizeSelectedHarnesses(args)
@@ -624,10 +626,10 @@ export function runSetupCommand(args: ParsedCliArgs, homeDirOverride?: string): 
 
   for (const harness of harnesses) {
     if (harness === "gemini") {
-      const mcpPath = args.global
+      const mcpPath = isGlobalScope
         ? path.join(homeDir, ".gemini", "config", "mcp_config.json")
         : path.join(projectRoot, ".agents", "mcp_config.json")
-      const hooksPath = args.global
+      const hooksPath = isGlobalScope
         ? path.join(homeDir, ".gemini", "config", "hooks.json")
         : path.join(projectRoot, ".agents", "hooks.json")
       targetSpecs.push(
@@ -635,17 +637,17 @@ export function runSetupCommand(args: ParsedCliArgs, homeDirOverride?: string): 
         { harness, kind: "hooks", targetPath: hooksPath, transform: (r, p) => mergeGeminiHooksJson(r, p, launcher) },
       )
     } else if (harness === "cursor") {
-      const mcpPath = args.global
+      const mcpPath = isGlobalScope
         ? path.join(homeDir, ".cursor", "mcp.json")
         : path.join(projectRoot, ".cursor", "mcp.json")
-      const hooksPath = args.global
+      const hooksPath = isGlobalScope
         ? path.join(homeDir, ".cursor", "hooks.json")
         : path.join(projectRoot, ".cursor", "hooks.json")
       targetSpecs.push(
         { harness, kind: "mcp", targetPath: mcpPath, transform: (r, p) => mergeMcpServersJson(r, p, homeDir) },
         { harness, kind: "hooks", targetPath: hooksPath, transform: (r, p) => mergeCursorHooksJson(r, p, launcher) },
       )
-      if (!args.global) {
+      if (!isGlobalScope) {
         targetSpecs.push({
           harness,
           kind: "rules",
@@ -654,10 +656,10 @@ export function runSetupCommand(args: ParsedCliArgs, homeDirOverride?: string): 
         })
       }
     } else if (harness === "claude") {
-      const mcpPath = args.global
+      const mcpPath = isGlobalScope
         ? path.join(homeDir, ".claude.json")
         : path.join(projectRoot, ".mcp.json")
-      const settingsPath = args.global
+      const settingsPath = isGlobalScope
         ? path.join(homeDir, ".claude", "settings.json")
         : path.join(projectRoot, ".claude", "settings.json")
       targetSpecs.push(
@@ -665,7 +667,7 @@ export function runSetupCommand(args: ParsedCliArgs, homeDirOverride?: string): 
         { harness, kind: "hooks", targetPath: settingsPath, transform: (r, p) => mergeClaudeSettingsJson(r, p, launcher) },
       )
     } else if (harness === "codex") {
-      const tomlPath = args.global
+      const tomlPath = isGlobalScope
         ? path.join(homeDir, ".codex", "config.toml")
         : path.join(projectRoot, ".codex", "config.toml")
       targetSpecs.push({
@@ -675,7 +677,7 @@ export function runSetupCommand(args: ParsedCliArgs, homeDirOverride?: string): 
         transform: (r, p) => validateAndMergeCodexToml(r, p, launcher),
       })
     } else if (harness === "devin") {
-      if (args.global) {
+      if (isGlobalScope) {
         targetSpecs.push({
           harness,
           kind: "mcp",
@@ -691,7 +693,7 @@ export function runSetupCommand(args: ParsedCliArgs, homeDirOverride?: string): 
         })
       }
     } else if (harness === "opencode") {
-      const baseDir = args.global ? path.join(homeDir, ".config", "opencode") : projectRoot
+      const baseDir = isGlobalScope ? path.join(homeDir, ".config", "opencode") : projectRoot
       const jsoncPath = path.join(baseDir, "opencode.jsonc")
       const jsonPath = path.join(baseDir, "opencode.json")
       const ocTarget = existsSync(jsoncPath) ? jsoncPath : jsonPath

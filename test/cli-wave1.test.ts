@@ -1557,4 +1557,265 @@ describe("E31-05 Wave 1 CLI & bundled skill", () => {
     expect(existsSync(path.join(lbJson.path, "bin", "hivemind.mjs"))).toBe(true)
     expect(existsSync(path.join(lbJson.path, "skills", "hivemind-loop-and-memory", "SKILL.md"))).toBe(true)
   })
+
+  test("E46-04 Step 6: unified record-ops parity, Antigravity SessionStart 0 Commit undefined, global-default setup, install --skip-opencode, run stdout/flags & doctor --fix", async () => {
+    const hivemindHome = makeTempDir("hm-e46-s6-home-")
+    const fakeUserHome = makeTempDir("hm-e46-s6-user-")
+    const repo = initGitRepo(makeTempDir("hm-e46-s6-repo-"))
+    commitFile(repo, "src/lib.ts", "export const v = 1\n", "feat: seed lib")
+
+    // 1. Default `hivemind setup` defaults strictly to --global -> 0 untracked files in clean git repo!
+    const origCwd = process.cwd()
+    try {
+      process.chdir(repo)
+      const defaultSetup = await runCli(["setup", "--json"], { homeDir: fakeUserHome, hivemindHome })
+      expect(defaultSetup.exitCode).toBe(0)
+      const setupParsed = JSON.parse(defaultSetup.stdout) as { scope: string; targets: Array<{ path: string }> }
+      expect(setupParsed.scope).toBe("global")
+      expect(setupParsed.targets.every((t) => t.path.startsWith(fakeUserHome))).toBe(true)
+      const gitStatusProc = Bun.spawnSync(["git", "status", "--porcelain"], { cwd: repo, stdout: "pipe" })
+      expect(gitStatusProc.stdout.toString("utf8").trim()).toBe("")
+    } finally {
+      process.chdir(origCwd)
+    }
+
+    // 2. bin/install.mjs --skip-opencode skips writing opencode.json(c) while wiring standalone setup + skills
+    const projSkipOc = makeTempDir("hm-e46-s6-skipoc-")
+    const skipOcProc = Bun.spawnSync(
+      ["node", path.join(REPO_ROOT, "bin/install.mjs"), "--project", projSkipOc, "--skip-opencode"],
+      { cwd: REPO_ROOT, env: { ...process.env, HOME: fakeUserHome }, stdout: "pipe", stderr: "pipe" },
+    )
+    expect(skipOcProc.exitCode).toBe(0)
+    expect(existsSync(path.join(projSkipOc, "opencode.json"))).toBe(false)
+    expect(existsSync(path.join(projSkipOc, "opencode.jsonc"))).toBe(false)
+    expect(existsSync(path.join(projSkipOc, ".agents", "skills", "hivemind-loop-and-memory", "SKILL.md"))).toBe(true)
+
+    // 3. `hivemind run bun --version` passes --version verbatim and streams stdout on success!
+    const runVer = await runCli(["run", "--repo", repo, "bun", "--version"], { hivemindHome })
+    expect(runVer.exitCode).toBe(0)
+    expect(runVer.stdout).toMatch(/\d+\.\d+\.\d+/)
+
+    // 4. Unified record-ops parity (scope:"loop", workflow_init.target_modules, --workstream, loop_gate.gate_status, workstream_reassign.to_workstream_id)
+    const initRes = await runCli(["init", "--repo", repo, "--json"], { hivemindHome })
+    expect(initRes.exitCode).toBe(0)
+
+    const wfInit = await runCli(
+      [
+        "record",
+        "--repo",
+        repo,
+        "--kind",
+        "workflow_init",
+        "--payload",
+        JSON.stringify({ workflow_contract_tier: "1_standardized", target_modules: ["src"], summary: "Init with modules" }),
+        "--json",
+      ],
+      { hivemindHome },
+    )
+    expect(wfInit.exitCode).toBe(0)
+
+    const ws1Res = await runCli(
+      [
+        "record",
+        "--repo",
+        repo,
+        "--kind",
+        "workstream",
+        "--payload",
+        JSON.stringify({ slug: "ws-alpha", title: "Alpha stream", kind: "feature", current_stage: "implement" }),
+        "--json",
+      ],
+      { hivemindHome },
+    )
+    expect(ws1Res.exitCode).toBe(0)
+    const ws1Id = (JSON.parse(ws1Res.stdout) as { id: string }).id
+
+    const ws2Res = await runCli(
+      [
+        "record",
+        "--repo",
+        repo,
+        "--kind",
+        "workstream",
+        "--payload",
+        JSON.stringify({ slug: "ws-beta", title: "Beta stream", kind: "feature", current_stage: "verify" }),
+        "--json",
+      ],
+      { hivemindHome },
+    )
+    expect(ws2Res.exitCode).toBe(0)
+    const ws2Id = (JSON.parse(ws2Res.stdout) as { id: string }).id
+
+    // scope: "loop" accepted on decision/retro + --workstream honored
+    const loopDecision = await runCli(
+      [
+        "record",
+        "--repo",
+        repo,
+        "--kind",
+        "decision",
+        "--workstream",
+        ws1Id,
+        "--scope",
+        "loop",
+        "--summary",
+        "Keep loop decisions bound cleanly",
+        "--json",
+      ],
+      { hivemindHome },
+    )
+    expect(loopDecision.exitCode).toBe(0)
+
+    // Seed an execution_run + workflow_loop + stale inactive workstream + non-living artifact row to verify loop_gate.gate_status, workstream_reassign.to_workstream_id, and doctor --fix!
+    const { openControlPlaneStore, checkpointAndClose, runImmediate } = await import("../src/store/index.ts")
+    const db = openControlPlaneStore({ homeDir: hivemindHome })
+    const projId = (db.query("SELECT project_id FROM project LIMIT 1").get() as { project_id: string }).project_id
+    const now = Date.now()
+    const oldTs = now - 20 * 24 * 60 * 60 * 1000
+    runImmediate(db, () => {
+      db.query(
+        `INSERT INTO execution_run (run_id, project_id, workstream_id, root_run_id, depth, harness, driver, mode, role, native_uri, title, status, created_at, active_started_at, last_event_at, duration_ms, start_head_sha, end_head_sha)
+         VALUES (?, ?, ?, ?, 0, 'opencode', 'opencode', 'interactive', 'lead', 'opencode://session/ses_s6', 'S6 test run', 'idle', ?, ?, ?, 1000, NULL, NULL)`,
+      ).run("run_opencode_s6000001", projId, ws1Id, "run_opencode_s6000001", now - 5_000, now - 5_000, now - 4_000)
+      db.query(
+        `INSERT INTO workflow_loop (workflow_loop_id, root_loop_id, project_id, workstream_id, primary_run_id, loop_kind, orchestration_pattern, intent_class, stage, exit_gate_status, preflight_gate_status, started_at, updated_at, duration_ms)
+         VALUES (?, ?, ?, ?, ?, 'implement', 'interactive', 'slice_implementation', 'implement', 'open', 'none', ?, ?, 0)`,
+      ).run("loop_s6_001", "loop_s6_001", projId, ws1Id, "run_opencode_s6000001", now - 4_000, now - 4_000)
+      db.query(
+        `INSERT INTO workstream (workstream_id, project_id, slug, kind, title, current_stage, status, assignment_state, started_at, last_active_at, updated_at, duration_ms)
+         VALUES (?, ?, 'ancient-stale', 'feature', 'Ancient stale stream', 'implement', 'active', 'confirmed', ?, ?, ?, 0)`,
+      ).run("ws_ancient_s6000001", projId, oldTs, oldTs, oldTs)
+      db.query(
+        `INSERT INTO living_artifact (artifact_id, project_id, rel_path, artifact_family, artifact_subtype, title, lifecycle_status, fact_verdict, content_sha256, created_at, updated_at)
+         VALUES (?, ?, '.agents/skills/junk/SKILL.md', 'constitution', 'agents_guide', 'Junk Skill', 'active', 'GROUNDED', 'abc', ?, ?)`,
+      ).run("art_junk_s6000001", projId, now, now)
+      db.query(
+        `INSERT INTO living_artifact (artifact_id, project_id, rel_path, artifact_family, artifact_subtype, title, lifecycle_status, fact_verdict, content_sha256, created_at, updated_at)
+         VALUES (?, ?, 'docs/TICKET-FORMAT.md', 'ticket', 'ticket', 'Template', 'active', 'GROUNDED', 'def', ?, ?)`,
+      ).run("art_tmpl_s6000002", projId, now, now)
+    })
+    checkpointAndClose(db)
+
+    // loop_gate accepts gate_status alias
+    const gateRes = await runCli(
+      [
+        "record",
+        "--repo",
+        repo,
+        "--kind",
+        "loop_gate",
+        "--payload",
+        JSON.stringify({ workflow_loop_id: "loop_s6_001", gate_status: "passed" }),
+        "--json",
+      ],
+      { hivemindHome },
+    )
+    expect(gateRes.exitCode).toBe(0)
+
+    // workstream_reassign accepts to_workstream_id alias
+    const reassignRes = await runCli(
+      [
+        "record",
+        "--repo",
+        repo,
+        "--kind",
+        "workstream_reassign",
+        "--payload",
+        JSON.stringify({ run_id: "run_opencode_s6000001", to_workstream_id: ws2Id }),
+        "--json",
+      ],
+      { hivemindHome },
+    )
+    expect(reassignRes.exitCode).toBe(0)
+
+    // 5. Idempotent doctor --fix closes ancient workstream & purges non-living artifacts WITHOUT deleting retrospective_note
+    const fix1 = await runCli(["doctor", "--fix", "--json"], { hivemindHome })
+    expect(fix1.exitCode).toBe(0)
+    const fix1Json = JSON.parse(fix1.stdout) as {
+      fix: { closed_workstreams: number; purged_non_living_artifacts: number }
+    }
+    expect(fix1Json.fix.closed_workstreams).toBeGreaterThanOrEqual(1)
+    expect(fix1Json.fix.purged_non_living_artifacts).toBe(2)
+
+    const fix2 = await runCli(["doctor", "--fix", "--json"], { hivemindHome })
+    expect(fix2.exitCode).toBe(0)
+    const fix2Json = JSON.parse(fix2.stdout) as {
+      fix: { closed_workstreams: number; purged_non_living_artifacts: number }
+    }
+    expect(fix2Json.fix.closed_workstreams).toBe(0)
+    expect(fix2Json.fix.purged_non_living_artifacts).toBe(0)
+
+    const verifyDb = openControlPlaneStore({ homeDir: hivemindHome })
+    try {
+      const notesCount = Number(
+        (verifyDb.query("SELECT COUNT(*) AS cnt FROM retrospective_note WHERE project_id = ?").get(projId) as { cnt: number }).cnt,
+      )
+      expect(notesCount).toBeGreaterThanOrEqual(1)
+    } finally {
+      checkpointAndClose(verifyDb)
+    }
+
+    // 6. Antigravity SessionStart hook emits 0 "- Commit undefined: undefined"
+    const agyHook = await runCli(["hook", "antigravity"], {
+      hivemindHome,
+      stdinText: JSON.stringify({ workspacePaths: [repo] }),
+    })
+    expect(agyHook.exitCode).toBe(0)
+    expect(agyHook.stdout).not.toContain("undefined")
+  })
+
+  test("E46-04 Rem-S2: offline hivemind run scrubs command and bounds/scrubs stdout & stderr to 16 KiB", async () => {
+    const hivemindHome = makeTempDir("hm-cli-rem-s2-home-")
+    const repo = initGitRepo(makeTempDir("hm-cli-rem-s2-repo-"))
+    commitFile(repo, "src/index.ts", "export const ok = true\n", "feat: init")
+
+    const fakeGh = "ghp_abcdef1234567890abcdef1234567890abcd"
+    const fakeSk = "sk-abcdef1234567890ABCDEFGHIJKLMNOPQRST"
+    const script = [
+      `process.stdout.write("OUT=${fakeGh} " + "A".repeat(25_000))`,
+      `process.stderr.write("ERR=${fakeSk} " + "B".repeat(25_000))`,
+    ].join("; ")
+
+    const res = await runCli(
+      [
+        "run",
+        "--repo",
+        repo,
+        "--json",
+        "--",
+        process.execPath,
+        "-e",
+        script,
+        `--token=${fakeGh}`,
+      ],
+      { hivemindHome },
+    )
+    expect(res.exitCode).toBe(0)
+    const parsed = JSON.parse(res.stdout) as {
+      ok: boolean
+      command: string
+      stdout: string
+      stderr: string
+    }
+    expect(parsed.ok).toBe(true)
+    expect(parsed.command).not.toContain(fakeGh)
+    expect(parsed.stdout).not.toContain(fakeGh)
+    expect(parsed.stderr).not.toContain(fakeSk)
+    expect(parsed.stdout.length).toBeLessThanOrEqual(16_500)
+    expect(parsed.stderr.length).toBeLessThanOrEqual(16_500)
+
+    const roDb = openReadOnlyControlPlane(path.join(hivemindHome, "control-plane.sqlite"))!
+    try {
+      const rows = roDb.query("SELECT command, output_excerpt FROM verification_receipt").all() as Array<{
+        command: string
+        output_excerpt: string
+      }>
+      expect(rows.length).toBe(1)
+      expect(rows[0]!.command).not.toContain(fakeGh)
+      expect(rows[0]!.output_excerpt).not.toContain(fakeGh)
+      expect(rows[0]!.output_excerpt).not.toContain(fakeSk)
+    } finally {
+      closeReadOnlyControlPlane(roDb)
+    }
+  })
 })

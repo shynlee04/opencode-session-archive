@@ -1,52 +1,51 @@
 import type { Database } from "bun:sqlite"
+import { randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import {
-  type LivingArtifactRecord,
-  type ModuleNodeRecord,
-  type PalaceHall,
-  type LearnedPatternRecord,
-  type RetrospectiveNoteRecord,
-} from "../../core/index.ts"
-import { sha256Hex } from "../../core/crypto.ts"
-import {
   checkpointAndClose,
-  enqueueMemoryChunks,
   fetchPendingMemoryChunks,
   markMemoryChunksEmbedded,
   openVectorPalaceStore,
   quantizeNormalizedVectorInt8,
-  queryHandoffBundles,
-  queryLivingArtifacts,
-  queryModuleHierarchy,
-  queryTaskDispatchesIndexed,
-  queryTurnAnchorsIndexed,
-  queryWorkflowLoopTree,
-  queryWorkstreamsByProject,
+  requeueMismatchedEmbedModel,
   resolveHivemindHome,
   resolveVectorDbPath,
-  upsertE4FtsEntriesBatch,
-  type E4FtsEntityKind,
-  type MemoryChunkEnqueueInput,
 } from "../../store/index.ts"
+import { collectProjectMemoryChunks, enqueueProjectMemoryChunks } from "./memory-chunks.ts"
 
-export const EMBEDDER_DIM = 384
+import {
+  EMBEDDER_DIM,
+  FALLBACK_EMBEDDER_ID,
+  LOCAL_DENSE_EMBEDDER_ID,
+  createLocalDenseFallbackEmbedder,
+  createOfflineFallbackEmbedder,
+  normalizeL2Vector,
+  vectorizeLocalDense384,
+  type LocalEmbedder,
+} from "./local-dense-embedder.ts"
+
+export {
+  EMBEDDER_DIM,
+  FALLBACK_EMBEDDER_ID,
+  LOCAL_DENSE_EMBEDDER_ID,
+  collectProjectMemoryChunks,
+  createLocalDenseFallbackEmbedder,
+  createOfflineFallbackEmbedder,
+  enqueueProjectMemoryChunks,
+  normalizeL2Vector,
+  vectorizeLocalDense384,
+  type LocalEmbedder,
+}
+
 export const DEFAULT_ONNX_MODEL_ID = "onnx:all-MiniLM-L6-v2-int8"
-export const FALLBACK_EMBEDDER_ID = "fallback:trigram-sparse"
 export const DEFAULT_ONNX_HF_REPO = "Xenova/all-MiniLM-L6-v2"
 export const DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 export const DEFAULT_OLLAMA_MODEL = "all-minilm"
 
 export type EmbedderPreference = "auto" | "onnx" | "ollama" | "none"
-
-export interface LocalEmbedder {
-  readonly id: string
-  readonly dim: number
-  readonly available: boolean
-  embedBatch(texts: readonly string[]): Promise<readonly Float32Array[]>
-}
 
 export interface CreateLocalEmbedderOptions {
   readonly mode?: EmbedderPreference
@@ -80,6 +79,8 @@ export interface ProcessPendingEmbeddingsOptions {
   readonly wingProjectId?: string
   readonly batchSize?: number
   readonly yieldMs?: number
+  readonly skipRequeue?: boolean
+  readonly runSerialWrite?: <T>(fn: () => T | Promise<T>) => Promise<T>
 }
 
 export interface ProcessPendingEmbeddingsResult {
@@ -128,6 +129,59 @@ interface TokenizersModuleLike {
 }
 
 const daemonVectorDbs = new WeakMap<Database, Database>()
+const embedderCacheResetListeners = new Set<() => void>()
+
+export function registerEmbedderCacheReset(listener: () => void): () => void {
+  embedderCacheResetListeners.add(listener)
+  return () => {
+    embedderCacheResetListeners.delete(listener)
+  }
+}
+
+export function invalidateCachedEmbedders(): void {
+  for (const listener of embedderCacheResetListeners) {
+    try {
+      listener()
+    } catch {
+      // intentional: cache reset listeners must never throw during embedder invalidation
+    }
+  }
+}
+
+export interface VectorChunkCounts {
+  readonly total_chunks: number
+  readonly with_vec: number
+  readonly dominant_model: string | null
+}
+
+export function readVectorChunkCounts(vecDb: Database | null): VectorChunkCounts {
+  if (!vecDb) return { total_chunks: 0, with_vec: 0, dominant_model: null }
+  try {
+    const agg = vecDb
+      .query(
+        "SELECT COUNT(*) AS total_chunks, SUM(CASE WHEN vec IS NOT NULL THEN 1 ELSE 0 END) AS with_vec FROM memory_chunk",
+      )
+      .get() as { total_chunks?: number; with_vec?: number } | null
+    const modelRow = vecDb
+      .query(
+        "SELECT embed_model FROM memory_chunk WHERE vec IS NOT NULL AND embed_model IS NOT NULL GROUP BY embed_model ORDER BY COUNT(*) DESC LIMIT 1",
+      )
+      .get() as { embed_model?: string | null } | null
+    return {
+      total_chunks: Number(agg?.total_chunks ?? 0),
+      with_vec: Number(agg?.with_vec ?? 0),
+      dominant_model: modelRow?.embed_model ?? null,
+    }
+  } catch {
+    // intentional: missing/uninitialized vector table reports zero chunks cleanly
+    return { total_chunks: 0, with_vec: 0, dominant_model: null }
+  }
+}
+
+export function hasCachedOnnxModelArtifacts(homeDir?: string, modelsDirOverride?: string): boolean {
+  const modelsDir = resolveModelsCacheDir(homeDir, modelsDirOverride)
+  return findCachedOnnxArtifacts(modelsDir) !== null
+}
 
 export function getOrOpenDaemonVectorDb(cpDb: Database, homeDir?: string): Database {
   const existing = daemonVectorDbs.get(cpDb)
@@ -163,25 +217,6 @@ export function closeDaemonVectorDb(cpDb: Database): void {
 export function resolveModelsCacheDir(homeDir?: string, modelsDirOverride?: string): string {
   if (modelsDirOverride?.trim()) return path.resolve(modelsDirOverride.trim())
   return path.join(resolveHivemindHome(homeDir), "models", "Xenova--all-MiniLM-L6-v2")
-}
-
-export function normalizeL2Vector(raw: Float32Array, targetDim = EMBEDDER_DIM): Float32Array {
-  const out = new Float32Array(targetDim)
-  const copyLen = Math.min(raw.length, targetDim)
-  let normSq = 0
-  for (let i = 0; i < copyLen; i += 1) {
-    const val = raw[i]!
-    const finite = Number.isFinite(val) ? val : 0
-    out[i] = finite
-    normSq += finite * finite
-  }
-  const norm = Math.sqrt(normSq)
-  if (norm > 0) {
-    for (let i = 0; i < targetDim; i += 1) {
-      out[i] = out[i]! / norm
-    }
-  }
-  return out
 }
 
 function parseEmbedderPreference(override?: EmbedderPreference): EmbedderPreference {
@@ -390,17 +425,6 @@ async function tryCreateOllamaEmbedder(options: CreateLocalEmbedderOptions, expl
   }
 }
 
-export function createOfflineFallbackEmbedder(): LocalEmbedder {
-  return {
-    id: FALLBACK_EMBEDDER_ID,
-    dim: EMBEDDER_DIM,
-    available: false,
-    async embedBatch(texts: readonly string[]): Promise<readonly Float32Array[]> {
-      return texts.map(() => new Float32Array(EMBEDDER_DIM))
-    },
-  }
-}
-
 export async function createLocalEmbedder(options: CreateLocalEmbedderOptions = {}): Promise<LocalEmbedder> {
   if (options.customEmbedder) return options.customEmbedder
 
@@ -422,7 +446,17 @@ export async function createLocalEmbedder(options: CreateLocalEmbedderOptions = 
     if (ollama) return ollama
   }
 
-  return createOfflineFallbackEmbedder()
+  return createLocalDenseFallbackEmbedder()
+}
+
+const HF_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+const inflightPrefetches = new Map<string, Promise<PrefetchOnnxModelResult>>()
+const inflightEmbedBatches = new WeakMap<Database, Promise<ProcessPendingEmbeddingsResult>>()
+
+export function isValidOnnxHfRepo(repo: string): boolean {
+  const trimmed = repo.trim()
+  if (!HF_REPO_RE.test(trimmed)) return false
+  return !trimmed.includes("..")
 }
 
 export async function prefetchOnnxModel(
@@ -441,319 +475,92 @@ export async function prefetchOnnxModel(
   }
 
   const repo = options.repo?.trim() || DEFAULT_ONNX_HF_REPO
-  const fetchFn = options.fetchImpl ?? fetch
-  const timeoutMs = Math.max(500, options.timeoutMs ?? 30_000)
-  const artifacts: ReadonlyArray<{ readonly remote: string; readonly local: string }> = [
-    { remote: "onnx/model_quantized.onnx", local: "model_quantized.onnx" },
-    { remote: "tokenizer.json", local: "tokenizer.json" },
-    { remote: "tokenizer_config.json", local: "tokenizer_config.json" },
-    { remote: "config.json", local: "config.json" },
-  ]
-
-  mkdirSync(modelsDir, { recursive: true, mode: 0o700 })
-  const writtenFiles: string[] = []
-
-  try {
-    for (const item of artifacts) {
-      const dstPath = path.join(modelsDir, item.local)
-      if (existsSync(dstPath)) {
-        writtenFiles.push(dstPath)
-        continue
-      }
-      const url = `https://huggingface.co/${repo}/resolve/main/${item.remote}`
-      const res = await fetchFn(url, {
-        method: "GET",
-        signal: AbortSignal.timeout(timeoutMs),
-      })
-      if (!res.ok) {
-        return {
-          ok: false,
-          modelsDir,
-          cached: false,
-          files: writtenFiles,
-          error: `HTTP ${res.status} fetching ${item.remote}`,
-        }
-      }
-      const bytes = new Uint8Array(await res.arrayBuffer())
-      const tmpPath = `${dstPath}.tmp-${process.pid}-${Date.now()}`
-      try {
-        writeFileSync(tmpPath, bytes, { mode: 0o600 })
-        renameSync(tmpPath, dstPath)
-      } catch (err) {
-        try {
-          unlinkSync(tmpPath)
-        } catch {
-          // intentional: clean up failed atomic model write temp file
-        }
-        throw err
-      }
-      writtenFiles.push(dstPath)
-    }
-    return { ok: true, modelsDir, cached: false, files: writtenFiles }
-  } catch (err) {
+  if (!isValidOnnxHfRepo(repo)) {
     return {
       ok: false,
       modelsDir,
       cached: false,
-      files: writtenFiles,
-      error: err instanceof Error ? err.message : String(err),
+      files: [],
+      error: `Invalid HuggingFace repo identifier "${repo}"`,
     }
   }
+
+  const dedupKey = `${modelsDir}\0${repo}`
+  const existingInflight = !options.fetchImpl ? inflightPrefetches.get(dedupKey) : undefined
+  if (existingInflight) return existingInflight
+
+  const runPrefetch = async (): Promise<PrefetchOnnxModelResult> => {
+    const fetchFn = options.fetchImpl ?? fetch
+    const timeoutMs = Math.max(500, options.timeoutMs ?? 30_000)
+    const artifacts: ReadonlyArray<{ readonly remote: string; readonly local: string }> = [
+      { remote: "onnx/model_quantized.onnx", local: "model_quantized.onnx" },
+      { remote: "tokenizer.json", local: "tokenizer.json" },
+      { remote: "tokenizer_config.json", local: "tokenizer_config.json" },
+      { remote: "config.json", local: "config.json" },
+    ]
+
+    mkdirSync(modelsDir, { recursive: true, mode: 0o700 })
+    const writtenFiles: string[] = []
+
+    try {
+      for (const item of artifacts) {
+        const dstPath = path.join(modelsDir, item.local)
+        if (existsSync(dstPath)) {
+          writtenFiles.push(dstPath)
+          continue
+        }
+        const url = `https://huggingface.co/${repo}/resolve/main/${item.remote}`
+        const res = await fetchFn(url, {
+          method: "GET",
+          signal: AbortSignal.timeout(timeoutMs),
+        })
+        if (!res.ok) {
+          return {
+            ok: false,
+            modelsDir,
+            cached: false,
+            files: writtenFiles,
+            error: `HTTP ${res.status} fetching ${item.remote}`,
+          }
+        }
+        const bytes = new Uint8Array(await res.arrayBuffer())
+        const tmpPath = `${dstPath}.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}`
+        try {
+          writeFileSync(tmpPath, bytes, { mode: 0o600 })
+          renameSync(tmpPath, dstPath)
+        } catch (err) {
+          try {
+            unlinkSync(tmpPath)
+          } catch {
+            // intentional: clean up failed atomic model write temp file
+          }
+          throw err
+        }
+        writtenFiles.push(dstPath)
+      }
+      return { ok: true, modelsDir, cached: false, files: writtenFiles }
+    } catch (err) {
+      return {
+        ok: false,
+        modelsDir,
+        cached: false,
+        files: writtenFiles,
+        error: err instanceof Error ? err.message : String(err),
+      }
+    }
+  }
+
+  const promise = runPrefetch()
+  if (!options.fetchImpl) {
+    inflightPrefetches.set(dedupKey, promise)
+    void promise.finally(() => {
+      if (inflightPrefetches.get(dedupKey) === promise) inflightPrefetches.delete(dedupKey)
+    })
+  }
+  return promise
 }
 
-function safeJoinArray(rawJson: string): string {
-  try {
-    const parsed = JSON.parse(rawJson)
-    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string").join(" ") : ""
-  } catch {
-    // intentional: malformed JSON array falls back to empty drawer text
-    return ""
-  }
-}
-
-export function collectProjectMemoryChunks(db: Database, projectId: string): MemoryChunkEnqueueInput[] {
-  const chunks: MemoryChunkEnqueueInput[] = []
-  const ftsEntries: Array<{
-    readonly entityId: string
-    readonly entityKind: E4FtsEntityKind
-    readonly projectId: string
-    readonly title: string
-    readonly body: string
-    readonly paths: string
-  }> = []
-
-  const modules = queryModuleHierarchy(db, projectId, false) as ModuleNodeRecord[]
-  const rootRoomId = modules.find((m) => m.root_path === ".")?.module_id ?? modules[0]?.module_id ?? projectId
-
-  for (const mod of modules) {
-    const text = `Module ${mod.name} (${mod.kind}/${mod.language_primary}) ${mod.root_path} ${safeJoinArray(mod.entrypoints_json)} ${safeJoinArray(mod.test_commands_json)}`.trim()
-    chunks.push({
-      wingProjectId: projectId,
-      roomId: mod.module_id,
-      hall: "code_contracts",
-      entityKind: "module_node",
-      entityId: mod.module_id,
-      chunkSeq: 0,
-      drawerText: text,
-      contentFingerprint: sha256Hex(text),
-      stalenessVerdict: "VALID",
-      conflictState: "NONE",
-    })
-  }
-
-  const artifacts = queryLivingArtifacts(db, { projectId, limit: 250 }) as LivingArtifactRecord[]
-  for (const art of artifacts) {
-    const hall: PalaceHall = art.artifact_family === "domain_vocabulary" ? "glossary_terms" : "living_artifacts"
-    const text = `${art.title} [${art.artifact_family}/${art.artifact_subtype}] ${art.rel_path} (${art.fact_verdict})`.trim()
-    chunks.push({
-      wingProjectId: projectId,
-      roomId: art.owning_module_id ?? art.workstream_id ?? rootRoomId,
-      hall,
-      entityKind: "living_artifact",
-      entityId: art.artifact_id,
-      chunkSeq: 0,
-      drawerText: text,
-      contentFingerprint: sha256Hex(`${art.content_sha256}\0${art.title}\0${art.fact_verdict}`),
-      stalenessVerdict: art.staleness_verdict,
-      conflictState: art.conflict_state,
-      validFrom: art.created_at,
-      validTo: art.lifecycle_status === "superseded" || art.lifecycle_status === "archived" ? art.updated_at : null,
-    })
-  }
-
-  const workstreams = queryWorkstreamsByProject(db, { projectId, limit: 100 })
-  for (const ws of workstreams) {
-    const text = `Workstream ${ws.title} (${ws.slug}) stage=${ws.current_stage} status=${ws.status} ${ws.external_ref ?? ""}`.trim()
-    chunks.push({
-      wingProjectId: projectId,
-      roomId: ws.workstream_id,
-      hall: "loops_gates",
-      entityKind: "workstream",
-      entityId: ws.workstream_id,
-      chunkSeq: 0,
-      drawerText: text,
-      contentFingerprint: sha256Hex(text),
-      stalenessVerdict: ws.staleness_verdict,
-      conflictState: ws.conflict_state,
-      validFrom: ws.started_at,
-      validTo: ws.status === "superseded" ? ws.updated_at : null,
-    })
-  }
-
-  const loops = queryWorkflowLoopTree(db, { projectId, limit: 150 })
-  for (const loop of loops) {
-    const text = `Loop ${loop.loop_kind} (${loop.orchestration_pattern}) ${loop.intent_class} stage=${loop.stage} gate=${loop.exit_gate_status} ${loop.next_continuation_target ?? ""}`.trim()
-    chunks.push({
-      wingProjectId: projectId,
-      roomId: loop.workstream_id ?? rootRoomId,
-      hall: "loops_gates",
-      entityKind: "workflow_loop",
-      entityId: loop.workflow_loop_id,
-      chunkSeq: 0,
-      drawerText: text,
-      contentFingerprint: sha256Hex(text),
-      stalenessVerdict: loop.staleness_verdict,
-      conflictState: loop.conflict_state,
-      validFrom: loop.started_at,
-      validTo: null,
-    })
-  }
-
-  const turns = queryTurnAnchorsIndexed(db, { projectId, limit: 200 })
-  for (const turn of turns) {
-    const rejected = safeJoinArray(turn.rejected_claims_json)
-    const text = `Turn ${turn.turn_seq} (${turn.pivot_kind}/${turn.intent_class}): ${turn.intent_summary} ${rejected} ${turn.assistant_outcome_summary}`.trim()
-    chunks.push({
-      wingProjectId: projectId,
-      roomId: turn.workflow_loop_id ?? turn.run_id,
-      hall: "turns_intents",
-      entityKind: "turn_anchor",
-      entityId: turn.turn_id,
-      chunkSeq: 0,
-      drawerText: text,
-      contentFingerprint: sha256Hex(text),
-      validFrom: turn.started_at,
-      validTo: null,
-    })
-  }
-
-  const dispatches = queryTaskDispatchesIndexed(db, { projectId, limit: 200 })
-  for (const td of dispatches) {
-    const scopes = safeJoinArray(td.scope_paths_json)
-    const text = `${td.role}: ${td.task_title} — ${td.task_prompt_anchor} [${td.verified_outcome}] ${scopes}`.trim()
-    chunks.push({
-      wingProjectId: projectId,
-      roomId: td.workflow_loop_id ?? td.parent_run_id,
-      hall: "deliverables",
-      entityKind: "task_dispatch",
-      entityId: td.dispatch_id,
-      chunkSeq: 0,
-      drawerText: text,
-      contentFingerprint: sha256Hex(text),
-      validFrom: td.started_at,
-      validTo: null,
-    })
-  }
-
-  const handoffs = queryHandoffBundles(db, { projectId, limit: 100 })
-  for (const hb of handoffs) {
-    const text = `Handoff ${hb.stage_from}->${hb.stage_to} (${hb.trigger_signal}) ${hb.manifest_path}`.trim()
-    chunks.push({
-      wingProjectId: projectId,
-      roomId: hb.workstream_id,
-      hall: "deliverables",
-      entityKind: "handoff_bundle",
-      entityId: hb.handoff_id,
-      chunkSeq: 0,
-      drawerText: text,
-      contentFingerprint: sha256Hex(text),
-      validFrom: hb.created_at,
-      validTo: null,
-    })
-  }
-
-  const commits = db
-    .query("SELECT batch_id, commit_sha, summary, trailers_json, paths_json, workstream_id, primary_module_id, committed_at, is_reachable FROM commit_batch WHERE project_id = ? ORDER BY committed_at DESC LIMIT 100")
-    .all(projectId) as Array<{
-    batch_id: string
-    commit_sha: string
-    summary: string
-    trailers_json: string
-    paths_json: string
-    workstream_id: string | null
-    primary_module_id: string | null
-    committed_at: number
-    is_reachable: number
-  }>
-  for (const cb of commits) {
-    const text = `${cb.commit_sha.slice(0, 12)} ${cb.summary} ${cb.trailers_json} ${safeJoinArray(cb.paths_json)}`.trim()
-    chunks.push({
-      wingProjectId: projectId,
-      roomId: cb.primary_module_id ?? cb.workstream_id ?? rootRoomId,
-      hall: "commits_trailers",
-      entityKind: "commit_batch",
-      entityId: cb.batch_id,
-      chunkSeq: 0,
-      drawerText: text,
-      contentFingerprint: sha256Hex(text),
-      stalenessVerdict: cb.is_reachable === 1 ? "VALID" : "SUPERSEDED",
-      validFrom: cb.committed_at,
-      validTo: cb.is_reachable === 1 ? null : cb.committed_at,
-    })
-  }
-
-  const patterns = db
-    .query("SELECT * FROM learned_pattern WHERE project_id = ? ORDER BY last_seen_at DESC LIMIT 100")
-    .all(projectId) as Array<LearnedPatternRecord & { valid_from?: number; valid_to?: number | null }>
-  for (const pat of patterns) {
-    const text = `${pat.category}: ${pat.symptom} | ${pat.root_cause} | ${pat.fix_rule}`.trim()
-    chunks.push({
-      wingProjectId: projectId,
-      roomId: pat.module_id ?? rootRoomId,
-      hall: "decisions_patterns",
-      entityKind: "learned_pattern",
-      entityId: pat.pattern_id,
-      chunkSeq: 0,
-      drawerText: text,
-      contentFingerprint: sha256Hex(text),
-      stalenessVerdict: pat.valid_to != null ? "SUPERSEDED" : "VALID",
-      validFrom: pat.valid_from ?? pat.last_seen_at,
-      validTo: pat.valid_to ?? null,
-    })
-    ftsEntries.push({
-      entityId: pat.pattern_id,
-      entityKind: "learned_pattern",
-      projectId,
-      title: `${pat.category}: ${pat.symptom}`,
-      body: `${pat.root_cause} ${pat.fix_rule}`,
-      paths: pat.trigger_glob,
-    })
-  }
-
-  const notes = db
-    .query("SELECT * FROM retrospective_note WHERE project_id = ? ORDER BY updated_at DESC LIMIT 100")
-    .all(projectId) as Array<RetrospectiveNoteRecord & { valid_from?: number; valid_to?: number | null }>
-  for (const note of notes) {
-    const text = `${note.kind} (${note.category}): ${note.summary} ${note.target_ref} ${note.evidence_ref}`.trim()
-    const isSuperseded = note.status === "superseded" || note.status === "obsolete" || note.valid_to != null
-    chunks.push({
-      wingProjectId: projectId,
-      roomId: rootRoomId,
-      hall: "decisions_patterns",
-      entityKind: "retrospective_note",
-      entityId: note.retro_id,
-      chunkSeq: 0,
-      drawerText: text,
-      contentFingerprint: sha256Hex(text),
-      stalenessVerdict: isSuperseded ? "SUPERSEDED" : "VALID",
-      validFrom: note.valid_from ?? note.updated_at,
-      validTo: note.valid_to ?? (isSuperseded ? note.updated_at : null),
-    })
-    ftsEntries.push({
-      entityId: note.retro_id,
-      entityKind: "retrospective_note",
-      projectId,
-      title: `${note.kind} (${note.category})`,
-      body: `${note.summary} ${note.evidence_ref}`.trim(),
-      paths: note.target_ref,
-    })
-  }
-
-  if (ftsEntries.length > 0) {
-    upsertE4FtsEntriesBatch(db, ftsEntries)
-  }
-
-  return chunks
-}
-
-export function enqueueProjectMemoryChunks(db: Database, vecDb: Database, projectId: string): number {
-  const chunks = collectProjectMemoryChunks(db, projectId)
-  if (chunks.length === 0) return 0
-  const res = enqueueMemoryChunks(vecDb, chunks)
-  return res.enqueued + res.updatedMetadata
-}
-
-export async function processPendingEmbeddingsBatch(
+async function runProcessPendingEmbeddingsBatchImpl(
   db: Database,
   vecDb: Database,
   embedder: LocalEmbedder,
@@ -770,7 +577,13 @@ export async function processPendingEmbeddingsBatch(
     }
   }
 
-  const batchSize = Math.max(1, Math.min(8, Math.trunc(options.batchSize ?? 8)))
+  const runWrite = options.runSerialWrite ?? (<T>(fn: () => T | Promise<T>) => Promise.resolve(fn()))
+  if (!options.skipRequeue) {
+    await runWrite(() => {
+      requeueMismatchedEmbedModel(vecDb, embedder.id)
+    })
+  }
+  const batchSize = Math.max(1, Math.min(16, Math.trunc(options.batchSize ?? 8)))
   const yieldMs = Math.max(0, Math.trunc(options.yieldMs ?? 0))
   const pending = fetchPendingMemoryChunks(vecDb, {
     cpDb: db,
@@ -842,7 +655,9 @@ export async function processPendingEmbeddingsBatch(
   }
 
   if (updates.length > 0) {
-    markMemoryChunksEmbedded(vecDb, updates)
+    await runWrite(() => {
+      markMemoryChunksEmbedded(vecDb, updates)
+    })
   }
 
   return {
@@ -853,4 +668,20 @@ export async function processPendingEmbeddingsBatch(
     failed,
     durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
   }
+}
+
+export function processPendingEmbeddingsBatch(
+  db: Database,
+  vecDb: Database,
+  embedder: LocalEmbedder,
+  options: ProcessPendingEmbeddingsOptions = {},
+): Promise<ProcessPendingEmbeddingsResult> {
+  const existing = inflightEmbedBatches.get(vecDb)
+  if (existing) return existing
+  const next = runProcessPendingEmbeddingsBatchImpl(db, vecDb, embedder, options)
+  inflightEmbedBatches.set(vecDb, next)
+  void next.finally(() => {
+    if (inflightEmbedBatches.get(vecDb) === next) inflightEmbedBatches.delete(vecDb)
+  })
+  return next
 }

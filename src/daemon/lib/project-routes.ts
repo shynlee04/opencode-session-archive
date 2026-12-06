@@ -1,9 +1,11 @@
 import type { Database } from "bun:sqlite"
 import { existsSync } from "node:fs"
 import {
+  EXCLUDED_NOISE_DIRS,
   ValidationError,
   buildHandoffPacket,
   evaluateAutoSplit,
+  evaluateReceiptHealth,
   evaluateStageBoundaryAutoSplit,
   formatFreshnessPillHuman,
   formatReceiptBadgeHuman,
@@ -59,6 +61,7 @@ export interface DaemonRouterContext extends McpToolContext {
   readonly startedAt: number
   readonly getPort: () => number
   readonly setRequestTimeout?: (req: Request, seconds: number) => void
+  readonly recordLiveSessionHeartbeat?: (sessionId: string) => void
 }
 
 export class PayloadTooLargeError extends Error {
@@ -219,7 +222,10 @@ export async function buildProjectsSummary(db: Database): Promise<Array<Record<s
       let drifted = Boolean(liveHead && latestReceipt.git_head_sha !== liveHead)
       if (!drifted && existsSync(proj.canonical_root)) {
         try {
-          const liveDigest = await computeDirtyTreeDigest(proj.canonical_root, { includeUntracked: true })
+          const liveDigest = await computeDirtyTreeDigest(proj.canonical_root, {
+            includeUntracked: true,
+            excludePrefixes: EXCLUDED_NOISE_DIRS,
+          })
           if (liveDigest.headSha) liveHead = liveDigest.headSha
           if (
             (liveDigest.headSha && latestReceipt.git_head_sha !== liveDigest.headSha) ||
@@ -277,24 +283,21 @@ export async function handleGetHub(ctx: DaemonRouterContext, projectId: string):
   }))
 
   const linkedForeignIds = new Set<string>()
-  const foreignByHost = new Map<string, Array<{ foreign_run_id: string; harness: string; link_kind: string }>>()
-  const runById = new Map(snap.runs.map((r) => [r.run_id, r]))
   for (const link of snap.foreignRunLinks) {
     linkedForeignIds.add(link.foreign_run_id)
-    const arr = foreignByHost.get(link.host_run_id) ?? []
-    arr.push({ foreign_run_id: link.foreign_run_id, harness: link.harness, link_kind: link.link_kind })
-    foreignByHost.set(link.host_run_id, arr)
   }
 
   const materialDeltas = snap.deltas.filter((d) => d.materiality === "material")
-  const noiseDeltas = snap.deltas.filter((d) => d.materiality !== "material")
 
   let liveHead = project.last_head_sha
   let liveDirtyDigest: string | undefined
   let closeoutGate: ReturnType<typeof verifyCloseoutReceipts> | null = null
   if (existsSync(project.canonical_root)) {
     try {
-      const liveDigest = await computeDirtyTreeDigest(project.canonical_root, { includeUntracked: true })
+      const liveDigest = await computeDirtyTreeDigest(project.canonical_root, {
+        includeUntracked: true,
+        excludePrefixes: EXCLUDED_NOISE_DIRS,
+      })
       if (liveDigest.headSha) liveHead = liveDigest.headSha
       liveDirtyDigest = liveDigest.dirtyTreeDigest
       const coveredKeys = snap.receipts.flatMap((r) => {
@@ -329,75 +332,72 @@ export async function handleGetHub(ctx: DaemonRouterContext, projectId: string):
     deltas: snap.deltas,
   })
 
-  const deduplicatedRuns = visibleRuns.map((r) => {
-    const staleness = stalenessMap.get(r.run_id)!
-    const links = (foreignByHost.get(r.run_id) ?? []).map((fl) => ({
-      ...fl,
-      foreign_run: runById.get(fl.foreign_run_id) ?? null,
-    }))
-    return {
-      ...r,
-      foreign_links: links,
-      staleness,
-      staleness_verdict: staleness.verdict,
-      newer_commits: staleness.newerCommits,
-      stale_reason: staleness.reason,
-      freshness_pill: formatFreshnessPillHuman(staleness.verdict),
-    }
-  })
-
-  const rawLatestReceipt = snap.receipts[0] ?? null
-  let effectiveLatestReceipt: VerificationReceiptRecord | null = rawLatestReceipt
-  if (closeoutGate && !closeoutGate.verified && rawLatestReceipt) {
-    effectiveLatestReceipt = { ...rawLatestReceipt, is_stale: 1 }
-    if (rawLatestReceipt.is_stale === 0 && liveHead) {
-      const targetHead = liveHead
-      const targetDigest = liveDirtyDigest
-      void ctx
-        .runSerialWrite(() => {
-          if (ctx.isStopping?.()) return
-          runImmediate(ctx.db, () => {
-            invalidateStaleReceiptsInTx(
-              ctx.db,
-              project.canonical_root,
-              project.project_id,
-              targetHead,
-              targetDigest,
-            )
-          })
-        })
-        .catch(() => {
-          // intentional: best-effort background invalidation of stale receipt
-        })
+  const activeRuns = visibleRuns.filter(
+    (r) => r.status === "running" || r.status === "waiting_human" || r.status === "compacting",
+  )
+  const activeCount = activeRuns.length
+  const stalenessPool = activeRuns.length > 0 ? activeRuns : visibleRuns.slice(0, 10)
+  let worstVerdict: StalenessVerdict = "VALID"
+  let worstReason = "Current"
+  let maxNewerCommits = 0
+  const affectedRunIds: string[] = []
+  for (const r of stalenessPool) {
+    const st = stalenessMap.get(r.run_id)
+    if (!st) continue
+    if (st.newerCommits > maxNewerCommits) maxNewerCommits = st.newerCommits
+    if (st.verdict !== "VALID") affectedRunIds.push(r.run_id)
+    if (STALENESS_RANK[st.verdict] > STALENESS_RANK[worstVerdict]) {
+      worstVerdict = st.verdict
+      worstReason = st.reason
     }
   }
+  const activeStaleness = {
+    verdict: worstVerdict,
+    reason: worstReason,
+    newer_commits: maxNewerCommits,
+    freshness_pill: formatFreshnessPillHuman(worstVerdict),
+    affected_run_ids: affectedRunIds.slice(0, 10),
+  }
+
+  const rawLatestReceipt = snap.receipts[0] ?? null
+  if (closeoutGate && !closeoutGate.verified && rawLatestReceipt && rawLatestReceipt.is_stale === 0 && liveHead) {
+    const targetHead = liveHead
+    const targetDigest = liveDirtyDigest
+    void ctx
+      .runSerialWrite(() => {
+        if (ctx.isStopping?.()) return
+        runImmediate(ctx.db, () => {
+          invalidateStaleReceiptsInTx(
+            ctx.db,
+            project.canonical_root,
+            project.project_id,
+            targetHead,
+            targetDigest,
+          )
+        })
+      })
+      .catch(() => {
+        // intentional: best-effort background invalidation of stale receipt
+      })
+  }
+
+  const receiptHealth = evaluateReceiptHealth(
+    snap.receipts,
+    liveHead ?? UNBORN_SHA,
+    liveDirtyDigest ?? "",
+  )
 
   return jsonResponse(200, {
     ok: true,
-    project,
     projects: snap.projects,
+    project,
     worktrees: snap.worktrees,
-    workstreams: snap.workstreams,
-    work_units: snap.workUnits,
-    workflow_loops: snap.workflowLoops,
-    turn_anchors: snap.turnAnchors,
-    task_dispatches: snap.taskDispatches,
-    handoff_bundles: snap.handoffBundles,
-    runs: deduplicatedRuns,
-    foreign_run_links: snap.foreignRunLinks,
-    commit_batches: snap.commitBatches,
-    deltas: snap.deltas,
     material_deltas: materialDeltas,
-    noise_deltas: noiseDeltas,
-    receipts: snap.receipts,
-    latest_receipt: effectiveLatestReceipt,
-    receipt_badge: formatReceiptBadgeHuman(effectiveLatestReceipt),
-    closeout_gate: closeoutGate,
     patterns: snap.patterns,
-    notes: snap.notes,
-    modules: snap.modules,
-    living_artifacts: snap.livingArtifacts,
-    docs: snap.docs,
+    active_staleness: activeStaleness,
+    receipt_health: receiptHealth,
+    active_count: activeCount,
+    closeout_gate: closeoutGate,
     setup: inspectSetupReadiness(ctx.db, ctx),
   })
 }
@@ -824,6 +824,7 @@ export async function handlePostStageHandoff(
     ok: true,
     project_id: project.project_id,
     handoff_id: staged.handoffBundle.handoff_id,
+    workstream_id: staged.handoffBundle.workstream_id,
     handoff_bundle: staged.handoffBundle,
     manifest_path: staged.manifestPath,
     rel_path: staged.relPath,

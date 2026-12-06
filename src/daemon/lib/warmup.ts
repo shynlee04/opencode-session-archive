@@ -5,6 +5,7 @@ import {
   estimateTokens,
   evaluateReceiptHealth,
   normalizeRepoPath,
+  resolveVectorRelevanceFloor,
   sanitizeHumanText,
   scrubPortableText,
   type ConflictVerdict,
@@ -104,6 +105,7 @@ export interface SessionWarmupPacket {
 
 export interface CraftWarmupOptions {
   readonly queryVec?: Float32Array
+  readonly embedModel?: string
   readonly liveHeadSha?: string | null
   readonly liveDirtyDigest?: string
   readonly receiptHealth?: ReceiptHealth
@@ -172,6 +174,7 @@ function collectRelevanceBoosts(
   projectId: string,
   promptHint: string,
   queryVec?: Float32Array,
+  embedModel?: string,
 ): Map<string, number> {
   const boosts = new Map<string, number>()
   const bump = (entityId: string, score: number) => {
@@ -180,12 +183,14 @@ function collectRelevanceBoosts(
   }
 
   if (queryVec && vecDb) {
+    const floor = resolveVectorRelevanceFloor(embedModel)
     const vecHits = searchVectorPalaceExact(vecDb, queryVec, {
       wingProjectId: projectId,
+      embedModel,
       limit: 20,
     })
     for (const hit of vecHits) {
-      if (hit.score >= 0.25) bump(hit.entityId, hit.score * 2.0)
+      if (hit.score >= floor) bump(hit.entityId, hit.score * 2.0)
     }
   }
 
@@ -408,7 +413,7 @@ export function craftSessionWarmup(
 
   const promptHint = req.promptHint?.trim() ?? ""
   const boosts = promptHint || options.queryVec
-    ? collectRelevanceBoosts(db, vecDb, pid, promptHint, options.queryVec)
+    ? collectRelevanceBoosts(db, vecDb, pid, promptHint, options.queryVec, options.embedModel)
     : new Map<string, number>()
   const cleanScopePaths = mode === "subagent"
     ? (req.scopePaths ?? []).map((p) => normalizeRepoPath(p, project.canonical_root)).filter(Boolean)
@@ -519,11 +524,14 @@ export function craftSessionWarmup(
     (t) => `${t.edge_kind}: \`${t.src_id}\` <-> \`${t.dst_id}\` (${t.evidence_ref ?? "linked"})`,
   )
 
-  // Subagent-specific scoping
+  // Subagent-specific scoping: prefer specific matched modules over the root "." catch-all
   const matchingModules = cleanScopePaths.length > 0
-    ? allModules.filter((m) => cleanScopePaths.some((p) => pathMatchesModule(p, m.root_path)))
+    ? allModules
+        .filter((m) => cleanScopePaths.some((p) => pathMatchesModule(p, m.root_path)))
+        .sort((a, b) => (b.root_path === "." ? 0 : b.root_path.length) - (a.root_path === "." ? 0 : a.root_path.length))
     : allModules.slice(0, 3)
-  const effectiveModules = (matchingModules.length > 0 ? matchingModules : allModules).slice(0, 3)
+  const specificMatches = matchingModules.filter((m) => m.root_path !== ".")
+  const effectiveModules = (specificMatches.length > 0 ? specificMatches : matchingModules.length > 0 ? matchingModules : allModules).slice(0, 3)
   const effectiveModuleIds = new Set(effectiveModules.map((m) => m.module_id))
 
   const contracts: WarmupSubagentContract[] = effectiveModules.map((m) => {
@@ -642,21 +650,16 @@ export function craftSessionWarmup(
           () => (rejectedCopy.length > 2 ? (rejectedCopy.pop(), true) : false),
           () => (unlinkedWsCopy.length > 1 ? (unlinkedWsCopy.pop(), true) : false),
           () => (sessionsCopy.length > 1 ? (sessionsCopy.pop(), true) : false),
-          () => (commitsCopy.length > 0 ? (commitsCopy.pop(), true) : false),
-          () => (rejectedCopy.length > 0 ? (rejectedCopy.pop(), true) : false),
+          () => (commitsCopy.length > 1 ? (commitsCopy.pop(), true) : false),
+          () => (rejectedCopy.length > 1 ? (rejectedCopy.pop(), true) : false),
           () => (unlinkedWsCopy.length > 0 ? (unlinkedWsCopy.pop(), true) : false),
-          () => (sessionsCopy.length > 0 ? (sessionsCopy.pop(), true) : false),
         ]
       : [
           () => (delivCopy.length > 1 ? (delivCopy.pop(), true) : false),
-          () => (artifactsCopy.length > 2 ? (artifactsCopy.pop(), true) : false),
+          () => (artifactsCopy.length > 1 ? (artifactsCopy.pop(), true) : false),
           () => (pitfallsCopy.length > 1 ? (pitfallsCopy.pop(), true) : false),
           () => (rejectedCopy.length > 1 ? (rejectedCopy.pop(), true) : false),
           () => (contractsCopy.length > 1 ? (contractsCopy.pop(), true) : false),
-          () => (delivCopy.length > 0 ? (delivCopy.pop(), true) : false),
-          () => (artifactsCopy.length > 0 ? (artifactsCopy.pop(), true) : false),
-          () => (pitfallsCopy.length > 0 ? (pitfallsCopy.pop(), true) : false),
-          () => (rejectedCopy.length > 0 ? (rejectedCopy.pop(), true) : false),
         ]
 
   let truncated = false
@@ -723,5 +726,9 @@ export async function craftSessionWarmupAsync(
       // intentional: degrade cleanly to FTS5 + trigram warmup ranking if embedder fails
     }
   }
-  return craftSessionWarmup(db, vecDb, req, { ...options, queryVec })
+  return craftSessionWarmup(db, vecDb, req, {
+    ...options,
+    queryVec,
+    embedModel: options.embedModel ?? options.embedder?.id,
+  })
 }

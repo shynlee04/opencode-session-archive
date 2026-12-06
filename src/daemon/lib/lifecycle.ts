@@ -36,6 +36,7 @@ export interface ControlPlaneDaemonHandle {
   readonly startedAt: number
   stop(): Promise<void>
   pollObserversNow(): Promise<{ readonly updated: boolean; readonly runsPersisted: number }>
+  recordLiveSessionHeartbeat(sessionId: string): void
 }
 
 function readPackageVersion(): string {
@@ -142,6 +143,7 @@ export async function startControlPlaneDaemon(
           isStopping: () => stopping,
           getPort: () => srv.port ?? requestedPort,
           setRequestTimeout: (r, sec) => srv.timeout(r, sec),
+          recordLiveSessionHeartbeat: (sessionId) => poller.recordLiveSessionHeartbeat?.(sessionId),
         }),
     })
   } catch (err) {
@@ -252,5 +254,6 @@ export async function startControlPlaneDaemon(
     startedAt,
     stop,
     pollObserversNow: () => poller.pollObserversNow(),
+    recordLiveSessionHeartbeat: (sessionId: string) => poller.recordLiveSessionHeartbeat?.(sessionId),
   }
 }

@@ -17,8 +17,8 @@ import {
 } from "../../store/index.ts"
 import {
   lookupFtsDrawersByEntity,
+  lookupGraphNodesLiteFromDb,
   queryEcosystemEdges,
-  queryGraphInspect,
   searchFts5,
   searchVectorPalaceWithDrawers,
 } from "../../store/readonly.ts"
@@ -117,9 +117,15 @@ function computeInt8Cosine(bytesA: Uint8Array, bytesB: Uint8Array): number {
   return denom > 0 ? dot / denom : 0
 }
 
+const TUNNEL_NOISE_RE = /(?:^|[/\s])\.agents(?:\/|$)|expect\(received\)|^\s*(?:expected|received):/i
+
+function isNoisyTunnelToken(raw: string): boolean {
+  return TUNNEL_NOISE_RE.test(raw)
+}
+
 function addToBucket(map: Map<string, TunnelEndpoint[]>, key: string, ep: TunnelEndpoint): void {
   const cleanKey = key.trim().toLowerCase()
-  if (!cleanKey) return
+  if (!cleanKey || isNoisyTunnelToken(cleanKey)) return
   const arr = map.get(cleanKey) ?? []
   if (!arr.some((x) => x.entityId === ep.entityId && x.entityKind === ep.entityKind)) {
     arr.push(ep)
@@ -234,12 +240,11 @@ function collectStructuralCandidates(
     }
   }
   const projectNameMatchers = projects
-    .filter((p) => p.name.trim().length >= 4 && !GENERIC_SLUGS.has(p.name.trim().toLowerCase()))
-    .map((p) => ({
-      projectId: p.project_id,
-      nameLower: p.name.trim().toLowerCase(),
-      roomId: projectPrimaryRoom.get(p.project_id) ?? p.project_id,
-    }))
+    .filter((p) => {
+      const t = p.name.trim()
+      return t.length >= 4 && !t.startsWith(".") && !GENERIC_SLUGS.has(t.toLowerCase()) && !isNoisyTunnelToken(t)
+    })
+    .map((p) => ({ projectId: p.project_id, nameLower: p.name.trim().toLowerCase(), roomId: projectPrimaryRoom.get(p.project_id) ?? p.project_id }))
 
   const specRefRe = /\b(?:ADR-\d+|REQ-[A-Z0-9-]+|SPEC-[A-Z0-9-]+|E\d{2,3}-\d{2})\b/gi
   const ftsRows = db
@@ -267,6 +272,7 @@ function collectStructuralCandidates(
   }
 
   for (const row of ftsRows) {
+    if (isNoisyTunnelToken(row.paths) || isNoisyTunnelToken(row.title)) continue
     const combined = `${row.title} ${row.body} ${row.paths}`
     const lower = combined.toLowerCase()
     const ep: TunnelEndpoint = {
@@ -343,9 +349,9 @@ function collectSemanticCandidates(
   if (!vecDb) return []
   const rows = vecDb
     .query(
-      `SELECT chunk_id, wing_project_id, room_id, hall, entity_kind, entity_id, vec, scale
+      `SELECT chunk_id, wing_project_id, room_id, hall, entity_kind, entity_id, vec, scale, embed_model
        FROM memory_chunk
-       WHERE embed_status = 'ready' AND vec IS NOT NULL AND valid_to IS NULL
+       WHERE embed_status = 'ready' AND vec IS NOT NULL AND valid_to IS NULL AND embed_model IS NOT NULL
        ORDER BY updated_at DESC
        LIMIT 400`,
     )
@@ -358,6 +364,7 @@ function collectSemanticCandidates(
     entity_id: string
     vec: Uint8Array
     scale: number
+    embed_model: string
   }>
   if (rows.length < 2) return []
 
@@ -369,6 +376,7 @@ function collectSemanticCandidates(
     if (!a.vec || a.vec.byteLength === 0 || !(a.scale > 0)) continue
     for (let j = i + 1; j < rows.length; j += 1) {
       const b = rows[j]!
+      if (a.embed_model !== b.embed_model) continue
       if (!b.vec || b.vec.byteLength !== a.vec.byteLength || !(b.scale > 0)) continue
       if (scopedProjectId && a.wing_project_id !== scopedProjectId && b.wing_project_id !== scopedProjectId) continue
       const epA: TunnelEndpoint = {
@@ -506,6 +514,7 @@ function entityKindToHall(entityKind: string): PalaceHall {
     case "workflow_loop":
       return "loops_gates"
     case "turn_anchor":
+    case "execution_run":
       return "turns_intents"
     case "task_dispatch":
     case "handoff_bundle":
@@ -682,6 +691,14 @@ export async function runHybridPalaceSearch(
     }
   }
 
+  const metaCache = new Map<string, ReturnType<typeof hydrateCandidateMetadata>>()
+  const getMeta = (k: string, id: string) => {
+    const key = `${k}\0${id}`
+    let hit = metaCache.get(key)
+    if (!hit) { hit = hydrateCandidateMetadata(db, k, id); metaCache.set(key, hit) }
+    return hit
+  }
+
   let usedVectorSearch = false
   if (embedder.available && vecDb) {
     try {
@@ -691,13 +708,16 @@ export async function runHybridPalaceSearch(
         usedVectorSearch = true
         const vecHits = searchVectorPalaceWithDrawers(vecDb, db, queryVec, {
           wingProjectId: explicitWingProjectId,
-          roomId: explicitWingProjectId ? roomId : undefined,
+          roomId,
           hall,
+          embedModel: embedder.id,
           includeHistory,
           limit: 40,
         })
         for (const vh of vecHits) {
-          const meta = hydrateCandidateMetadata(db, vh.entityKind, vh.entityId)
+          if (explicitWingProjectId && vh.wingProjectId !== explicitWingProjectId) continue
+          if (roomId && vh.roomId !== roomId) continue
+          const meta = getMeta(vh.entityKind, vh.entityId)
           upsertCandidate(`${vh.entityKind}\0${vh.entityId}`, {
             id: vh.entityId,
             entityKind: vh.entityKind,
@@ -727,10 +747,10 @@ export async function runHybridPalaceSearch(
 
   for (const hit of ftsOr) {
     const key = `${hit.entityKind}\0${hit.entityId}`
-    const meta = hydrateCandidateMetadata(db, hit.entityKind, hit.entityId)
+    const meta = getMeta(hit.entityKind, hit.entityId)
     const candHall = meta.hall ?? entityKindToHall(hit.entityKind)
     if (hall && candHall !== hall) continue
-    if (roomId && meta.roomId && meta.roomId !== roomId) continue
+    if (roomId && meta.roomId !== roomId) continue
     upsertCandidate(key, {
       id: hit.entityId,
       entityKind: hit.entityKind,
@@ -763,10 +783,10 @@ export async function runHybridPalaceSearch(
       if (candidateMap.has(key)) continue
       const combined = `${row.title} ${row.body} ${row.paths}`.trim()
       if (charTrigramSimilarity(query, combined) < 0.1) continue
-      const meta = hydrateCandidateMetadata(db, row.entity_kind, row.entity_id)
+      const meta = getMeta(row.entity_kind, row.entity_id)
       const candHall = meta.hall ?? entityKindToHall(row.entity_kind)
       if (hall && candHall !== hall) continue
-      if (roomId && meta.roomId && meta.roomId !== roomId) continue
+      if (roomId && meta.roomId !== roomId) continue
       upsertCandidate(key, {
         id: row.entity_id,
         entityKind: row.entity_kind,
@@ -807,12 +827,20 @@ export async function runHybridPalaceSearch(
         db,
         tunnelMissingIds.map((m) => ({ entityKind: m.entityKind, entityId: m.entityId })),
       )
+      const missingDrawerTargets = tunnelMissingIds
+        .filter((m) => !drawers.has(`${m.entityKind}\0${m.entityId}`))
+        .map((m) => ({ entityId: m.entityId, entityKind: m.entityKind }))
+      const hydratedNodes =
+        missingDrawerTargets.length > 0 ? lookupGraphNodesLiteFromDb(db, missingDrawerTargets) : new Map()
       for (const m of tunnelMissingIds) {
         const drawer = drawers.get(`${m.entityKind}\0${m.entityId}`)
-        const hydratedNode = drawer ? null : queryGraphInspect(db, { nodeId: m.entityId, depth: 1, limit: 1 }).nodes[0] ?? null
-        const meta = hydrateCandidateMetadata(db, m.entityKind, m.entityId)
+        const hydratedNode = drawer ? null : hydratedNodes.get(m.entityId) ?? null
+        const meta = getMeta(m.entityKind, m.entityId)
         const candHall = meta.hall ?? entityKindToHall(m.entityKind)
         if (hall && candHall !== hall) continue
+        if (roomId && meta.roomId !== roomId) continue
+        const wingId = drawer?.projectId ?? hydratedNode?.projectId ?? undefined
+        if (explicitWingProjectId && wingId !== explicitWingProjectId) continue
         const title = drawer?.title ?? hydratedNode?.title ?? m.entityId
         const body = drawer?.body ?? hydratedNode?.summary ?? ""
         const paths = drawer?.paths ?? hydratedNode?.paths.join(" ") ?? ""
@@ -820,7 +848,7 @@ export async function runHybridPalaceSearch(
           id: m.entityId,
           entityKind: m.entityKind,
           entityId: m.entityId,
-          wingProjectId: drawer?.projectId ?? hydratedNode?.projectId ?? undefined,
+          wingProjectId: wingId,
           roomId: meta.roomId,
           hall: candHall,
           title,
@@ -852,10 +880,17 @@ export async function runHybridPalaceSearch(
     }
   }
 
+  const filteredCandidates = [...candidateMap.values()].filter((c) => {
+    if (explicitWingProjectId && c.wingProjectId !== explicitWingProjectId) return false
+    if (roomId && c.roomId !== roomId) return false
+    return true
+  })
+
   const ranked = fusePalaceHybridScores({
-    candidates: [...candidateMap.values()],
+    candidates: filteredCandidates,
     queryText: query,
     activeWingProjectId,
+    embedModel: embedder.id,
     includeHistory,
     limit,
   })

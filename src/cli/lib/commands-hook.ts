@@ -1,6 +1,7 @@
 import { existsSync, realpathSync } from "node:fs"
 import path from "node:path"
 import {
+  EXCLUDED_NOISE_DIRS,
   ValidationError,
   budgetPromptSection,
   formatReceiptBadgeHuman,
@@ -43,12 +44,89 @@ interface OrientBrief {
   readonly activeDecisions: ReadonlyArray<{ readonly summary: string }>
 }
 
+function normalizeOrientCommits(
+  raw: unknown,
+): Array<{ readonly sha: string; readonly summary: string }> {
+  if (!Array.isArray(raw)) return []
+  const out: Array<{ readonly sha: string; readonly summary: string }> = []
+  for (const item of raw) {
+    if (typeof item === "string") {
+      const trimmed = sanitizeHumanText(item).trim()
+      if (!trimmed) continue
+      const match = /^([0-9a-f]{7,40})\s+(.*)$/i.exec(trimmed)
+      if (match) {
+        out.push({ sha: match[1]!.slice(0, 12), summary: match[2]!.trim().slice(0, 80) })
+      } else {
+        out.push({ sha: "", summary: trimmed.slice(0, 90) })
+      }
+      continue
+    }
+    if (item && typeof item === "object") {
+      const rec = item as Record<string, unknown>
+      const sha = typeof rec.sha === "string" ? rec.sha.trim().slice(0, 12) : ""
+      const summary = sanitizeHumanText(String(rec.summary ?? "")).trim().slice(0, 80)
+      if (sha || summary) {
+        out.push({ sha, summary: summary || "(no message)" })
+      }
+    }
+  }
+  return out
+}
+
+function normalizeOrientPatterns(
+  rawPatterns: unknown,
+  rawPitfalls: unknown,
+): Array<{ readonly category: string; readonly fixRule: string }> {
+  const out: Array<{ readonly category: string; readonly fixRule: string }> = []
+  if (Array.isArray(rawPatterns)) {
+    for (const item of rawPatterns) {
+      if (!item || typeof item !== "object") continue
+      const rec = item as Record<string, unknown>
+      const category = typeof rec.category === "string" && rec.category.trim() ? rec.category.trim() : "pitfall"
+      const fixRule = sanitizeHumanText(String(rec.fix_rule ?? rec.fixRule ?? "")).trim().slice(0, 90)
+      if (fixRule) out.push({ category, fixRule })
+    }
+  }
+  if (out.length === 0 && Array.isArray(rawPitfalls)) {
+    for (const item of rawPitfalls) {
+      if (typeof item === "string") {
+        const clean = sanitizeHumanText(item).trim().slice(0, 90)
+        if (clean) out.push({ category: "pitfall", fixRule: clean })
+      } else if (item && typeof item === "object") {
+        const rec = item as Record<string, unknown>
+        const category = typeof rec.category === "string" && rec.category.trim() ? rec.category.trim() : "pitfall"
+        const fixRule = sanitizeHumanText(String(rec.fix_rule ?? rec.summary ?? "")).trim().slice(0, 90)
+        if (fixRule) out.push({ category, fixRule })
+      }
+    }
+  }
+  return out
+}
+
+function normalizeOrientWorkItems(
+  rawWorkUnits: unknown,
+  rawWorkstreams: unknown,
+): Array<{ readonly id: string; readonly status: string; readonly title: string }> {
+  const source = Array.isArray(rawWorkstreams) && rawWorkstreams.length > 0 ? rawWorkstreams : rawWorkUnits
+  if (!Array.isArray(source)) return []
+  const out: Array<{ readonly id: string; readonly status: string; readonly title: string }> = []
+  for (const item of source) {
+    if (!item || typeof item !== "object") continue
+    const rec = item as Record<string, unknown>
+    const id = String(rec.id ?? rec.workstream_id ?? rec.work_unit_id ?? "").trim()
+    const status = String(rec.status ?? rec.stage ?? "active").trim()
+    const title = sanitizeHumanText(String(rec.title ?? rec.slug ?? "")).trim().slice(0, 80)
+    if (id && title) out.push({ id, status, title })
+  }
+  return out
+}
+
 function formatAntigravityOrientBlock(brief: OrientBrief): string {
   const lines = [
     `Repo: ${brief.repo} (${brief.projectId}) | Branch: ${brief.branch} | HEAD: ${brief.headSha ?? "unborn"} | Verification: ${brief.receipt}`,
     ...(brief.siblingOverlapAlert ? [`Alert: ${brief.siblingOverlapAlert}`] : []),
-    ...brief.activeWorkUnits.slice(0, 4).map((wu) => `- WorkUnit [${wu.status}] ${wu.id}: ${wu.title}`),
-    ...brief.recentCommits.slice(0, 3).map((c) => `- Commit ${c.sha}: ${c.summary}`),
+    ...brief.activeWorkUnits.slice(0, 4).map((wu) => `- Workstream [${wu.status}] ${wu.id}: ${wu.title}`),
+    ...brief.recentCommits.slice(0, 3).map((c) => (c.sha ? `- Commit ${c.sha}: ${c.summary}` : `- Commit: ${c.summary}`)),
     ...brief.activePatterns.slice(0, 3).map((p) => `- Pitfall (${p.category}): ${p.fixRule}`),
     ...brief.activeDecisions.slice(0, 3).map((d) => `- Decision: ${d.summary}`),
     "Use hivemind_orient, hivemind_search, hivemind_traverse, and hivemind_record MCP tools for live repo context.",
@@ -72,34 +150,49 @@ async function resolveOrientBriefForAntigravity(
   try {
     const live = await discoverDaemon({ homeDir, timeoutMs: 1_000 })
     if (live) {
-      const res = await callMcpTool<{
-        ok?: boolean
-        project_id?: string
-        repo?: string
-        branch?: string
-        head_sha?: string | null
-        receipt?: string
-        sibling_overlap_alert?: string
-        active_work_units?: Array<{ id: string; status: string; title: string }>
-        recent_commits?: Array<{ sha: string; summary: string }>
-        active_patterns?: Array<{ category: string; fix_rule: string }>
-        active_decisions?: Array<{ summary: string }>
-      }>(
+      const res = await callMcpTool<Record<string, unknown>>(
         "hivemind_orient",
         { repo: identity.canonicalRoot, max_tokens: 450 },
         { homeDir, timeoutMs: 2_500 },
       )
+      const pulse =
+        res.git_pulse && typeof res.git_pulse === "object"
+          ? (res.git_pulse as Record<string, unknown>)
+          : null
+      const decisionsRaw = Array.isArray(res.active_decisions) ? res.active_decisions : []
+      const activeDecisions = decisionsRaw
+        .map((d) => {
+          if (typeof d === "string") return { summary: sanitizeHumanText(d).trim().slice(0, 90) }
+          if (d && typeof d === "object") {
+            const s = sanitizeHumanText(String((d as Record<string, unknown>).summary ?? "")).trim().slice(0, 90)
+            return { summary: s }
+          }
+          return { summary: "" }
+        })
+        .filter((d) => d.summary.length > 0)
       return {
-        repo: res.repo ?? identity.name,
-        projectId: res.project_id ?? identity.projectId,
-        branch: res.branch ?? identity.defaultBranch,
-        headSha: res.head_sha ?? (identity.headSha ? identity.headSha.slice(0, 12) : null),
-        receipt: res.receipt ?? "No receipt",
-        siblingOverlapAlert: res.sibling_overlap_alert,
-        activeWorkUnits: res.active_work_units ?? [],
-        recentCommits: res.recent_commits ?? [],
-        activePatterns: (res.active_patterns ?? []).map((p) => ({ category: p.category, fixRule: p.fix_rule })),
-        activeDecisions: res.active_decisions ?? [],
+        repo: (typeof res.repo === "string" && res.repo.trim()) || identity.name,
+        projectId: (typeof res.project_id === "string" && res.project_id.trim()) || identity.projectId,
+        branch:
+          (typeof res.branch === "string" && res.branch.trim()) ||
+          (typeof pulse?.branch === "string" && pulse.branch.trim()) ||
+          identity.defaultBranch,
+        headSha:
+          (typeof res.head_sha === "string" && res.head_sha.trim() ? res.head_sha.trim().slice(0, 12) : null) ??
+          (typeof pulse?.head_sha === "string" && pulse.head_sha.trim() ? pulse.head_sha.trim().slice(0, 12) : null) ??
+          (identity.headSha ? identity.headSha.slice(0, 12) : null),
+        receipt:
+          (typeof res.receipt === "string" && res.receipt.trim()) ||
+          (typeof pulse?.receipt_badge === "string" && pulse.receipt_badge.trim()) ||
+          "No receipt",
+        siblingOverlapAlert:
+          typeof res.sibling_overlap_alert === "string" && res.sibling_overlap_alert.trim()
+            ? res.sibling_overlap_alert.trim()
+            : undefined,
+        activeWorkUnits: normalizeOrientWorkItems(res.active_work_units, res.active_workstreams),
+        recentCommits: normalizeOrientCommits(res.recent_commits),
+        activePatterns: normalizeOrientPatterns(res.active_patterns, res.pitfalls),
+        activeDecisions,
       }
     }
   } catch {
@@ -133,7 +226,10 @@ async function resolveOrientBriefForAntigravity(
         let drifted = Boolean(liveHead && latestReceipt.git_head_sha !== liveHead)
         if (!drifted && existsSync(identity.canonicalRoot)) {
           try {
-            const liveDigest = await computeDirtyTreeDigest(identity.canonicalRoot, { includeUntracked: true })
+            const liveDigest = await computeDirtyTreeDigest(identity.canonicalRoot, {
+              includeUntracked: true,
+              excludePrefixes: EXCLUDED_NOISE_DIRS,
+            })
             if (liveDigest.headSha) liveHead = liveDigest.headSha
             if (
               (liveDigest.headSha && latestReceipt.git_head_sha !== liveDigest.headSha) ||

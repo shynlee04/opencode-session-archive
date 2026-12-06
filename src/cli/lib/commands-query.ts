@@ -1,12 +1,11 @@
 import { existsSync } from "node:fs"
 import path from "node:path"
 import {
-  NotAGitRepoError,
+  EXCLUDED_NOISE_DIRS,
   ValidationError,
   formatFreshnessPillHuman,
   formatReceiptBadgeHuman,
   sanitizeHumanText,
-  type PalaceHall,
 } from "../../core/index.ts"
 import {
   computeDirtyTreeDigest,
@@ -22,48 +21,24 @@ import {
   closeReadOnlyControlPlane,
   evaluateProjectRunsStaleness,
   openReadOnlyControlPlane,
-  openReadOnlyVectorPalace,
-  queryBlobParseCacheBatch,
-  queryEcosystemEdges,
   queryGraphInspect,
   queryImpactData,
-  queryLivingArtifacts,
-  queryModuleHierarchy,
   queryOrientData,
-  queryWorktreeFileEntries,
 } from "../../store/readonly.ts"
 import { callMcpTool, discoverDaemon } from "../../daemon/client.ts"
-import {
-  craftSessionWarmupAsync,
-  createLocalEmbedder,
-  runHybridPalaceSearch,
-} from "../../daemon/index.ts"
+import { collectEngineAImpactDetails } from "../../daemon/index.ts"
 import { refreshProjectViews } from "./commands-init.ts"
 import type { ParsedCliArgs } from "./parse.ts"
 import {
   IMPACT_TOKEN_CEILING,
   ORIENT_TOKEN_CEILING,
-  SEARCH_TOKEN_CEILING,
   TRAVERSE_TOKEN_CEILING,
-  WARMUP_MAIN_TOKEN_CEILING,
-  WARMUP_SUBAGENT_TOKEN_CEILING,
   clampTokenBudget,
   formatImpactOutputLines,
   renderBudgetedText,
   serializeBudgetedJson,
   type CliCommandOutcome,
 } from "./render.ts"
-
-const VALID_PALACE_HALLS: ReadonlySet<string> = new Set<PalaceHall>([
-  "code_contracts",
-  "living_artifacts",
-  "glossary_terms",
-  "loops_gates",
-  "turns_intents",
-  "deliverables",
-  "commits_trailers",
-  "decisions_patterns",
-])
 
 function safeParseArray(raw: string): string[] {
   try {
@@ -75,7 +50,7 @@ function safeParseArray(raw: string): string[] {
   }
 }
 
-function ensureRepoBootstrappedIfCold(
+export function ensureRepoBootstrappedIfCold(
   canonicalRoot: string,
   projectId: string,
   homeDir: string,
@@ -284,7 +259,10 @@ export async function runOrientCommand(args: ParsedCliArgs, homeDirInput?: strin
     let drifted = Boolean(liveHead && latestReceipt.git_head_sha !== liveHead)
     if (!drifted && existsSync(identity.canonicalRoot)) {
       try {
-        const liveDigest = await computeDirtyTreeDigest(identity.canonicalRoot, { includeUntracked: true })
+        const liveDigest = await computeDirtyTreeDigest(identity.canonicalRoot, {
+          includeUntracked: true,
+          excludePrefixes: EXCLUDED_NOISE_DIRS,
+        })
         if (liveDigest.headSha) liveHead = liveDigest.headSha
         if (
           (liveDigest.headSha && latestReceipt.git_head_sha !== liveDigest.headSha) ||
@@ -472,124 +450,6 @@ export async function runTraverseCommand(args: ParsedCliArgs, homeDirInput?: str
   return { exitCode: 0, stdout: rendered.text, stderr: "" }
 }
 
-function collectEngineAImpactDetails(
-  dbPath: string,
-  projectId: string,
-  targetPaths: readonly string[],
-  affectedModuleIds: ReadonlySet<string>,
-  affectedRootPaths: readonly string[],
-) {
-  const roDb = openReadOnlyControlPlane(dbPath)
-  if (!roDb) {
-    return {
-      contractsByModuleId: new Map<string, { contracts: string[]; entrypoints: string[]; testTargets: string[] }>(),
-      constraints: [] as Array<{ rel_path: string; family: string; verdict: string; summary: string }>,
-      crossModuleCallers: [] as Array<{ from_module: string; to_module: string; edge_kind: string }>,
-      contradictionWarnings: [] as Array<{ rel_path: string; verdict: string; summary: string }>,
-    }
-  }
-  try {
-    const modules = queryModuleHierarchy(roDb, projectId)
-    const moduleById = new Map(modules.map((m) => [m.module_id, m]))
-    const fileEntries = queryWorktreeFileEntries(roDb, { projectId, limit: 400 })
-    const relevantEntries = fileEntries.filter(
-      (e) =>
-        (e.module_id && affectedModuleIds.has(e.module_id)) ||
-        targetPaths.includes(e.rel_path),
-    )
-    const blobCache =
-      relevantEntries.length > 0
-        ? queryBlobParseCacheBatch(
-            roDb,
-            relevantEntries.map((e) => ({ blob_sha: e.blob_sha, extractor_version: e.extractor_version })),
-          )
-        : new Map()
-
-    const tokensByMod = new Map<string, Set<string>>()
-    const testTargetsByMod = new Map<string, Set<string>>()
-    for (const entry of relevantEntries) {
-      if (!entry.module_id) continue
-      const parsed = blobCache.get(`${entry.blob_sha}:${entry.extractor_version}`)
-      if (!parsed) continue
-      const cSet = tokensByMod.get(entry.module_id) ?? new Set<string>()
-      for (const tok of safeParseArray(parsed.contract_tokens_json).slice(0, 6)) cSet.add(tok)
-      for (const exp of safeParseArray(parsed.exports_json).slice(0, 4)) cSet.add(exp)
-      tokensByMod.set(entry.module_id, cSet)
-
-      const tSet = testTargetsByMod.get(entry.module_id) ?? new Set<string>()
-      for (const tt of safeParseArray(parsed.test_targets_json).slice(0, 4)) tSet.add(tt)
-      testTargetsByMod.set(entry.module_id, tSet)
-    }
-
-    const contractsByModuleId = new Map<string, { contracts: string[]; entrypoints: string[]; testTargets: string[] }>()
-    for (const m of modules) {
-      const entrypoints = safeParseArray(m.entrypoints_json).slice(0, 4)
-      const contracts = [...(tokensByMod.get(m.module_id) ?? new Set<string>())].slice(0, 6)
-      const testTargets = [...(testTargetsByMod.get(m.module_id) ?? new Set<string>())].slice(0, 4)
-      contractsByModuleId.set(m.module_id, { contracts, entrypoints, testTargets })
-    }
-
-    const artifacts = queryLivingArtifacts(roDb, { projectId })
-    const isScopedOrRootDoc = (relPath: string, owningModuleId: string | null): boolean => {
-      if (owningModuleId && affectedModuleIds.has(owningModuleId)) return true
-      const dir = path.posix.dirname(relPath.replaceAll("\\", "/"))
-      if (dir === "." || dir === "docs/agents") return true
-      return (
-        targetPaths.some((tp) => tp.startsWith(`${dir}/`)) ||
-        affectedRootPaths.some((rp) => rp !== "." && (rp.startsWith(dir) || dir.startsWith(rp)))
-      )
-    }
-
-    const constraints = artifacts
-      .filter(
-        (a) =>
-          (a.artifact_family === "constitution" || a.artifact_family === "domain_vocabulary") &&
-          a.lifecycle_status !== "archived" &&
-          isScopedOrRootDoc(a.rel_path, a.owning_module_id),
-      )
-      .slice(0, 6)
-      .map((a) => ({
-        rel_path: a.rel_path,
-        family: a.artifact_family,
-        verdict: a.fact_verdict,
-        summary: sanitizeHumanText(a.title || a.rel_path).slice(0, 90),
-      }))
-
-    const contradictionWarnings = artifacts
-      .filter((a) => a.fact_verdict === "CONTRADICTS_CODE")
-      .sort((a, b) => {
-        const aOwned = a.owning_module_id && affectedModuleIds.has(a.owning_module_id) ? 1 : 0
-        const bOwned = b.owning_module_id && affectedModuleIds.has(b.owning_module_id) ? 1 : 0
-        return bOwned - aOwned
-      })
-      .slice(0, 5)
-      .map((a) => ({
-        rel_path: a.rel_path,
-        verdict: a.fact_verdict,
-        summary: sanitizeHumanText(a.title || a.artifact_subtype).slice(0, 80),
-      }))
-
-    const edges = queryEcosystemEdges(roDb, { projectId })
-    const seenEdges = new Set<string>()
-    const crossModuleCallers: Array<{ from_module: string; to_module: string; edge_kind: string }> = []
-    for (const e of edges) {
-      if (e.edge_kind !== "imports" && e.edge_kind !== "contract_ref") continue
-      if (!affectedModuleIds.has(e.src_id) && !affectedModuleIds.has(e.dst_id)) continue
-      const fromMod = moduleById.get(e.src_id)?.root_path ?? e.src_id
-      const toMod = moduleById.get(e.dst_id)?.root_path ?? e.dst_id
-      const key = `${fromMod}->${toMod}:${e.edge_kind}`
-      if (seenEdges.has(key)) continue
-      seenEdges.add(key)
-      crossModuleCallers.push({ from_module: fromMod, to_module: toMod, edge_kind: e.edge_kind })
-      if (crossModuleCallers.length >= 8) break
-    }
-
-    return { contractsByModuleId, constraints, crossModuleCallers, contradictionWarnings }
-  } finally {
-    closeReadOnlyControlPlane(roDb)
-  }
-}
-
 export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: string): Promise<CliCommandOutcome> {
   const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
   const targetPaths = args.paths.length > 0 ? args.paths : args.positionals
@@ -690,7 +550,10 @@ export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: strin
   )
   if (needsLiveDigestCheck && existsSync(identity.canonicalRoot)) {
     try {
-      const liveDigest = await computeDirtyTreeDigest(identity.canonicalRoot, { includeUntracked: true })
+      const liveDigest = await computeDirtyTreeDigest(identity.canonicalRoot, {
+        includeUntracked: true,
+        excludePrefixes: EXCLUDED_NOISE_DIRS,
+      })
       if (liveDigest.headSha) liveHead = liveDigest.headSha
       liveDirtyDigest = liveDigest.dirtyTreeDigest
     } catch {
@@ -760,220 +623,4 @@ export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: strin
     docs: linkedDocs,
   })
   return { exitCode: 0, stdout: renderBudgetedText(lines, maxTokens).text, stderr: "" }
-}
-
-export async function runSearchCommand(args: ParsedCliArgs, homeDirInput?: string): Promise<CliCommandOutcome> {
-  const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
-  const query = (args.query ?? args.positionals.join(" ")).trim()
-  if (!query) throw new ValidationError("search requires a non-empty query", "query")
-
-  const hallRaw = args.hall?.trim()
-  if (hallRaw && !VALID_PALACE_HALLS.has(hallRaw)) {
-    throw new ValidationError(`Invalid PalaceHall "${hallRaw}"`, "--hall")
-  }
-  const hall = hallRaw as PalaceHall | undefined
-  const limit = Math.max(1, Math.min(50, args.limit ?? 10))
-  const maxTokens = clampTokenBudget(args.maxTokens, SEARCH_TOKEN_CEILING)
-  const explicitWing = args.wing?.trim() || undefined
-
-  let repoRoot: string | undefined
-  let activeWingId = explicitWing
-  if (!explicitWing) {
-    if (args.repoSpecified || args.repo !== ".") {
-      const id = inspectRepositoryGitIdentity(args.repo)
-      repoRoot = id.canonicalRoot
-      activeWingId = id.projectId
-    } else {
-      try {
-        const id = inspectRepositoryGitIdentity(".")
-        repoRoot = id.canonicalRoot
-        activeWingId = id.projectId
-      } catch (err) {
-        if (!(err instanceof NotAGitRepoError)) throw err
-      }
-    }
-  }
-
-  const formatSearchText = (res: { mode: string; total_hits: number; hits: ReadonlyArray<{ id: string; kind: string; title: string; snippet: string; score: number; badges?: readonly string[] }> }) =>
-    renderBudgetedText(
-      [
-        `Search (${res.mode}, hits=${res.total_hits}): ${query}`,
-        ...res.hits.map((h) => `- [${h.kind}] ${h.id} (score=${h.score}${h.badges?.length ? `, ${h.badges.join("|")}` : ""}): ${h.title} — ${h.snippet}`),
-      ],
-      maxTokens,
-    ).text
-
-  const liveDaemon = await discoverDaemon({ homeDir })
-  if (liveDaemon) {
-    const res = await callMcpTool<{
-      ok: boolean
-      mode: string
-      total_hits: number
-      hits: Array<{ id: string; kind: string; title: string; snippet: string; score: number; badges?: readonly string[] }>
-    }>(
-      "hivemind_search",
-      {
-        query,
-        ...(repoRoot ? { repo: repoRoot } : {}),
-        ...(explicitWing ? { wing_project_id: explicitWing } : {}),
-        ...(args.room ? { room_id: args.room } : {}),
-        ...(hall ? { hall } : {}),
-        ...(args.includeHistory ? { include_history: true } : {}),
-        limit,
-        max_tokens: maxTokens,
-      },
-      { homeDir },
-    )
-    return {
-      exitCode: 0,
-      stdout: args.json ? `${JSON.stringify(res)}\n` : formatSearchText(res),
-      stderr: "",
-    }
-  }
-
-  const roDb = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))
-  const roVecDb = openReadOnlyVectorPalace(path.join(homeDir, "vectors.sqlite"))
-  try {
-    if (!roDb) {
-      const empty = {
-        ok: true,
-        query,
-        mode: "tier2_offline_fallback",
-        embedder_id: "fallback:trigram-sparse",
-        embedder_available: false,
-        relevance_gated: true,
-        active_wing_project_id: activeWingId ?? null,
-        wing_project_id: activeWingId ?? null,
-        include_history: args.includeHistory,
-        total_hits: 0,
-        hits: [] as Array<Record<string, unknown>>,
-        results: [] as Array<Record<string, unknown>>,
-      }
-      return {
-        exitCode: 0,
-        stdout: args.json ? serializeBudgetedJson(empty, maxTokens, []).json : formatSearchText({ mode: empty.mode, total_hits: 0, hits: [] }),
-        stderr: "",
-      }
-    }
-    const embedder = await createLocalEmbedder({ homeDir })
-    const result = await runHybridPalaceSearch(roDb, roVecDb, embedder, {
-      query,
-      activeWingProjectId: activeWingId,
-      explicitWingProjectId: explicitWing,
-      roomId: args.room,
-      hall,
-      includeHistory: args.includeHistory,
-      limit,
-    })
-    const hits = [...result.hits]
-    if (args.json) {
-      const { json } = serializeBudgetedJson({ ok: true, ...result, results: hits, hits }, maxTokens, [
-        () => (hits.length > 3 ? (hits.pop(), true) : false),
-        () => (hits.length > 1 ? (hits.pop(), true) : false),
-        () => (hits.length > 0 ? (hits.pop(), true) : false),
-      ])
-      return { exitCode: 0, stdout: json, stderr: "" }
-    }
-    return {
-      exitCode: 0,
-      stdout: formatSearchText(result as unknown as Parameters<typeof formatSearchText>[0]),
-      stderr: "",
-    }
-  } finally {
-    closeReadOnlyControlPlane(roVecDb)
-    closeReadOnlyControlPlane(roDb)
-  }
-}
-
-export async function runWarmupCommand(args: ParsedCliArgs, homeDirInput?: string): Promise<CliCommandOutcome> {
-  const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
-  const identity = inspectRepositoryGitIdentity(args.repo)
-  const mode: "main" | "subagent" = args.mode ?? "main"
-  const ceiling = mode === "subagent" ? WARMUP_SUBAGENT_TOKEN_CEILING : WARMUP_MAIN_TOKEN_CEILING
-  const maxTokens = clampTokenBudget(args.maxTokens, ceiling)
-  const promptHint = args.hint ?? args.query ?? (args.positionals.length > 0 ? args.positionals.join(" ") : undefined)
-
-  const liveDaemon = await discoverDaemon({ homeDir })
-  if (liveDaemon) {
-    const res = await callMcpTool<Record<string, unknown>>(
-      "hivemind_orient",
-      {
-        repo: identity.canonicalRoot,
-        mode,
-        ...(args.role ? { role: args.role } : {}),
-        ...(promptHint ? { prompt_hint: promptHint } : {}),
-        ...(args.paths.length > 0 ? { scope_paths: args.paths } : {}),
-        ...(args.runId ? { run_id: args.runId } : {}),
-        max_tokens: maxTokens,
-      },
-      { homeDir },
-    )
-    if (args.json) return { exitCode: 0, stdout: `${JSON.stringify(res)}\n`, stderr: "" }
-    const md = typeof res.summary_markdown === "string" ? res.summary_markdown : JSON.stringify(res)
-    return { exitCode: 0, stdout: renderBudgetedText([md], maxTokens).text, stderr: "" }
-  }
-
-  ensureRepoBootstrappedIfCold(identity.canonicalRoot, identity.projectId, homeDir)
-  const roDb = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
-  const roVecDb = openReadOnlyVectorPalace(path.join(homeDir, "vectors.sqlite"))
-  try {
-    const embedder = promptHint ? await createLocalEmbedder({ homeDir }) : undefined
-    const packet = await craftSessionWarmupAsync(
-      roDb,
-      roVecDb,
-      {
-        repoPath: identity.canonicalRoot,
-        projectId: identity.projectId,
-        mode,
-        role: args.role,
-        promptHint,
-        scopePaths: args.paths,
-        runId: args.runId,
-        maxTokens,
-      },
-      { liveHeadSha: identity.headSha, embedder },
-    )
-    if (!args.json) {
-      return { exitCode: 0, stdout: renderBudgetedText([packet.summaryMarkdown], maxTokens).text, stderr: "" }
-    }
-    const recentCommits = [...packet.recentCommits]
-    const relevantSessions = [...packet.relevantSessions]
-    const rejectedClaims = [...packet.rejectedClaims]
-    const contracts = [...packet.contracts]
-    const matchedArtifacts = [...packet.matchedArtifacts]
-    const pitfalls = [...packet.pitfalls]
-    const overlappingDeliverables = [...packet.overlappingDeliverables]
-    const tunnels = [...packet.tunnels]
-    const payload: Record<string, unknown> = {
-      ok: true,
-      mode: packet.mode,
-      ...(packet.role ? { role: packet.role } : {}),
-      project_id: packet.projectId,
-      repo: packet.repoName,
-      branch: packet.branch,
-      head_sha: packet.headSha ? packet.headSha.slice(0, 12) : null,
-      ...(packet.activeLoopSummary ? { active_loop: packet.activeLoopSummary } : {}),
-      ...(packet.skeletonPath ? { skeleton_path: packet.skeletonPath } : {}),
-      summary_markdown: packet.summaryMarkdown,
-      recent_commits: recentCommits,
-      relevant_sessions: relevantSessions,
-      rejected_claims: rejectedClaims,
-      ...(mode === "subagent" ? { contracts, matched_artifacts: matchedArtifacts, pitfalls, overlapping_deliverables: overlappingDeliverables } : {}),
-      ...(tunnels.length > 0 ? { tunnels } : {}),
-    }
-    const { json } = serializeBudgetedJson(payload, maxTokens, [
-      () => (tunnels.length > 0 ? (tunnels.pop(), true) : false),
-      () => (overlappingDeliverables.length > 0 ? (overlappingDeliverables.pop(), true) : false),
-      () => (matchedArtifacts.length > 0 ? (matchedArtifacts.pop(), true) : false),
-      () => (pitfalls.length > 0 ? (pitfalls.pop(), true) : false),
-      () => (contracts.length > 0 ? (contracts.pop(), true) : false),
-      () => (recentCommits.length > 0 ? (recentCommits.pop(), true) : false),
-      () => (relevantSessions.length > 0 ? (relevantSessions.pop(), true) : false),
-      () => (rejectedClaims.length > 0 ? (rejectedClaims.pop(), true) : false),
-    ])
-    return { exitCode: 0, stdout: json, stderr: "" }
-  } finally {
-    closeReadOnlyControlPlane(roVecDb)
-    closeReadOnlyControlPlane(roDb)
-  }
 }

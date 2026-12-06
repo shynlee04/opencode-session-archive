@@ -1,39 +1,39 @@
 ---
 name: hivemind-loop-and-memory
-description: Operating protocol for terminal-first L0-L3 memory, dual main/subagent warm-up, strict 4-tool cross-platform MCP, nested WorkflowLoops, and /atomic-git-commit closure.
+description: Operating guide for session warm-up, hybrid code and decision search, pre-edit impact checks, recording checkpoints and verification receipts, and clean git commit closure using Hivemind's 4 MCP tools and CLI.
 ---
 
-# Hivemind Loop & Memory (Terminal-First + 4-Tool MCP Protocol)
+# Hivemind Loop & Memory
 
-Use Hivemind's 4-tier progressive disclosure (`L0 -> L3`), local quantized vector palace (`vectors.sqlite`), and strict **4-tool cross-platform MCP surface** (`hivemind_orient`, `hivemind_search`, `hivemind_traverse`, `hivemind_record`) alongside native shell/disk tools (`read`, `rg`, `glob`, `git`).
+Use Hivemind's progressive context workflow, local semantic + full-text search (`vectors.sqlite`), and **4 cross-platform MCP tools** (`hivemind_orient`, `hivemind_search`, `hivemind_traverse`, `hivemind_record`) alongside native disk and Git tools (`read`, `rg`, `glob`, `git`).
 
-## 1. L0/L1 Dual Session Warm-Up (Main & Subagent)
+## 1. Fast Session Warm-Up (Main Sessions & Subagents)
 
-- **Main Session (`<= 500` tok):** Start with `hivemind_orient` (`mode: "main"`) or `hivemind warmup --repo <dir> --mode main` (or read `~/.hivemind/projects/<slug>/00-WARMUP.md`) to see Git pulse, multi-lane receipt health, active `WorkflowLoop`s, recent attributed commits, `DO NOT RE-PROPOSE` rejections, and relevant prior/sibling session IDs with jump paths.
-- **Spawning Subagents (`<= 450` tok):** Call `hivemind_orient` with `mode: "subagent"`, `role`, `prompt_hint`, and `scope_paths` (or `hivemind warmup --mode subagent --role <role> --hint "<task>" --paths <csv>`) to surface owning `ModuleBoundary` contracts, test commands, nested `AGENTS.md`/`GLOSSARY.md` rules, module `LearnedPattern` pitfalls, parent rejections, and overlapping sibling `DeliverableCard`s.
+- **Main Session (`<= 500` tokens):** Start with `hivemind_orient` (`mode: "main"`) or `hivemind warmup --repo <dir> --mode main` (or read `~/.hivemind/projects/<slug>/00-WARMUP.md`) to see the live Git status, verification receipt health, active workstreams, recent commits, rejected approaches (`DO NOT RE-PROPOSE`), and relevant prior/sibling sessions.
+- **Spawning Subagents (`<= 450` tokens):** Call `hivemind_orient` with `mode: "subagent"`, `role`, `prompt_hint`, and `scope_paths` (or `hivemind warmup --mode subagent --role <role> --hint "<task>" --paths <csv>`) to surface owning module contracts, test commands, nested `AGENTS.md`/`GLOSSARY.md` constraints, known pitfalls, parent rejections, and overlapping sibling work.
 
-## 2. L2 Scoped Cards & Graph Traversal (`<= 800` tok)
+## 2. Scoped Project Views & Impact Checks (`<= 800` tokens)
 
-- Read `~/.hivemind/projects/<slug>/{modules,artifacts,loops,workstreams,deliverables,patterns}/*.md` directly via `read_file` / `rg`.
-- Before editing shared code, run `hivemind impact --repo <dir> --paths <p1,p2>` (CLI shorthand) or invoke `hivemind_traverse` (`mode: "impact" | "lineage" | "artifacts" | "loops" | "tunnels"`).
+- Read `~/.hivemind/projects/<slug>/{modules,artifacts,loops,workstreams,deliverables,patterns}/*.md` directly with `read_file` or `rg`.
+- Before editing shared modules, run `hivemind impact --repo <dir> --paths <p1,p2>` or invoke `hivemind_traverse` (`mode: "impact" | "lineage" | "artifacts" | "loops" | "tunnels"`).
 
-## 3. L3 Relevance-Gated Natural-Language Hybrid Recall (`<= 800` tok)
+## 3. Natural-Language Hybrid Search (`<= 800` tokens)
 
-- Invoke `hivemind_search` (or `hivemind search "<nl query>" --repo <dir> [--wing <id>] [--room <id>] [--hall <hall>] [--history]`) for conceptual cross-session or cross-wing recall across verbatim drawers and dual `tunnel_structural` / `tunnel_similar` Tunnels (degrades seamlessly offline to FTS5 + trigram + structural RRF).
-- Use `hivemind models prefetch` to pre-cache local quantized ONNX weights (~23 MB under `~/.hivemind/models/`).
+- Call `hivemind_search` (or `hivemind search "<query>" --repo <dir> [--room <module>] [--hall <category>] [--history]`) for relevance-gated semantic + BM25 + graph recall across past sessions, decisions, artifacts, and cross-project links. Local dense fallback embeddings work offline out of the box.
+- Optionally run `hivemind models prefetch` to download the local quantized ONNX embedding model (~23 MB under `~/.hivemind/models/`) for higher semantic precision.
 
-## 4. Nested Loops, Explicit Gates & `/atomic-git-commit` Closure
+## 4. Recording Checkpoints, Gates & Clean Commits
 
-- Use `hivemind_record` (`kind: "checkpoint" | "decision" | "pattern" | "receipt" | "loop_gate" | "workstream_reassign"`) for explicit high-trust gates and decisions.
-- Land `/atomic-git-commit` batches with forensic trailers (`Ticket:`, `Issue:`, `ADR:`, `Spec:`, `TDD:`, `Finding:`, `Verified-by:`).
-- **Explicit-Only GitHub Sync (`D-E4-6`):** Hivemind attributes trailers and GitHub issue handles passively; never mutate remote GitHub issues/labels without explicit authorization.
+- Call `hivemind_record` (`kind: "checkpoint" | "decision" | "pattern" | "receipt" | "loop_gate" | "workstream_reassign"`) to persist verified checkpoints, decisions, gate outcomes, and workstream updates.
+- Keep Git commits atomic with traceable trailers (`Ticket:`, `Issue:`, `ADR:`, `Spec:`, `TDD:`, `Finding:`, `Verified-by:`).
+- **Explicit-Only GitHub Sync:** Hivemind indexes trailers and issue references passively and never modifies remote GitHub issues without explicit approval.
 
-## Mandatory `EQL-3` Exit Gate
+## Exit Verification
 
-Run verification and full ecosystem strict audit before closing a slice or handoff:
+Run verification and health checks before closing a slice or handoff:
 
 ```sh
 hivemind run --repo <dir> -- <project-verification-command>
-hivemind doctor --ecosystem --strict --json
+hivemind doctor --strict --json
 hivemind orient --repo <dir> --json
 ```

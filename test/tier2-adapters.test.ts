@@ -653,16 +653,21 @@ describe("E32-04 Tier-2 Observers: End-to-End Daemon /hooks/*, T3 Observer Poll,
 
       const hubRes = await fetchDaemonApi<{
         ok: boolean
-        runs: Array<{ run_id: string; harness: string }>
-        deltas: Array<{ rel_path: string }>
+        material_deltas: Array<{ rel_path: string }>
       }>(`/api/projects/${encodeURIComponent(projectId)}/hub`, { homeDir })
       expect(hubRes.ok).toBe(true)
-      const harnesses = [...new Set(hubRes.runs.map((r) => r.harness))].sort()
-      expect(harnesses).toEqual(["claude_code", "codex", "cursor", "t3code"])
-      expect(hubRes.deltas.some((d) => d.rel_path === "src/auth/session.ts")).toBe(true)
-      expect(hubRes.deltas.some((d) => d.rel_path === "src/payments/invoice.ts")).toBe(true)
+      expect(hubRes.material_deltas.some((d) => d.rel_path === "src/auth/session.ts")).toBe(true)
+      expect(hubRes.material_deltas.some((d) => d.rel_path === "src/payments/invoice.ts")).toBe(true)
 
-      const sourceRun = hubRes.runs.find((r) => r.harness === "claude_code")!
+      const recentRes = await fetchDaemonApi<{
+        ok: boolean
+        sessions: Array<{ runId: string; harness: string }>
+      }>(`/api/projects/${encodeURIComponent(projectId)}/sessions/recent?limit=20`, { homeDir })
+      expect(recentRes.ok).toBe(true)
+      const harnesses = [...new Set(recentRes.sessions.map((r) => r.harness))].sort()
+      expect(harnesses).toEqual(["claude_code", "codex", "cursor", "t3code"])
+
+      const sourceRun = recentRes.sessions.find((r) => r.harness === "claude_code")!
       const handoffRes = await fetchDaemonApi<{
         ok: boolean
         successor_run_id: string
@@ -674,13 +679,13 @@ describe("E32-04 Tier-2 Observers: End-to-End Daemon /hooks/*, T3 Observer Poll,
         body: {
           target_harness_id: "codex",
           target_harness_label: "Codex",
-          source_run_id: sourceRun.run_id,
+          source_run_id: sourceRun.runId,
           goal: "Verify cross-harness auth and invoice tests pass",
           verified_files: ["src/auth/session.ts", "src/payments/invoice.ts"],
         },
       })
       expect(handoffRes.ok).toBe(true)
-      expect(handoffRes.supersedes_run_id).toBe(sourceRun.run_id)
+      expect(handoffRes.supersedes_run_id).toBe(sourceRun.runId)
       expect(handoffRes.successor_run_id).toMatch(/^run_codex_/)
       expect(handoffRes.packet.tokenEstimate).toBeLessThan(1200)
       expect(handoffRes.packet.transplantedForeignSessionId).toBe(false)

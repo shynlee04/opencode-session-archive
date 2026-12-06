@@ -5,6 +5,14 @@ import path from "node:path"
 import { parse as parseJsonc } from "jsonc-parser"
 import { MCP_TOOL_DEFINITIONS } from "../../core/index.ts"
 import { loadRegistryCatalog } from "../../observers/index.ts"
+import {
+  DEFAULT_ONNX_MODEL_ID,
+  FALLBACK_EMBEDDER_ID,
+  LOCAL_DENSE_EMBEDDER_ID,
+  getOrOpenDaemonVectorDb,
+  hasCachedOnnxModelArtifacts,
+  readVectorChunkCounts,
+} from "./embedder.ts"
 
 export interface SetupReadinessDaemonContext {
   readonly homeDir: string
@@ -269,22 +277,7 @@ export function inspectSetupReadiness(db: Database, ctx: SetupReadinessDaemonCon
   const cursorMcpObj = readJsoncObject(cursorMcpPath)
   const cursorMcpWired = hasMcpHivemindServer(cursorMcpObj)
   const cursorEager = hasMcpEagerFlag(cursorMcpObj)
-  let cursorHooksWired = hasCursorHooks(readJsoncObject(cursorHooksPath))
-  if (!cursorHooksWired) {
-    try {
-      const rows = db.query("SELECT canonical_root FROM project ORDER BY updated_at DESC LIMIT 20").all() as Array<{
-        canonical_root: string
-      }>
-      for (const row of rows) {
-        if (hasCursorHooks(readJsoncObject(path.join(row.canonical_root, ".cursor", "hooks.json")))) {
-          cursorHooksWired = true
-          break
-        }
-      }
-    } catch {
-      // intentional: ignore project query errors when probing repo-local cursor hooks
-    }
-  }
+  const cursorHooksWired = hasCursorHooks(readJsoncObject(cursorHooksPath))
 
   const codexConfigPath = path.join(userHome, ".codex", "config.toml")
   const codexExists = existsSync(codexConfigPath)
@@ -296,64 +289,6 @@ export function inspectSetupReadiness(db: Database, ctx: SetupReadinessDaemonCon
   const devinMcpObj = readJsoncObject(devinMcpPath)
   const devinWired = hasMcpHivemindServer(devinMcpObj)
   const devinEager = hasMcpEagerFlag(devinMcpObj)
-
-  const eagerFlagsCount =
-    countMcpToolEagerFlags() +
-    [agyEager, claudeEager, cursorEager, codexEager, devinEager].filter(Boolean).length
-
-  const configChecks = [
-    {
-      harness: "opencode",
-      config_path: ocConfigPath,
-      exists: ocExists,
-      eager_flag_detected: false,
-      wired: ocWired,
-    },
-    {
-      harness: "antigravity",
-      config_path: agyMcpPath,
-      hooks_path: agyHooksPath,
-      exists: existsSync(agyMcpPath) || existsSync(agyHooksPath),
-      mcp_wired: agyMcpWired && !agyEager,
-      hooks_wired: agyHooksWired,
-      eager_flag_detected: agyEager,
-      wired: agyMcpWired && agyHooksWired && !agyEager,
-    },
-    {
-      harness: "claude",
-      config_path: claudeMcpPath,
-      hooks_path: claudeHooksPath,
-      exists: existsSync(claudeMcpPath) || existsSync(claudeHooksPath),
-      mcp_wired: claudeMcpWired && !claudeEager,
-      hooks_wired: claudeHooksWired,
-      eager_flag_detected: claudeEager,
-      wired: claudeMcpWired && claudeHooksWired && !claudeEager,
-    },
-    {
-      harness: "cursor",
-      config_path: cursorMcpPath,
-      hooks_path: cursorHooksPath,
-      exists: existsSync(cursorMcpPath) || existsSync(cursorHooksPath),
-      mcp_wired: cursorMcpWired && !cursorEager,
-      hooks_wired: cursorHooksWired,
-      eager_flag_detected: cursorEager,
-      wired: cursorMcpWired && cursorHooksWired && !cursorEager,
-    },
-    {
-      harness: "codex",
-      config_path: codexConfigPath,
-      exists: codexExists,
-      eager_flag_detected: codexEager,
-      wired: codexWired && !codexEager,
-    },
-    {
-      harness: "devin",
-      config_path: devinMcpPath,
-      exists: devinExists,
-      eager_flag_detected: devinEager,
-      wired: devinWired && !devinEager,
-    },
-  ]
 
   let acpRegistry: {
     available: boolean
@@ -368,11 +303,17 @@ export function inspectSetupReadiness(db: Database, ctx: SetupReadinessDaemonCon
     v1_verified_count: 0,
     entries: [],
   }
+  const installedRegistryIds = new Set<string>()
   try {
     const catalog = loadRegistryCatalog({
       probeLocalClis: true,
       localQuarantinePath: path.join(ctx.homeDir, "quarantine.json"),
     })
+    for (const entry of catalog.entries) {
+      if (entry.localOverride || entry.availability !== "not_installed") {
+        installedRegistryIds.add(entry.id)
+      }
+    }
     acpRegistry = {
       available: true,
       entry_count: catalog.entries.length,
@@ -382,6 +323,134 @@ export function inspectSetupReadiness(db: Database, ctx: SetupReadinessDaemonCon
     }
   } catch {
     // intentional: missing local ACP registry checkout reports unavailable without failing setup
+  }
+
+  const eagerFlagsCount =
+    countMcpToolEagerFlags() +
+    [agyEager, claudeEager, cursorEager, codexEager, devinEager].filter(Boolean).length
+
+  const ocInstalled =
+    ocExists ||
+    existsSync(path.join(userHome, ".config", "opencode")) ||
+    existsSync(path.join(userHome, ".local", "share", "opencode")) ||
+    installedRegistryIds.has("opencode")
+  const agyInstalled =
+    existsSync(agyMcpPath) ||
+    existsSync(agyHooksPath) ||
+    existsSync(path.join(userHome, ".gemini")) ||
+    installedRegistryIds.has("antigravity")
+  const claudeInstalled =
+    existsSync(claudeMcpPath) ||
+    existsSync(claudeHooksPath) ||
+    existsSync(path.join(userHome, ".claude")) ||
+    installedRegistryIds.has("claude-acp") ||
+    installedRegistryIds.has("claude")
+  const cursorInstalled =
+    existsSync(cursorMcpPath) ||
+    existsSync(cursorHooksPath) ||
+    existsSync(path.join(userHome, ".cursor")) ||
+    installedRegistryIds.has("cursor")
+  const codexInstalled =
+    codexExists ||
+    existsSync(path.join(userHome, ".codex")) ||
+    installedRegistryIds.has("codex-acp") ||
+    installedRegistryIds.has("codex")
+  const devinInstalled =
+    devinExists ||
+    existsSync(path.join(userHome, ".config", "devin")) ||
+    installedRegistryIds.has("devin")
+
+  const configChecks = [
+    {
+      harness: "opencode",
+      config_path: ocConfigPath,
+      exists: ocExists,
+      installed: ocInstalled,
+      eager_flag_detected: false,
+      wired: ocWired,
+    },
+    {
+      harness: "antigravity",
+      config_path: agyMcpPath,
+      hooks_path: agyHooksPath,
+      exists: existsSync(agyMcpPath) || existsSync(agyHooksPath),
+      installed: agyInstalled,
+      mcp_wired: agyMcpWired && !agyEager,
+      hooks_wired: agyHooksWired,
+      eager_flag_detected: agyEager,
+      wired: agyMcpWired && agyHooksWired && !agyEager,
+    },
+    {
+      harness: "claude",
+      config_path: claudeMcpPath,
+      hooks_path: claudeHooksPath,
+      exists: existsSync(claudeMcpPath) || existsSync(claudeHooksPath),
+      installed: claudeInstalled,
+      mcp_wired: claudeMcpWired && !claudeEager,
+      hooks_wired: claudeHooksWired,
+      eager_flag_detected: claudeEager,
+      wired: claudeMcpWired && claudeHooksWired && !claudeEager,
+    },
+    {
+      harness: "cursor",
+      config_path: cursorMcpPath,
+      hooks_path: cursorHooksPath,
+      exists: existsSync(cursorMcpPath) || existsSync(cursorHooksPath),
+      installed: cursorInstalled,
+      mcp_wired: cursorMcpWired && !cursorEager,
+      hooks_wired: cursorHooksWired,
+      eager_flag_detected: cursorEager,
+      wired: cursorMcpWired && cursorHooksWired && !cursorEager,
+    },
+    {
+      harness: "codex",
+      config_path: codexConfigPath,
+      exists: codexExists,
+      installed: codexInstalled,
+      eager_flag_detected: codexEager,
+      wired: codexWired && !codexEager,
+    },
+    {
+      harness: "devin",
+      config_path: devinMcpPath,
+      exists: devinExists,
+      installed: devinInstalled,
+      eager_flag_detected: devinEager,
+      wired: devinWired && !devinEager,
+    },
+  ]
+
+  const installedHarnesses = configChecks.filter((h) => h.installed)
+  const uninstalledHarnesses = configChecks.filter((h) => !h.installed)
+
+  let embedderStatus = {
+    active_model:
+      process.env.HIVEMIND_EMBEDDER?.trim().toLowerCase() === "none"
+        ? FALLBACK_EMBEDDER_ID
+        : LOCAL_DENSE_EMBEDDER_ID,
+    with_vec: 0,
+    total_chunks: 0,
+    onnx_available: false,
+  }
+  try {
+    const vecDb = getOrOpenDaemonVectorDb(db, ctx.homeDir)
+    const counts = readVectorChunkCounts(vecDb)
+    const onnxCached = hasCachedOnnxModelArtifacts(ctx.homeDir)
+    const activeModel =
+      counts.dominant_model ??
+      (process.env.HIVEMIND_EMBEDDER?.trim().toLowerCase() === "none"
+        ? FALLBACK_EMBEDDER_ID
+        : onnxCached
+          ? DEFAULT_ONNX_MODEL_ID
+          : LOCAL_DENSE_EMBEDDER_ID)
+    embedderStatus = {
+      active_model: activeModel,
+      with_vec: counts.with_vec,
+      total_chunks: counts.total_chunks,
+      onnx_available: onnxCached || activeModel.startsWith("onnx:"),
+    }
+  } catch {
+    // intentional: vector DB probe failure degrades safely to default embedder metadata
   }
 
   const projectsCount = Number(
@@ -402,6 +471,9 @@ export function inspectSetupReadiness(db: Database, ctx: SetupReadinessDaemonCon
     eager_flags_count: eagerFlagsCount,
     zero_eager_flags: eagerFlagsCount === 0,
     harnesses: configChecks,
+    installed_harnesses: installedHarnesses,
+    uninstalled_harnesses: uninstalledHarnesses,
+    embedder: embedderStatus,
     acp_registry: acpRegistry,
   }
 }

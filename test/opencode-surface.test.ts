@@ -22,6 +22,7 @@ import {
   type DaemonConnectionInfo,
 } from "../src/daemon/client.ts"
 import { queryHubSnapshot } from "../src/store/readonly.ts"
+import * as opencodeSurface from "../src/surfaces/opencode.ts"
 import plugin, {
   HIVEMIND_WARMUP_SYNTHETIC_SOURCE,
   MAX_HOP0_TOKENS,
@@ -30,7 +31,6 @@ import plugin, {
   STEWARD_OWNED_PROVIDERS,
   SUBSTRATE_ONBOARDING_ENTRY_KEY,
   buildHop0OrientationMarkdown,
-  createOnboardingPublisher,
   createPlugin,
   createWarmupPublisher,
   estimateTokens,
@@ -637,18 +637,6 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
     } finally {
       await stopLive?.()
     }
-
-    // createOnboardingPublisher validates keys and dedups
-    const puts: Array<{ sessionID: string; key: string; value: string }> = []
-    const pub = createOnboardingPublisher(async (e) => {
-      puts.push(e)
-    })
-    const firstPub = await pub.publish({ sessionID: "s1", value: "hello world" })
-    const secondPub = await pub.publish({ sessionID: "s1", value: "hello world" })
-    expect(firstPub.published).toBe(true)
-    expect(secondPub.published).toBe(false)
-    expect(secondPub.reason).toBe("unchanged")
-    expect(puts.length).toBe(1)
   })
 
   test("3. hivemind mcp-stdio omits 'type' for claude-agent-acp, auto-starts stopped daemon, and serves initialize/ping/tools/list/tools/call", async () => {
@@ -1437,5 +1425,337 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
     expect(offlineSub.markdown).toContain("hivemind_traverse")
     expect(offlineSub.markdown).toContain("hivemind_record")
     expect(offlineSub.markdown).not.toContain("hivemind_impact")
+  })
+
+  test("E46-04 Step 7: sessionLookedUp provider race fix, >1s cold orient tolerance, dead exports removed, mcp-stdio repo '.' & plain-NL skills", async () => {
+    const hivemindHome = makeTempDir("hm-e46-s7-home-")
+    trackedDaemonHomes.push(hivemindHome)
+    const { repoDir } = createTempGitRepo("hm-e46-s7-repo-")
+
+    // 1. Dead unused exports removed from src/surfaces/opencode.ts
+    const exportedKeys = new Set(Object.keys(opencodeSurface))
+    expect(exportedKeys.has("publishOnboardingEntry")).toBe(false)
+    expect(exportedKeys.has("createOnboardingPublisher")).toBe(false)
+    expect(exportedKeys.has("applyCompactionYieldGuard")).toBe(false)
+
+    // 2. sessionLookedUp provider-resolution race: Turn 1 has unresolved provider -> Turn 2 resolves Steward provider -> MUST re-check and SKIP!
+    let providerResolved = false
+    let sessionGetCalls = 0
+    const raceMock = createMockOpenCodeContext({
+      projectRoot: repoDir,
+      hivemindHome,
+      autoStart: false,
+      enableInstructions: true,
+      customSessionGet: async () => {
+        sessionGetCalls += 1
+        return providerResolved ? { model: { providerID: "antigravity" } } : {}
+      },
+    })
+    const stopRace = await createPlugin({
+      autoStart: false,
+      discoverDaemon: async () => null,
+    }).setup(raceMock.ctx)
+    try {
+      await raceMock.sessionHooks.get("prompt")!({
+        sessionID: "ses_race_1",
+        prompt: "Initial prompt before provider resolves",
+      })
+      expect(sessionGetCalls).toBe(1)
+      const countAfterTurn1 = raceMock.instructionPuts.length
+      expect(countAfterTurn1).toBe(1)
+      // Fallback markdown must not falsely say "(daemon offline)"
+      expect(raceMock.instructionPuts[0]!.value).not.toContain("(daemon offline)")
+
+      // Provider resolves to Steward-owned "antigravity" on Turn 2
+      providerResolved = true
+      await raceMock.sessionHooks.get("prompt")!({
+        sessionID: "ses_race_1",
+        prompt: "Second prompt touching src/calc.ts",
+      })
+      expect(sessionGetCalls).toBeGreaterThanOrEqual(2)
+      expect(raceMock.instructionPuts.length).toBe(countAfterTurn1)
+
+      // Compaction also yields for the now-resolved Steward session
+      const compEvt = {
+        sessionID: "ses_race_1",
+        system: ["SYS_0"] as Array<string | { type: "text"; text: string }>,
+      }
+      await raceMock.sessionHooks.get("compaction")!(compEvt)
+      expect(compEvt.system).toEqual(["SYS_0"])
+    } finally {
+      await stopRace?.()
+    }
+
+    // 3. Cold Turn-1 orient >1s (e.g. 1,250ms) does NOT time out at the old 1,000ms cliff!
+    const slowServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/health") {
+          return new Response(JSON.stringify({ ok: true, pid: process.pid, version: "test" }), {
+            headers: { "content-type": "application/json" },
+          })
+        }
+        if (url.pathname === "/mcp") {
+          await Bun.sleep(1_250)
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              result: {
+                structuredContent: {
+                  ok: true,
+                  repo: "slow-demo",
+                  branch: "main",
+                  head_sha: "abcdef123456",
+                  summary_markdown: "## Session Warm-Up · `slow-demo`\n- Ready after cold index",
+                },
+              },
+            }),
+            { headers: { "content-type": "application/json" } },
+          )
+        }
+        return new Response("not found", { status: 404 })
+      },
+    })
+    try {
+      const slowPort = slowServer.port ?? 0
+      const slowConn: DaemonConnectionInfo = {
+        host: "127.0.0.1",
+        port: slowPort,
+        baseUrl: `http://127.0.0.1:${slowPort}`,
+        token: "test-token",
+        tokenFile: path.join(hivemindHome, "token"),
+        pid: process.pid,
+        version: "test",
+        startedAt: Date.now(),
+      }
+      // Write daemon descriptor + token so callMcpTool uses the slow server
+      writeFileSync(
+        path.join(hivemindHome, "daemon.json"),
+        JSON.stringify({ host: "127.0.0.1", port: slowPort, pid: process.pid, version: "test" }),
+      )
+      writeFileSync(path.join(hivemindHome, "token"), "test-token")
+
+      const slowOrient = await opencodeSurface.fetchDaemonOrientSafe({
+        projectRoot: repoDir,
+        homeDir: hivemindHome,
+        discoverDaemon: async () => slowConn,
+      })
+      expect(slowOrient).not.toBeNull()
+      expect(slowOrient?.repo).toBe("slow-demo")
+      expect(slowOrient?.summary_markdown).toContain("Ready after cold index")
+    } finally {
+      slowServer.stop(true)
+      rmSync(path.join(hivemindHome, "daemon.json"), { force: true })
+      rmSync(path.join(hivemindHome, "token"), { force: true })
+    }
+
+    // 4. mcp-stdio resolves `repo: "."` from client CWD + live-daemon Antigravity hook emits 0 "undefined"
+    const stdioHome = makeTempDir("hm-e46-s7-stdio-")
+    trackedDaemonHomes.push(stdioHome)
+    const stdioReq =
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "hivemind_orient", arguments: { repo: "." } },
+      }) + "\n"
+    const stdioProc = Bun.spawnSync([CLI_ENTRY, "mcp-stdio", "--hivemind-home", stdioHome], {
+      cwd: repoDir,
+      stdin: Buffer.from(stdioReq, "utf8"),
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    expect(stdioProc.exitCode).toBe(0)
+    const stdioParsed = JSON.parse(stdioProc.stdout.toString("utf8").trim()) as {
+      result?: { structuredContent?: { ok?: boolean; repo?: string } }
+    }
+    expect(stdioParsed.result?.structuredContent?.ok).toBe(true)
+    expect(stdioParsed.result?.structuredContent?.repo).toBe(path.basename(repoDir))
+
+    // Live daemon is now running in stdioHome: verify Antigravity hook parses E4 orient with 0 "undefined"
+    const liveAgyHook = await runCli(["hook", "antigravity"], {
+      hivemindHome: stdioHome,
+      stdinText: JSON.stringify({ workspacePaths: [repoDir] }),
+    })
+    expect(liveAgyHook.exitCode).toBe(0)
+    expect(liveAgyHook.stdout).toContain("<hivemind_orient>")
+    expect(liveAgyHook.stdout).not.toContain("undefined")
+
+    // 5. All 4 bundled skills use plain natural English (ZERO Palace/Stage/Tier/EQL jargon!)
+    const bannedJargon = [
+      /Palace Wings/i,
+      /vector palace/i,
+      /\bRooms,\s+and\s+Halls\b/i,
+      /\bStage A\+B\b/i,
+      /\bTier 0\s*->\s*Tier 1\b/i,
+      /\bEQL-3\b/i,
+    ]
+    for (const skillName of [
+      "hivemind-workflow-init",
+      "hivemind-project-init",
+      "hivemind-breakdown-and-spec",
+      "hivemind-loop-and-memory",
+    ]) {
+      const content = readFileSync(path.join(REPO_ROOT, "skills", skillName, "SKILL.md"), "utf8")
+      expect(content.length).toBeGreaterThan(200)
+      for (const re of bannedJargon) {
+        expect(content).not.toMatch(re)
+      }
+    }
+  })
+
+  test("E46-04 Rem-S7: WarmupPublisher deduplicates concurrent publish(), monotonic generation prevents stale overwrite, compaction warmup catches errors & teardown suppresses iterator.return() rejections", async () => {
+    // 1. Concurrent publish() calls with identical payload NEVER double-inject synthetic messages
+    let syntheticCount = 0
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const pub = createWarmupPublisher({
+      synthetic: async () => {
+        syntheticCount += 1
+        await firstGate
+      },
+    })
+    const p1 = pub.publish({ sessionID: "ses_conc", stage: "implement", value: "Same warmup payload" })
+    const p2 = pub.publish({ sessionID: "ses_conc", stage: "implement", value: "Same warmup payload" })
+    releaseFirst()
+    const [res1, res2] = await Promise.all([p1, p2])
+    expect(syntheticCount).toBe(1)
+    expect(res1.published).toBe(true)
+    expect(res2.published).toBe(false)
+    expect(res2.reason).toBe("deduplicated")
+
+    // 2. Slower session.created warmup NEVER overwrites newer prompt-scoped instructions.entry.put
+    const { repoDir } = createTempGitRepo("hm-rem-s7-race-")
+    const hivemindHome = makeTempDir("hm-rem-s7-home-")
+    let resolveSlowCreated!: () => void
+    const slowCreatedGate = new Promise<void>((resolve) => {
+      resolveSlowCreated = resolve
+    })
+    const raceServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/health") {
+          return new Response(JSON.stringify({ ok: true, pid: process.pid, version: "test" }), {
+            headers: { "content-type": "application/json" },
+          })
+        }
+        if (url.pathname === "/mcp") {
+          const rpc = (await req.json()) as { id?: number; params?: { arguments?: { prompt_hint?: string } } }
+          const hasHint = Boolean(rpc.params?.arguments?.prompt_hint)
+          if (!hasHint) {
+            await slowCreatedGate
+          }
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id ?? 1,
+              result: {
+                structuredContent: {
+                  ok: true,
+                  repo: "race-demo",
+                  branch: "main",
+                  head_sha: "abcdef123456",
+                  summary_markdown: hasHint
+                    ? "## Session Warm-Up\n- FRESH_PROMPT_SCOPED_WARMUP src/calc.ts"
+                    : "## Session Warm-Up\n- STALE_SESSION_CREATED_WARMUP",
+                },
+              },
+            }),
+            { headers: { "content-type": "application/json" } },
+          )
+        }
+        return new Response("not found", { status: 404 })
+      },
+    })
+    const racePort = raceServer.port ?? 0
+    const raceConn: DaemonConnectionInfo = {
+      host: "127.0.0.1",
+      port: racePort,
+      baseUrl: `http://127.0.0.1:${racePort}`,
+      token: "race-tok",
+      tokenFile: path.join(hivemindHome, "token"),
+      pid: process.pid,
+      version: "test",
+      startedAt: Date.now(),
+    }
+    writeFileSync(
+      path.join(hivemindHome, "daemon.json"),
+      JSON.stringify({ host: "127.0.0.1", port: racePort, pid: process.pid, version: "test" }),
+    )
+    writeFileSync(path.join(hivemindHome, "token"), "race-tok")
+
+    const orderMock = createMockOpenCodeContext({
+      projectRoot: repoDir,
+      hivemindHome,
+      enableInstructions: true,
+      sessionProviders: { ses_order: "anthropic" },
+    })
+    const stopOrder = await createPlugin({
+      autoStart: false,
+      discoverDaemon: async () => raceConn,
+    }).setup(orderMock.ctx)
+    try {
+      const createdPromise = orderMock.emitEvent({
+        type: "session.created",
+        data: { sessionID: "ses_order", model: { providerID: "anthropic" } },
+      })
+      await Bun.sleep(25)
+      await orderMock.sessionHooks.get("prompt")!({
+        sessionID: "ses_order",
+        providerID: "anthropic",
+        prompt: "Fix src/calc.ts overflow edge case",
+      })
+      expect(orderMock.instructionPuts.length).toBe(1)
+      expect(orderMock.instructionPuts[0]!.value).toContain("FRESH_PROMPT_SCOPED_WARMUP")
+
+      resolveSlowCreated()
+      await createdPromise
+      await Bun.sleep(25)
+      expect(orderMock.instructionPuts.length).toBe(1)
+      expect(orderMock.instructionPuts[0]!.value).toContain("FRESH_PROMPT_SCOPED_WARMUP")
+      expect(orderMock.instructionPuts[0]!.value).not.toContain("STALE_SESSION_CREATED_WARMUP")
+    } finally {
+      await stopOrder?.()
+      raceServer.stop(true)
+      rmSync(path.join(hivemindHome, "daemon.json"), { force: true })
+      rmSync(path.join(hivemindHome, "token"), { force: true })
+    }
+
+    // 3. Compaction hook catches publishWarmupForSession errors and teardown catches rejecting iterator.return()
+    const compMock = createMockOpenCodeContext({
+      projectRoot: repoDir,
+      hivemindHome,
+      enableInstructions: true,
+      sessionProviders: { ses_comp_err: "anthropic" },
+    })
+    const origEntry = (compMock.ctx.session as unknown as { instructions?: { entry?: { put: () => Promise<void> } } }).instructions?.entry
+    if (origEntry) {
+      origEntry.put = async () => {
+        throw new Error("simulated entry.put outage")
+      }
+    }
+    ;(compMock.ctx as unknown as { event: { subscribe: () => AsyncIterable<unknown> } }).event = {
+      subscribe: () => ({
+        [Symbol.asyncIterator]: () => ({
+          next: () => new Promise<IteratorResult<unknown>>(() => {}),
+          return: () => Promise.reject(new Error("simulated iterator teardown rejection")),
+        }),
+      }),
+    }
+    const stopComp = await createPlugin({
+      autoStart: false,
+      discoverDaemon: async () => null,
+    }).setup(compMock.ctx)
+    const compEvt = { sessionID: "ses_comp_err", system: ["SYS0"] as Array<string | { type: "text"; text: string }> }
+    await expect(compMock.sessionHooks.get("compaction")!(compEvt)).resolves.toBeUndefined()
+    expect(compEvt.system.length).toBe(2)
+    await expect(Promise.resolve(stopComp?.())).resolves.toBeUndefined()
   })
 })

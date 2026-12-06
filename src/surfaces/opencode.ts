@@ -13,7 +13,6 @@ import {
 } from "../daemon/client.ts"
 import {
   STEWARD_OWNED_PROVIDERS,
-  applyCompactionYieldGuard,
   extractEventProviderID,
   isStewardOwnedProvider,
   registerOpenCodeLifecycleHooks,
@@ -34,19 +33,15 @@ import {
   VALID_INSTRUCTION_ENTRY_KEY_RE,
   boundOnboardingValue,
   buildHop0OrientationMarkdown,
-  createOnboardingPublisher,
   createWarmupPublisher,
   extractPromptHintText,
   extractPromptTaskHints,
   fetchDaemonOrientSafe,
   fingerprintWarmupText,
-  publishOnboardingEntry,
   type DaemonOrientSummary,
   type InstructionsEntryPutFn,
   type OnboardingEntryPutInput,
   type PromptTaskHints,
-  type PublishOnboardingEntryParams,
-  type PublishOnboardingEntryResult,
   type PublishWarmupParams,
   type PublishWarmupResult,
   type SessionSyntheticFn,
@@ -64,10 +59,8 @@ export {
   SUBSTRATE_ONBOARDING_ENTRY_KEY,
   VALID_INSTRUCTION_ENTRY_KEY_RE,
   ValidationError,
-  applyCompactionYieldGuard,
   boundOnboardingValue,
   buildHop0OrientationMarkdown,
-  createOnboardingPublisher,
   createWarmupPublisher,
   estimateTokens,
   extractEventProviderID,
@@ -76,7 +69,6 @@ export {
   fetchDaemonOrientSafe,
   fingerprintWarmupText,
   isStewardOwnedProvider,
-  publishOnboardingEntry,
   registerOpenCodeLifecycleHooks,
   shouldYieldCompaction,
 }
@@ -90,8 +82,6 @@ export type {
   OpenCodeHooksOptions,
   PromptTaskHints,
   ProviderScopedEventLike,
-  PublishOnboardingEntryParams,
-  PublishOnboardingEntryResult,
   PublishWarmupParams,
   PublishWarmupResult,
   SessionSyntheticFn,
@@ -151,7 +141,7 @@ export function createPlugin(deps: OpenCodePluginDeps = {}): Plugin.Plugin {
 
       let disposed = false
       let activeConnection: DaemonConnectionInfo | null = null
-      let inFlightStart: Promise<void> | null = null
+      let inFlightStart: Promise<DaemonConnectionInfo | null> | null = null
 
       const syncMcpConnection = async (nextConn: DaemonConnectionInfo | null): Promise<void> => {
         if (disposed) return
@@ -166,20 +156,25 @@ export function createPlugin(deps: OpenCodePluginDeps = {}): Plugin.Plugin {
         }
       }
 
-      const startDaemonInBackground = (): void => {
-        if (disposed || !shouldAutoStart || inFlightStart) return
+      const startDaemonInBackground = (): Promise<DaemonConnectionInfo | null> | null => {
+        if (disposed || !shouldAutoStart) return null
+        if (inFlightStart) return inFlightStart
         inFlightStart = (async () => {
           try {
             const started = await ensureFn({ homeDir, startTimeoutMs: 5000 })
             if (!disposed) {
               await syncMcpConnection(started)
+              return started
             }
+            return null
           } catch {
             // intentional: offline or unstartable daemon fails soft cleanly
+            return null
           } finally {
             inFlightStart = null
           }
         })()
+        return inFlightStart
       }
 
       try {
@@ -199,17 +194,22 @@ export function createPlugin(deps: OpenCodePluginDeps = {}): Plugin.Plugin {
       }
 
       if (!activeConnection && shouldAutoStart) {
-        startDaemonInBackground()
+        void startDaemonInBackground()
       }
 
       const stopLifecycle = await registerOpenCodeLifecycleHooks(ctx, {
         projectRoot,
         homeDir,
         discoverDaemon: discoverFn,
+        waitForDaemonStart: async () => {
+          if (activeConnection) return activeConnection
+          if (inFlightStart) return await inFlightStart
+          return null
+        },
         onDaemonConnection: async (conn) => {
           await syncMcpConnection(conn)
           if (!conn && shouldAutoStart) {
-            startDaemonInBackground()
+            void startDaemonInBackground()
           }
         },
       })

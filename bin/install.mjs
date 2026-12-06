@@ -6,6 +6,7 @@
 //   npx hivemind-substrate --project=<dir>   # wire <dir>/opencode.json(c) + setup harnesses & 4 skills
 //   npx hivemind-substrate --global          # wire ~/.config/opencode/opencode.json(c) + global setup & skills
 //   npx hivemind-substrate --only-opencode   # wire opencode.json(c) only (skip standalone harnesses & skills)
+//   npx hivemind-substrate --skip-opencode   # wire standalone harnesses & 4 skills without touching opencode.json(c)
 //   npx hivemind-substrate --check           # report only, no writes
 //
 // Adds a { "package": "hivemind-substrate" } entry to the config's
@@ -104,7 +105,7 @@ function runHivemindSubcommand(launcherPath, subArgs) {
 
 if (flag("--help") || flag("-h")) {
   console.log(
-    `Usage: npx ${PKG} [--project <dir> | --project=<dir>] [--global] [--only-opencode] [--check]`,
+    `Usage: npx ${PKG} [--project <dir> | --project=<dir>] [--global] [--only-opencode | --skip-opencode] [--check]`,
   )
   process.exit(0)
 }
@@ -156,38 +157,52 @@ const configPath = existsSync(jsoncCandidate) ? jsoncCandidate : jsonCandidate
 
 const check = flag("--check")
 const onlyOpencode = flag("--only-opencode")
-const scope = isGlobal ? "global" : `project ${path.dirname(configPath)}`
-
-const existed = existsSync(configPath)
-const before = existed ? readFileSync(configPath, "utf8") : ""
-
-let config = {}
-if (before.trim().length > 0) {
-  const parseErrors = []
-  const parsed = parse(before, parseErrors, { allowTrailingComma: true })
-  if (parseErrors.length > 0 || typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    const reason = parseErrors.length > 0 ? "contains invalid JSONC syntax" : "does not hold a JSON object"
-    console.error(`${PKG}: ${configPath} ${reason}; edit it by hand`)
-    process.exit(1)
-  }
-  config = parsed
-}
-
-if (config.plugins !== undefined && !Array.isArray(config.plugins)) {
-  console.error(`${PKG}: ${configPath} has a non-array "plugins" field; edit it by hand`)
+const skipOpencode = flag("--skip-opencode")
+if (onlyOpencode && skipOpencode) {
+  console.error(`${PKG}: specify either --only-opencode or --skip-opencode, not both`)
   process.exit(1)
 }
+const scope = isGlobal ? "global" : `project ${path.dirname(configPath)}`
 
-const plugins = config.plugins ?? []
-const installed = plugins.some((entry) =>
-  isMatchingPluginSpec(typeof entry === "string" ? entry : entry?.package),
-)
+let existed = false
+let before = ""
+let plugins = []
+let installed = false
+
+if (!skipOpencode) {
+  existed = existsSync(configPath)
+  before = existed ? readFileSync(configPath, "utf8") : ""
+
+  let config = {}
+  if (before.trim().length > 0) {
+    const parseErrors = []
+    const parsed = parse(before, parseErrors, { allowTrailingComma: true })
+    if (parseErrors.length > 0 || typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      const reason = parseErrors.length > 0 ? "contains invalid JSONC syntax" : "does not hold a JSON object"
+      console.error(`${PKG}: ${configPath} ${reason}; edit it by hand`)
+      process.exit(1)
+    }
+    config = parsed
+  }
+
+  if (config.plugins !== undefined && !Array.isArray(config.plugins)) {
+    console.error(`${PKG}: ${configPath} has a non-array "plugins" field; edit it by hand`)
+    process.exit(1)
+  }
+
+  plugins = config.plugins ?? []
+  installed = plugins.some((entry) =>
+    isMatchingPluginSpec(typeof entry === "string" ? entry : entry?.package),
+  )
+}
 
 const scopeArgs = isGlobal ? ["--global"] : ["--project", projectRoot]
 const launcherPath = resolveHivemindLauncherPath()
 
 if (check) {
-  if (installed) {
+  if (skipOpencode) {
+    console.log(`${PKG}: skipped opencode.json(c) check (--skip-opencode)`)
+  } else if (installed) {
     console.log(`${PKG}: already wired in ${configPath}`)
   } else {
     console.log(`${PKG}: not wired in ${configPath} (${scope}); run without --check to install`)
@@ -210,7 +225,9 @@ if (check) {
   process.exit(0)
 }
 
-if (installed) {
+if (skipOpencode) {
+  console.log(`${PKG}: skipped opencode.json(c) (--skip-opencode)`)
+} else if (installed) {
   console.log(`${PKG}: already wired in ${configPath}`)
 } else {
   const entry = { package: PKG }

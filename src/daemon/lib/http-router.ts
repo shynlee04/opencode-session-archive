@@ -21,6 +21,11 @@ import {
 } from "./project-routes.ts"
 import { handlePostRun } from "./run-route.ts"
 import { inspectSetupReadiness } from "./setup-readiness.ts"
+import {
+  handleGetRecentHumanSessions,
+  handleGetSessionTrajectory,
+  handlePostModelsPrefetch,
+} from "./trajectory-routes.ts"
 
 export type { DaemonRouterContext }
 
@@ -62,6 +67,11 @@ export async function routeDaemonHttpRequest(
       return jsonResponse(auth.status, { ok: false, error: { code: auth.code, message: auth.message } })
     }
 
+    const hbSessionId = req.headers.get("x-hivemind-session-id")?.trim()
+    if (hbSessionId) {
+      ctx.recordLiveSessionHeartbeat?.(hbSessionId)
+    }
+
     if (req.method === "POST" && pathname === "/mcp") {
       const rawBody = await readBoundedBodyText(req)
       return await handleMcpHttpRequest(rawBody, ctx)
@@ -74,6 +84,10 @@ export async function routeDaemonHttpRequest(
 
     if (req.method === "GET" && pathname === "/api/setup") {
       return jsonResponse(200, inspectSetupReadiness(ctx.db, ctx))
+    }
+
+    if (req.method === "POST" && pathname === "/api/models/prefetch") {
+      return await handlePostModelsPrefetch(ctx, req)
     }
 
     if (req.method === "GET" && pathname === "/api/projects") {
@@ -140,6 +154,19 @@ export async function routeDaemonHttpRequest(
         ...(body.max_tokens === undefined && maxTokParam ? { max_tokens: Number.parseInt(maxTokParam, 10) } : {}),
       })
       return jsonResponse(200, payload)
+    }
+
+    const recentSessionsMatch = /^\/api\/projects\/([^/]+)\/sessions\/recent$/.exec(pathname)
+    if (recentSessionsMatch && req.method === "GET") {
+      const projectId = decodePathSegment(recentSessionsMatch[1]!, "project_id")
+      return await handleGetRecentHumanSessions(ctx, projectId, url)
+    }
+
+    const sessionTrajectoryMatch = /^\/api\/projects\/([^/]+)\/sessions\/([^/]*)\/trajectory$/.exec(pathname)
+    if (sessionTrajectoryMatch && req.method === "GET") {
+      const projectId = decodePathSegment(sessionTrajectoryMatch[1]!, "project_id")
+      const sessionId = decodePathSegment(sessionTrajectoryMatch[2] ?? "", "session_id")
+      return await handleGetSessionTrajectory(ctx, projectId, sessionId)
     }
 
     const projectNestedMatch =

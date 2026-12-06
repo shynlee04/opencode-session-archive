@@ -15,6 +15,7 @@ import {
   persistObservedCommandEventsInTx,
   prepareLiveProjectGitSnapshots,
 } from "./poller.ts"
+import { persistTier2TurnAnchorsAndDispatchesInTx } from "./poller-tier2.ts"
 import { readBoundedBodyText, type DaemonRouterContext } from "./project-routes.ts"
 
 function isPlausibleHookPayloadForAutoInit(harness: Tier2HookHarness, payload: unknown): boolean {
@@ -140,6 +141,7 @@ export async function handlePostHook(
     projectId,
     worktreeId,
     headSha,
+    turnSeqOffset: 0,
   })
   const bundle = normalized.bundle
   const commandEvents = normalized.commandEvents
@@ -148,7 +150,7 @@ export async function handlePostHook(
       ? await prepareLiveProjectGitSnapshots(ctx.db, [projectId])
       : new Map()
 
-  const { runsPersisted, receiptsPersisted } = await ctx.runSerialWrite(() => {
+  const { runsPersisted, receiptsPersisted, turnsPersisted, dispatchesPersisted } = await ctx.runSerialWrite(() => {
     const count = persistObservedBundles(ctx.db, [bundle])
     if (worktreeId && bundle.deltas.length > 0) {
       runImmediate(ctx.db, () => {
@@ -157,11 +159,25 @@ export async function handlePostHook(
         }
       })
     }
+    const tier2Res =
+      projectId && (normalized.turnAnchors.length > 0 || normalized.taskDispatches.length > 0)
+        ? persistTier2TurnAnchorsAndDispatchesInTx(
+            ctx.db,
+            projectId,
+            normalized.turnAnchors,
+            normalized.taskDispatches,
+          )
+        : { turnsPersisted: 0, dispatchesPersisted: 0 }
     const rcptRes =
       projectId && commandEvents.length > 0
         ? persistObservedCommandEventsInTx(ctx.db, commandEvents, snapshots, projectId)
         : { receiptsPersisted: 0, patternsSynthesized: 0 }
-    return { runsPersisted: count, receiptsPersisted: rcptRes.receiptsPersisted }
+    return {
+      runsPersisted: count,
+      receiptsPersisted: rcptRes.receiptsPersisted,
+      turnsPersisted: tier2Res.turnsPersisted,
+      dispatchesPersisted: tier2Res.dispatchesPersisted,
+    }
   })
 
   ctx.sse.publish("hubUpdated", {
@@ -171,6 +187,8 @@ export async function handlePostHook(
     runsUpdated: runsPersisted,
     deltasUpdated: bundle.deltas.length,
     receiptsUpdated: receiptsPersisted,
+    turnsUpdated: turnsPersisted,
+    dispatchesUpdated: dispatchesPersisted,
   })
 
   return jsonResponse(200, {
@@ -180,5 +198,7 @@ export async function handlePostHook(
     runs_updated: runsPersisted,
     deltas_updated: bundle.deltas.length,
     receipts_updated: receiptsPersisted,
+    turns_updated: turnsPersisted,
+    dispatches_updated: dispatchesPersisted,
   })
 }

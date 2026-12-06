@@ -2,7 +2,6 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { homedir } from "node:os"
 import path from "node:path"
 import {
-  ECOSYSTEM_QUALIFICATION_REGISTRY,
   NotAGitRepoError,
   ValidationError,
   type CoChangeEdgeRecord,
@@ -34,17 +33,12 @@ import {
   type StewardBindingLink,
 } from "../../observers/index.ts"
 import {
-  DEFAULT_ATTACHMENT_MAX_AGE_MS,
   checkpointAndClose,
   openControlPlaneStore,
-  openVectorPalaceStore,
-  pruneStaleAttachments,
   rebuildControlPlane,
   resolveControlPlaneDbPath,
   resolveHivemindHome,
   resolveVectorDbPath,
-  runEcosystemConnectivityCheck,
-  runStoreMaintenance,
   writeMarkdownViews,
   type RebuildObserverData,
   type RebuildProjectInput,
@@ -54,7 +48,6 @@ import { prefetchOnnxModel, resolveModelsCacheDir } from "../../daemon/index.ts"
 import {
   closeReadOnlyControlPlane,
   openReadOnlyControlPlane,
-  openReadOnlyVectorPalace,
   queryHubSnapshot,
 } from "../../store/readonly.ts"
 import { quiesceLiveDaemon, startDaemonDetached } from "./commands-daemon.ts"
@@ -729,78 +722,6 @@ export function runIgnoreCommand(args: ParsedCliArgs, homeDirInput?: string): Cl
       ? `${JSON.stringify(out)}\n`
       : `${added ? "Ignored" : "Already ignored"}: ${targetPath} (${updated.length} ignored)\n`,
     stderr: "",
-  }
-}
-
-export function runDoctorCommand(args: ParsedCliArgs, homeDirInput?: string): CliCommandOutcome {
-  const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
-  const stage = args.stage ?? "full"
-  const dbPath = path.join(homeDir, "control-plane.sqlite")
-  const vecPath = path.join(homeDir, "vectors.sqlite")
-  const dbWasExisting = existsSync(dbPath)
-  const vecWasExisting = existsSync(vecPath)
-
-  const dbReadOnly = dbWasExisting && !args.gc
-  const vecReadOnly = vecWasExisting
-
-  const db = dbReadOnly
-    ? openReadOnlyControlPlane(dbPath) ?? openControlPlaneStore({ homeDir })
-    : openControlPlaneStore({ homeDir })
-  const vecDb = vecReadOnly
-    ? openReadOnlyVectorPalace(vecPath) ?? openVectorPalaceStore({ homeDir })
-    : openVectorPalaceStore({ homeDir })
-  try {
-    const maintenance = args.gc ? runStoreMaintenance(db) : null
-    const attachmentsGc = args.gc ? pruneStaleAttachments(homeDir, DEFAULT_ATTACHMENT_MAX_AGE_MS, { db }) : null
-    const audit = runEcosystemConnectivityCheck(db, vecDb, stage)
-    let tunnelCount = 0
-    try {
-      const row = db
-        .query("SELECT COUNT(*) AS cnt FROM ecosystem_edge WHERE is_tunnel = 1 AND valid_to IS NULL")
-        .get() as { cnt?: number } | null
-      tunnelCount = Number(row?.cnt ?? 0)
-    } catch {
-      // intentional: schema-drift or partial DB without ecosystem_edge falls back to 0 tunnels
-    }
-    const payload = {
-      ok: audit.ok,
-      strict: args.strict,
-      ecosystem: args.ecosystem || true,
-      stage: audit.stage,
-      checked_objects: audit.checkedObjects,
-      registry_objects: Object.keys(ECOSYSTEM_QUALIFICATION_REGISTRY).length,
-      active_stage_objects: audit.activeStageObjects,
-      missing_objects: audit.missingObjects,
-      unexpected_objects: audit.unexpectedObjects,
-      tunnel_count: tunnelCount,
-      registry_violations: audit.registryViolations,
-      runtime_violations: audit.runtimeViolations,
-      warnings: audit.warnings,
-      maintenance,
-      attachments_gc: attachmentsGc,
-      summary: audit.summary,
-    }
-    const exitCode = args.strict && !audit.ok ? 1 : 0
-    if (args.json) {
-      return { exitCode, stdout: `${JSON.stringify(payload)}\n`, stderr: "" }
-    }
-    const lines = [
-      `${audit.summary} [registry=${payload.registry_objects}, checked=${audit.checkedObjects}, tunnels=${tunnelCount}]`,
-      ...(attachmentsGc ? [`  [GC] attachments scanned=${attachmentsGc.scanned}, removed=${attachmentsGc.removed}, freed=${attachmentsGc.freedBytes}B`] : []),
-      ...audit.registryViolations.map((v) => `  [${v.law}/${v.code}] ${v.message}`),
-      ...audit.runtimeViolations.map((v) => `  [${v.law}/${v.code}] ${v.message}`),
-      ...audit.warnings.map((w) => `  [WARN:${w.code}] ${w.message}`),
-    ]
-    return {
-      exitCode,
-      stdout: `${lines.join("\n")}\n`,
-      stderr: exitCode === 0 ? "" : `${audit.summary}\n`,
-    }
-  } finally {
-    if (vecReadOnly) closeReadOnlyControlPlane(vecDb)
-    else checkpointAndClose(vecDb)
-    if (dbReadOnly) closeReadOnlyControlPlane(db)
-    else checkpointAndClose(db)
   }
 }
 

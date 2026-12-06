@@ -2,7 +2,16 @@ import { spawn } from "node:child_process"
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
-import { NotAGitRepoError, ValidationError, type PalaceHall } from "../core/index.ts"
+import {
+  NotAGitRepoError,
+  ValidationError,
+  type BlankSessionPulse,
+  type BlankSessionTrajectoryState,
+  type PalaceHall,
+  type RecentHumanSessionSummary,
+  type SessionTrajectory,
+  type TrajectoryCanvasGraph,
+} from "../core/index.ts"
 
 export interface DaemonConnectionInfo {
   readonly pid: number
@@ -748,7 +757,6 @@ export interface PalaceSearchResponse {
   readonly include_history: boolean
   readonly total_hits: number
   readonly hits: readonly PalaceSearchHitResponse[]
-  readonly results: readonly PalaceSearchHitResponse[]
   readonly truncated: boolean
   readonly token_estimate: number
 }
@@ -817,4 +825,97 @@ export async function traverseControlPlane<T = Record<string, unknown>>(
   options: DaemonCallOptions = {},
 ): Promise<T> {
   return await callMcpTool<T>("hivemind_traverse", params as unknown as Record<string, unknown>, options)
+}
+
+export type SessionTrajectoryApiResponse =
+  | ({
+      readonly ok: true
+      readonly state: "active"
+      readonly project_id: string
+      readonly session_id: string
+      readonly trajectory: SessionTrajectory
+      readonly pulse: BlankSessionPulse
+      readonly recent_sessions: readonly RecentHumanSessionSummary[]
+      readonly canvas: TrajectoryCanvasGraph
+    })
+  | ({
+      readonly ok: true
+    } & BlankSessionTrajectoryState)
+
+export interface RecentHumanSessionsFilterParams {
+  readonly q?: string
+  readonly branch?: string
+  readonly module?: string
+  readonly stage?: string
+  readonly status?: string
+  readonly harness?: string
+  readonly limit?: number
+}
+
+export interface RecentHumanSessionsApiResponse {
+  readonly ok: true
+  readonly project_id: string
+  readonly sessions: readonly RecentHumanSessionSummary[]
+  readonly total: number
+}
+
+export interface PrefetchModelsParams {
+  readonly repo?: string
+  readonly offline?: boolean
+}
+
+export interface PrefetchModelsResponse {
+  readonly ok: boolean
+  readonly prefetch_ok: boolean
+  readonly cached: boolean
+  readonly active_model: string
+  readonly onnx_available: boolean
+  readonly requeued: number
+  readonly embedded: number
+  readonly with_vec: number
+  readonly total_chunks: number
+  readonly error?: string
+}
+
+export async function fetchSessionTrajectory(
+  projectId: string,
+  sessionId: string,
+  options: DaemonCallOptions = {},
+): Promise<SessionTrajectoryApiResponse> {
+  const safeSession = sessionId.trim() || "blank"
+  return await fetchDaemonApi<SessionTrajectoryApiResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(safeSession)}/trajectory`,
+    options,
+  )
+}
+
+export async function fetchRecentHumanSessions(
+  projectId: string,
+  filters: RecentHumanSessionsFilterParams = {},
+  options: DaemonCallOptions = {},
+): Promise<RecentHumanSessionsApiResponse> {
+  const params = new URLSearchParams()
+  if (filters.q) params.set("q", filters.q)
+  if (filters.branch) params.set("branch", filters.branch)
+  if (filters.module) params.set("module", filters.module)
+  if (filters.stage) params.set("stage", filters.stage)
+  if (filters.status) params.set("status", filters.status)
+  if (filters.harness) params.set("harness", filters.harness)
+  if (filters.limit !== undefined) params.set("limit", String(filters.limit))
+  const qs = params.toString()
+  return await fetchDaemonApi<RecentHumanSessionsApiResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/sessions/recent${qs ? `?${qs}` : ""}`,
+    options,
+  )
+}
+
+export async function prefetchDaemonModels(
+  params: PrefetchModelsParams = {},
+  options: DaemonCallOptions = {},
+): Promise<PrefetchModelsResponse> {
+  return await fetchDaemonApi<PrefetchModelsResponse>("/api/models/prefetch", {
+    ...options,
+    method: "POST",
+    body: params,
+  })
 }

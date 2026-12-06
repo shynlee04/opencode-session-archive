@@ -177,6 +177,25 @@ export function isIgnoredRepoPath(candidatePath: string, ignoredPaths: readonly 
   return false
 }
 
+const AUTOREG_EXCLUDED_SEGMENTS = new Set([
+  ".hivemind",
+  ".git",
+  "node_modules",
+  ".agents",
+  ".claude",
+  ".codex",
+  ".cursor",
+  ".gemini",
+  ".opencode",
+  ".config",
+  ".local",
+  ".audit",
+  ".obsidian",
+  ".local-builds",
+  "dist",
+  "build",
+])
+
 export function isAutoRegisterExcludedPath(candidatePath: string): boolean {
   const trimmed = candidatePath.trim()
   if (!trimmed || trimmed === "/") return true
@@ -186,17 +205,29 @@ export function isAutoRegisterExcludedPath(candidatePath: string): boolean {
 
   for (const p of checks) {
     if (!p || p === "/") return true
-    if (p === "/tmp" || p.startsWith("/tmp/") || p === "/private/tmp" || p.startsWith("/private/tmp/")) {
+    if (
+      p === "/tmp" ||
+      p.startsWith("/tmp/") ||
+      p === "/private/tmp" ||
+      p.startsWith("/private/tmp/") ||
+      p === "/var/folders" ||
+      p.startsWith("/var/folders/") ||
+      p === "/private/var/folders" ||
+      p.startsWith("/private/var/folders/") ||
+      p === "/var/tmp" ||
+      p.startsWith("/var/tmp/") ||
+      p === "/private/var/tmp" ||
+      p.startsWith("/private/var/tmp/")
+    ) {
       return true
     }
     const segments = p.split("/").filter(Boolean)
     if (
       segments.some(
         (seg) =>
-          seg === ".hivemind" ||
-          seg === ".git" ||
-          seg === "node_modules" ||
-          seg.includes("-rollback-"),
+          AUTOREG_EXCLUDED_SEGMENTS.has(seg) ||
+          seg.includes("-rollback-") ||
+          seg.startsWith(".desk-gate"),
       )
     ) {
       return true

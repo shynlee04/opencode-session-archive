@@ -2,10 +2,10 @@ import type { Database } from "bun:sqlite"
 import { existsSync } from "node:fs"
 import path from "node:path"
 import {
-  ValidationError, assignWorkstreamNamespace, evaluateStageBoundaryAutoSplit, mintEcosystemEdgeId,
-  mintHandoffBundleId, mintWorkstreamId, normalizeRepoPath, scrubPortableText,
+  assignWorkstreamNamespace, evaluateStageBoundaryAutoSplit, mintEcosystemEdgeId,
+  mintWorkstreamId, normalizeRepoPath, scrubPortableText, shouldMintWorkstreamForRun,
   type ClassificationTagRecord, type CoChangeEdgeRecord, type CompactionEpochRecord, type DevelopmentStage,
-  type ExecutionRunRecord, type HandoffAttachmentRef, type HandoffBundleInput, type HandoffDeliverableItem,
+  type HandoffAttachmentRef, type HandoffBundleInput,
   type ProjectRecord, type TaskDispatchRecord, type TurnAnchorRecord, type WorkUnitKind, type WorkUnitStatus,
   type WorkstreamCandidate,
 } from "../../core/index.ts"
@@ -16,27 +16,42 @@ import {
   type ObservedAttachmentRef, type ObservedCommandEvent, type ObservedTaskDispatch, type SynthesizedEcosystemEdge,
 } from "../../observers/index.ts"
 import {
-  propagateEcosystemStaleness, resolveProjectViewDirName, runImmediate, storeContentAddressedAttachment,
-  updateHandoffBundleDelivery, upsertClassificationTagsBatch, upsertEcosystemEdgesBatch, upsertHandoffBundle,
+  propagateEcosystemStaleness, runImmediate,
+  updateHandoffBundleDelivery,
+  upsertClassificationTagsBatch, upsertEcosystemEdgesBatch,
   upsertTaskDispatchesBatch, upsertTurnAnchorsBatch, upsertWorkflowLoopsBatch, upsertWorkstreamsBatch,
-  writeHandoffManifestView, writeMarkdownViews, type EcosystemEdgeRecord, type HandoffBundleRecord,
+  writeMarkdownViews, type EcosystemEdgeRecord, type HandoffBundleRecord, type LivingArtifactWorkstreamBinding,
   type WorkflowLoopRecord, type WorkstreamRecord,
 } from "../../store/index.ts"
 import { queryHubSnapshot } from "../../store/readonly.ts"
+import { vectorizeLocalDense384 } from "./local-dense-embedder.ts"
+import { isPortableEnabledForRepo } from "./poller-autoreg.ts"
+import {
+  bindLivingArtifactsAndAutoClose,
+  buildHandoffManifestInput,
+  deliverableCardRelPath,
+  hydrateRunsForProject,
+  reassignWorkstreamInTx,
+  rescueAttachments,
+  slugifyHygieneSegment,
+  stageHandoffBundleInTx,
+  type HydratedEngineBRun,
+  type RawCommitBatchRow,
+  type ReassignWorkstreamResult,
+  type StageHandoffParams,
+  type StageHandoffResult,
+} from "./poller-hygiene.ts"
+
+export {
+  reassignWorkstreamInTx,
+  stageHandoffBundleInTx,
+  type ReassignWorkstreamResult,
+  type StageHandoffParams,
+  type StageHandoffResult,
+}
 
 const EXPLICIT_PATH_RE = /(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+|[A-Za-z0-9_.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|sql|json|md|toml|yaml|yml))/g
 const TICKET_REF_RE = /\b(?:[A-Z]{2,10}-\d+|#\d+|REQ-[A-Z0-9-]+|E\d+-\d+)\b/g
-
-interface HydratedEngineBRun extends ExecutionRunRecord {
-  readonly workstream_id: string | null; readonly workflow_loop_id: string | null; readonly assignment_state: string | null
-  readonly created_at: number; readonly completed_at: number | null; readonly duration_ms: number
-  readonly last_event_at: number; readonly end_head_sha: string | null
-}
-
-interface RawCommitBatchRow {
-  readonly commit_sha: string; readonly workstream_id: string | null; readonly workflow_loop_id: string | null
-  readonly summary: string; readonly paths_json: string; readonly trailers_json: string; readonly committed_at: number
-}
 
 export interface IndexedCommitBatchLite {
   readonly commit_sha: string; readonly workflow_loop_id?: string | null
@@ -63,40 +78,8 @@ export interface ObservedEngineBInputs {
 export interface DistillEngineBResult {
   readonly distilledCount: number; readonly handoffsStaged: number; readonly affectedProjectIds: readonly string[]
 }
-
-export interface ReassignWorkstreamResult {
-  readonly ok: true; readonly project_id: string; readonly run_id: string; readonly workstream_id: string
-  readonly canonical_namespace: string; readonly assignment_state: "confirmed"
-  readonly updated_loops: number; readonly updated_commits: number; readonly updated_receipts: number
-}
-export interface StageHandoffParams {
-  readonly projectId: string; readonly workstreamId?: string | null; readonly sourceRunId?: string | null
-  readonly targetRunId?: string | null; readonly sourceLoopId?: string | null; readonly triggerSignal?: string | null
-  readonly stageFrom?: string | null; readonly stageTo?: string | null; readonly gitHeadSha?: string | null
-  readonly dirtyTreeDigest?: string | null; readonly attachments?: readonly ObservedAttachmentRef[]; readonly draftText?: string | null
-}
-export interface StageHandoffResult {
-  readonly handoffBundle: HandoffBundleRecord; readonly manifestPath: string; readonly relPath: string
-  readonly tokens: number; readonly attachments: readonly HandoffAttachmentRef[]
-}
 const VALID_STAGES = new Set<DevelopmentStage>(["intake", "research", "design", "spec", "implement", "review", "remediate", "verify", "commit", "uat", "closed"])
-function slugifySegment(raw: string, fallback: string): string {
-  const cleaned = raw.trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/-{2,}/g, "-").replace(/^-+|-+$/g, "").slice(0, 40).replace(/-+$/g, "")
-  return cleaned || fallback
-}
-
-function extractRun8(runId: string | null | undefined): string {
-  const clean = (runId ?? "run").trim().toLowerCase()
-  const match = /^run_[a-z0-9-]+_([0-9a-f]{8,})$/.exec(clean)
-  return match ? match[1]!.slice(0, 8) : sha256Hex(runId ?? "run").slice(0, 8)
-}
-
-function deliverableCardRelPath(
-  td: Pick<TaskDispatchRecord, "dispatch_id" | "parent_run_id" | "child_run_id" | "task_title" | "role">,
-): string {
-  const stem = `${extractRun8(td.child_run_id ?? td.parent_run_id)}_${slugifySegment(td.task_title || td.role, slugifySegment(td.dispatch_id, "task"))}`
-  return path.join("deliverables", `${stem}.md`)
-}
+const slugifySegment = slugifyHygieneSegment
 
 function safeParseJsonArray<T>(raw: string | null | undefined): T[] {
   if (!raw || raw === "[]") return []
@@ -150,18 +133,6 @@ function pushGroupItem<K, V>(map: Map<K, V[]>, key: K, item: V): void {
   else map.set(key, [item])
 }
 
-function hydrateRunsForProject(db: Database, projectId: string): HydratedEngineBRun[] {
-  return (db.query("SELECT * FROM execution_run WHERE project_id = ? ORDER BY created_at ASC, run_id ASC").all(projectId) as Array<Record<string, unknown>>).map((row) => ({
-    ...(row as unknown as ExecutionRunRecord),
-    work_unit_id: (row.workstream_id as string | null | undefined) ?? null, workstream_id: (row.workstream_id as string | null | undefined) ?? null,
-    workflow_loop_id: (row.workflow_loop_id as string | null | undefined) ?? null, assignment_state: (row.assignment_state as string | null | undefined) ?? null,
-    last_head_sha: (row.end_head_sha as string | null | undefined) ?? null, end_head_sha: (row.end_head_sha as string | null | undefined) ?? null,
-    start_head_sha: (row.start_head_sha as string | null | undefined) ?? null, started_at: Number(row.active_started_at ?? row.created_at ?? 0),
-    created_at: Number(row.created_at ?? row.active_started_at ?? 0), completed_at: typeof row.completed_at === "number" ? row.completed_at : null,
-    duration_ms: Number(row.duration_ms ?? 0), last_event_at: Number(row.last_event_at ?? row.created_at ?? 0), last_active_at: Number(row.last_event_at ?? row.created_at ?? 0),
-  }))
-}
-
 function buildWorkstreamCandidates(db: Database, projectId: string, workstreams: readonly WorkstreamRecord[], runs: readonly HydratedEngineBRun[]): WorkstreamCandidate[] {
   const runWsMap = new Map<string, string>(), keywordsByWs = new Map<string, Set<string>>(), pathsByWs = new Map<string, Set<string>>()
   const addKw = (wsId: string, text: string) => {
@@ -192,30 +163,6 @@ function buildWorkstreamCandidates(db: Database, projectId: string, workstreams:
   }))
 }
 
-function rescueAttachments(homeDir: string, project: ProjectRecord, refs: readonly ObservedAttachmentRef[]): { rescued: HandoffAttachmentRef[]; mergedRefs: ObservedAttachmentRef[] } {
-  const seenKey = new Set<string>(); const mergedRefs: ObservedAttachmentRef[] = []; const rescued: HandoffAttachmentRef[] = []; const seenSha = new Set<string>()
-  for (const att of refs) {
-    const dedup = `${att.name}|${att.path ?? ""}`
-    if (seenKey.has(dedup)) continue
-    seenKey.add(dedup)
-    if (att.path && existsSync(att.path)) {
-      try {
-        const stored = storeContentAddressedAttachment(homeDir, project, { originalName: att.name, mimeType: att.mime ?? undefined, sourcePath: att.path })
-        if (!seenSha.has(stored.sha256)) {
-          seenSha.add(stored.sha256)
-          rescued.push({ sha256: stored.sha256, originalName: stored.originalName, durablePath: stored.durablePath, mimeType: stored.mimeType, bytes: stored.bytes })
-        }
-        mergedRefs.push({ name: att.name, mime: att.mime ?? stored.mimeType ?? null, path: stored.durablePath })
-        continue
-      } catch {
-        // intentional: skip oversized or unreadable attachment paths while preserving original ref
-      }
-    }
-    mergedRefs.push(att)
-  }
-  return { rescued, mergedRefs }
-}
-
 function hydrateStoredTurnsAsDistilled(db: Database, projectId: string): DistilledTurnAnchor[] {
   return (db.query("SELECT * FROM turn_anchor WHERE project_id = ? ORDER BY started_at ASC, turn_seq ASC").all(projectId) as TurnAnchorRecord[]).map((r) => ({
     turnId: r.turn_id, projectId: r.project_id, sessionId: r.run_id, runId: r.run_id, messageId: r.turn_id,
@@ -238,168 +185,23 @@ function hydrateStoredDispatchesAsObserved(db: Database, projectId: string): Obs
   }))
 }
 
-function buildHandoffManifestInput(opts: {
-  readonly homeDir: string; readonly project: ProjectRecord; readonly workstream: WorkstreamRecord | null
-  readonly turns: readonly TurnAnchorRecord[]; readonly dispatches: readonly TaskDispatchRecord[]
-  readonly commits: readonly RawCommitBatchRow[]
-  readonly receipts: readonly { readonly outcome: string; readonly is_stale: number; readonly covered_paths_sha256_json: string }[]
-  readonly patterns: readonly { readonly fix_rule: string }[]; readonly blockers: readonly string[]
-  readonly attachments: readonly HandoffAttachmentRef[]; readonly headSha: string | null
-  readonly stageFrom: string; readonly stageTo: string; readonly triggerSignal: string; readonly draftText?: string | null
-}): HandoffBundleInput {
-  const verifiedFiles = new Set<string>()
-  for (const r of opts.receipts) {
-    if (r.outcome === "pass" && r.is_stale === 0) {
-      try {
-        for (const rel of Object.keys(JSON.parse(r.covered_paths_sha256_json) as Record<string, string>)) verifiedFiles.add(rel)
-      } catch {
-        // intentional: skip malformed covered map JSON
-      }
-    }
-  }
-  const unverifiedFiles = new Set<string>()
-  for (const c of opts.commits) for (const p of safeParseJsonArray<string>(c.paths_json)) if (!verifiedFiles.has(p)) unverifiedFiles.add(p)
-  const ws = opts.workstream
-  return {
-    repoName: opts.project.name, branch: ws?.branch ?? opts.project.default_branch, headSha: opts.headSha,
-    workstreamNamespace: ws ? `${slugifySegment(opts.project.name, "project")}/${slugifySegment(ws.slug, "ws")}/${opts.stageTo}#01` : null,
-    stageFrom: opts.stageFrom, stageTo: opts.stageTo, triggerSignal: opts.triggerSignal,
-    intentPivots: opts.turns.filter((t) => t.pivot_kind === "pivot" || t.pivot_kind === "reject" || t.pivot_kind === "steer").slice(-4).map((t) => `[${t.pivot_kind}] ${t.intent_summary}`),
-    rejectedClaims: opts.turns.flatMap((t) => safeParseJsonArray<string>(t.rejected_claims_json)).slice(0, 6),
-    deliverables: opts.dispatches.slice(-8).map((d): HandoffDeliverableItem => ({
-      dispatchId: d.dispatch_id, role: d.role, modelRef: d.model_ref, taskTitle: d.task_title,
-      promptAnchor: d.task_prompt_anchor, cardPath: d.deliverable_card_path ?? deliverableCardRelPath(d), verdict: d.verified_outcome,
-    })),
-    recentCommits: opts.commits.slice(0, 5).map((c) => `${c.commit_sha.slice(0, 8)} ${c.summary}`),
-    verifiedFiles: [...verifiedFiles].slice(0, 10), unverifiedFiles: [...unverifiedFiles].slice(0, 10),
-    blockers: [...opts.blockers], pitfalls: opts.patterns.slice(0, 5).map((p) => p.fix_rule), attachments: opts.attachments,
-    ...(opts.draftText ? { draftText: opts.draftText } : {}),
-    maxEvidenceTokenBudget: 800, transplantedForeignSessionId: false, freshNativeTrajectory: true,
-  }
-}
-
-export function stageHandoffBundleInTx(db: Database, homeDir: string, params: StageHandoffParams): StageHandoffResult {
-  const project = db.query("SELECT * FROM project WHERE project_id = ?").get(params.projectId) as ProjectRecord | null
-  if (!project) throw new ValidationError(`Unknown project_id "${params.projectId}"`, "project_id")
-
-  const now = Date.now()
-  const runs = hydrateRunsForProject(db, project.project_id)
-  const workstreams = db.query("SELECT * FROM workstream WHERE project_id = ? ORDER BY last_active_at DESC").all(project.project_id) as WorkstreamRecord[]
-  const loops = db.query("SELECT * FROM workflow_loop WHERE project_id = ? ORDER BY started_at DESC").all(project.project_id) as WorkflowLoopRecord[]
-  const turns = db.query("SELECT * FROM turn_anchor WHERE project_id = ? ORDER BY started_at ASC, turn_seq ASC").all(project.project_id) as TurnAnchorRecord[]
-  const dispatches = db.query("SELECT * FROM task_dispatch WHERE project_id = ? ORDER BY started_at ASC, turn_seq ASC").all(project.project_id) as TaskDispatchRecord[]
-  const commits = db.query("SELECT commit_sha, workstream_id, workflow_loop_id, summary, paths_json, trailers_json, committed_at FROM commit_batch WHERE project_id = ? ORDER BY committed_at DESC LIMIT 20").all(project.project_id) as RawCommitBatchRow[]
-  const patterns = db.query("SELECT fix_rule FROM learned_pattern WHERE project_id = ? ORDER BY last_seen_at DESC LIMIT 5").all(project.project_id) as Array<{ fix_rule: string }>
-  const blockers = (db.query("SELECT summary FROM retrospective_note WHERE project_id = ? AND status = 'active' AND category = 'blocker' ORDER BY updated_at DESC LIMIT 5").all(project.project_id) as Array<{ summary: string }>).map((b) => b.summary)
-  const receipts = db.query("SELECT outcome, is_stale, covered_paths_sha256_json FROM verification_receipt WHERE project_id = ? ORDER BY completed_at DESC LIMIT 10").all(project.project_id) as Array<{ outcome: string; is_stale: number; covered_paths_sha256_json: string }>
-
-  const ws = (params.workstreamId ? workstreams.find((w) => w.workstream_id === params.workstreamId) : null) ?? workstreams[0] ?? null
-  const wsRunIds = new Set(runs.filter((r) => (ws ? r.workstream_id === ws.workstream_id : true)).map((r) => r.run_id))
-  const sourceRun = (params.sourceRunId ? runs.find((r) => r.run_id === params.sourceRunId) : null) ?? runs.filter((r) => wsRunIds.has(r.run_id)).at(-1) ?? null
-  const sourceLoop = (params.sourceLoopId ? loops.find((l) => l.workflow_loop_id === params.sourceLoopId) : null) ?? loops.find((l) => (ws ? l.workstream_id === ws.workstream_id : true)) ?? null
-
-  const wsTurns = turns.filter((t) => wsRunIds.size === 0 || wsRunIds.has(t.run_id))
-  const wsDispatches = dispatches.filter((d) => wsRunIds.size === 0 || wsRunIds.has(d.parent_run_id))
-  const wsCommits = commits.filter((c) => !ws || c.workstream_id === ws.workstream_id || (sourceLoop && c.workflow_loop_id === sourceLoop.workflow_loop_id))
-
-  const rawAttRefs: ObservedAttachmentRef[] = [...(params.attachments ?? [])]
-  for (const t of wsTurns) rawAttRefs.push(...safeParseJsonArray<ObservedAttachmentRef>(t.attachment_refs_json))
-  const projectDir = path.join(homeDir, "projects", resolveProjectViewDirName(project))
-  const resolvedAtts = rawAttRefs.map((att) => {
-    if (!att.path || path.isAbsolute(att.path)) return att
-    const abs = path.resolve(projectDir, att.path)
-    return existsSync(abs) ? { ...att, path: abs } : att
-  })
-  const { rescued: attachments } = rescueAttachments(homeDir, project, resolvedAtts)
-
-  const headSha = params.gitHeadSha ?? wsCommits[0]?.commit_sha ?? project.last_head_sha ?? null
-  const stageFrom = (params.stageFrom ?? sourceLoop?.stage ?? ws?.current_stage ?? "implement").trim()
-  const stageTo = (params.stageTo ?? (stageFrom === "research" ? "implement" : stageFrom === "implement" ? "verify" : "commit")).trim()
-  const triggerSignal = params.triggerSignal?.trim() || "COMMIT_STAGE_CLOSED"
-  const handoffId = mintHandoffBundleId(sha256Hex(`${project.project_id}:${ws?.workstream_id ?? "none"}:${headSha ?? "unborn"}:${triggerSignal}:${stageTo}`).slice(0, 12))
-  const relPath = path.join("handoffs", handoffId, "MANIFEST.md")
-
-  const manifestInput = buildHandoffManifestInput({
-    homeDir, project, workstream: ws, turns: wsTurns, dispatches: wsDispatches, commits: wsCommits, receipts, patterns, blockers, attachments, headSha, stageFrom, stageTo, triggerSignal, draftText: params.draftText,
-  })
-  const bundleRecord: HandoffBundleRecord = {
-    handoff_id: handoffId, project_id: project.project_id, workstream_id: ws?.workstream_id ?? null,
-    source_run_id: sourceRun?.run_id ?? null, target_run_id: params.targetRunId ?? null,
-    source_loop_id: sourceLoop?.workflow_loop_id ?? null, target_loop_id: null,
-    trigger_signal: triggerSignal, stage_from: stageFrom, stage_to: stageTo,
-    delivery_status: params.targetRunId ? "bound" : "prepared", manifest_path: relPath,
-    attachments_json: JSON.stringify(attachments), git_head_sha: headSha,
-    dirty_tree_digest: params.dirtyTreeDigest ?? "", created_at: now,
-    bound_at: params.targetRunId ? now : null, duration_ms: 0,
-  }
-
-  let written = { manifestPath: "", relPath, tokens: 0 }
-  runImmediate(db, () => {
-    upsertHandoffBundle(db, bundleRecord)
-    if (sourceLoop) {
-      upsertEcosystemEdgesBatch(db, [{
-        edge_id: mintEcosystemEdgeId(sha256Hex(`${sourceLoop.workflow_loop_id}:${handoffId}:continues_from`).slice(0, 12)),
-        src_id: handoffId, dst_id: sourceLoop.workflow_loop_id, src_kind: "handoff_bundle", dst_kind: "workflow_loop",
-        edge_kind: "continues_from", src_project_id: project.project_id, dst_project_id: project.project_id,
-        is_tunnel: 0, weight: 1, confidence: 1, evidence_ref: relPath, superseded_by_id: null,
-        created_at: now, updated_at: now, valid_from: now, valid_to: null, duration_ms: 0,
-      }])
-    }
-    const res = writeHandoffManifestView(homeDir, project, handoffId, manifestInput, { maxTokensPerView: 800 })
-    written = { manifestPath: res.manifestPath, relPath: res.relPath, tokens: res.tokens }
-  })
-
-  return { handoffBundle: bundleRecord, manifestPath: written.manifestPath, relPath: written.relPath, tokens: written.tokens, attachments }
-}
-
-export function reassignWorkstreamInTx(
-  db: Database,
-  _homeDir: string,
-  input: { readonly projectId: string; readonly runId: string; readonly workstreamId: string },
-): ReassignWorkstreamResult {
-  const project = db.query("SELECT * FROM project WHERE project_id = ?").get(input.projectId) as ProjectRecord | null
-  if (!project) throw new ValidationError(`Unknown project_id "${input.projectId}"`, "project_id")
-  const run = db.query("SELECT * FROM execution_run WHERE run_id = ? AND project_id = ?").get(input.runId, input.projectId) as HydratedEngineBRun | null
-  if (!run) throw new ValidationError(`Unknown run_id "${input.runId}" for project ${input.projectId}`, "run_id")
-  const ws = db.query("SELECT * FROM workstream WHERE workstream_id = ? AND project_id = ?").get(input.workstreamId, input.projectId) as WorkstreamRecord | null
-  if (!ws) throw new ValidationError(`Unknown workstream_id "${input.workstreamId}" for project ${input.projectId}`, "workstream_id")
-
-  const now = Date.now()
-  const canonicalNs = `${slugifySegment(project.name, "project")}/${slugifySegment(ws.slug, "workstream")}/${ws.current_stage}#01`
-  let updatedLoops = 0
-  let updatedCommits = 0
-  let updatedReceipts = 0
-
-  runImmediate(db, () => {
-    db.query("UPDATE execution_run SET workstream_id = ?, assignment_state = 'confirmed', candidate_workstream_ids_json = ?, canonical_namespace = ? WHERE run_id = ?")
-      .run(ws.workstream_id, JSON.stringify([ws.workstream_id]), canonicalNs, run.run_id)
-    db.query("UPDATE execution_run SET workstream_id = ?, assignment_state = 'confirmed', candidate_workstream_ids_json = ? WHERE root_run_id = ? AND project_id = ?")
-      .run(ws.workstream_id, JSON.stringify([ws.workstream_id]), run.root_run_id || run.run_id, input.projectId)
-    updatedLoops = Number(db.query("UPDATE workflow_loop SET workstream_id = ?, updated_at = ? WHERE primary_run_id = ? AND project_id = ?").run(ws.workstream_id, now, run.run_id, input.projectId).changes ?? 0)
-    updatedCommits = Number(db.query("UPDATE commit_batch SET workstream_id = ? WHERE attributed_run_id = ? AND project_id = ?").run(ws.workstream_id, run.run_id, input.projectId).changes ?? 0)
-    updatedReceipts = Number(db.query("UPDATE verification_receipt SET workstream_id = ? WHERE run_id = ? AND project_id = ?").run(ws.workstream_id, run.run_id, input.projectId).changes ?? 0)
-    db.query("UPDATE workstream SET last_active_at = ?, updated_at = ? WHERE workstream_id = ?").run(now, now, ws.workstream_id)
-    propagateEcosystemStaleness(db, { projectId: input.projectId, currentHeadSha: project.last_head_sha, respectRejectPivots: true, persist: true })
-  })
-
-  return { ok: true, project_id: input.projectId, run_id: run.run_id, workstream_id: ws.workstream_id, canonical_namespace: canonicalNs, assignment_state: "confirmed", updated_loops: updatedLoops, updated_commits: updatedCommits, updated_receipts: updatedReceipts }
+function dotFloat32(a: Float32Array, b: Float32Array): number {
+  let sum = 0
+  const len = Math.min(a.length, b.length)
+  for (let i = 0; i < len; i += 1) sum += a[i]! * b[i]!
+  return sum
 }
 
 function selectBoundedCandidates(
   candidates: readonly WorkstreamCandidate[], byTicket: ReadonlyMap<string, WorkstreamCandidate[]>, byPath: ReadonlyMap<string, WorkstreamCandidate[]>,
-  ticketRefs: readonly string[], citedPaths: readonly string[], nowMs: number,
+  ticketRefs: readonly string[], citedPaths: readonly string[], _nowMs: number,
 ): readonly WorkstreamCandidate[] {
-  if (candidates.length <= 16) return candidates
+  if (candidates.length <= 128) return candidates
   const selected = new Set<WorkstreamCandidate>()
   for (const t of ticketRefs) for (const c of byTicket.get(t.trim().toUpperCase()) ?? []) selected.add(c)
   for (const p of citedPaths) for (const c of byPath.get(p) ?? []) selected.add(c)
-  let recentAdded = 0
-  for (let i = candidates.length - 1; i >= 0 && recentAdded < 6; i -= 1) {
-    const c = candidates[i]!
-    if (Math.abs(nowMs - c.lastActiveAt) <= 3 * 86_400_000) {
-      if (!selected.has(c)) recentAdded += 1
-      selected.add(c)
-    }
+  for (let i = candidates.length - 1; i >= 0 && selected.size < 128; i -= 1) {
+    selected.add(candidates[i]!)
   }
   return [...selected]
 }
@@ -417,7 +219,10 @@ interface PreparedProjectEngineB {
   readonly existingBundles: HandoffBundleRecord[]; readonly existingLoopById: Map<string, WorkflowLoopRecord>
   readonly workstreamMap: Map<string, WorkstreamRecord>; readonly usedSlugs: Set<string>; readonly candidates: WorkstreamCandidate[]
   readonly candidateByWsId: Map<string, WorkstreamCandidate>; readonly candidatesByTicket: Map<string, WorkstreamCandidate[]>
-  readonly candidatesByPath: Map<string, WorkstreamCandidate[]>; readonly dirtyWorkstreams: Map<string, WorkstreamRecord>
+  readonly candidatesByPath: Map<string, WorkstreamCandidate[]>; readonly candidateVecByWsId: Map<string, Float32Array>
+  readonly worktreeBranchById: Map<string, string>; readonly livingArtifactPaths: Set<string>
+  readonly artifactBindings: Map<string, LivingArtifactWorkstreamBinding>
+  readonly dirtyWorkstreams: Map<string, WorkstreamRecord>
   readonly runWsMap: Map<string, string>; readonly pendingRunAssignments: Array<[string | null, string, string, string, string]>
   readonly headMissingFromCommits: boolean; projectChanged: boolean
 }
@@ -439,7 +244,18 @@ function prepareProjectEngineB(
   const commitRows = db.query("SELECT commit_sha, workstream_id, workflow_loop_id, summary, paths_json, trailers_json, committed_at FROM commit_batch WHERE project_id = ? ORDER BY committed_at DESC, seq_order DESC LIMIT 100").all(project.project_id) as RawCommitBatchRow[]
   const existingBundles = db.query("SELECT * FROM handoff_bundle WHERE project_id = ?").all(project.project_id) as HandoffBundleRecord[]
 
-  const allRunsHandled = allRuns.every((r) => (r.workstream_id !== null || r.assignment_state === "ambiguous") && r.workflow_loop_id !== null)
+  const bundleTargetRunIds = new Set(
+    existingBundles.map((b) => b.target_run_id).filter((id): id is string => Boolean(id)),
+  )
+  const allRunsHandled = allRuns.every((r) => {
+    if (r.workflow_loop_id === null && r.workstream_id === null && (r.supersedes_run_id || bundleTargetRunIds.has(r.run_id))) {
+      return false
+    }
+    if (r.workflow_loop_id !== null) {
+      return true
+    }
+    return !shouldMintWorkstreamForRun({ depth: r.depth, parentRunId: r.parent_run_id, title: r.title }) && r.workstream_id === null
+  })
   const headMissingFromCommits = Boolean(project.last_head_sha) && !commitRows.some((c) => c.commit_sha === project.last_head_sha)
   const hasPendingHandoffs = existingBundles.some((b) => b.delivery_status === "prepared" || b.delivery_status === "dispatched")
   if (!inputs.forceCommitCheck && incomingTurns.length === 0 && incomingDispatches.length === 0 && incomingCommands.length === 0 && allRunsHandled && existingLoops.length > 0 && !headMissingFromCommits && !hasPendingHandoffs) {
@@ -504,7 +320,28 @@ function prepareProjectEngineB(
   const candidateByWsId = new Map(candidates.map((c) => [c.workstreamId, c]))
   const candidatesByTicket = new Map<string, WorkstreamCandidate[]>()
   const candidatesByPath = new Map<string, WorkstreamCandidate[]>()
-  for (const c of candidates) indexCandidateRef(candidatesByTicket, candidatesByPath, c)
+  const candidateVecByWsId = new Map<string, Float32Array>()
+  for (const c of candidates) {
+    indexCandidateRef(candidatesByTicket, candidatesByPath, c)
+    candidateVecByWsId.set(c.workstreamId, vectorizeLocalDense384(`${c.title} ${c.slug} ${(c.keywords ?? []).slice(0, 24).join(" ")}`))
+  }
+  const worktreeBranchById = new Map<string, string>(
+    (
+      db.query("SELECT worktree_id, branch FROM worktree WHERE project_id = ?").all(project.project_id) as Array<{
+        worktree_id: string
+        branch: string | null
+      }>
+    )
+      .filter((w): w is { worktree_id: string; branch: string } => typeof w.branch === "string" && w.branch.trim().length > 0)
+      .map((w) => [w.worktree_id, w.branch]),
+  )
+  const livingArtifactPaths = new Set<string>(
+    (
+      db
+        .query("SELECT rel_path FROM living_artifact WHERE project_id = ? AND lifecycle_status != 'archived'")
+        .all(project.project_id) as Array<{ rel_path: string }>
+    ).map((r) => normalizeRepoPath(r.rel_path)),
+  )
   const runWsMap = new Map<string, string>()
   for (const r of runs) if (r.workstream_id && workstreamMap.has(r.workstream_id)) runWsMap.set(r.run_id, r.workstream_id)
 
@@ -512,19 +349,31 @@ function prepareProjectEngineB(
     project, runs, runById, turnsByRunId, dispatchesByParentRunId, commandsByRunId,
     incomingTurnIds, storedTurnIds, incomingDispatchIds, storedDispatchIds,
     commitRows, existingBundles, existingLoopById: new Map(existingLoops.map((l) => [l.workflow_loop_id, l])),
-    workstreamMap, usedSlugs, candidates, candidateByWsId, candidatesByTicket, candidatesByPath,
+    workstreamMap, usedSlugs, candidates, candidateByWsId, candidatesByTicket, candidatesByPath, candidateVecByWsId,
+    worktreeBranchById, livingArtifactPaths, artifactBindings: new Map(),
     dirtyWorkstreams: new Map(), runWsMap, pendingRunAssignments: [], headMissingFromCommits, projectChanged: false,
   }
 }
 
 function stepAssignWorkstreamsSlice(ctx: PreparedProjectEngineB, startIdx: number, count: number): number {
-  const { project, runs, turnsByRunId, dispatchesByParentRunId, workstreamMap, usedSlugs, candidates, candidateByWsId, candidatesByTicket, candidatesByPath, dirtyWorkstreams, runWsMap, pendingRunAssignments, commitRows } = ctx
+  const { project, runs, turnsByRunId, dispatchesByParentRunId, workstreamMap, usedSlugs, candidates, candidateByWsId, candidatesByTicket, candidatesByPath, candidateVecByWsId, worktreeBranchById, livingArtifactPaths, artifactBindings, dirtyWorkstreams, runWsMap, pendingRunAssignments, commitRows } = ctx
   const endIdx = Math.min(runs.length, startIdx + count)
   for (let idx = startIdx; idx < endIdx; idx += 1) {
     const run = runs[idx]!
-    if (run.workstream_id && workstreamMap.has(run.workstream_id)) { runWsMap.set(run.run_id, run.workstream_id); continue }
     const runTurns = turnsByRunId.get(run.run_id) ?? []
     const runDispatches = dispatchesByParentRunId.get(run.run_id) ?? []
+    const promptText = runTurns[0]?.displayText || runTurns[0]?.intentSummary || run.title || ""
+    const combinedText = [promptText, ...runTurns.map((t) => t.intentSummary), ...runDispatches.map((d) => d.taskTitle)].join("\n")
+    const citedPaths = [...extractCitedPaths(combinedText), ...runDispatches.flatMap((d) => d.scopePaths)]
+    const citedArtifactPaths = citedPaths.filter((p) => livingArtifactPaths.has(normalizeRepoPath(p)))
+
+    if (run.workstream_id && workstreamMap.has(run.workstream_id)) {
+      runWsMap.set(run.run_id, run.workstream_id)
+      for (const artPath of citedArtifactPaths) {
+        artifactBindings.set(normalizeRepoPath(artPath), { relPath: normalizeRepoPath(artPath), workstreamId: run.workstream_id })
+      }
+      continue
+    }
     const hasNewActivity = runTurns.some((t) => ctx.incomingTurnIds.has(t.turnId)) || runDispatches.some((d) => ctx.incomingDispatchIds.has(d.dispatchId))
     if (run.assignment_state === "ambiguous" && !hasNewActivity) continue
     if (run.parent_run_id && runWsMap.has(run.parent_run_id)) {
@@ -534,18 +383,55 @@ function stepAssignWorkstreamsSlice(ctx: PreparedProjectEngineB, startIdx: numbe
       runWsMap.set(run.run_id, pWsId); ctx.projectChanged = true
       continue
     }
+    const explicitWsId =
+      (run.supersedes_run_id
+        ? (runWsMap.get(run.supersedes_run_id) ?? ctx.runById.get(run.supersedes_run_id)?.workstream_id ?? undefined)
+        : undefined) ??
+      ctx.existingBundles.find((b) => b.target_run_id === run.run_id)?.workstream_id ??
+      undefined
+    const explicitWs = explicitWsId ? workstreamMap.get(explicitWsId) : undefined
+    const isSubagentChild = (typeof run.depth === "number" && run.depth > 0) || Boolean(run.parent_run_id)
+    if (isSubagentChild || (!explicitWs && !shouldMintWorkstreamForRun({ depth: run.depth, parentRunId: run.parent_run_id, promptText, title: run.title }))) {
+      continue
+    }
 
-    const promptText = runTurns[0]?.displayText || runTurns[0]?.intentSummary || run.title || "Continue workstream"
-    const combinedText = [promptText, ...runTurns.map((t) => t.intentSummary), ...runDispatches.map((d) => d.taskTitle)].join("\n")
     const stage = inferStageFromText(combinedText, commitRows.length > 0)
     const ticketRefs = extractTicketRefs(combinedText)
-    const citedPaths = [...extractCitedPaths(combinedText), ...runDispatches.flatMap((d) => d.scopePaths)]
     const runNowMs = run.last_event_at || Date.now()
+    const runBranch = (run.worktree_id ? worktreeBranchById.get(run.worktree_id) : null) ?? project.default_branch
     const activeCandidates = selectBoundedCandidates(candidates, candidatesByTicket, candidatesByPath, ticketRefs, citedPaths, runNowMs)
+    const vectorScores: Record<string, number> = {}
+    if (activeCandidates.length > 0 && combinedText.trim().length > 0) {
+      const queryVec = vectorizeLocalDense384(combinedText.slice(0, 600))
+      for (const cand of activeCandidates) {
+        const candVec = candidateVecByWsId.get(cand.workstreamId)
+        if (!candVec) continue
+        const sim = dotFloat32(queryVec, candVec)
+        if (sim > 0.1) vectorScores[cand.workstreamId] = Number(sim.toFixed(4))
+      }
+    }
     const assignment = assignWorkstreamNamespace({
-      projectSlug: project.name, promptText, stage, nowMs: runNowMs, activeWorkstreams: activeCandidates,
-      branch: null, defaultBranch: project.default_branch, ticketRefs, citedPaths,
+      projectSlug: project.name,
+      promptText: promptText || run.title || "Continue workstream",
+      stage,
+      nowMs: runNowMs,
+      startedAt: run.created_at,
+      depth: run.depth,
+      parentRunId: run.parent_run_id,
+      runTitle: run.title,
+      activeWorkstreams: activeCandidates,
+      ...(explicitWs ? { explicitWorkstreamId: explicitWs.workstream_id, explicitWorkstreamSlug: explicitWs.slug } : {}),
+      branch: runBranch,
+      defaultBranch: project.default_branch,
+      ticketRefs,
+      citedArtifactPaths,
+      citedPaths,
+      vectorScores,
     })
+
+    if (assignment.matchMethod === "suppressed_noise") {
+      continue
+    }
 
     let targetWsId = assignment.workstreamId
     if (assignment.isNewWorkstream || !targetWsId || !workstreamMap.has(targetWsId)) {
@@ -568,9 +454,9 @@ function stepAssignWorkstreamsSlice(ctx: PreparedProjectEngineB, startIdx: numbe
       const wsRec: WorkstreamRecord = {
         workstream_id: mintedId, project_id: project.project_id, parent_workstream_id: null,
         slug: uniqueSlug, kind: inferWorkstreamKind(combinedText, stage),
-        title: scrubPortableText(promptText.slice(0, 120), { allowSecretOnly: true }) || uniqueSlug,
+        title: scrubPortableText((promptText || run.title || uniqueSlug).slice(0, 120), { allowSecretOnly: true }) || uniqueSlug,
         external_ref: ticketRefs[0] ?? null, current_stage: assignment.stage,
-        status: "active" as WorkUnitStatus, assignment_state: "confirmed", branch: project.default_branch,
+        status: "active" as WorkUnitStatus, assignment_state: "confirmed", branch: runBranch,
         candidate_workstream_ids_json: JSON.stringify([mintedId]), staleness_verdict: "VALID", conflict_state: "NONE",
         base_commit_sha: run.start_head_sha ?? project.last_head_sha, latest_commit_sha: run.end_head_sha ?? project.last_head_sha,
         target_modules_json: JSON.stringify(targetModules),
@@ -583,6 +469,7 @@ function stepAssignWorkstreamsSlice(ctx: PreparedProjectEngineB, startIdx: numbe
         keywords: [...new Set(combinedText.toLowerCase().split(/[^a-z0-9_.-]+/).filter((t) => t.length >= 2))], citedPaths: targetModules,
       }
       candidates.push(cand); candidateByWsId.set(mintedId, cand); indexCandidateRef(candidatesByTicket, candidatesByPath, cand)
+      candidateVecByWsId.set(mintedId, vectorizeLocalDense384(`${cand.title} ${cand.slug} ${(cand.keywords ?? []).slice(0, 24).join(" ")}`))
       targetWsId = mintedId
     } else {
       const ws = workstreamMap.get(targetWsId)!
@@ -599,6 +486,9 @@ function stepAssignWorkstreamsSlice(ctx: PreparedProjectEngineB, startIdx: numbe
           if (idx >= 0) candidates[idx] = nextCand
         }
       }
+    }
+    for (const artPath of citedArtifactPaths) {
+      artifactBindings.set(normalizeRepoPath(artPath), { relPath: normalizeRepoPath(artPath), workstreamId: targetWsId })
     }
     pendingRunAssignments.push([targetWsId, "confirmed", JSON.stringify([targetWsId]), assignment.canonicalNamespace, run.run_id])
     runWsMap.set(run.run_id, targetWsId); ctx.projectChanged = true
@@ -823,6 +713,7 @@ export function distillEngineBInTx(db: Database, homeDir: string, inputs: Observ
   if (projects.length === 0) return { distilledCount: 0, handoffsStaged: 0, affectedProjectIds: [] }
   let distilledCount = 0, handoffsStaged = 0
   const affectedProjectIds: string[] = []
+  const postHygieneTargets: Array<{ projectId: string; bindings: LivingArtifactWorkstreamBinding[] }> = []
   runImmediate(db, () => {
     for (const project of projects) {
       const ctx = prepareProjectEngineB(db, homeDir, project, inputs)
@@ -845,12 +736,16 @@ export function distillEngineBInTx(db: Database, homeDir: string, inputs: Observ
       if (syn.allEdges.length > 0) upsertEcosystemEdgesBatch(db, syn.allEdges as EcosystemEdgeRecord[])
       const hs = postSynthesizeCommitAndHandoffInTx(db, homeDir, ctx, syn, inputs, "all")
       handoffsStaged += hs
+      postHygieneTargets.push({ projectId: project.project_id, bindings: [...ctx.artifactBindings.values()] })
       if (ctx.projectChanged || syn.dirtyLoops.length > 0 || syn.turnRecords.length > 0 || syn.dispatchRecords.length > 0 || hs > 0) {
         distilledCount += syn.dirtyLoops.length + syn.turnRecords.length + syn.dispatchRecords.length + (ctx.projectChanged ? 1 : 0)
         affectedProjectIds.push(project.project_id)
       }
     }
   })
+  for (const target of postHygieneTargets) {
+    bindLivingArtifactsAndAutoClose(db, target.projectId, target.bindings)
+  }
   return { distilledCount, handoffsStaged, affectedProjectIds }
 }
 
@@ -948,6 +843,12 @@ export async function distillEngineBProjectAsync(
     runImmediate(db, () => { hs = postSynthesizeCommitAndHandoffInTx(db, homeDir, ctx, syn, inputs, "handoffs", precomputedCleanTree) })
     return hs
   })
+  if (!isClosed()) {
+    const bindings = [...ctx.artifactBindings.values()]
+    await runSerialWrite(() => {
+      if (!isClosed()) bindLivingArtifactsAndAutoClose(db, project.project_id, bindings)
+    })
+  }
 
   const affected = ctx.projectChanged || syn.dirtyLoops.length > 0 || syn.turnRecords.length > 0 || syn.dispatchRecords.length > 0 || handoffsStaged > 0
   return {
@@ -988,7 +889,7 @@ export function refreshEngineBProjectViews(
     livingArtifacts: hub.livingArtifacts, cochangeEdges, deltas: hub.deltas,
   })
   let portableExported = false
-  if (explicitPortable || existsSync(path.join(canonicalRoot, ".hivemind", "portable.enabled"))) {
+  if (isPortableEnabledForRepo(canonicalRoot, explicitPortable)) {
     exportPortableLayer({ repoRoot: canonicalRoot, project: hub.project, modules: hub.modules, decisions, patterns: hub.patterns, ensureGitattributes: true })
     portableExported = true
   }

@@ -32,6 +32,7 @@ export interface ParsedCliArgs {
   readonly portable: boolean
   readonly stdin: boolean
   readonly global: boolean
+  readonly local: boolean
   readonly projectDir?: string
   readonly check: boolean
   readonly onlyRepo: boolean
@@ -42,6 +43,7 @@ export interface ParsedCliArgs {
   readonly strict: boolean
   readonly stage?: "layer1" | "layer2" | "full" | "schema_only"
   readonly gc: boolean
+  readonly fix: boolean
   readonly unignore: boolean
   readonly list: boolean
   readonly port?: number
@@ -150,6 +152,7 @@ const BOOLEAN_FLAGS = new Set<string>([
   "--portable",
   "--stdin",
   "--global",
+  "--local",
   "--check",
   "--only-repo",
   "--include-opencode",
@@ -157,6 +160,7 @@ const BOOLEAN_FLAGS = new Set<string>([
   "--ecosystem",
   "--strict",
   "--gc",
+  "--fix",
   "--unignore",
   "--list",
   "--history",
@@ -188,6 +192,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       portable: false,
       stdin: false,
       global: false,
+      local: false,
       check: false,
       onlyRepo: false,
       harnesses: [],
@@ -196,6 +201,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       ecosystem: false,
       strict: false,
       gc: false,
+      fix: false,
       unignore: false,
       list: false,
       includeHistory: false,
@@ -260,6 +266,10 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 
     if (commandRaw === null) {
       commandRaw = tok
+    } else if (commandRaw === "run") {
+      // Once the child command starts (e.g. `hivemind run bun --version`), forward all trailing tokens verbatim.
+      positionals.push(...headTokens.slice(i))
+      break
     } else {
       positionals.push(tok)
     }
@@ -289,6 +299,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       portable: false,
       stdin: false,
       global: false,
+      local: false,
       check: false,
       onlyRepo: false,
       harnesses: [],
@@ -297,6 +308,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       ecosystem: false,
       strict: false,
       gc: false,
+      fix: false,
       unignore: false,
       list: false,
       includeHistory: false,
@@ -405,6 +417,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     portable: bools.has("--portable"),
     stdin: bools.has("--stdin"),
     global: bools.has("--global"),
+    local: bools.has("--local"),
     projectDir: getLast("--project"),
     check: bools.has("--check"),
     onlyRepo: bools.has("--only-repo"),
@@ -415,6 +428,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     strict: bools.has("--strict"),
     stage,
     gc: bools.has("--gc"),
+    fix: bools.has("--fix"),
     unignore: bools.has("--unignore"),
     list: bools.has("--list"),
     port,
@@ -481,7 +495,7 @@ const SUBCOMMAND_HELP: Readonly<Record<string, string>> = {
   search: [
     "Usage: hivemind search <query> [--repo <dir>] [--wing <id>] [--room <id>] [--hall <hall>] [--history] [--limit <n>] [--max-tokens <n>] [--home <dir>] [--json]",
     "",
-    "Run relevance-gated 4-signal hybrid palace search (local vector + FTS5 BM25 + graph/tunnels + validity) across Wings, Rooms, and Halls (<= 800 tok).",
+    "Run relevance-gated hybrid search (local vectors + full-text BM25 + graph links + validity) scoped by repo, module, and record kind (<= 800 tok).",
   ].join("\n"),
   warmup: [
     "Usage: hivemind warmup [--repo <dir>] [--mode <main|subagent>] [--role <role>] [--hint <text>] [--paths <csv>] [--max-tokens <n>] [--home <dir>] [--json]",
@@ -510,16 +524,16 @@ const SUBCOMMAND_HELP: Readonly<Record<string, string>> = {
     "Mute or unmute repository paths in ~/.hivemind/ignored-repos.json so auto-registration and re-indexing skip them.",
   ].join("\n"),
   doctor: [
-    "Usage: hivemind doctor [--ecosystem] [--strict] [--stage <full|layer2|layer1|schema_only>] [--gc] [--home <dir>] [--json]",
+    "Usage: hivemind doctor [--ecosystem] [--strict] [--stage <full|layer2|layer1|schema_only>] [--gc] [--fix] [--home <dir>] [--json]",
     "",
-    "Run staged EQL-1..5 connectivity, FK check, EXPLAIN QUERY PLAN scan audit, vectors.sqlite, and Tunnel verification (defaults to full E4.4).",
+    "Run database health, foreign-key, query-plan, vector, and graph checks. Pass --fix for an idempotent hygiene sweep (closes stale inactive workstreams and purges non-living artifact rows without touching notes).",
   ].join("\n"),
   record: [
     "Usage: hivemind record [--repo <path>] --kind <checkpoint|decision|pattern|receipt|retro|work_unit|workstream|loop_gate|workstream_reassign|workflow_init> [--payload <json> | --stdin] [--json]",
     "",
     "Git-validated atomic record write (<= 300 tok ack).",
-    "Convenience flags: --work-unit-id <wu_*> --run-id <run_*> --summary <text> --target <path>",
-    "  --evidence <sha|path> --scope <project|module|harness> --category <name> --command <cmd>",
+    "Convenience flags: --workstream <ws_*> --work-unit-id <wu_*> --run-id <run_*> --summary <text> --target <path>",
+    "  --evidence <sha|path> --scope <project|module|harness|loop> --category <name> --command <cmd>",
     "  --exit-code <n> --outcome <pass|fail|timeout|cancelled> --output <text> --covered <p1,p2> --portable",
     "Payload shapes:",
     "  checkpoint : { summary_md|summary, touched_paths?, kind?, git_head_sha?, decisions?, open_blockers?, run_id? }",
@@ -530,9 +544,9 @@ const SUBCOMMAND_HELP: Readonly<Record<string, string>> = {
     "  work_unit  : { title|goal_summary, slug?, kind?, status?, branch|branch_name?, external_ref?, target_modules? }",
   ].join("\n"),
   run: [
-    "Usage: hivemind run [--repo <path>] [--work-unit-id <id>] [--run-id <id>] [--covered <p1,p2>] [--json] -- <cmd...>",
+    "Usage: hivemind run [--repo <path>] [--workstream <id>] [--work-unit-id <id>] [--run-id <id>] [--covered <p1,p2>] [--json] [--] <cmd...>",
     "",
-    "Run a verification command, mint a VerificationReceipt bound to HEAD + dirty tree digest,",
+    "Run a verification command, stream its output, mint a VerificationReceipt bound to HEAD + dirty tree digest,",
     "invalidate stale receipts, and synthesize bounded LearnedPatterns on fail->pass chains.",
   ].join("\n"),
   daemon: [
@@ -547,9 +561,10 @@ const SUBCOMMAND_HELP: Readonly<Record<string, string>> = {
     "claude/cursor emit {} by default or diagnostic JSON with --json).",
   ].join("\n"),
   setup: [
-    "Usage: hivemind setup [--global | --project <dir>] [--harnesses <gemini,cursor,claude,codex,devin,opencode>] [--include-opencode] [--check] [--json]",
+    "Usage: hivemind setup [--global | --local | --project <dir>] [--harnesses <gemini,cursor,claude,codex,devin,opencode>] [--include-opencode] [--check] [--json]",
     "",
     "Wire launchd-safe MCP stdio servers and hooks into standalone harness configs with .bak backups.",
+    "Defaults strictly to --global so repositories are never polluted unless --local or --project <dir> is requested.",
     "OpenCode config is protected by default; pass --include-opencode explicitly to wire hivemind-substrate.",
   ].join("\n"),
   "setup-skills": [
@@ -585,7 +600,7 @@ export function renderHelpText(topic?: string): string {
     "  hivemind rebuild [--repo <path>] [--only-repo] [--home <dir>] [--json]",
     "  hivemind ingest-map [--repo <path>] (--stdin | --payload <json>) [--portable] [--home <dir>] [--json]",
     "  hivemind ignore [<path>] [--unignore] [--list] [--home <dir>] [--json]",
-    "  hivemind doctor [--ecosystem] [--strict] [--stage <full|layer2|layer1|schema_only>] [--gc] [--home <dir>] [--json]",
+    "  hivemind doctor [--ecosystem] [--strict] [--stage <full|layer2|layer1|schema_only>] [--gc] [--fix] [--home <dir>] [--json]",
     "  hivemind orient [--repo <path>] [--mode <main|subagent>] [--role <role>] [--hint <text>] [--paths <p1,p2>] [--max-tokens <n>] [--json]",
     "  hivemind search <query> [--repo <dir>] [--wing <id>] [--room <id>] [--hall <hall>] [--history] [--limit <n>] [--max-tokens <n>] [--json]",
     "  hivemind warmup [--repo <dir>] [--mode <main|subagent>] [--role <role>] [--hint <text>] [--paths <csv>] [--max-tokens <n>] [--json]",
@@ -597,7 +612,7 @@ export function renderHelpText(topic?: string): string {
     "  hivemind run [--repo <path>] [--work-unit-id <id>] [--run-id <id>] [--covered <p1,p2>] [--json] -- <cmd...>",
     "  hivemind daemon <start|stop|status> [--foreground] [--port <n>] [--home <dir>] [--json]",
     "  hivemind hook <antigravity|claude|cursor|codex> [--repo <path>] [--home <dir>] [--json]",
-    "  hivemind setup [--global | --project <dir>] [--harnesses <h1,h2>] [--include-opencode] [--check] [--json]",
+    "  hivemind setup [--global | --local | --project <dir>] [--harnesses <h1,h2>] [--include-opencode] [--check] [--json]",
     "  hivemind setup-skills [--global | --project <dir>] [--check] [--json]",
     "  hivemind mcp-stdio [--hivemind-home <dir> | --home <dir>]",
     "",

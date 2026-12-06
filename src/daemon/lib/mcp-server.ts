@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite"
 import { existsSync } from "node:fs"
 import path from "node:path"
 import {
+  EXCLUDED_NOISE_DIRS,
   MCP_TOOL_DEFINITIONS,
   NotAGitRepoError,
   ValidationError,
@@ -21,21 +22,17 @@ import {
 } from "../../git-intel/index.ts"
 import {
   evaluateProjectRunsStaleness,
-  queryEcosystemEdges,
-  queryGraphInspect,
-  queryImpactData,
-  queryLivingArtifacts,
   queryOrientData,
-  queryWorkflowLoopTree,
-  type GraphInspectNode,
 } from "../../store/readonly.ts"
 import { jsonResponse } from "./auth.ts"
 import {
   createLocalEmbedder,
   enqueueProjectMemoryChunks,
   getOrOpenDaemonVectorDb,
+  registerEmbedderCacheReset,
   type LocalEmbedder,
 } from "./embedder.ts"
+import { TRAVERSE_TOKEN_CEILING, executeTraverseWithIdentity } from "./mcp-traverse.ts"
 import { readFileHeadShaFast, refreshEngineBProjectViews } from "./poller.ts"
 import {
   clampBudget,
@@ -50,8 +47,7 @@ export const ORIENT_MAIN_TOKEN_CEILING = 600
 export const ORIENT_MAIN_DEFAULT_TOKENS = 500
 export const ORIENT_SUBAGENT_TOKEN_CEILING = 450
 export const SEARCH_TOKEN_CEILING = 800
-export const TRAVERSE_TOKEN_CEILING = 800
-export { MCP_TOOL_DEFINITIONS, type McpToolContext, type McpToolDefinition }
+export { MCP_TOOL_DEFINITIONS, TRAVERSE_TOKEN_CEILING, type McpToolContext, type McpToolDefinition }
 
 const VALID_PALACE_HALLS: ReadonlySet<string> = new Set<PalaceHall>([
   "code_contracts",
@@ -64,12 +60,15 @@ const VALID_PALACE_HALLS: ReadonlySet<string> = new Set<PalaceHall>([
   "decisions_patterns",
 ])
 
-const VALID_TRAVERSE_MODES = new Set(["impact", "lineage", "artifacts", "loops", "tunnels"])
-
 const cachedIdentities = new Map<string, RepositoryGitIdentity>()
 const inflightIdentityLookups = new Map<string, Promise<RepositoryGitIdentity>>()
-const cachedDaemonEmbedders = new WeakMap<Database, Promise<LocalEmbedder>>()
+let embedderCacheGeneration = 0
+const cachedDaemonEmbedders = new WeakMap<Database, { generation: number; promise: Promise<LocalEmbedder> }>()
 const cachedOrientPayloads = new WeakMap<Database, Map<string, Record<string, unknown>>>()
+
+registerEmbedderCacheReset(() => {
+  embedderCacheGeneration += 1
+})
 
 function readOrientStateStamp(db: Database, vecDb: Database | null): string {
   const tc = (db.query("SELECT total_changes() AS c").get() as { c: number }).c
@@ -80,12 +79,71 @@ function readOrientStateStamp(db: Database, vecDb: Database | null): string {
 
 async function getDaemonEmbedder(ctx: McpToolContext): Promise<LocalEmbedder> {
   if (ctx.embedder) return ctx.embedder
-  let pending = cachedDaemonEmbedders.get(ctx.db)
-  if (!pending) {
-    pending = createLocalEmbedder({ homeDir: ctx.homeDir })
-    cachedDaemonEmbedders.set(ctx.db, pending)
+  const existing = cachedDaemonEmbedders.get(ctx.db)
+  if (existing && existing.generation === embedderCacheGeneration) {
+    const resolved = await existing.promise
+    if (resolved.available) return resolved
+    cachedDaemonEmbedders.delete(ctx.db)
   }
-  return await pending
+  const gen = embedderCacheGeneration
+  const promise = createLocalEmbedder({ homeDir: ctx.homeDir })
+  cachedDaemonEmbedders.set(ctx.db, { generation: gen, promise })
+  const resolved = await promise
+  if (!resolved.available) {
+    cachedDaemonEmbedders.delete(ctx.db)
+  }
+  return resolved
+}
+
+function slugifyRepoMatch(raw: string): string {
+  return raw.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")
+}
+
+async function resolveProjectOrIdentity(
+  db: Database,
+  rawRepo: string,
+): Promise<RepositoryGitIdentity> {
+  const trimmed = rawRepo.trim()
+  if (!trimmed) throw new ValidationError("Repository path or project name is required", "repo")
+  const rows = db
+    .query("SELECT project_id, name, canonical_root, default_branch, last_head_sha FROM project")
+    .all() as Array<{
+    project_id: string
+    name: string
+    canonical_root: string
+    default_branch: string
+    last_head_sha: string | null
+  }>
+  const lower = trimmed.toLowerCase()
+  const slug = slugifyRepoMatch(trimmed)
+  const matched = rows.find(
+    (r) =>
+      r.project_id === trimmed ||
+      r.canonical_root === trimmed ||
+      r.name.toLowerCase() === lower ||
+      slugifyRepoMatch(r.name) === slug,
+  )
+  if (matched) {
+    if (existsSync(matched.canonical_root)) {
+      try {
+        return await resolveGitIdentityFast(matched.canonical_root)
+      } catch {
+        // intentional: fall back to stored project identity when repo checkout moved
+      }
+    }
+    return {
+      projectId: matched.project_id,
+      slug: slugifyRepoMatch(matched.name) || "project",
+      name: matched.name,
+      canonicalRoot: matched.canonical_root,
+      gitCommonDir: path.join(matched.canonical_root, ".git"),
+      gitDir: path.join(matched.canonical_root, ".git"),
+      gitRemoteFp: null,
+      defaultBranch: matched.default_branch,
+      headSha: matched.last_head_sha,
+    }
+  }
+  return await resolveGitIdentityFast(trimmed)
 }
 
 function getDaemonVectorDb(ctx: McpToolContext): Database | null {
@@ -160,7 +218,7 @@ export async function executeOrientTool(
       ? warmupCeiling
       : clampBudget(args.max_tokens, ceiling)
 
-  const identity = await resolveGitIdentityFast(repo)
+  const identity = await resolveProjectOrIdentity(ctx.db, repo)
   const vecDb = getDaemonVectorDb(ctx)
 
   const existingRow = ctx.db
@@ -236,7 +294,10 @@ export async function executeOrientTool(
     let drifted = Boolean(liveHead && latestReceipt.git_head_sha !== liveHead)
     if (!drifted && existsSync(identity.canonicalRoot)) {
       try {
-        const liveDigest = await computeDirtyTreeDigest(identity.canonicalRoot, { includeUntracked: true })
+        const liveDigest = await computeDirtyTreeDigest(identity.canonicalRoot, {
+          includeUntracked: true,
+          excludePrefixes: EXCLUDED_NOISE_DIRS,
+        })
         liveDirtyDigest = liveDigest.dirtyTreeDigest
         if (
           (liveDigest.headSha && latestReceipt.git_head_sha !== liveDigest.headSha) ||
@@ -265,6 +326,8 @@ export async function executeOrientTool(
     receiptHealth,
     orientData: data,
   }
+  const effectiveBudget = Math.min(maxTokens, warmupCeiling)
+  const markdownBudget = Math.max(64, Math.floor(effectiveBudget * (mode === "subagent" ? 0.52 : 0.48)))
   const warmupReq = {
     repoPath: identity.canonicalRoot,
     projectId: identity.projectId,
@@ -273,7 +336,7 @@ export async function executeOrientTool(
     promptHint,
     scopePaths,
     runId,
-    maxTokens: Math.min(maxTokens, warmupCeiling),
+    maxTokens: markdownBudget,
   }
   const warmup = promptHint
     ? await craftSessionWarmupAsync(ctx.db, vecDb, warmupReq, {
@@ -344,11 +407,132 @@ export async function executeOrientTool(
     },
   }
 
+  const compactPulseSummary = warmup.summaryMarkdown
+    .split(/\r?\n/)
+    .filter((l) => l.trim().length > 0)
+    .slice(0, 5)
+    .join("\n")
+    .trim()
+
   const syncSummary = () => {
     payload.summary_markdown = summaryLines.value
   }
 
+  const slimmedSessionsRef = { slimmed: false }
+  const slimRelevantSessions = (): boolean => {
+    if (slimmedSessionsRef.slimmed || relevantSessions.length === 0) return false
+    slimmedSessionsRef.slimmed = true
+    const compact = relevantSessions.map((s) => ({
+      runId: s.runId,
+      ...(s.workstreamId ? { workstreamId: s.workstreamId } : {}),
+      ...(s.stage ? { stage: s.stage } : {}),
+      ...(s.status ? { status: s.status } : {}),
+      ...(s.jumpPath ? { jumpPath: s.jumpPath } : {}),
+    }))
+    relevantSessions.splice(0, relevantSessions.length, ...(compact as typeof relevantSessions))
+    return true
+  }
+
+  const compactedSubagentRef = { done: false }
+  const compactSubagentItems = (): boolean => {
+    if (mode !== "subagent" || compactedSubagentRef.done) return false
+    compactedSubagentRef.done = true
+    let changed = false
+    for (let i = 0; i < matchedArtifacts.length; i += 1) {
+      const next = matchedArtifacts[i]!.slice(0, 56)
+      if (next.length < matchedArtifacts[i]!.length) {
+        matchedArtifacts[i] = next
+        changed = true
+      }
+    }
+    for (let i = 0; i < pitfalls.length; i += 1) {
+      const next = pitfalls[i]!.slice(0, 56)
+      if (next.length < pitfalls[i]!.length) {
+        pitfalls[i] = next
+        changed = true
+      }
+    }
+    for (let i = 0; i < rejectedClaims.length; i += 1) {
+      const next = rejectedClaims[i]!.slice(0, 56)
+      if (next.length < rejectedClaims[i]!.length) {
+        rejectedClaims[i] = next
+        changed = true
+      }
+    }
+    for (let i = 0; i < contracts.length; i += 1) {
+      const c = contracts[i]!
+      if (c.testCommands.length > 1 || c.constraintDocs.length > 1) {
+        contracts[i] = { ...c, testCommands: c.testCommands.slice(0, 1), constraintDocs: c.constraintDocs.slice(0, 1) }
+        changed = true
+      }
+    }
+    if (overlappingDeliverables.length > 0) {
+      const slimmed = overlappingDeliverables.map((d) => ({
+        dispatchId: d.dispatchId,
+        role: d.role,
+        cardPath: d.cardPath.split("/").slice(-2).join("/"),
+      }))
+      overlappingDeliverables.splice(0, overlappingDeliverables.length, ...(slimmed as typeof overlappingDeliverables))
+      changed = true
+    }
+    if (relevantSessions.length > 0) {
+      const minimal = relevantSessions.map((s) => ({
+        runId: s.runId,
+        ...(s.stage ? { stage: s.stage } : {}),
+      }))
+      relevantSessions.splice(0, relevantSessions.length, ...(minimal as typeof relevantSessions))
+      changed = true
+    }
+    return changed
+  }
+
+  const compactedSummaryLinesRef = { done: false }
+  const compactSummaryLines = (): boolean => {
+    if (compactedSummaryLinesRef.done) return false
+    compactedSummaryLinesRef.done = true
+    const compacted = summaryLines.value
+      .split(/\r?\n/)
+      .filter((l) => l.trim().length > 0)
+      .map((l) => (l.length > 110 && !l.startsWith("#") ? `${l.slice(0, 107)}...` : l))
+      .join("\n")
+    if (compacted.length < summaryLines.value.length) {
+      summaryLines.value = compacted
+      syncSummary()
+      return true
+    }
+    return false
+  }
+
+  const trimSummaryProportional = (floorChars: number): boolean => {
+    if (summaryLines.value.length <= floorChars) return false
+    const prev = summaryLines.value
+    const targetTok = Math.max(Math.ceil(floorChars / 4), Math.floor((prev.length / 4) * 0.72))
+    const next = budgetPromptSection(prev, targetTok).text
+    if (next.length < prev.length) {
+      summaryLines.value = next
+      syncSummary()
+      return true
+    }
+    return false
+  }
+
+  // Single-budget prioritization: shrink multi-item arrays to 1, trim secondary duplicates, compact
+  // JSON duplicates and long markdown lines, then trim summary_markdown proportionally BEFORE wiping
+  // primary arrays (relevant_sessions, rejected_claims, matched_artifacts, pitfalls) down to 0.
   const bounded = serializeBoundedPayload(payload, maxTokens, [
+    () => (recentRuns.length > 1 ? (recentRuns.pop(), true) : false),
+    () => (activeWorkUnits.length > 1 ? (activeWorkUnits.pop(), true) : false),
+    () => (tunnels.length > 1 ? (tunnels.pop(), true) : false),
+    () => slimRelevantSessions(),
+    () => (relevantSessions.length > 1 ? (relevantSessions.pop(), true) : false),
+    () => (recentCommits.length > 2 ? (recentCommits.pop(), true) : false),
+    () => (rejectedClaims.length > 1 ? (rejectedClaims.pop(), true) : false),
+    () => (mode === "subagent" && overlappingDeliverables.length > 1 ? (overlappingDeliverables.pop(), true) : false),
+    () => (mode === "subagent" && matchedArtifacts.length > 1 ? (matchedArtifacts.pop(), true) : false),
+    () => (mode === "subagent" && pitfalls.length > 1 ? (pitfalls.pop(), true) : false),
+    () => (mode === "subagent" && contracts.length > 1 ? (contracts.pop(), true) : false),
+    () => (recentRuns.length > 0 ? (recentRuns.pop(), true) : false),
+    () => (activeWorkUnits.length > 0 ? (activeWorkUnits.pop(), true) : false),
     () => {
       if (tunnels.length > 0) {
         tunnels.pop()
@@ -357,34 +541,28 @@ export async function executeOrientTool(
       }
       return false
     },
-    () => (relevantSessions.length > 0 ? (relevantSessions.pop(), true) : false),
-    () => (rejectedClaims.length > 0 ? (rejectedClaims.pop(), true) : false),
-    () => (recentCommits.length > 0 ? (recentCommits.pop(), true) : false),
-    () => (mode === "subagent" && overlappingDeliverables.length > 1 ? (overlappingDeliverables.pop(), true) : false),
-    () => (mode === "subagent" && matchedArtifacts.length > 1 ? (matchedArtifacts.pop(), true) : false),
-    () => (mode === "subagent" && pitfalls.length > 1 ? (pitfalls.pop(), true) : false),
-    () => (mode === "subagent" && contracts.length > 1 ? (contracts.pop(), true) : false),
-    () => (mode === "subagent" && overlappingDeliverables.length > 0 ? (overlappingDeliverables.pop(), true) : false),
-    () => (mode === "subagent" && matchedArtifacts.length > 0 ? (matchedArtifacts.pop(), true) : false),
-    () => (mode === "subagent" && pitfalls.length > 0 ? (pitfalls.pop(), true) : false),
-    () => (mode === "subagent" && contracts.length > 0 ? (contracts.pop(), true) : false),
-    () => (activeWorkUnits.length > 1 ? (activeWorkUnits.pop(), true) : false),
-    () => (recentRuns.length > 3 ? (recentRuns.pop(), true) : false),
+    () => (recentCommits.length > 1 ? (recentCommits.pop(), true) : false),
+    () => (mode === "subagent" && recentCommits.length > 0 ? (recentCommits.pop(), true) : false),
+    () => compactSubagentItems(),
+    () => compactSummaryLines(),
+    () => trimSummaryProportional(220),
     () => {
-      if (summaryLines.value.length > 80) {
-        const prev = summaryLines.value
-        const curTok = Math.max(12, Math.floor(prev.length / 8))
-        const next = budgetPromptSection(prev, curTok).text
-        if (next.length < prev.length) {
-          summaryLines.value = next
-          syncSummary()
-          return true
-        }
+      if (summaryLines.value.length > compactPulseSummary.length && compactPulseSummary.length > 0) {
+        summaryLines.value = compactPulseSummary
+        syncSummary()
+        return true
       }
       return false
     },
-    () => (recentRuns.length > 0 ? (recentRuns.pop(), true) : false),
-    () => (activeWorkUnits.length > 0 ? (activeWorkUnits.pop(), true) : false),
+    () => (mode === "subagent" && overlappingDeliverables.length > 0 ? (overlappingDeliverables.pop(), true) : false),
+    () => trimSummaryProportional(120),
+    () => (recentCommits.length > 0 ? (recentCommits.pop(), true) : false),
+    () => (mode === "subagent" && contracts.length > 0 ? (contracts.pop(), true) : false),
+    () => trimSummaryProportional(64),
+    () => (mode === "subagent" && pitfalls.length > 0 ? (pitfalls.pop(), true) : false),
+    () => (mode === "subagent" && matchedArtifacts.length > 0 ? (matchedArtifacts.pop(), true) : false),
+    () => (rejectedClaims.length > 0 ? (rejectedClaims.pop(), true) : false),
+    () => (relevantSessions.length > 0 ? (relevantSessions.pop(), true) : false),
   ])
 
   const hasFreshPassingReceipt = Boolean(latestReceipt && latestReceipt.is_stale === 0 && latestReceipt.exit_code === 0 && latestReceipt.outcome === "pass")
@@ -432,16 +610,17 @@ export async function executeSearchTool(
 
   let activeWingProjectId = explicitWing
   if (!activeWingProjectId && rawRepo) {
-    const identity = await resolveGitIdentityFast(rawRepo)
+    const identity = await resolveProjectOrIdentity(ctx.db, rawRepo)
     activeWingProjectId = identity.projectId
   }
+  const effectiveExplicitWing = explicitWing ?? (rawRepo ? activeWingProjectId : undefined)
 
   const vecDb = getDaemonVectorDb(ctx)
   const embedder = await getDaemonEmbedder(ctx)
   const result = await runHybridPalaceSearch(ctx.db, vecDb, embedder, {
     query,
     activeWingProjectId,
-    explicitWingProjectId: explicitWing,
+    explicitWingProjectId: effectiveExplicitWing,
     roomId,
     hall,
     includeHistory,
@@ -453,7 +632,6 @@ export async function executeSearchTool(
     {
       ok: true,
       ...result,
-      results: hits,
       hits,
     },
     maxTokens,
@@ -465,253 +643,14 @@ export async function executeSearchTool(
   )
 }
 
-async function executeImpactTraversal(
-  ctx: McpToolContext,
-  identity: RepositoryGitIdentity,
-  paths: readonly string[],
-  maxTokens: number,
-): Promise<Record<string, unknown>> {
-  const impact = queryImpactData(ctx.db, {
-    projectId: identity.projectId,
-    canonicalRoot: identity.canonicalRoot,
-    paths,
-  })
-
-  const cochangeNeighbors = impact.cochangeNeighbors.slice(0, 10).map((c) => ({
-    source: c.sourcePath,
-    neighbor: c.neighborPath,
-    co_commits: c.coCommits,
-    probability: Math.round(c.probability * 1000) / 1000,
-  }))
-  const affectedModules = impact.affectedModules.slice(0, 8).map((m) => ({
-    module_id: m.module_id,
-    name: m.name,
-    root_path: m.root_path,
-    test_commands: safeParseArray(m.test_commands_json),
-  }))
-
-  const rawReceipts = impact.receipts.slice(0, 6)
-  let liveHeadSha = identity.headSha
-  let liveDirtyDigest: string | null = null
-  if (rawReceipts.some((r) => r.is_stale === 0) && existsSync(identity.canonicalRoot)) {
-    try {
-      const liveDigest = await computeDirtyTreeDigest(identity.canonicalRoot, { includeUntracked: true })
-      if (liveDigest.headSha) liveHeadSha = liveDigest.headSha
-      liveDirtyDigest = liveDigest.dirtyTreeDigest
-    } catch {
-      // intentional: unreadable repo checkout falls back to stored receipt staleness
-    }
-  }
-  const receipts = rawReceipts.map((r) => {
-    let isStale = r.is_stale
-    if (isStale === 0) {
-      const headDrifted = Boolean(liveHeadSha && r.git_head_sha !== liveHeadSha)
-      const dirtyDrifted = liveDirtyDigest !== null && r.dirty_tree_digest !== liveDirtyDigest
-      if (headDrifted || dirtyDrifted) isStale = 1
-    }
-    return { receipt_id: r.receipt_id, command: r.command, outcome: r.outcome, is_stale: isStale }
-  })
-  const matchingPatterns = impact.matchingPatterns.slice(0, 6).map((p) => ({
-    pattern_id: p.pattern_id,
-    category: p.category,
-    fix_rule: sanitizeHumanText(p.fix_rule).slice(0, 90),
-  }))
-  const linkedArtifacts = impact.linkedArtifacts.slice(0, 6).map((a) => ({
-    artifact_id: a.artifact_id,
-    rel_path: a.rel_path,
-    family: a.artifact_family,
-    fact_verdict: a.fact_verdict,
-  }))
-
-  return serializeBoundedPayload(
-    {
-      ok: true,
-      mode: "impact",
-      exists: impact.exists,
-      project_id: identity.projectId,
-      target_paths: impact.targetPaths,
-      cochange_neighbors: cochangeNeighbors,
-      affected_modules: affectedModules,
-      receipts,
-      matching_patterns: matchingPatterns,
-      linked_artifacts: linkedArtifacts,
-    },
-    maxTokens,
-    [
-      () => (linkedArtifacts.length > 1 ? (linkedArtifacts.pop(), true) : false),
-      () => (cochangeNeighbors.length > 3 ? (cochangeNeighbors.pop(), true) : false),
-      () => (matchingPatterns.length > 2 ? (matchingPatterns.pop(), true) : false),
-      () => (receipts.length > 2 ? (receipts.pop(), true) : false),
-      () => (affectedModules.length > 2 ? (affectedModules.pop(), true) : false),
-      () => (linkedArtifacts.length > 0 ? (linkedArtifacts.pop(), true) : false),
-      () => (cochangeNeighbors.length > 0 ? (cochangeNeighbors.pop(), true) : false),
-    ],
-  )
-}
-
 export async function executeTraverseTool(
   ctx: McpToolContext,
   args: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const repo = typeof args.repo === "string" ? args.repo.trim() : ""
   if (!repo) throw new ValidationError("hivemind_traverse requires non-empty repo path", "repo")
-  const depthRaw = args.depth ?? 1
-  if (depthRaw !== 1 && depthRaw !== 2) {
-    throw new ValidationError("hivemind_traverse depth must be 1 or 2", "depth")
-  }
-  const paths = Array.isArray(args.paths) ? args.paths.map((p) => String(p).trim()).filter(Boolean) : []
-  const nodeId = typeof args.node_id === "string" && args.node_id.trim() ? args.node_id.trim() : undefined
-  const query = typeof args.query === "string" && args.query.trim() ? args.query.trim() : undefined
-  const modeRaw =
-    typeof args.mode === "string" && args.mode.trim()
-      ? args.mode.trim().toLowerCase()
-      : paths.length > 0 && !nodeId && !query
-        ? "impact"
-        : "lineage"
-  if (!VALID_TRAVERSE_MODES.has(modeRaw)) {
-    throw new ValidationError(`Invalid hivemind_traverse mode "${modeRaw}"`, "mode")
-  }
-  const mode = modeRaw as "impact" | "lineage" | "artifacts" | "loops" | "tunnels"
-  const kinds = Array.isArray(args.kinds) ? args.kinds.map(String).filter(Boolean) : undefined
-  const maxTokens = clampBudget(args.max_tokens, TRAVERSE_TOKEN_CEILING)
-
-  const identity = await resolveGitIdentityFast(repo)
-
-  if (mode === "impact") {
-    if (paths.length === 0) {
-      throw new ValidationError("hivemind_traverse mode='impact' requires non-empty paths array", "paths")
-    }
-    return await executeImpactTraversal(ctx, identity, paths, maxTokens)
-  }
-
-  if (mode === "tunnels") {
-    const edgesRaw = queryEcosystemEdges(ctx.db, {
-      projectId: identity.projectId,
-      isTunnel: true,
-      activeOnly: true,
-      limit: 30,
-    })
-    const nodeCache = new Map<string, GraphInspectNode | null>()
-    const nodes: Array<{ id: string; kind: string; project_id: string | null; title: string }> = []
-    for (const e of edgesRaw) {
-      for (const id of [e.src_id, e.dst_id]) {
-        if (!nodeCache.has(id)) {
-          const h = queryGraphInspect(ctx.db, { nodeId: id, depth: 1, limit: 1 }).nodes[0] ?? null
-          nodeCache.set(id, h)
-          if (h) nodes.push({ id: h.id, kind: h.kind, project_id: h.projectId, title: sanitizeHumanText(h.title).slice(0, 80) })
-        }
-      }
-    }
-    const edges = edgesRaw.map((e) => ({
-      edge_id: e.edge_id,
-      src: e.src_id,
-      dst: e.dst_id,
-      kind: e.edge_kind,
-      src_project_id: e.src_project_id,
-      dst_project_id: e.dst_project_id,
-      weight: e.weight,
-      evidence: e.evidence_ref,
-    }))
-    return serializeBoundedPayload(
-      { ok: true, mode: "tunnels", project_id: identity.projectId, nodes, edges },
-      maxTokens,
-      [
-        () => (edges.length > 3 ? (edges.pop(), true) : false),
-        () => (nodes.length > 4 ? (nodes.pop(), true) : false),
-        () => (edges.length > 0 ? (edges.pop(), true) : false),
-        () => (nodes.length > 0 ? (nodes.pop(), true) : false),
-      ],
-    )
-  }
-
-  const effectiveKinds =
-    kinds ??
-    (mode === "artifacts"
-      ? ["living_artifact", "module_node"]
-      : mode === "loops"
-        ? ["workflow_loop", "workstream", "turn_anchor", "task_dispatch"]
-        : undefined)
-
-  const result = queryGraphInspect(ctx.db, {
-    projectId: identity.projectId,
-    nodeId,
-    query,
-    depth: depthRaw,
-    kinds: effectiveKinds,
-    limit: 25,
-  })
-
-  const rawNodes = [...result.nodes]
-
-  if (mode === "artifacts" && rawNodes.length === 0) {
-    const arts = queryLivingArtifacts(ctx.db, { projectId: identity.projectId, limit: 15 })
-    for (const a of arts) {
-      rawNodes.push({
-        id: a.artifact_id,
-        kind: "living_artifact",
-        projectId: a.project_id,
-        title: a.title,
-        summary: `${a.artifact_family}/${a.artifact_subtype} (${a.fact_verdict})`,
-        paths: [a.rel_path],
-        status: a.fact_verdict,
-      })
-    }
-  } else if (mode === "loops" && rawNodes.length === 0) {
-    const loops = queryWorkflowLoopTree(ctx.db, { projectId: identity.projectId, limit: 15 })
-    for (const l of loops) {
-      rawNodes.push({
-        id: l.workflow_loop_id,
-        kind: "workflow_loop",
-        projectId: l.project_id,
-        title: `${l.loop_kind} (${l.orchestration_pattern})`,
-        summary: `${l.stage} exit=${l.exit_gate_status}`,
-        paths: [],
-        status: l.exit_gate_status,
-      })
-    }
-  }
-
-  const nodes = rawNodes.map((n) => ({
-    id: n.id,
-    kind: n.kind,
-    title: sanitizeHumanText(n.title).slice(0, 80),
-    summary: budgetPromptSection(sanitizeHumanText(n.summary), 30).text,
-    paths: n.paths.slice(0, 5),
-    ...(n.status ? { status: n.status } : {}),
-  }))
-  const edges = result.edges.slice(0, 20).map((e) => ({
-    src: e.src_id,
-    dst: e.dst_id,
-    kind: e.edge_kind,
-  }))
-  const ftsHits = result.ftsHits.slice(0, 10).map((h) => ({
-    id: h.entityId,
-    kind: h.entityKind,
-    title: sanitizeHumanText(h.title).slice(0, 70),
-    paths: h.paths.slice(0, 80),
-  }))
-
-  return serializeBoundedPayload(
-    {
-      ok: true,
-      mode,
-      exists: result.exists,
-      project_id: identity.projectId,
-      depth: depthRaw,
-      nodes,
-      edges,
-      fts_hits: ftsHits,
-    },
-    maxTokens,
-    [
-      () => (edges.length > 4 ? (edges.pop(), true) : false),
-      () => (ftsHits.length > 3 ? (ftsHits.pop(), true) : false),
-      () => (nodes.length > 3 ? (nodes.pop(), true) : false),
-      () => (edges.length > 0 ? (edges.pop(), true) : false),
-      () => (ftsHits.length > 1 ? (ftsHits.pop(), true) : false),
-      () => (nodes.length > 1 ? (nodes.pop(), true) : false),
-    ],
-  )
+  const identity = await resolveProjectOrIdentity(ctx.db, repo)
+  return await executeTraverseWithIdentity(ctx, args, identity)
 }
 
 function rpcError(id: string | number | null, code: number, message: string, data?: Record<string, unknown>): Response {
@@ -796,7 +735,11 @@ export async function handleMcpHttpRequest(
         const pid = typeof payload.project_id === "string" ? payload.project_id : ""
         const vecDb = getDaemonVectorDb(ctx)
         if (pid && vecDb) {
-          enqueueProjectMemoryChunks(ctx.db, vecDb, pid)
+          await ctx.runSerialWrite(() => {
+            if (!ctx.isStopping?.()) {
+              enqueueProjectMemoryChunks(ctx.db, vecDb, pid)
+            }
+          })
         }
         break
       }

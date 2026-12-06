@@ -1,24 +1,11 @@
 import type { Database } from "bun:sqlite"
-import { existsSync, lstatSync, readFileSync } from "node:fs"
+import { existsSync } from "node:fs"
 import path from "node:path"
-import { pathToFileURL } from "node:url"
 import {
-  isExcludedNoisePath,
-  mintPatternId,
-  mintReceiptId,
-  normalizeErrorSignature,
-  normalizeRepoPath,
-  scrubPortableText,
-  validateLearnedPatternChain,
   type ExecutionRunRecord,
-  type LearnedPatternCategory,
   type ProjectRecord,
-  type VerificationReceiptRecord,
 } from "../../core/index.ts"
-import { sha256Hex } from "../../core/crypto.ts"
 import {
-  classifyDeltaMateriality,
-  computeCoveredPathsSha256,
   computeDirtyTreeDigest,
   runStageADeterministicScan,
   watchGitRepository,
@@ -26,10 +13,7 @@ import {
 } from "../../git-intel/index.ts"
 import {
   ORPHAN_RUNNING_CEILING_MS,
-  defaultOpenCodeDbPath,
   observeAntigravitySourcesAsync,
-  observeOpenCodeDb,
-  observeT3CodeDb,
   safeRealpath,
   type AntigravityCachedEntry,
   type DistilledTurnAnchor,
@@ -38,15 +22,11 @@ import {
   type ObservedCommandEvent,
   type ObservedRunBundle,
   type ObservedTaskDispatch,
-  type ObserveOpenCodeDbOptions,
-  type OpenCodeObservationResult,
   type StewardBindingLink,
 } from "../../observers/index.ts"
 import {
   runImmediate,
   runStoreMaintenance,
-  upsertLearnedPattern,
-  upsertVerificationReceipt,
   writeWarmupView,
 } from "../../store/index.ts"
 import {
@@ -55,6 +35,7 @@ import {
   enqueueProjectMemoryChunks,
   getOrOpenDaemonVectorDb,
   processPendingEmbeddingsBatch,
+  registerEmbedderCacheReset,
   type LocalEmbedder,
 } from "./embedder.ts"
 import { mineDualMemoryTunnels } from "./tunnels.ts"
@@ -71,25 +52,37 @@ import {
   setBoundedMapEntry,
 } from "./poller-autoreg.ts"
 import {
+  persistObservedCommandEventsInTx,
+  prepareLiveProjectGitSnapshots,
+  reassignWorkstreamInTx,
+  reconcileOrphanRunningRunsInTx,
+  stageHandoffBundleInTx,
+  syncRetrospectiveNotesFromRepoInTx,
+  type LiveProjectGitSnapshot,
+  type ReassignWorkstreamResult,
+} from "./poller-hygiene.ts"
+import {
   distillEngineBInTx,
   distillEngineBProjectAsync,
-  reassignWorkstreamInTx,
   refreshEngineBProjectViews,
-  stageHandoffBundleInTx,
-  type IndexedCommitBatchLite,
-  type OffThreadCommitIndexOptions,
 } from "./poller-loops.ts"
+import { createPollerWorkerManager, pollT3CodeObserver } from "./poller-tier2.ts"
 import type { SseBroker } from "./sse.ts"
 
 export {
   invalidateStaleReceiptsInTx,
   isPortableEnabledForRepo,
   persistObservedBundles,
+  persistObservedCommandEventsInTx,
+  prepareLiveProjectGitSnapshots,
   readFileHeadShaFast,
   reassignWorkstreamInTx,
+  reconcileOrphanRunningRunsInTx,
   refreshEngineBProjectViews,
   refreshProjectViewsFromDb,
   stageHandoffBundleInTx,
+  type LiveProjectGitSnapshot,
+  type ReassignWorkstreamResult,
 }
 
 export interface DaemonPollerOptions {
@@ -113,6 +106,7 @@ export interface DaemonPollerOptions {
 export interface DaemonPoller {
   ensureWatched(canonicalRoot: string): void
   syncWatchedProjects(): void
+  recordLiveSessionHeartbeat?(sessionId: string): void
   pollObserversNow(): Promise<{ readonly updated: boolean; readonly runsPersisted: number }>
   stop(): void
 }
@@ -120,342 +114,9 @@ export interface DaemonPoller {
 const DEFAULT_POLL_INTERVAL_MS = 15_000
 const DEFAULT_MAINTENANCE_EVERY_POLLS = 5
 const MAX_STEWARD_BINDINGS_CACHE = 4_096
-const UNBORN_SHA = "0".repeat(40)
+const LIVE_SESSION_HEARTBEAT_TTL_MS = 15 * 60 * 1000
+const MAX_LIVE_SESSION_HEARTBEATS = 512
 const yieldEventLoop = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
-
-export interface LiveProjectGitSnapshot {
-  readonly projectId: string
-  readonly canonicalRoot: string
-  readonly defaultBranch: string
-  readonly headSha: string
-  readonly dirtyTreeDigest: string
-  readonly dirtyFiles: ReadonlyArray<{ readonly relPath: string; readonly kind: string }>
-  readonly liveMaterialFileMtimes: ReadonlyMap<string, number>
-  readonly liveHeadCommitMs: number | null
-}
-
-async function readLiveHeadCommitMs(repoRoot: string): Promise<number | null> {
-  try {
-    const proc = Bun.spawn(["git", "show", "-s", "--format=%ct", "HEAD"], { cwd: repoRoot, stdout: "pipe", stderr: "pipe" })
-    const [exitCode, stdout] = await Promise.all([proc.exited, new Response(proc.stdout).text()])
-    if (exitCode !== 0) return null
-    const sec = Number.parseInt(stdout.trim(), 10)
-    return Number.isFinite(sec) && sec > 0 ? sec * 1000 : null
-  } catch {
-    // intentional: unborn HEAD or unreadable repo returns null commit timestamp
-    return null
-  }
-}
-
-export async function prepareLiveProjectGitSnapshots(
-  db: Database,
-  projectIds: Iterable<string>,
-): Promise<Map<string, LiveProjectGitSnapshot>> {
-  const uniqueIds = [...new Set(projectIds)]
-  const out = new Map<string, LiveProjectGitSnapshot>()
-  if (uniqueIds.length === 0) return out
-  const selectProj = db.query("SELECT project_id, canonical_root, default_branch, last_head_sha FROM project WHERE project_id = ?")
-  for (const pid of uniqueIds) {
-    const row = selectProj.get(pid) as { project_id: string; canonical_root: string; default_branch: string; last_head_sha: string | null } | null
-    if (!row || !existsSync(row.canonical_root)) continue
-    try {
-      const digest = await computeDirtyTreeDigest(row.canonical_root, { includeUntracked: true })
-      const liveMaterialFileMtimes = new Map<string, number>()
-      for (const df of digest.dirtyFiles) {
-        if ((df.kind !== "file" && df.kind !== "symlink") || isExcludedNoisePath(df.relPath, row.canonical_root)) continue
-        if (classifyDeltaMateriality(df.relPath).materiality !== "material") continue
-        try {
-          liveMaterialFileMtimes.set(df.relPath, lstatSync(path.join(row.canonical_root, df.relPath)).mtimeMs)
-        } catch {
-          // intentional: file disappeared between git status and stat
-        }
-      }
-      out.set(pid, {
-        projectId: row.project_id,
-        canonicalRoot: row.canonical_root,
-        defaultBranch: row.default_branch,
-        headSha: digest.headSha ?? row.last_head_sha ?? UNBORN_SHA,
-        dirtyTreeDigest: digest.dirtyTreeDigest,
-        dirtyFiles: digest.dirtyFiles,
-        liveMaterialFileMtimes,
-        liveHeadCommitMs: await readLiveHeadCommitMs(row.canonical_root),
-      })
-    } catch {
-      // intentional: non-git or unreadable repo checkout skips live snapshot
-    }
-    await yieldEventLoop()
-  }
-  return out
-}
-
-function collectPassiveDiffStats(
-  repoRoot: string,
-  fromHead: string,
-  toHead: string,
-  dirtyFiles: ReadonlyArray<{ readonly relPath: string; readonly kind: string }>,
-): { readonly files: string[]; readonly loc: number } {
-  const fileSet = new Set<string>()
-  let totalLoc = 0
-  const addNumstat = (raw: string) => {
-    for (const line of raw.split(/\r?\n/)) {
-      const m = /^(\d+|-)\t(\d+|-)\t(.+)$/.exec(line.trim())
-      if (!m) continue
-      const adds = m[1] === "-" ? 0 : Number.parseInt(m[1]!, 10)
-      const dels = m[2] === "-" ? 0 : Number.parseInt(m[2]!, 10)
-      const rel = normalizeRepoPath(m[3]!)
-      if (rel && !isExcludedNoisePath(rel, repoRoot)) {
-        fileSet.add(rel)
-        totalLoc += adds + dels
-      }
-    }
-  }
-  if (fromHead && toHead && fromHead !== UNBORN_SHA && toHead !== UNBORN_SHA && fromHead !== toHead) {
-    const diff = Bun.spawnSync(["git", "diff", "--numstat", fromHead, toHead], { cwd: repoRoot, stdout: "pipe", stderr: "pipe" })
-    if (diff.exitCode === 0) addNumstat(diff.stdout.toString("utf8"))
-  }
-  if (toHead && toHead !== UNBORN_SHA) {
-    const wtDiff = Bun.spawnSync(["git", "diff", "--numstat", "HEAD"], { cwd: repoRoot, stdout: "pipe", stderr: "pipe" })
-    if (wtDiff.exitCode === 0) addNumstat(wtDiff.stdout.toString("utf8"))
-  }
-  for (const df of dirtyFiles) {
-    if (fileSet.has(df.relPath) || isExcludedNoisePath(df.relPath, repoRoot)) continue
-    fileSet.add(df.relPath)
-    if (df.kind === "file") {
-      try {
-        const abs = path.join(repoRoot, df.relPath)
-        const st = lstatSync(abs)
-        if (st.isFile() && st.size <= 512_000) totalLoc += readFileSync(abs, "utf8").split(/\r?\n/).length
-      } catch {
-        // intentional: unreadable dirty file contributes 0 LOC
-      }
-    }
-  }
-  return { files: [...fileSet].sort(), loc: totalLoc }
-}
-
-function inferPassivePatternCategory(command: string): LearnedPatternCategory {
-  const lower = command.toLowerCase()
-  if (/\b(?:test|vitest|jest|pytest|mocha)\b/.test(lower)) return "test"
-  if (/\b(?:build|tsc|typecheck|compile|cargo\s+build|go\s+build)\b/.test(lower)) return "build"
-  return "pitfall"
-}
-function resolveMatchingModuleId(
-  modules: ReadonlyArray<{ readonly module_id: string; readonly root_path: string }>, candidatePaths: readonly string[],
-): string | null {
-  if (modules.length === 0) return null
-  const sorted = [...modules].sort((a, b) => (b.root_path === "." ? 0 : b.root_path.replace(/\/+$/, "").length) - (a.root_path === "." ? 0 : a.root_path.replace(/\/+$/, "").length))
-  for (const rel of candidatePaths) {
-    const cleanRel = normalizeRepoPath(rel)
-    if (!cleanRel) continue
-    for (const mod of sorted) {
-      const root = mod.root_path.replace(/\/+$/, "")
-      if (root !== "." && (cleanRel === root || cleanRel.startsWith(`${root}/`))) return mod.module_id
-    }
-  }
-  return sorted.find((m) => m.root_path !== ".")?.module_id ?? sorted[0]?.module_id ?? null
-}
-function resolveProjectIdForCommandEvent(
-  event: ObservedCommandEvent, runLookup: ReadonlyMap<string, { readonly project_id: string; readonly work_unit_id: string | null }>,
-  projects: ReadonlyArray<{ readonly project_id: string; readonly realRoot: string }>, worktrees: ReadonlyArray<{ readonly project_id: string; readonly realPath: string }>,
-  fallbackProjectId?: string,
-): string | null {
-  if (event.runId && runLookup.has(event.runId)) return runLookup.get(event.runId)!.project_id
-  if (event.worktreePath) {
-    const realWt = safeRealpath(event.worktreePath)
-    for (const wt of worktrees) if (realWt === wt.realPath || realWt.startsWith(`${wt.realPath}/`)) return wt.project_id
-    let bestPid: string | null = null, bestLen = -1
-    for (const p of projects) {
-      if ((realWt === p.realRoot || realWt.startsWith(`${p.realRoot}/`)) && p.realRoot.length > bestLen) { bestLen = p.realRoot.length; bestPid = p.project_id }
-    }
-    if (bestPid) return bestPid
-  }
-  return fallbackProjectId ?? null
-}
-
-function computeMaxMaterialEditMs(
-  canonicalRoot: string,
-  snap: LiveProjectGitSnapshot | undefined,
-  deltaRows: ReadonlyArray<{ readonly rel_path: string; readonly updated_at: number }>,
-): number | null {
-  let maxMs: number | null = null
-  const bump = (ts: number) => {
-    if (Number.isFinite(ts) && ts > 0 && (maxMs === null || ts > maxMs)) maxMs = ts
-  }
-  if (snap) for (const mtime of snap.liveMaterialFileMtimes.values()) bump(mtime)
-  for (const d of deltaRows) {
-    if (snap?.liveMaterialFileMtimes.has(d.rel_path)) {
-      bump(snap.liveMaterialFileMtimes.get(d.rel_path)!)
-      continue
-    }
-    const abs = path.join(canonicalRoot, d.rel_path)
-    if (existsSync(abs)) {
-      try {
-        bump(lstatSync(abs).mtimeMs)
-        continue
-      } catch {
-        // intentional: fall back to DB delta timestamp when lstat fails
-      }
-    }
-    bump(d.updated_at)
-  }
-  return maxMs
-}
-
-export function persistObservedCommandEventsInTx(
-  db: Database,
-  events: readonly ObservedCommandEvent[],
-  snapshotsByProjectId: ReadonlyMap<string, LiveProjectGitSnapshot>,
-  fallbackProjectId?: string,
-): { readonly receiptsPersisted: number; readonly patternsSynthesized: number } {
-  if (events.length === 0) return { receiptsPersisted: 0, patternsSynthesized: 0 }
-  const sortedEvents = [...events].sort((a, b) => a.completedAt - b.completedAt)
-  const projects = (
-    db.query("SELECT project_id, canonical_root, default_branch, last_head_sha FROM project").all() as Array<{
-      project_id: string; canonical_root: string; default_branch: string; last_head_sha: string | null
-    }>
-  ).map((p) => ({ ...p, realRoot: safeRealpath(p.canonical_root) }))
-  if (projects.length === 0) return { receiptsPersisted: 0, patternsSynthesized: 0 }
-
-  const projectById = new Map(projects.map((p) => [p.project_id, p]))
-  const worktrees = (db.query("SELECT project_id, path FROM worktree").all() as Array<{ project_id: string; path: string }>).map(
-    (w) => ({ project_id: w.project_id, realPath: safeRealpath(w.path) }),
-  )
-  const runRows = db.query("SELECT run_id, project_id, workstream_id AS work_unit_id FROM execution_run").all() as Array<{
-    run_id: string; project_id: string; work_unit_id: string | null
-  }>
-  const runLookup = new Map(runRows.map((r) => [r.run_id, r]))
-
-  let receiptsPersisted = 0
-  let patternsSynthesized = 0
-
-  runImmediate(db, () => {
-    const existingReceiptCheck = db.query("SELECT 1 AS ok FROM verification_receipt WHERE receipt_id = ?")
-    const latestCommitQuery = db.query("SELECT MAX(committed_at) AS max_ts FROM commit_batch WHERE project_id = ? AND is_reachable = 1")
-    const materialDeltasQuery = db.query(
-      "SELECT d.rel_path, d.updated_at FROM working_tree_delta d JOIN worktree w ON w.worktree_id = d.worktree_id WHERE w.project_id = ? AND d.materiality = 'material'",
-    )
-    const modulesQuery = db.query("SELECT module_id, root_path FROM module_node WHERE project_id = ?")
-    const prevSameCmdQuery = db.query("SELECT * FROM verification_receipt WHERE project_id = ? AND command = ? ORDER BY completed_at DESC LIMIT 1")
-    const invalidatedProjects = new Set<string>()
-
-    for (const ev of sortedEvents) {
-      const projectId = resolveProjectIdForCommandEvent(ev, runLookup, projects, worktrees, fallbackProjectId)
-      const proj = projectId ? projectById.get(projectId) : undefined
-      if (!projectId || !proj) continue
-
-      const snap = snapshotsByProjectId.get(projectId)
-      if (snap && !invalidatedProjects.has(projectId)) {
-        invalidatedProjects.add(projectId)
-        invalidateStaleReceiptsInTx(db, proj.canonical_root, projectId, snap.headSha, snap.dirtyTreeDigest)
-      }
-
-      const receiptId = mintReceiptId(sha256Hex(`${projectId}:${ev.eventId}`).slice(0, 12))
-      if ((existingReceiptCheck.get(receiptId) as { ok?: number } | null)?.ok === 1) continue
-
-      const dbCommitAt = (latestCommitQuery.get(projectId) as { max_ts: number | null } | null)?.max_ts ?? null
-      const liveCommitAt = snap?.liveHeadCommitMs ?? null
-      const latestCommitAt = dbCommitAt !== null && liveCommitAt !== null ? Math.max(dbCommitAt, liveCommitAt) : (dbCommitAt ?? liveCommitAt)
-      const maxMaterialEditAt = computeMaxMaterialEditMs(
-        proj.canonical_root,
-        snap,
-        materialDeltasQuery.all(projectId) as Array<{ rel_path: string; updated_at: number }>,
-      )
-
-      const staleByCommit = latestCommitAt !== null && latestCommitAt > ev.completedAt
-      const staleByEdit = maxMaterialEditAt !== null && maxMaterialEditAt > ev.completedAt
-      const isStale: 0 | 1 = staleByCommit || staleByEdit ? 1 : 0
-      const freshnessState = staleByCommit ? "stale_by_commit" : staleByEdit ? "stale_by_edit" : "current"
-      const gitHeadSha = snap?.headSha ?? proj.last_head_sha ?? UNBORN_SHA
-      const dirtyTreeDigest =
-        isStale === 1 ? sha256Hex(`stale:${ev.eventId}:${ev.completedAt}`) : (snap?.dirtyTreeDigest ?? sha256Hex(`clean:${gitHeadSha}`))
-      const coveredShaMap =
-        isStale === 0 && snap
-          ? computeCoveredPathsSha256(snap.canonicalRoot, snap.dirtyFiles.filter((f) => f.kind === "file").map((f) => f.relPath))
-          : {}
-
-      const scrubbedOutput = scrubPortableText(ev.outputExcerpt, { allowSecretOnly: true }).slice(0, 800)
-      const scrubbedCommand = scrubPortableText(ev.command, { allowSecretOnly: true })
-      const errorSig =
-        ev.outcome === "pass"
-          ? null
-          : ev.errorSig
-            ? scrubPortableText(ev.errorSig, { allowSecretOnly: true })
-            : normalizeErrorSignature(scrubbedOutput || scrubbedCommand).normalizedSignature
-
-      const projectModules = modulesQuery.all(projectId) as Array<{ module_id: string; root_path: string }>
-      const moduleId = resolveMatchingModuleId(projectModules, snap?.dirtyFiles.map((f) => f.relPath) ?? [])
-      const runInfo = ev.runId ? runLookup.get(ev.runId) : undefined
-      const prevSameCmdRaw = prevSameCmdQuery.get(projectId, ev.command) as Record<string, unknown> | null
-      const prevSameCmd: VerificationReceiptRecord | null = prevSameCmdRaw
-        ? {
-            ...(prevSameCmdRaw as unknown as VerificationReceiptRecord),
-            work_unit_id: (prevSameCmdRaw.workstream_id as string | null | undefined) ?? null,
-            executed_at: Number(prevSameCmdRaw.completed_at ?? prevSameCmdRaw.executed_at ?? 0),
-          }
-        : null
-
-      if (isStale === 0) {
-        invalidateStaleReceiptsInTx(db, proj.canonical_root, projectId, gitHeadSha, dirtyTreeDigest, ev.command)
-      }
-
-      const newReceipt: VerificationReceiptRecord = {
-        receipt_id: receiptId, project_id: projectId, work_unit_id: runInfo?.work_unit_id ?? null,
-        run_id: runInfo ? ev.runId : null, module_id: moduleId, command: ev.command,
-        exit_code: ev.exitCode, outcome: ev.outcome, git_head_sha: gitHeadSha,
-        dirty_tree_digest: dirtyTreeDigest, covered_paths_sha256_json: JSON.stringify(coveredShaMap),
-        duration_ms: ev.durationMs, error_sig_normalized: errorSig, output_excerpt: scrubbedOutput,
-        origin: ev.captureTiming === "synchronous" ? "hook" : "observed_tool",
-        receipt_scope: ev.receiptScope, capture_timing: ev.captureTiming, freshness_state: freshnessState,
-        started_at: ev.startedAt, completed_at: ev.completedAt, executed_at: ev.completedAt, is_stale: isStale,
-      }
-      upsertVerificationReceipt(db, newReceipt)
-      receiptsPersisted += 1
-
-      if (isStale === 0 && newReceipt.outcome === "pass" && prevSameCmd && (prevSameCmd.exit_code !== 0 || prevSameCmd.outcome === "fail")) {
-        const diff = collectPassiveDiffStats(proj.canonical_root, prevSameCmd.git_head_sha, newReceipt.git_head_sha, snap?.dirtyFiles ?? [])
-        const validation = validateLearnedPatternChain({
-          failingReceipt: prevSameCmd, passingReceipt: newReceipt,
-          rawErrorOutput: prevSameCmd.output_excerpt || prevSameCmd.error_sig_normalized || "",
-          changedFiles: diff.files, changedLoc: diff.loc, repairDiffSummary: `${diff.files.length} file(s), ${diff.loc} LOC changed`,
-          failingBranch: proj.default_branch, passingBranch: proj.default_branch,
-        })
-        if (validation.valid) {
-          const category = inferPassivePatternCategory(ev.command)
-          const patModuleId = resolveMatchingModuleId(projectModules, diff.files) ?? newReceipt.module_id ?? prevSameCmd.module_id
-          upsertLearnedPattern(db, {
-            pattern_id: mintPatternId(category, sha256Hex(`${projectId}:${validation.signature.errorSignatureHash}:${ev.command}`).slice(0, 10)),
-            project_id: projectId, module_id: patModuleId, category,
-            trigger_glob: diff.files.length === 1 ? diff.files[0]! : "**/*",
-            normalized_sig: validation.signature.normalizedSignature, symptom: validation.signature.symptomSummary,
-            root_cause: `Resolved failure on ${ev.command} (${validation.signature.errorClass})`,
-            failing_receipt_id: prevSameCmd.receipt_id, repair_diff_summary: validation.repairDiffSummary,
-            repair_commit_sha: newReceipt.git_head_sha !== UNBORN_SHA ? newReceipt.git_head_sha : null,
-            passing_receipt_id: newReceipt.receipt_id,
-            fix_rule: `Check ${diff.files.slice(0, 3).join(", ")} and re-run "${ev.command}"`,
-            occurrences: 1, last_seen_at: newReceipt.executed_at,
-          })
-          patternsSynthesized += 1
-        }
-      }
-    }
-  })
-  return { receiptsPersisted, patternsSynthesized }
-}
-
-export function reconcileOrphanRunningRunsInTx(db: Database, nowMs = Date.now(), protectedRunIds?: ReadonlySet<string>): number {
-  const cutoffMs = nowMs - ORPHAN_RUNNING_CEILING_MS
-  const staleRows = db
-    .query("SELECT run_id FROM execution_run WHERE status IN ('running', 'compacting') AND MAX(last_event_at, active_started_at, created_at) < ?")
-    .all(cutoffMs) as Array<{ run_id: string }>
-  const toUpdate = staleRows.filter((r) => !protectedRunIds?.has(r.run_id))
-  if (toUpdate.length === 0) return 0
-  let updated = 0
-  runImmediate(db, () => {
-    const stmt = db.query("UPDATE execution_run SET status = 'stale_snapshot' WHERE run_id = ? AND status IN ('running', 'compacting')")
-    for (const row of toUpdate) { stmt.run(row.run_id); updated += 1 }
-  })
-  return updated
-}
 
 export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
   const watchers = new Map<string, GitRepositoryWatcher>()
@@ -471,127 +132,27 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
   const antigravityFileCache = new Map<string, AntigravityCachedEntry>()
   const persistedRunDigestById = new Map<string, string>()
   const attemptedFailedRoots = new Set<string>()
+  const liveSessionHeartbeats = new Map<string, number>()
+  const recordLiveSessionHeartbeat = (sessionId: string): void => {
+    const clean = sessionId.trim()
+    if (!clean) return
+    setBoundedMapEntry(liveSessionHeartbeats, clean, Date.now(), MAX_LIVE_SESSION_HEARTBEATS)
+  }
   let pollCount = 0
   const maintenanceEveryPolls = Math.max(1, Math.trunc(options.maintenanceEveryPolls ?? DEFAULT_MAINTENANCE_EVERY_POLLS))
   let cachedEmbedderPromise: Promise<LocalEmbedder> | null = options.embedder ? Promise.resolve(options.embedder) : null
-  let openCodeWorker: Worker | null = null
-  let openCodeWorkerUrl: string | null = null
-  let nextWorkerReqId = 1
-  const pendingWorkerReqs = new Map<number, { resolve: (v: unknown) => void; reject: (err: Error) => void }>()
+  const unregisterEmbedderReset = registerEmbedderCacheReset(() => {
+    if (!options.embedder) cachedEmbedderPromise = null
+  })
 
-  const terminateOpenCodeWorker = (): void => {
-    for (const p of pendingWorkerReqs.values()) p.reject(new Error("Hivemind daemon poller stopped"))
-    pendingWorkerReqs.clear()
-    if (openCodeWorker) {
-      try {
-        openCodeWorker.terminate()
-      } catch {
-        // intentional: best-effort worker termination during shutdown
-      }
-      openCodeWorker = null
-    }
-    if (openCodeWorkerUrl) {
-      try {
-        URL.revokeObjectURL(openCodeWorkerUrl)
-      } catch {
-        // intentional: best-effort Blob URL cleanup
-      }
-      openCodeWorkerUrl = null
-    }
-  }
-
-  const getPollerWorker = (): Worker | null => {
-    if (typeof Worker === "undefined") return null
-    if (openCodeWorker) return openCodeWorker
-    const observersHref = pathToFileURL(path.resolve(import.meta.dir, "../../observers/index.ts")).href
-    const gitIntelHref = pathToFileURL(path.resolve(import.meta.dir, "../../git-intel/index.ts")).href
-    const loopsHref = pathToFileURL(path.resolve(import.meta.dir, "./poller-loops.ts")).href
-    if (!existsSync(path.resolve(import.meta.dir, "../../observers/index.ts")) || !existsSync(path.resolve(import.meta.dir, "../../git-intel/index.ts"))) return null
-    const workerCode = [
-      `import { Database } from "bun:sqlite";`,
-      `import { observeOpenCodeDb } from ${JSON.stringify(observersHref)};`,
-      `import { indexCommitHistory } from ${JSON.stringify(gitIntelHref)};`,
-      `import { refreshEngineBProjectViews } from ${JSON.stringify(loopsHref)};`,
-      `self.onmessage = (ev) => {`,
-      `  const id = ev.data.id;`,
-      `  try {`,
-      `    if (ev.data.op === "indexCommits") {`,
-      `      const wdb = new Database(ev.data.dbPath);`,
-      `      wdb.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");`,
-      `      try {`,
-      `        const r = indexCommitHistory({ ...ev.data.opts, db: wdb, workstreamSlugToId: new Map(ev.data.opts.workstreamSlugToIdEntries) });`,
-      `        self.postMessage({ id, ok: true, res: { batches: r.batches } });`,
-      `      } finally { wdb.close(); }`,
-      `      return;`,
-      `    }`,
-      `    if (ev.data.op === "refreshViews") {`,
-      `      const wdb = new Database(ev.data.dbPath, { readonly: true });`,
-      `      wdb.exec("PRAGMA busy_timeout = 5000;");`,
-      `      try {`,
-      `        const r = refreshEngineBProjectViews(wdb, ev.data.homeDir, ev.data.projectId, ev.data.canonicalRoot, ev.data.explicitPortable);`,
-      `        self.postMessage({ id, ok: true, res: r });`,
-      `      } finally { wdb.close(); }`,
-      `      return;`,
-      `    }`,
-      `    self.postMessage({ id, ok: true, res: observeOpenCodeDb(ev.data.dbPath, ev.data.observeOpts) });`,
-      `  } catch (err) {`,
-      `    self.postMessage({ id, ok: false, message: err instanceof Error ? err.message : String(err), name: err instanceof Error ? err.name : "Error" });`,
-      `  }`,
-      `};`,
-    ].join("\n")
-    openCodeWorkerUrl = URL.createObjectURL(new Blob([workerCode], { type: "application/typescript" }))
-    openCodeWorker = new Worker(openCodeWorkerUrl)
-    openCodeWorker.onmessage = (ev: MessageEvent<{ id: number; ok: boolean; res?: unknown; message?: string; name?: string }>) => {
-      const pending = pendingWorkerReqs.get(ev.data?.id)
-      if (!pending) return
-      pendingWorkerReqs.delete(ev.data.id)
-      if (ev.data.ok && ev.data.res !== undefined) pending.resolve(ev.data.res)
-      else {
-        const err = new Error(ev.data?.message ?? "Poller worker failed")
-        if (ev.data?.name) err.name = ev.data.name
-        pending.reject(err)
-      }
-    }
-    openCodeWorker.onerror = (ev) => {
-      const msg = ev.message || "Poller worker error"
-      for (const p of pendingWorkerReqs.values()) p.reject(new Error(msg))
-      pendingWorkerReqs.clear()
-      terminateOpenCodeWorker()
-    }
-    return openCodeWorker
-  }
-
-  const runWorkerTask = async <T>(payload: Record<string, unknown>): Promise<T> => {
-    const worker = getPollerWorker()
-    if (!worker) throw new Error("Poller worker unavailable")
-    const id = nextWorkerReqId++
-    return await new Promise<T>((resolve, reject) => {
-      pendingWorkerReqs.set(id, { resolve: resolve as (v: unknown) => void, reject })
-      worker.postMessage({ ...payload, id })
-    })
-  }
-
-  const observeOpenCodeDbOffThread = async (dbPath: string | undefined, observeOpts: ObserveOpenCodeDbOptions): Promise<OpenCodeObservationResult> => {
-    const targetPath = dbPath ?? defaultOpenCodeDbPath()
-    if (!existsSync(targetPath)) return observeOpenCodeDb(dbPath, observeOpts)
-    try {
-      return await runWorkerTask<OpenCodeObservationResult>({ op: "observeOpenCode", dbPath, observeOpts })
-    } catch {
-      // intentional: fall back to direct read-only observer if Worker thread fails
-      terminateOpenCodeWorker()
-      return observeOpenCodeDb(dbPath, observeOpts)
-    }
-  }
-
-  const dbFilePath = options.db.filename
-  const canUseWorker = Boolean(dbFilePath && dbFilePath !== ":memory:" && typeof Worker !== "undefined")
-  const indexCommitsOffThread = canUseWorker
-    ? async (opts: OffThreadCommitIndexOptions) => await runWorkerTask<{ batches: readonly IndexedCommitBatchLite[] }>({ op: "indexCommits", dbPath: dbFilePath, opts })
+  const workerManager = createPollerWorkerManager(options.db.filename)
+  const indexCommitsOffThread = workerManager.canUseWorker
+    ? workerManager.indexCommitsOffThread
     : undefined
   const refreshViewsAsync = async (projectId: string, canonicalRoot: string): Promise<void> => {
-    if (canUseWorker) {
+    if (workerManager.canUseWorker) {
       try {
-        await runWorkerTask({ op: "refreshViews", dbPath: dbFilePath, homeDir: options.homeDir, projectId, canonicalRoot, explicitPortable: false })
+        await workerManager.refreshViewsOffThread(options.homeDir, projectId, canonicalRoot, false)
         return
       } catch {
         // intentional: fall back to direct view refresh if Worker fails
@@ -605,8 +166,16 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
   const isClosed = (): boolean => stopped || options.isStopping?.() === true
   const resolveVecDb = (): Database | null =>
     options.vecDb !== undefined ? options.vecDb : getOrOpenDaemonVectorDb(options.db, options.homeDir)
-  const getEmbedder = (): Promise<LocalEmbedder> =>
-    (cachedEmbedderPromise ??= createLocalEmbedder({ homeDir: options.homeDir }))
+  const getEmbedder = async (): Promise<LocalEmbedder> => {
+    if (!cachedEmbedderPromise) {
+      cachedEmbedderPromise = createLocalEmbedder({ homeDir: options.homeDir })
+    }
+    const resolved = await cachedEmbedderPromise
+    if (!resolved.available && !options.embedder) {
+      cachedEmbedderPromise = null
+    }
+    return resolved
+  }
 
   const refreshPalaceProjectAsync = async (projectId: string, runTunnels: boolean): Promise<void> => {
     if (isClosed()) return
@@ -778,9 +347,17 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
         if (typeof row?.maxTs === "number" && row.maxTs > 60_000) openCodeSinceMs = row.maxTs - 60_000
       }
 
+      const nowMs = Date.now()
+      const liveHeartbeatIds = new Set<string>()
+      for (const [sid, ts] of liveSessionHeartbeats) {
+        if (nowMs - ts <= LIVE_SESSION_HEARTBEAT_TTL_MS) liveHeartbeatIds.add(sid)
+        else liveSessionHeartbeats.delete(sid)
+      }
+
       const prevStewardCount = cachedStewardBindingsByKey.size
-      const ocPromise = observeOpenCodeDbOffThread(options.opencodeDbPath, {
+      const ocPromise = workerManager.observeOpenCodeDbOffThread(options.opencodeDbPath, {
         projectIdsByRoot, headShaByProjectId, activeSessionIds: activeOpenCodeSessionIds,
+        liveSessionIds: liveHeartbeatIds,
         existingRunsByUri, includeRawKv: false, previousStat: openCodeStat,
         sinceMs: openCodeSinceMs !== undefined ? Math.max(0, openCodeSinceMs - 2000) : undefined,
       })
@@ -794,7 +371,7 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
       const agyPromise = observeAntigravitySourcesAsync(agyOpts())
       const t3Promise = (async () => {
         await yieldEventLoop()
-        return observeT3CodeDb(options.t3DbPath, { projectIdsByRoot, headShaByProjectId, includeBatch: false, previousStat: t3Stat })
+        return pollT3CodeObserver(options.t3DbPath, { projectIdsByRoot, headShaByProjectId, previousStat: t3Stat })
       })()
       const eagerSnapsPromise =
         openCodeStat === undefined && openCodeSinceMs === undefined
@@ -853,7 +430,11 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
       if (t3Result.status === "fulfilled") {
         const t3 = t3Result.value
         if (t3.fileStat) t3Stat = t3.fileStat
-        if (t3.exists && !t3.skippedUnchanged && t3.runs.length > 0) bundles.push(t3)
+        if (t3.exists && !t3.skippedUnchanged) {
+          if (t3.runs.length > 0) bundles.push(t3)
+          if (t3.turnAnchors.length > 0) observedTurnAnchors.push(...t3.turnAnchors)
+          if (t3.taskDispatches.length > 0) observedTaskDispatches.push(...t3.taskDispatches)
+        }
       } else {
         console.warn(`[hivemind-daemon] T3 observer warning: ${t3Result.reason instanceof Error ? t3Result.reason.message : String(t3Result.reason)}`)
       }
@@ -864,14 +445,29 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
       const shouldRunMaintenance = pollCount % maintenanceEveryPolls === 0
       const observedCommandEvents: ObservedCommandEvent[] = []
       const refreshedActiveRunIds = new Set<string>()
+      const refreshNowMs = Date.now()
       for (const b of bundles) {
         for (const r of b.runs) {
           if (r.status === "running" || r.status === "compacting") {
-            refreshedActiveRunIds.add(r.run_id)
+            const ocSid = r.native_uri.startsWith("opencode://session/") ? r.native_uri.slice("opencode://session/".length) : null
+            const lastTs = r.last_active_at || r.started_at || 0
+            if (refreshNowMs - lastTs <= ORPHAN_RUNNING_CEILING_MS || (ocSid !== null && liveHeartbeatIds.has(ocSid))) {
+              refreshedActiveRunIds.add(r.run_id)
+            }
           }
         }
         if (b.commandEvents?.length) {
           observedCommandEvents.push(...b.commandEvents)
+        }
+      }
+      // Also protect actively heartbeating OpenCode runs when opencode.db was skippedUnchanged
+      if (liveHeartbeatIds.size > 0) {
+        for (const r of openRuns) {
+          if ((r.status === "running" || r.status === "compacting") && r.native_uri.startsWith("opencode://session/")) {
+            if (liveHeartbeatIds.has(r.native_uri.slice("opencode://session/".length))) {
+              refreshedActiveRunIds.add(r.run_id)
+            }
+          }
         }
       }
 
@@ -951,6 +547,9 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
           if (isClosed()) return { updated: false, runsPersisted: 0 }
         }
         if (wasAffected || autoRegProjectIds.has(proj.project_id) || shouldRunMaintenance) {
+          await options.runSerialWrite(() => {
+            if (!isClosed()) syncRetrospectiveNotesFromRepoInTx(options.db, proj.project_id, proj.canonical_root)
+          })
           await refreshPalaceProjectAsync(proj.project_id, false)
           await yieldEventLoop()
           if (isClosed()) return { updated: false, runsPersisted: 0 }
@@ -968,7 +567,10 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
       if (updated) options.sse.publish("hubUpdated", { kind: "observer_poll", runsPersisted, receiptsPersisted, orphansReconciled, distilledCount, handoffsStaged, affectedProjectIds })
       const vecDb = resolveVecDb()
       if (vecDb && !isClosed()) {
-        const embedRes = await processPendingEmbeddingsBatch(options.db, vecDb, await getEmbedder(), { batchSize: 8 })
+        const embedRes = await processPendingEmbeddingsBatch(options.db, vecDb, await getEmbedder(), {
+          batchSize: 8,
+          runSerialWrite: options.runSerialWrite,
+        })
         if (!isClosed() && embedRes.embedded > 0) await options.runSerialWrite(() => { if (!isClosed()) mineDualMemoryTunnels(options.db, vecDb) })
       }
       return { updated, runsPersisted }
@@ -979,14 +581,15 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
   observerTimer = setInterval(() => { void pollObserversNow() }, intervalMs)
   observerTimer.unref?.()
   return {
-    ensureWatched, syncWatchedProjects, pollObserversNow,
+    ensureWatched, syncWatchedProjects, recordLiveSessionHeartbeat, pollObserversNow,
     stop(): void {
       if (stopped) return
       stopped = true
       if (observerTimer) { clearInterval(observerTimer); observerTimer = null }
       for (const watcher of watchers.values()) watcher.close()
       watchers.clear()
-      terminateOpenCodeWorker()
+      unregisterEmbedderReset()
+      workerManager.terminate()
       if (options.vecDb === undefined) closeDaemonVectorDb(options.db)
     },
   }

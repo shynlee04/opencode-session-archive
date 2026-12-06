@@ -36,19 +36,34 @@ export {
 export {
   createDaemonPoller,
   invalidateStaleReceiptsInTx,
+  reassignWorkstreamInTx,
   type DaemonPoller,
   type DaemonPollerOptions,
+  type ReassignWorkstreamResult,
 } from "./lib/poller.ts"
 export {
   assertGitCommitValid,
   assertRepoPathValid,
+  executeRecordOperation,
   executeRecordTool,
   listTrackedSet,
   synthesizePatternFromChainInTx,
+  type ExecuteRecordOperationDeps,
+  type ExecuteRecordOperationResult,
 } from "./lib/record-ops.ts"
+export {
+  collectEngineAImpactDetails,
+  collectEngineAImpactDetailsFromDb,
+  type EngineAConstraintDetail,
+  type EngineAContradictionWarning,
+  type EngineACrossModuleCallerDetail,
+  type EngineAImpactDetails,
+  type EngineAModuleContractDetail,
+} from "./lib/impact-helper.ts"
 export {
   closeDaemonVectorDb,
   collectProjectMemoryChunks,
+  createLocalDenseFallbackEmbedder,
   createLocalEmbedder,
   createOfflineFallbackEmbedder,
   enqueueProjectMemoryChunks,
@@ -57,6 +72,7 @@ export {
   prefetchOnnxModel,
   processPendingEmbeddingsBatch,
   resolveModelsCacheDir,
+  vectorizeLocalDense384,
   type CreateLocalEmbedderOptions,
   type EmbedderPreference,
   type LocalEmbedder,

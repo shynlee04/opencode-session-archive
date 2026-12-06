@@ -1,4 +1,4 @@
-import { realpathSync, statSync } from "node:fs"
+import { existsSync, realpathSync, statSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import {
@@ -135,10 +135,57 @@ async function postRawMcp(conn: DaemonConnectionInfo, rawBody: string): Promise<
   })
 }
 
+function resolveMcpRepoArgument(raw: string, cwd: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return raw
+  if (trimmed === "." || trimmed === ".." || trimmed.startsWith("./") || trimmed.startsWith("../")) {
+    return safeRealpathOrSame(path.resolve(cwd, trimmed))
+  }
+  if (path.isAbsolute(trimmed)) return trimmed
+  if (trimmed.includes("/") || trimmed.includes("\\")) {
+    const candidate = path.resolve(cwd, trimmed)
+    if (existsSync(candidate)) return safeRealpathOrSame(candidate)
+  }
+  return trimmed
+}
+
+function rewriteMcpStdioPayloadForClientCwd(parsed: unknown, rawTrimmed: string, cwd: string): string {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return rawTrimmed
+  const req = parsed as Record<string, unknown>
+  if (req.method !== "tools/call") return rawTrimmed
+  const params = req.params
+  if (!params || typeof params !== "object" || Array.isArray(params)) return rawTrimmed
+  const args = (params as Record<string, unknown>).arguments
+  if (!args || typeof args !== "object" || Array.isArray(args)) return rawTrimmed
+  const argsRec = args as Record<string, unknown>
+
+  let mutated = false
+  const nextArgs: Record<string, unknown> = { ...argsRec }
+  for (const key of ["repo", "repo_path"] as const) {
+    const val = nextArgs[key]
+    if (typeof val === "string" && val.trim().length > 0) {
+      const resolved = resolveMcpRepoArgument(val, cwd)
+      if (resolved !== val) {
+        nextArgs[key] = resolved
+        mutated = true
+      }
+    }
+  }
+  if (!mutated) return rawTrimmed
+  return JSON.stringify({
+    ...req,
+    params: {
+      ...(params as Record<string, unknown>),
+      arguments: nextArgs,
+    },
+  })
+}
+
 export async function processMcpStdioLine(
   rawLine: string,
   homeDir: string,
   cachedConn?: DaemonConnectionInfo,
+  clientCwd: string = process.cwd(),
 ): Promise<{ readonly responseLine: string | null; readonly conn: DaemonConnectionInfo }> {
   const trimmed = rawLine.trim()
   let activeConn = cachedConn ?? (await ensureDaemonRunning({ homeDir }))
@@ -158,6 +205,8 @@ export async function processMcpStdioLine(
     }
   }
 
+  const outboundBody = rewriteMcpStdioPayloadForClientCwd(parsed, trimmed, clientCwd)
+
   const isNotification =
     Boolean(parsed) &&
     typeof parsed === "object" &&
@@ -167,16 +216,16 @@ export async function processMcpStdioLine(
 
   let res: Response
   try {
-    res = await postRawMcp(activeConn, trimmed)
+    res = await postRawMcp(activeConn, outboundBody)
   } catch {
     // intentional: daemon may have restarted on a new port; re-ensure connection once
     activeConn = await ensureDaemonRunning({ homeDir })
-    res = await postRawMcp(activeConn, trimmed)
+    res = await postRawMcp(activeConn, outboundBody)
   }
 
   if (res.status === 401) {
     activeConn = (await discoverDaemon({ homeDir })) ?? (await ensureDaemonRunning({ homeDir }))
-    res = await postRawMcp(activeConn, trimmed)
+    res = await postRawMcp(activeConn, outboundBody)
   }
 
   const bodyText = await res.text()

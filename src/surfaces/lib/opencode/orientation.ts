@@ -34,22 +34,6 @@ export interface SessionSyntheticInputLike {
 
 export type SessionSyntheticFn = (input: SessionSyntheticInputLike) => Promise<unknown>
 
-export interface PublishOnboardingEntryParams {
-  readonly sessionID: string
-  readonly key?: string
-  readonly value: string
-  readonly maxTokens?: number
-}
-
-export interface PublishOnboardingEntryResult {
-  readonly published: boolean
-  readonly key: string
-  readonly value: string
-  readonly tokens: number
-  readonly truncated: boolean
-  readonly reason?: "unchanged" | "empty"
-}
-
 export interface WarmupPublisherTargets {
   readonly entryPut?: InstructionsEntryPutFn
   readonly synthetic?: SessionSyntheticFn
@@ -63,6 +47,7 @@ export interface PublishWarmupParams {
   readonly value: string
   readonly key?: string
   readonly maxTokens?: number
+  readonly generation?: number
 }
 
 export interface PublishWarmupResult {
@@ -73,7 +58,7 @@ export interface PublishWarmupResult {
   readonly value: string
   readonly tokens: number
   readonly truncated: boolean
-  readonly reason?: "deduplicated" | "empty" | "no_channel"
+  readonly reason?: "deduplicated" | "empty" | "no_channel" | "superseded"
 }
 
 export interface PromptTaskHints {
@@ -158,45 +143,10 @@ function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V): void {
   cache.set(key, value)
 }
 
-export async function publishOnboardingEntry(
-  putFn: InstructionsEntryPutFn,
-  params: PublishOnboardingEntryParams,
-  dedupCache?: Map<string, string>,
-): Promise<PublishOnboardingEntryResult> {
-  const key = params.key ?? SUBSTRATE_ONBOARDING_ENTRY_KEY
-  if (!VALID_INSTRUCTION_ENTRY_KEY_RE.test(key)) {
-    throw new RangeError(`Invalid instructions.entry key "${key}": must match ${VALID_INSTRUCTION_ENTRY_KEY_RE.source}`)
-  }
-  const trimmed = params.value.trim()
-  if (trimmed.length === 0) {
-    return { published: false, key, value: "", tokens: 0, truncated: false, reason: "empty" }
-  }
-  const bounded = boundOnboardingValue(trimmed, params.maxTokens ?? MAX_HOP0_TOKENS)
-  const cacheKey = `${params.sessionID}\0${key}`
-  if (dedupCache && dedupCache.get(cacheKey) === bounded.value) {
-    return { published: false, key, ...bounded, reason: "unchanged" }
-  }
-  await putFn({ sessionID: params.sessionID, key, value: bounded.value })
-  if (dedupCache) {
-    setBoundedCache(dedupCache, cacheKey, bounded.value)
-  }
-  return { published: true, key, ...bounded }
-}
-
-export function createOnboardingPublisher(putFn: InstructionsEntryPutFn) {
-  const cache = new Map<string, string>()
-  return {
-    publish: (params: PublishOnboardingEntryParams) => publishOnboardingEntry(putFn, params, cache),
-    clearSession: (sessionID: string) => {
-      for (const k of cache.keys()) {
-        if (k.startsWith(`${sessionID}\0`)) cache.delete(k)
-      }
-    },
-  }
-}
-
 export function createWarmupPublisher(targets: WarmupPublisherTargets) {
   const seenKeys = new Map<string, string>()
+  const inflightKeys = new Map<string, Promise<PublishWarmupResult>>()
+  const latestGenBySession = new Map<string, number>()
 
   return {
     async publish(params: PublishWarmupParams): Promise<PublishWarmupResult> {
@@ -219,6 +169,22 @@ export function createWarmupPublisher(targets: WarmupPublisherTargets) {
 
       const bounded = boundOnboardingValue(trimmed, params.maxTokens ?? defaultBudget)
       const fingerprint = fingerprintWarmupText(bounded.value)
+
+      if (typeof params.generation === "number" && Number.isFinite(params.generation)) {
+        const latestGen = latestGenBySession.get(params.sessionID) ?? 0
+        if (params.generation < latestGen) {
+          return {
+            published: false,
+            channel: "none",
+            stage,
+            fingerprint,
+            ...bounded,
+            reason: "superseded",
+          }
+        }
+        setBoundedCache(latestGenBySession, params.sessionID, params.generation)
+      }
+
       const dedupKey = `${params.sessionID}\0${stage}\0${fingerprint}`
       if (seenKeys.has(dedupKey)) {
         return {
@@ -231,63 +197,90 @@ export function createWarmupPublisher(targets: WarmupPublisherTargets) {
         }
       }
 
-      if (targets.entryPut) {
-        const key = params.key ?? SUBSTRATE_ONBOARDING_ENTRY_KEY
-        if (!VALID_INSTRUCTION_ENTRY_KEY_RE.test(key)) {
-          throw new RangeError(
-            `Invalid instructions.entry key "${key}": must match ${VALID_INSTRUCTION_ENTRY_KEY_RE.source}`,
-          )
-        }
-        await targets.entryPut({ sessionID: params.sessionID, key, value: bounded.value })
-        setBoundedCache(seenKeys, dedupKey, bounded.value)
+      const existingInflight = inflightKeys.get(dedupKey)
+      if (existingInflight) {
+        await existingInflight.catch(() => undefined)
         return {
-          published: true,
-          channel: "instructions_entry",
+          published: false,
+          channel: "none",
           stage,
           fingerprint,
           ...bounded,
+          reason: "deduplicated",
         }
       }
 
-      if (targets.synthetic) {
-        await targets.synthetic({
-          sessionID: params.sessionID,
-          text: bounded.value,
-          description:
-            mode === "subagent"
-              ? `Hivemind L0/L1 subagent warm-up${params.role ? ` (${params.role})` : ""}`
-              : "Hivemind L0/L1 session warm-up",
-          metadata: {
-            source: HIVEMIND_WARMUP_SYNTHETIC_SOURCE,
-            mode,
-            ...(params.role ? { role: params.role } : {}),
+      const executePublish = async (): Promise<PublishWarmupResult> => {
+        if (targets.entryPut) {
+          const key = params.key ?? SUBSTRATE_ONBOARDING_ENTRY_KEY
+          if (!VALID_INSTRUCTION_ENTRY_KEY_RE.test(key)) {
+            throw new RangeError(
+              `Invalid instructions.entry key "${key}": must match ${VALID_INSTRUCTION_ENTRY_KEY_RE.source}`,
+            )
+          }
+          await targets.entryPut({ sessionID: params.sessionID, key, value: bounded.value })
+          setBoundedCache(seenKeys, dedupKey, bounded.value)
+          return {
+            published: true,
+            channel: "instructions_entry",
             stage,
             fingerprint,
-          },
-          resume: false,
-        })
-        setBoundedCache(seenKeys, dedupKey, bounded.value)
+            ...bounded,
+          }
+        }
+
+        if (targets.synthetic) {
+          await targets.synthetic({
+            sessionID: params.sessionID,
+            text: bounded.value,
+            description:
+              mode === "subagent"
+                ? `Hivemind L0/L1 subagent warm-up${params.role ? ` (${params.role})` : ""}`
+                : "Hivemind L0/L1 session warm-up",
+            metadata: {
+              source: HIVEMIND_WARMUP_SYNTHETIC_SOURCE,
+              mode,
+              ...(params.role ? { role: params.role } : {}),
+              stage,
+              fingerprint,
+            },
+            resume: false,
+          })
+          setBoundedCache(seenKeys, dedupKey, bounded.value)
+          return {
+            published: true,
+            channel: "synthetic",
+            stage,
+            fingerprint,
+            ...bounded,
+          }
+        }
+
         return {
-          published: true,
-          channel: "synthetic",
+          published: false,
+          channel: "none",
           stage,
           fingerprint,
           ...bounded,
+          reason: "no_channel",
         }
       }
 
-      return {
-        published: false,
-        channel: "none",
-        stage,
-        fingerprint,
-        ...bounded,
-        reason: "no_channel",
+      const promise = executePublish()
+      inflightKeys.set(dedupKey, promise)
+      try {
+        return await promise
+      } finally {
+        if (inflightKeys.get(dedupKey) === promise) inflightKeys.delete(dedupKey)
       }
     },
     clearSession(sessionID: string): void {
+      latestGenBySession.delete(sessionID)
       for (const k of seenKeys.keys()) {
         if (k.startsWith(`${sessionID}\0`)) seenKeys.delete(k)
+      }
+      for (const k of inflightKeys.keys()) {
+        if (k.startsWith(`${sessionID}\0`)) inflightKeys.delete(k)
       }
     },
   }
@@ -463,12 +456,12 @@ export function buildHop0OrientationMarkdown(params: {
   } else {
     if (effectiveMode === "subagent") {
       const roleLabel = params.role ? ` (${sanitizeHumanText(params.role)})` : ""
-      lines.push(`## Hivemind Subagent Warm-Up${roleLabel} · \`${repoLabel}\` (daemon offline)`)
+      lines.push(`## Hivemind Subagent Warm-Up${roleLabel} · \`${repoLabel}\` (warming up)`)
       if (params.hints && params.hints.focusPaths.length > 0) {
         lines.push(`- Scope: ${params.hints.focusPaths.slice(0, 4).map((p) => `\`${p}\``).join(", ")}`)
       }
     } else {
-      lines.push(`## Hivemind Orient · \`${repoLabel}\` (daemon offline)`)
+      lines.push(`## Hivemind Orient · \`${repoLabel}\` (warming up)`)
     }
   }
   lines.push(WARMUP_TOOLS_LINE)
@@ -489,12 +482,29 @@ export async function fetchDaemonOrientSafe(options: {
   readonly promptHint?: string
   readonly paths?: readonly string[]
   readonly maxTokens?: number
+  readonly discoverTimeoutMs?: number
+  readonly orientTimeoutMs?: number
   readonly discoverDaemon?: (opts?: { readonly homeDir?: string; readonly timeoutMs?: number }) => Promise<DaemonConnectionInfo | null>
+  readonly waitForDaemonStart?: () => Promise<DaemonConnectionInfo | null>
   readonly onConnection?: (conn: DaemonConnectionInfo | null) => Promise<void> | void
 }): Promise<DaemonOrientSummary | null> {
   try {
     const discover = options.discoverDaemon ?? discoverDaemon
-    const conn = await discover({ homeDir: options.homeDir, timeoutMs: 250 })
+    let conn = await discover({ homeDir: options.homeDir, timeoutMs: options.discoverTimeoutMs ?? 800 })
+    if (!conn && options.waitForDaemonStart) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        conn = await Promise.race([
+          options.waitForDaemonStart().catch(() => null),
+          new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), 2_500)
+            timer.unref?.()
+          }),
+        ])
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+    }
     if (options.onConnection) {
       try {
         await options.onConnection(conn)
@@ -515,10 +525,10 @@ export async function fetchDaemonOrientSafe(options: {
         ...(options.paths && options.paths.length > 0 ? { scope_paths: options.paths, paths: options.paths } : {}),
         max_tokens: Math.min(ceiling, Math.max(80, options.maxTokens ?? ceiling)),
       },
-      { homeDir: options.homeDir, autoStart: false, timeoutMs: 1000 },
+      { homeDir: options.homeDir, autoStart: false, timeoutMs: options.orientTimeoutMs ?? 4_500 },
     )
   } catch {
-    // intentional: stopped or unreachable daemon degrades cleanly to offline Hop-0 summary
+    // intentional: stopped or unreachable daemon degrades cleanly to minimal Hop-0 summary
     return null
   }
 }

@@ -58,6 +58,7 @@ export interface OpenCodeHooksOptions {
   readonly projectRoot: string
   readonly homeDir?: string
   readonly discoverDaemon?: (opts?: { readonly homeDir?: string; readonly timeoutMs?: number }) => Promise<DaemonConnectionInfo | null>
+  readonly waitForDaemonStart?: () => Promise<DaemonConnectionInfo | null>
   readonly onDaemonConnection?: (conn: DaemonConnectionInfo | null) => Promise<void> | void
 }
 
@@ -112,16 +113,6 @@ export function shouldYieldCompaction(event: CompactionHookEventLike): Compactio
   return { yielded: false }
 }
 
-export function applyCompactionYieldGuard<T>(
-  event: CompactionHookEventLike,
-  populate: () => T,
-):
-  | { readonly yielded: true; readonly reason: "existing_result" | "steward_owned_provider" }
-  | { readonly yielded: false; readonly value: T } {
-  const decision = shouldYieldCompaction(event)
-  return decision.yielded ? { yielded: true, reason: decision.reason! } : { yielded: false, value: populate() }
-}
-
 function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V): void {
   if (!map.has(key) && map.size >= MAX_TRACKED_SESSIONS) {
     const oldest = map.keys().next()
@@ -171,7 +162,7 @@ async function resolveSessionContext(
   let sessionLookedUp = cached?.sessionLookedUp ?? false
 
   if (isStewardOwnedProvider(providerID, event?.options) || (event && isStewardEvent(event))) {
-    setBoundedMap(cache, sessionID, { providerID, parentID, agent, sessionLookedUp })
+    setBoundedMap(cache, sessionID, { providerID, parentID, agent, sessionLookedUp: Boolean(providerID) })
     return {
       providerID,
       parentID,
@@ -181,8 +172,8 @@ async function resolveSessionContext(
     }
   }
 
-  if (!sessionLookedUp && typeof ctx.session?.get === "function") {
-    sessionLookedUp = true
+  // Only freeze sessionLookedUp once providerID is actually resolved so late-binding Steward providers are never missed.
+  if ((!sessionLookedUp || !providerID) && typeof ctx.session?.get === "function") {
     try {
       const info = (await ctx.session.get({
         sessionID: sessionID as Parameters<Plugin.Context["session"]["get"]>[0]["sessionID"],
@@ -198,12 +189,15 @@ async function resolveSessionContext(
       providerID = nonEmptyString(info?.model?.providerID) ?? nonEmptyString(info?.providerID) ?? providerID
       parentID = nonEmptyString(info?.parentID) ?? parentID
       agent = nonEmptyString(info?.agent) ?? agent
+      if (providerID) {
+        sessionLookedUp = true
+      }
     } catch {
       // intentional: missing or unsupported session.get degrades to main-session non-Steward default
     }
   }
 
-  setBoundedMap(cache, sessionID, { providerID, parentID, agent, sessionLookedUp })
+  setBoundedMap(cache, sessionID, { providerID, parentID, agent, sessionLookedUp: Boolean(providerID) && sessionLookedUp })
   return {
     providerID,
     parentID,
@@ -235,6 +229,7 @@ export async function registerOpenCodeLifecycleHooks(
   const publisher = entryPut || syntheticFn ? createWarmupPublisher({ entryPut, synthetic: syntheticFn }) : null
   const sessionMeta = new Map<string, SessionMetaEntry>()
   const sessionHints = new Map<string, SessionHintsEntry>()
+  const sessionWarmupGen = new Map<string, number>()
 
   const publishWarmupForSession = async (
     sessionID: string,
@@ -243,8 +238,12 @@ export async function registerOpenCodeLifecycleHooks(
     stageOverride?: string,
   ): Promise<void> => {
     if (!publisher || !sessionID) return
+    const gen = (sessionWarmupGen.get(sessionID) ?? 0) + 1
+    setBoundedMap(sessionWarmupGen, sessionID, gen)
+
     const meta = await resolveSessionContext(ctx, sessionID, sessionMeta, event)
     if (meta.stewardOwned) return
+    if (sessionWarmupGen.get(sessionID) !== gen) return
 
     const hints = hintsOverride ?? sessionHints.get(sessionID)
     const promptTaskHints: PromptTaskHints | undefined = hints ? { focusPaths: hints.focusPaths } : undefined
@@ -258,8 +257,11 @@ export async function registerOpenCodeLifecycleHooks(
       paths: hints?.focusPaths,
       maxTokens,
       discoverDaemon: options.discoverDaemon,
+      waitForDaemonStart: options.waitForDaemonStart,
       onConnection: options.onDaemonConnection,
     })
+    if (sessionWarmupGen.get(sessionID) !== gen) return
+
     const hop0 = buildHop0OrientationMarkdown({
       projectRoot: options.projectRoot,
       orient,
@@ -277,6 +279,7 @@ export async function registerOpenCodeLifecycleHooks(
       key: SUBSTRATE_ONBOARDING_ENTRY_KEY,
       value: hop0.markdown,
       maxTokens,
+      generation: gen,
     })
   }
 
@@ -338,6 +341,7 @@ export async function registerOpenCodeLifecycleHooks(
         homeDir: options.homeDir,
         maxTokens: 500,
         discoverDaemon: options.discoverDaemon,
+        waitForDaemonStart: options.waitForDaemonStart,
         onConnection: options.onDaemonConnection,
       })
       const packet = buildHandoffPacket({
@@ -362,7 +366,11 @@ export async function registerOpenCodeLifecycleHooks(
       }
 
       if (sessionID) {
-        await publishWarmupForSession(sessionID, compEvent, undefined, "compaction")
+        try {
+          await publishWarmupForSession(sessionID, compEvent, undefined, "compaction")
+        } catch {
+          // intentional: async compaction orientation refresh must never block compaction completion
+        }
       }
     })
   }
@@ -453,6 +461,8 @@ export async function registerOpenCodeLifecycleHooks(
 
   return () => {
     controller.abort()
-    void iterator?.return?.()
+    void Promise.resolve(iterator?.return?.()).catch(() => {
+      // intentional: suppress teardown rejection when host event iterator aborts during close
+    })
   }
 }

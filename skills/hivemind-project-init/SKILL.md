@@ -1,42 +1,42 @@
 ---
 name: hivemind-project-init
-description: Perform Stage A+B Code Atlas, living-artifact registration, and research baseline linking on any Git repository, piping verified JSON into hivemind ingest-map with zero hallucinated paths or SHAs.
+description: Index a Git repository's module boundaries, contracts, living docs, and architecture decisions into Hivemind, piping verified JSON into hivemind ingest-map with zero guessed paths or commit SHAs. Use when onboarding or re-indexing a codebase.
 ---
 
-# Hivemind Project Init (Stage A+B Code Atlas & Semantic Enrichment)
+# Hivemind Project Init
 
-Use this workflow to inspect deterministic **Engine A** state (multi-level `ModuleBoundary` nodes, cross-cutting contracts, test ownership, filtered co-change, and `LivingArtifact` `DocFactVerdict`s), link living research baselines, and pipe verified Stage B enrichment into `hivemind ingest-map` without guessing paths or commit SHAs.
+Index a repository's module layout, public entrypoints, test commands, co-change pairs, and living docs, then enrich the index with verified architecture decisions via `hivemind ingest-map` without guessing any file paths or commit SHAs.
 
-## Prerequisites & Policy
+## Prerequisites & Rules
 
-- Operate inside a valid Git repository (`git rev-parse --show-toplevel` succeeds).
-- Use native disk tools (`read`, `glob`, `rg`, `git`) plus the 4 cross-platform MCP tools (`hivemind_orient`, `hivemind_search`, `hivemind_traverse`, `hivemind_record`).
-- **Explicit-Only GitHub Sync (`D-E4-6`):** Hivemind indexes `github_issue`, `labels`, and `Issue:` trailers passively; never mutate remote GitHub issues/labels without explicit operator authorization.
+- Run inside a valid Git repository (`git rev-parse --show-toplevel` succeeds).
+- Pair native file/search tools (`read`, `glob`, `rg`, `git`) with the 4 MCP tools (`hivemind_orient`, `hivemind_search`, `hivemind_traverse`, `hivemind_record`).
+- **Read-Only GitHub Metadata:** Hivemind passively reads `github_issue`, `labels`, and `Issue:` trailers; never mutate remote GitHub issues or labels without explicit approval.
 
 ## Workflow
 
-1. **Orient and inspect deterministic Stage A state**
+1. **Bootstrap and inspect the deterministic Git & module scan**
 
    ```sh
    hivemind orient --repo <path> --json
    ```
 
-   - Or invoke `hivemind_orient` (`mode: "main"`). Cold repos auto-bootstrap Stage A out-of-repo under `~/.hivemind/` with zero repo writes.
-   - Check `project_id`, `head_sha`, `branch`, `counts.modules`, `counts.artifacts`, and `active_workstreams`.
+   - Or call `hivemind_orient` (`mode: "main"`). Unindexed repos bootstrap automatically under `~/.hivemind/` with zero files written into the repo.
+   - Review `project_id`, `head_sha`, `branch`, `counts.modules`, `counts.artifacts`, and `active_workstreams`.
 
-2. **Check blast radius, module contracts, and `CONTRADICTS_CODE` warnings**
+2. **Check blast radius, module contracts, and doc-vs-code warnings**
 
    ```sh
    hivemind impact --repo <path> --paths <comma-separated-key-paths> --json
    ```
 
-   - Or invoke `hivemind_traverse` with `mode: "impact"` and `paths: [...]` to inspect owning `ModuleBoundary` contracts, nested `AGENTS.md`/`GLOSSARY.md` constraints, cross-module callers, filtered co-change (`co_commits >= 2`), covering test commands, and `CONTRADICTS_CODE` warnings.
+   - Or call `hivemind_traverse` with `mode: "impact"` and `paths: [...]` to inspect owning module contracts, nested `AGENTS.md`/`GLOSSARY.md` rules, cross-module callers, co-change neighbors, covering test commands, and `CONTRADICTS_CODE` warnings.
 
-3. **Verify real manifests, entrypoints, research baselines, and Git commits**
-   - Inspect actual manifests (`package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `Makefile`, `CODEOWNERS`), research baselines (`.planning/research/{SUMMARY,STACK,PITFALLS,FEATURES,ARCHITECTURE}.md`, `.planning/codebase/{STACK,ARCHITECTURE}.md`), and `git log -n 10 --oneline`.
-   - **Strict Anti-Hallucination Rule:** Every `root_path`, `manifest_path`, `entrypoints[]`, `target_ref`, and `evidence_ref` MUST exist in live Git. `hivemind ingest-map` fails closed with zero partial writes on unknown paths or SHAs.
+3. **Verify real manifests, entrypoints, research docs, and Git commits**
+   - Inspect actual manifests (`package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `Makefile`, `CODEOWNERS`), research docs (`.planning/research/{SUMMARY,STACK,PITFALLS,FEATURES,ARCHITECTURE}.md`, `.planning/codebase/{STACK,ARCHITECTURE}.md`), and `git log -n 10 --oneline`.
+   - **Zero-Hallucination Rule:** Every `root_path`, `manifest_path`, `entrypoints[]`, `target_ref`, and `evidence_ref` MUST exist in live Git. `hivemind ingest-map` rejects unknown paths or SHAs atomically with zero partial writes.
 
-4. **Pipe verified Stage B JSON into `hivemind ingest-map`**
+4. **Pipe verified architecture enrichment JSON into `hivemind ingest-map`**
 
    ```sh
    cat <<'JSON' | hivemind ingest-map --repo <path> --stdin --json
@@ -67,15 +67,15 @@ Use this workflow to inspect deterministic **Engine A** state (multi-level `Modu
    JSON
    ```
 
-5. **Confirm enrichment, hybrid recall, and graph links**
-   - Query `hivemind_search` (natural-language 4-signal recall) or `hivemind traverse --repo <path> --query "<module-or-decision-term>" --depth 2 --json`.
+5. **Confirm search recall and graph links**
+   - Run `hivemind_search` (natural-language hybrid search) or `hivemind traverse --repo <path> --query "<module-or-decision-term>" --depth 2 --json`.
 
-## Mandatory `EQL-3` Exit Gate
+## Exit Verification
 
-Run these exit checks before completing project initialization:
+Run these checks before completing project initialization:
 
 ```sh
 hivemind orient --repo <path> --json
 hivemind traverse --repo <path> --query "<module-or-decision-term>" --depth 2 --json
-hivemind doctor --ecosystem --strict --json
+hivemind doctor --strict --json
 ```

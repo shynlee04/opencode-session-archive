@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process"
 import {
+  EXCLUDED_NOISE_DIRS,
   ValidationError,
   classifyTestCommandScope,
   evaluateReceiptHealth,
@@ -261,16 +262,6 @@ export async function handlePostRun(
 ): Promise<Response> {
   const project = resolveProjectByIdOrThrow(ctx.db, projectId)
   const body = await readBoundedJsonObject(req)
-  const actionKind = body.actionKind === "audit" ? "audit" : "test"
-
-  if (actionKind === "audit") {
-    return jsonResponse(200, {
-      ok: true,
-      actionKind: "audit",
-      project_id: project.project_id,
-      receipt: null,
-    })
-  }
 
   const workUnitId =
     typeof body.workstream_id === "string" && body.workstream_id.trim()
@@ -379,8 +370,12 @@ export async function handlePostRun(
         ? "pass"
         : "fail"
 
-  // Always compute full untracked digest for parity with handleGetHub & verifyCloseoutReceipts
-  const digest = await computeDirtyTreeDigest(project.canonical_root, { includeUntracked: true })
+  // Exclude noise/ignored directories (EXCLUDED_NOISE_DIRS + classifyDeltaMateriality noise)
+  // while keeping real untracked source files hashed so fail->fix->pass chains synthesize patterns cleanly.
+  const digest = await computeDirtyTreeDigest(project.canonical_root, {
+    includeUntracked: true,
+    excludePrefixes: EXCLUDED_NOISE_DIRS,
+  })
   const gitHeadSha = digest.headSha ?? project.last_head_sha ?? UNBORN_SHA
   const coveredSet = new Set<string>(validatedCoveredPaths)
   for (const df of digest.dirtyFiles) {
@@ -395,7 +390,7 @@ export async function handlePostRun(
     outcome === "pass" ? null : normalizeErrorSignature(scrubbedFullOutput || scrubbedCommand).normalizedSignature
   const executedAt = Date.now()
   const receiptId = mintReceiptId(
-    sha256Hex(`${project.project_id}:${commandLabel}:${gitHeadSha}:${digest.dirtyTreeDigest}:${executedAt}`).slice(0, 12),
+    sha256Hex(`${project.project_id}:${scrubbedCommand}:${gitHeadSha}:${digest.dirtyTreeDigest}:${executedAt}`).slice(0, 12),
   )
 
   const newReceipt: VerificationReceiptRecord = {
@@ -404,7 +399,7 @@ export async function handlePostRun(
     work_unit_id: workUnitId,
     run_id: runId,
     module_id: matchedModuleId,
-    command: commandLabel,
+    command: scrubbedCommand,
     exit_code: execResult.exitCode,
     outcome,
     git_head_sha: gitHeadSha,
@@ -414,7 +409,7 @@ export async function handlePostRun(
     error_sig_normalized: errorSig,
     output_excerpt: scrubbedOutput,
     origin: resolveReceiptOrigin(body.origin),
-    receipt_scope: classifyTestCommandScope(commandLabel),
+    receipt_scope: classifyTestCommandScope(scrubbedCommand),
     capture_timing: "synchronous",
     freshness_state: "current",
     started_at: startedAt,
@@ -432,7 +427,7 @@ export async function handlePostRun(
     runImmediate(ctx.db, () => {
       const prevSameCmdRaw = ctx.db
         .query("SELECT * FROM verification_receipt WHERE project_id = ? AND command = ? ORDER BY completed_at DESC LIMIT 1")
-        .get(project.project_id, commandLabel) as Record<string, unknown> | null
+        .get(project.project_id, scrubbedCommand) as Record<string, unknown> | null
       const prevSameCmd: VerificationReceiptRecord | null = prevSameCmdRaw
         ? {
             ...(prevSameCmdRaw as unknown as VerificationReceiptRecord),
@@ -447,14 +442,14 @@ export async function handlePostRun(
         project.project_id,
         gitHeadSha,
         digest.dirtyTreeDigest,
-        commandLabel,
+        scrubbedCommand,
       )
       upsertVerificationReceipt(ctx.db, newReceipt)
       patternId = synthesizePatternFromChainInTx(ctx.db, {
         canonicalRoot: project.canonical_root,
         projectId: project.project_id,
         branch: identity.defaultBranch,
-        command: commandLabel,
+        command: scrubbedCommand,
         prevSameCmd,
         newReceipt,
         dirtyFiles: digest.dirtyFiles,
@@ -492,10 +487,15 @@ export async function handlePostRun(
     outcome,
   })
 
+  const scrubbedStdout = scrubPortableText(execResult.stdout.slice(0, 16_384), { allowSecretOnly: true })
+  const scrubbedStderr = scrubPortableText(execResult.stderr.slice(0, 16_384), { allowSecretOnly: true })
+
   return jsonResponse(200, {
     ok: execResult.exitCode === 0 && outcome === "pass",
     actionKind: "test",
     receipt: newReceipt,
+    stdout: scrubbedStdout,
+    stderr: scrubbedStderr,
     stale_invalidated: staleInvalidated,
     synthesized_pattern_id: synthesizedPatternId,
     closeout_gate: closeoutGate,
