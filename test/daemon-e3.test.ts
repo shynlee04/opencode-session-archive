@@ -43,9 +43,9 @@ import {
   type ControlPlaneDaemonHandle,
   type LocalEmbedder,
 } from "../src/daemon/index.ts"
-import { computeCoveredPathsSha256, computeDirtyTreeDigest } from "../src/git-intel/index.ts"
+import { computeCoveredPathsSha256, computeDirtyTreeDigest, runStageADeterministicScan } from "../src/git-intel/index.ts"
 import { Database } from "bun:sqlite"
-import { addProject, addSession, addStewardKv, makeDbFile } from "./helpers.ts"
+import { addMessage, addProject, addSession, addSessionPart, addStewardKv, makeDbFile } from "./helpers.ts"
 import { openReadOnlyControlPlane, closeReadOnlyControlPlane } from "../src/store/readonly.ts"
 import {
   checkpointAndClose,
@@ -3327,4 +3327,162 @@ describe("E44-02 Local Embedder, Dual Tunnels, Dual-Mode Warm-Up & 4-Tool MCP", 
       checkpointAndClose(pollerDb)
     }
   })
+})
+
+describe("Daemon scale & /health responsiveness under 10-project / 3,000+ run backfill", () => {
+  test("keeps /health < 200ms and distills 10 projects / 3,100+ runs with colliding slugs without UNIQUE crash or event-loop stall", async () => {
+    const homeDir = makeTempDir("hm-daemon-scale-")
+    const repos: Array<{ repoDir: string; headSha: string; projectId: string }> = []
+    for (let i = 0; i < 10; i += 1) {
+      const { repoDir, headSha } = createTempGitRepo(`hm-scale-repo-${i}-`)
+      repos.push({ repoDir, headSha, projectId: "" })
+    }
+
+    const seedDb = openControlPlaneStore({ homeDir })
+    try {
+      for (const repo of repos) {
+        const scan = runStageADeterministicScan({ repoRoot: repo.repoDir, db: seedDb, computeAsyncPatchIds: false })
+        repo.projectId = scan.project.project_id
+      }
+      const baseTs = Date.now() - 10 * 86_400_000
+      const seedRuns: Parameters<typeof upsertExecutionRun>[1][] = []
+      for (let i = 0; i < 2_800; i += 1) {
+        const repoIdx = i < 2_100 ? 0 : 1 + (i % 9)
+        const repo = repos[repoIdx]!
+        const ts = baseTs + i * 1_000
+        seedRuns.push({
+          run_id: `run_scale_seed_${String(i).padStart(4, "0")}`,
+          project_id: repo.projectId,
+          work_unit_id: null,
+          root_run_id: `run_scale_seed_${String(i).padStart(4, "0")}`,
+          parent_run_id: null,
+          supersedes_run_id: null,
+          depth: 0,
+          harness: "opencode",
+          driver: "opencode_db",
+          mode: "interactive",
+          role: "lead",
+          model_ref: "anthropic/claude-sonnet-4-5",
+          worktree_id: null,
+          title: i % 5 === 0 ? "Continue workstream" : `Task slice ${i}`,
+          status: "completed",
+          native_uri: `opencode://session/ses_seed_${i}`,
+          start_head_sha: repo.headSha,
+          last_head_sha: repo.headSha,
+          step_count: 2,
+          tok_in: 120,
+          tok_cache_read: 0,
+          tok_out: 40,
+          started_at: ts,
+          last_active_at: ts + 500,
+        })
+      }
+      runImmediate(seedDb, () => {
+        for (const r of seedRuns) upsertExecutionRun(seedDb, r)
+      })
+    } finally {
+      checkpointAndClose(seedDb)
+    }
+
+    const { dbPath: opencodeDbPath, db: ocDb } = makeDbFile(makeTempDir("hm-scale-oc-"))
+    try {
+      const now = Date.now() - 60_000
+      for (let i = 0; i < repos.length; i += 1) {
+        addProject(ocDb, `oc_prj_${i}`, repos[i]!.repoDir)
+      }
+      for (let i = 0; i < 300; i += 1) {
+        const repoIdx = i < 220 ? 0 : 1 + (i % 9)
+        const sesId = `ses_scale_live_${i}`
+        const msgId = `msg_scale_live_${i}`
+        const ts = now + i * 50
+        const collidingTitle = i % 3 === 0 ? "Continue workstream" : i % 3 === 1 ? "Fix auth bug" : `Feature task ${i}`
+        addSession(ocDb, {
+          id: sesId,
+          project_id: `oc_prj_${repoIdx}`,
+          directory: repos[repoIdx]!.repoDir,
+          title: collidingTitle,
+          time_created: ts,
+          time_updated: ts + 25,
+        })
+        addMessage(ocDb, { id: msgId, session_id: sesId, type: "user", seq: 1, data: { role: "user" }, time_created: ts, time_updated: ts })
+        addSessionPart(ocDb, {
+          message_id: msgId,
+          session_id: sesId,
+          ordinal: 0,
+          type: "text",
+          data: { type: "text", text: `${collidingTitle} in src/app.ts` },
+          time_created: ts,
+          time_updated: ts,
+        })
+      }
+    } finally {
+      ocDb.close()
+    }
+
+    const daemon = await startControlPlaneDaemon({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      opencodeDbPath,
+      geminiDirs: [],
+      stewardAccountsDir: path.join(homeDir, "empty-steward"),
+      t3DbPath: path.join(homeDir, "missing-t3.sqlite"),
+      pollIntervalMs: 60_000,
+      installSignalHandlers: false,
+    })
+    activeDaemons.push(daemon)
+
+    const healthLatencies: number[] = []
+    let probing = true
+    const probeTask = (async () => {
+      while (probing) {
+        const t0 = performance.now()
+        const res = await fetch(`${daemon.baseUrl}/health`, { signal: AbortSignal.timeout(1000) })
+        expect(res.status).toBe(200)
+        healthLatencies.push(performance.now() - t0)
+        await new Promise((r) => setTimeout(r, 15))
+      }
+    })()
+
+    try {
+      const tPoll1 = performance.now()
+      const poll1 = await daemon.pollObserversNow()
+      const poll1Ms = performance.now() - tPoll1
+      expect(poll1.runsPersisted).toBe(300)
+      expect(poll1Ms).toBeLessThan(15_000)
+
+      const tPoll2 = performance.now()
+      const poll2 = await daemon.pollObserversNow()
+      const poll2Ms = performance.now() - tPoll2
+      expect(poll2.runsPersisted).toBe(0)
+      expect(poll2Ms).toBeLessThan(3_000)
+    } finally {
+      probing = false
+      await probeTask
+    }
+
+    expect(healthLatencies.length).toBeGreaterThanOrEqual(5)
+    const maxHealthMs = Math.max(...healthLatencies)
+    expect(maxHealthMs).toBeLessThan(200)
+
+    await daemon.stop()
+    const verifyDb = openControlPlaneStore({ homeDir })
+    try {
+      const counts = verifyDb.query(`
+        SELECT
+          (SELECT COUNT(*) FROM project) AS projects,
+          (SELECT COUNT(*) FROM execution_run) AS runs,
+          (SELECT COUNT(*) FROM workstream) AS workstreams,
+          (SELECT COUNT(*) FROM workflow_loop) AS loops,
+          (SELECT COUNT(*) FROM turn_anchor) AS turns
+      `).get() as { projects: number; runs: number; workstreams: number; loops: number; turns: number }
+      expect(counts.projects).toBe(10)
+      expect(counts.runs).toBe(3_100)
+      expect(counts.workstreams).toBeGreaterThan(20)
+      expect(counts.loops).toBeGreaterThan(20)
+      expect(counts.turns).toBe(300)
+    } finally {
+      checkpointAndClose(verifyDb)
+    }
+  }, 30_000)
 })

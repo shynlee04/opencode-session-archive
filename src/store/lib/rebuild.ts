@@ -18,7 +18,7 @@ import {
   type VerificationReceiptRecord,
 } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
-import { upsertFtsEntry } from "./fts.ts"
+import { upsertFtsEntriesBatch, upsertFtsEntry, type FtsIndexEntry } from "./fts.ts"
 import { listTableRowCountsFromDb, type TableRowCountsResult } from "./queries.ts"
 import type { BlobParseCacheRecord, ModuleNodeE4Record, WorktreeFileEntryRecord } from "./queries-atlas.ts"
 import type {
@@ -210,7 +210,11 @@ export type RetrospectiveNoteE4Input = Omit<RetrospectiveNoteRecord, "scope"> & 
   readonly duration_ms?: number
 }
 
-export function upsertExecutionRun(db: Database, r: ExecutionRunE4Input): void {
+function upsertExecutionRunRowAndPrepareFts(
+  db: Database,
+  r: ExecutionRunE4Input,
+  stmt: ReturnType<Database["prepare"]>,
+): FtsIndexEntry {
   const createdAt = r.created_at ?? r.started_at
   const activeStartedAt = r.active_started_at ?? r.started_at
   const lastEventAt = r.last_event_at ?? r.last_active_at
@@ -224,32 +228,59 @@ export function upsertExecutionRun(db: Database, r: ExecutionRunE4Input): void {
     r.duration_ms ?? (completedAt !== null ? Math.max(0, completedAt - createdAt) : Math.max(0, lastEventAt - createdAt))
   const workstreamId = r.workstream_id !== undefined ? r.workstream_id : r.work_unit_id
 
-  runImmediate(db, () => {
-    db.query(UPSERT_EXECUTION_RUN_SQL).run(
-      r.run_id, r.project_id, workstreamId, r.workflow_loop_id ?? null, r.root_run_id,
-      r.parent_run_id, r.supersedes_run_id, r.depth, r.harness, r.driver, r.mode, r.role,
-      r.model_ref, r.worktree_id, r.canonical_namespace ?? null, r.assignment_state ?? "confirmed",
-      r.candidate_workstream_ids_json ?? "[]", r.title, r.status, r.native_uri, r.start_head_sha,
-      r.end_head_sha !== undefined ? r.end_head_sha : r.last_head_sha, r.step_count, r.tok_in,
-      r.tok_cache_read, r.tok_out, createdAt, activeStartedAt, completedAt, durationMs, lastEventAt,
-    )
-    if (r.supersedes_run_id) {
-      upsertEcosystemEdge(db, {
-        src_id: r.run_id, dst_id: r.supersedes_run_id, src_kind: "execution_run",
-        dst_kind: "execution_run", edge_kind: "supersedes", src_project_id: r.project_id,
-        dst_project_id: r.project_id, is_tunnel: 0, weight: 1.0, confidence: 1.0,
-        evidence_ref: null, superseded_by_id: null, created_at: lastEventAt,
-        updated_at: lastEventAt, valid_from: lastEventAt, valid_to: null, duration_ms: 0,
-      })
-    }
-    upsertFtsEntry(db, {
-      entityId: r.run_id,
-      entityKind: "execution_run",
-      projectId: r.project_id,
-      title: r.title || `${r.harness} ${r.mode}`,
-      body: [r.harness, r.driver, r.role, r.status, r.model_ref ?? "", r.native_uri].join(" "),
-      paths: r.native_uri,
+  stmt.run(
+    r.run_id, r.project_id, workstreamId, r.workflow_loop_id ?? null, r.root_run_id,
+    r.parent_run_id, r.supersedes_run_id, r.depth, r.harness, r.driver, r.mode, r.role,
+    r.model_ref, r.worktree_id, r.canonical_namespace ?? null, r.assignment_state ?? "confirmed",
+    r.candidate_workstream_ids_json ?? "[]", r.title, r.status, r.native_uri, r.start_head_sha,
+    r.end_head_sha !== undefined ? r.end_head_sha : r.last_head_sha, r.step_count, r.tok_in,
+    r.tok_cache_read, r.tok_out, createdAt, activeStartedAt, completedAt, durationMs, lastEventAt,
+  )
+  if (r.supersedes_run_id) {
+    upsertEcosystemEdge(db, {
+      src_id: r.run_id, dst_id: r.supersedes_run_id, src_kind: "execution_run",
+      dst_kind: "execution_run", edge_kind: "supersedes", src_project_id: r.project_id,
+      dst_project_id: r.project_id, is_tunnel: 0, weight: 1.0, confidence: 1.0,
+      evidence_ref: null, superseded_by_id: null, created_at: lastEventAt,
+      updated_at: lastEventAt, valid_from: lastEventAt, valid_to: null, duration_ms: 0,
     })
+  }
+  return {
+    entityId: r.run_id,
+    entityKind: "execution_run",
+    projectId: r.project_id,
+    title: r.title || `${r.harness} ${r.mode}`,
+    body: [r.harness, r.driver, r.role, r.status, r.model_ref ?? "", r.native_uri].join(" "),
+    paths: r.native_uri,
+  }
+}
+
+export function upsertExecutionRun(db: Database, r: ExecutionRunE4Input): void {
+  runImmediate(db, () => {
+    const stmt = db.prepare(UPSERT_EXECUTION_RUN_SQL)
+    let ftsEntry: FtsIndexEntry
+    try {
+      ftsEntry = upsertExecutionRunRowAndPrepareFts(db, r, stmt)
+    } finally {
+      stmt.finalize()
+    }
+    upsertFtsEntry(db, ftsEntry)
+  })
+}
+
+function upsertExecutionRunsBatch(db: Database, runs: readonly ExecutionRunE4Input[]): void {
+  if (runs.length === 0) return
+  runImmediate(db, () => {
+    const stmt = db.prepare(UPSERT_EXECUTION_RUN_SQL)
+    const ftsEntries: FtsIndexEntry[] = []
+    try {
+      for (const r of runs) {
+        ftsEntries.push(upsertExecutionRunRowAndPrepareFts(db, r, stmt))
+      }
+    } finally {
+      stmt.finalize()
+    }
+    upsertFtsEntriesBatch(db, ftsEntries)
   })
 }
 
@@ -589,6 +620,7 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
       }
 
       const resolvedRootByRunId = new Map<string, string>()
+      const sanitizedRuns: ExecutionRunE4Input[] = []
       for (const rawRun of orderRunsTopologically(allRuns)) {
         if (!knownProjects.has(rawRun.project_id)) continue
         const parentRunId =
@@ -620,10 +652,11 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
           parent_run_id: parentRunId,
           supersedes_run_id: supersedesRunId,
         }
-        upsertExecutionRun(db, sanitizedRun)
+        sanitizedRuns.push(sanitizedRun)
         knownRuns.add(sanitizedRun.run_id)
         resolvedRootByRunId.set(sanitizedRun.run_id, resolvedRootRunId)
       }
+      upsertExecutionRunsBatch(db, sanitizedRuns)
 
       if (allLoops.length > 0) {
         bindLoopPrimaryRunsAfterRebuild(db, allLoops, knownLoops, knownRuns)

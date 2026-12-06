@@ -161,19 +161,103 @@ export function computeFtsEntryFingerprint(entry: FtsIndexEntry): string {
   )
 }
 
+interface FtsCacheEntry {
+  readonly rowid: number
+  readonly fingerprint: string
+}
+
+interface DbFtsCache {
+  dataVersion: number
+  rowCount: number
+  byKind: Map<string, Map<string, FtsCacheEntry[]>>
+}
+
+const ftsCacheByDb = new WeakMap<Database, DbFtsCache>()
+
+function readDbFtsStamp(db: Database): { readonly dataVersion: number; readonly rowCount: number } {
+  const dv = Number((db.query("PRAGMA data_version").get() as { data_version?: number } | null)?.data_version ?? 0)
+  const rc = Number((db.query("SELECT COUNT(*) AS c FROM hivemind_fts").get() as { c?: number } | null)?.c ?? 0)
+  return { dataVersion: dv, rowCount: rc }
+}
+
+function getSyncedFtsCache(db: Database): DbFtsCache {
+  const stamp = readDbFtsStamp(db)
+  let cache = ftsCacheByDb.get(db)
+  if (!cache) {
+    cache = { dataVersion: stamp.dataVersion, rowCount: stamp.rowCount, byKind: new Map() }
+    ftsCacheByDb.set(db, cache)
+    return cache
+  }
+  if (cache.dataVersion !== stamp.dataVersion || cache.rowCount !== stamp.rowCount) {
+    cache.byKind.clear()
+    cache.dataVersion = stamp.dataVersion
+    cache.rowCount = stamp.rowCount
+  }
+  return cache
+}
+
+function loadKindsIntoCache(db: Database, cache: DbFtsCache, kinds: readonly FtsEntityKind[]): void {
+  const missingKinds = kinds.filter((k) => !cache.byKind.has(k))
+  if (missingKinds.length === 0) return
+  for (const k of missingKinds) cache.byKind.set(k, new Map())
+  const placeholders = missingKinds.map(() => "?").join(", ")
+  const rows = db
+    .query(`SELECT rowid, entity_id, entity_kind, project_id, title, body, paths FROM hivemind_fts WHERE entity_kind IN (${placeholders})`)
+    .all(...missingKinds) as Array<{
+    rowid: number
+    entity_id: string
+    entity_kind: FtsEntityKind
+    project_id: string
+    title: string
+    body: string
+    paths: string
+  }>
+  for (const row of rows) {
+    const kindMap = cache.byKind.get(row.entity_kind)
+    if (!kindMap) continue
+    const fp = rawFtsFingerprint(row.entity_id, row.entity_kind, row.project_id, row.title, row.body, row.paths)
+    const arr = kindMap.get(row.entity_id)
+    if (arr) arr.push({ rowid: Number(row.rowid), fingerprint: fp })
+    else kindMap.set(row.entity_id, [{ rowid: Number(row.rowid), fingerprint: fp }])
+  }
+}
+
 export function upsertFtsEntry(db: Database, entry: FtsIndexEntry): boolean {
   const norm = normalizeFtsEntry(entry)
-  const nextFingerprint = rawFtsFingerprint(
-    norm.entityId,
-    norm.entityKind,
-    norm.projectId,
-    norm.title,
-    norm.body,
-    norm.paths,
-  )
+  const nextFingerprint = rawFtsFingerprint(norm.entityId, norm.entityKind, norm.projectId, norm.title, norm.body, norm.paths)
+  const cache = getSyncedFtsCache(db)
+  const cachedKind = cache.byKind.get(norm.entityKind)
+  if (cachedKind) {
+    const existing = cachedKind.get(norm.entityId)
+    if (existing && existing.length === 1 && existing[0]!.fingerprint === nextFingerprint) return false
+    try {
+      if (existing && existing.length > 0) {
+        const delByRowid = db.prepare("DELETE FROM hivemind_fts WHERE rowid = ?")
+        try {
+          for (const row of existing) {
+            delByRowid.run(row.rowid)
+            cache.rowCount -= 1
+          }
+        } finally {
+          delByRowid.finalize()
+        }
+      }
+      const ins = db
+        .query("INSERT INTO hivemind_fts (entity_id, entity_kind, project_id, title, body, paths) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(norm.entityId, norm.entityKind, norm.projectId, norm.title, norm.body, norm.paths)
+      cache.rowCount += 1
+      cachedKind.set(norm.entityId, [{ rowid: Number(ins.lastInsertRowid), fingerprint: nextFingerprint }])
+      return true
+    } catch (err) {
+      cache.byKind.clear()
+      throw err
+    }
+  }
+
   const existing = db
-    .query("SELECT project_id, title, body, paths FROM hivemind_fts WHERE entity_id = ? AND entity_kind = ?")
+    .query("SELECT rowid, project_id, title, body, paths FROM hivemind_fts WHERE entity_id = ? AND entity_kind = ?")
     .all(norm.entityId, norm.entityKind) as Array<{
+    rowid: number
     project_id: string
     title: string
     body: string
@@ -181,26 +265,35 @@ export function upsertFtsEntry(db: Database, entry: FtsIndexEntry): boolean {
   }>
   if (existing.length === 1) {
     const row = existing[0]!
-    const currentFingerprint = rawFtsFingerprint(
-      norm.entityId,
-      norm.entityKind,
-      row.project_id,
-      row.title,
-      row.body,
-      row.paths,
-    )
-    if (currentFingerprint === nextFingerprint) {
+    if (rawFtsFingerprint(norm.entityId, norm.entityKind, row.project_id, row.title, row.body, row.paths) === nextFingerprint) {
       return false
     }
   }
-
-  db.query("DELETE FROM hivemind_fts WHERE entity_id = ? AND entity_kind = ?").run(
-    norm.entityId,
-    norm.entityKind,
-  )
-  db.query(
-    "INSERT INTO hivemind_fts (entity_id, entity_kind, project_id, title, body, paths) VALUES (?, ?, ?, ?, ?, ?)",
-  ).run(norm.entityId, norm.entityKind, norm.projectId, norm.title, norm.body, norm.paths)
+  try {
+    if (existing.length > 0) {
+      const delByRowid = db.prepare("DELETE FROM hivemind_fts WHERE rowid = ?")
+      try {
+        for (const row of existing) {
+          delByRowid.run(row.rowid)
+          cache.rowCount -= 1
+        }
+      } finally {
+        delByRowid.finalize()
+      }
+    }
+    db.query("INSERT INTO hivemind_fts (entity_id, entity_kind, project_id, title, body, paths) VALUES (?, ?, ?, ?, ?, ?)").run(
+      norm.entityId,
+      norm.entityKind,
+      norm.projectId,
+      norm.title,
+      norm.body,
+      norm.paths,
+    )
+    cache.rowCount += 1
+  } catch (err) {
+    cache.byKind.clear()
+    throw err
+  }
   return true
 }
 
@@ -209,64 +302,71 @@ export function upsertFtsEntriesBatch(
   entries: readonly FtsIndexEntry[],
 ): { readonly written: number; readonly skipped: number } {
   if (entries.length === 0) return { written: 0, skipped: 0 }
-  const selectStmt = db.prepare(
-    "SELECT project_id, title, body, paths FROM hivemind_fts WHERE entity_id = ? AND entity_kind = ?",
-  )
-  const delStmt = db.prepare("DELETE FROM hivemind_fts WHERE entity_id = ? AND entity_kind = ?")
-  const insStmt = db.prepare(
-    "INSERT INTO hivemind_fts (entity_id, entity_kind, project_id, title, body, paths) VALUES (?, ?, ?, ?, ?, ?)",
-  )
+  const prepared = entries.map((rawEntry) => {
+    const norm = normalizeFtsEntry(rawEntry)
+    const nextFingerprint = rawFtsFingerprint(norm.entityId, norm.entityKind, norm.projectId, norm.title, norm.body, norm.paths)
+    return { norm, nextFingerprint }
+  })
+
+  if (prepared.length < 3) {
+    let written = 0
+    let skipped = 0
+    for (const item of prepared) {
+      if (upsertFtsEntry(db, item.norm)) written += 1
+      else skipped += 1
+    }
+    return { written, skipped }
+  }
+
+  const cache = getSyncedFtsCache(db)
+  const kinds = [...new Set(prepared.map((p) => p.norm.entityKind))]
+  loadKindsIntoCache(db, cache, kinds)
+
+  const delByRowidStmt = db.prepare("DELETE FROM hivemind_fts WHERE rowid = ?")
+  const insStmt = db.prepare("INSERT INTO hivemind_fts (entity_id, entity_kind, project_id, title, body, paths) VALUES (?, ?, ?, ?, ?, ?)")
   let written = 0
   let skipped = 0
   try {
-    for (const rawEntry of entries) {
-      const norm = normalizeFtsEntry(rawEntry)
-      const nextFingerprint = rawFtsFingerprint(
-        norm.entityId,
-        norm.entityKind,
-        norm.projectId,
-        norm.title,
-        norm.body,
-        norm.paths,
-      )
-      const existing = selectStmt.all(norm.entityId, norm.entityKind) as Array<{
-        project_id: string
-        title: string
-        body: string
-        paths: string
-      }>
-      if (existing.length === 1) {
-        const row = existing[0]!
-        const currentFingerprint = rawFtsFingerprint(
-          norm.entityId,
-          norm.entityKind,
-          row.project_id,
-          row.title,
-          row.body,
-          row.paths,
-        )
-        if (currentFingerprint === nextFingerprint) {
-          skipped += 1
-          continue
+    for (const { norm, nextFingerprint } of prepared) {
+      const kindMap = cache.byKind.get(norm.entityKind)!
+      const existing = kindMap.get(norm.entityId)
+      if (existing && existing.length === 1 && existing[0]!.fingerprint === nextFingerprint) {
+        skipped += 1
+        continue
+      }
+      if (existing && existing.length > 0) {
+        for (const row of existing) {
+          delByRowidStmt.run(row.rowid)
+          cache.rowCount -= 1
         }
       }
-      delStmt.run(norm.entityId, norm.entityKind)
-      insStmt.run(norm.entityId, norm.entityKind, norm.projectId, norm.title, norm.body, norm.paths)
+      const insRes = insStmt.run(norm.entityId, norm.entityKind, norm.projectId, norm.title, norm.body, norm.paths)
+      cache.rowCount += 1
+      kindMap.set(norm.entityId, [{ rowid: Number(insRes.lastInsertRowid), fingerprint: nextFingerprint }])
       written += 1
     }
+  } catch (err) {
+    cache.byKind.clear()
+    throw err
   } finally {
-    selectStmt.finalize()
-    delStmt.finalize()
+    delByRowidStmt.finalize()
     insStmt.finalize()
   }
   return { written, skipped }
 }
 
 export function deleteFtsEntry(db: Database, entityId: string, entityKind?: FtsEntityKind): void {
+  const cache = ftsCacheByDb.get(db)
+  if (cache) cache.byKind.clear()
   if (entityKind) {
     db.query("DELETE FROM hivemind_fts WHERE entity_id = ? AND entity_kind = ?").run(entityId, entityKind)
   } else {
     db.query("DELETE FROM hivemind_fts WHERE entity_id = ?").run(entityId)
+  }
+  if (cache) {
+    const stamp = readDbFtsStamp(db)
+    cache.dataVersion = stamp.dataVersion
+    cache.rowCount = stamp.rowCount
   }
 }
 

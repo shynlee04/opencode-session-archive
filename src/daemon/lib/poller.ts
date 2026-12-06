@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite"
 import { existsSync, lstatSync, readFileSync } from "node:fs"
 import path from "node:path"
+import { pathToFileURL } from "node:url"
 import {
   isExcludedNoisePath,
   mintPatternId,
@@ -25,6 +26,7 @@ import {
 } from "../../git-intel/index.ts"
 import {
   ORPHAN_RUNNING_CEILING_MS,
+  defaultOpenCodeDbPath,
   observeAntigravitySourcesAsync,
   observeOpenCodeDb,
   observeT3CodeDb,
@@ -36,6 +38,8 @@ import {
   type ObservedCommandEvent,
   type ObservedRunBundle,
   type ObservedTaskDispatch,
+  type ObserveOpenCodeDbOptions,
+  type OpenCodeObservationResult,
   type StewardBindingLink,
 } from "../../observers/index.ts"
 import {
@@ -68,9 +72,12 @@ import {
 } from "./poller-autoreg.ts"
 import {
   distillEngineBInTx,
+  distillEngineBProjectAsync,
   reassignWorkstreamInTx,
   refreshEngineBProjectViews,
   stageHandoffBundleInTx,
+  type IndexedCommitBatchLite,
+  type OffThreadCommitIndexOptions,
 } from "./poller-loops.ts"
 import type { SseBroker } from "./sse.ts"
 
@@ -114,6 +121,7 @@ const DEFAULT_POLL_INTERVAL_MS = 15_000
 const DEFAULT_MAINTENANCE_EVERY_POLLS = 5
 const MAX_STEWARD_BINDINGS_CACHE = 4_096
 const UNBORN_SHA = "0".repeat(40)
+const yieldEventLoop = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
 
 export interface LiveProjectGitSnapshot {
   readonly projectId: string
@@ -126,11 +134,12 @@ export interface LiveProjectGitSnapshot {
   readonly liveHeadCommitMs: number | null
 }
 
-function readLiveHeadCommitMs(repoRoot: string): number | null {
+async function readLiveHeadCommitMs(repoRoot: string): Promise<number | null> {
   try {
-    const proc = Bun.spawnSync(["git", "show", "-s", "--format=%ct", "HEAD"], { cwd: repoRoot, stdout: "pipe", stderr: "pipe" })
-    if (proc.exitCode !== 0) return null
-    const sec = Number.parseInt(proc.stdout.toString("utf8").trim(), 10)
+    const proc = Bun.spawn(["git", "show", "-s", "--format=%ct", "HEAD"], { cwd: repoRoot, stdout: "pipe", stderr: "pipe" })
+    const [exitCode, stdout] = await Promise.all([proc.exited, new Response(proc.stdout).text()])
+    if (exitCode !== 0) return null
+    const sec = Number.parseInt(stdout.trim(), 10)
     return Number.isFinite(sec) && sec > 0 ? sec * 1000 : null
   } catch {
     // intentional: unborn HEAD or unreadable repo returns null commit timestamp
@@ -169,11 +178,12 @@ export async function prepareLiveProjectGitSnapshots(
         dirtyTreeDigest: digest.dirtyTreeDigest,
         dirtyFiles: digest.dirtyFiles,
         liveMaterialFileMtimes,
-        liveHeadCommitMs: readLiveHeadCommitMs(row.canonical_root),
+        liveHeadCommitMs: await readLiveHeadCommitMs(row.canonical_root),
       })
     } catch {
       // intentional: non-git or unreadable repo checkout skips live snapshot
     }
+    await yieldEventLoop()
   }
   return out
 }
@@ -229,17 +239,11 @@ function inferPassivePatternCategory(command: string): LearnedPatternCategory {
   if (/\b(?:build|tsc|typecheck|compile|cargo\s+build|go\s+build)\b/.test(lower)) return "build"
   return "pitfall"
 }
-
 function resolveMatchingModuleId(
-  modules: ReadonlyArray<{ readonly module_id: string; readonly root_path: string }>,
-  candidatePaths: readonly string[],
+  modules: ReadonlyArray<{ readonly module_id: string; readonly root_path: string }>, candidatePaths: readonly string[],
 ): string | null {
   if (modules.length === 0) return null
-  const sorted = [...modules].sort((a, b) => {
-    const lenA = a.root_path === "." ? 0 : a.root_path.replace(/\/+$/, "").length
-    const lenB = b.root_path === "." ? 0 : b.root_path.replace(/\/+$/, "").length
-    return lenB - lenA
-  })
+  const sorted = [...modules].sort((a, b) => (b.root_path === "." ? 0 : b.root_path.replace(/\/+$/, "").length) - (a.root_path === "." ? 0 : a.root_path.replace(/\/+$/, "").length))
   for (const rel of candidatePaths) {
     const cleanRel = normalizeRepoPath(rel)
     if (!cleanRel) continue
@@ -250,27 +254,18 @@ function resolveMatchingModuleId(
   }
   return sorted.find((m) => m.root_path !== ".")?.module_id ?? sorted[0]?.module_id ?? null
 }
-
 function resolveProjectIdForCommandEvent(
-  event: ObservedCommandEvent,
-  runLookup: ReadonlyMap<string, { readonly project_id: string; readonly work_unit_id: string | null }>,
-  projects: ReadonlyArray<{ readonly project_id: string; readonly realRoot: string }>,
-  worktrees: ReadonlyArray<{ readonly project_id: string; readonly realPath: string }>,
+  event: ObservedCommandEvent, runLookup: ReadonlyMap<string, { readonly project_id: string; readonly work_unit_id: string | null }>,
+  projects: ReadonlyArray<{ readonly project_id: string; readonly realRoot: string }>, worktrees: ReadonlyArray<{ readonly project_id: string; readonly realPath: string }>,
   fallbackProjectId?: string,
 ): string | null {
   if (event.runId && runLookup.has(event.runId)) return runLookup.get(event.runId)!.project_id
   if (event.worktreePath) {
     const realWt = safeRealpath(event.worktreePath)
-    for (const wt of worktrees) {
-      if (realWt === wt.realPath || realWt.startsWith(`${wt.realPath}/`)) return wt.project_id
-    }
-    let bestPid: string | null = null
-    let bestLen = -1
+    for (const wt of worktrees) if (realWt === wt.realPath || realWt.startsWith(`${wt.realPath}/`)) return wt.project_id
+    let bestPid: string | null = null, bestLen = -1
     for (const p of projects) {
-      if ((realWt === p.realRoot || realWt.startsWith(`${p.realRoot}/`)) && p.realRoot.length > bestLen) {
-        bestLen = p.realRoot.length
-        bestPid = p.project_id
-      }
+      if ((realWt === p.realRoot || realWt.startsWith(`${p.realRoot}/`)) && p.realRoot.length > bestLen) { bestLen = p.realRoot.length; bestPid = p.project_id }
     }
     if (bestPid) return bestPid
   }
@@ -404,28 +399,14 @@ export function persistObservedCommandEventsInTx(
       }
 
       const newReceipt: VerificationReceiptRecord = {
-        receipt_id: receiptId,
-        project_id: projectId,
-        work_unit_id: runInfo?.work_unit_id ?? null,
-        run_id: runInfo ? ev.runId : null,
-        module_id: moduleId,
-        command: ev.command,
-        exit_code: ev.exitCode,
-        outcome: ev.outcome,
-        git_head_sha: gitHeadSha,
-        dirty_tree_digest: dirtyTreeDigest,
-        covered_paths_sha256_json: JSON.stringify(coveredShaMap),
-        duration_ms: ev.durationMs,
-        error_sig_normalized: errorSig,
-        output_excerpt: scrubbedOutput,
+        receipt_id: receiptId, project_id: projectId, work_unit_id: runInfo?.work_unit_id ?? null,
+        run_id: runInfo ? ev.runId : null, module_id: moduleId, command: ev.command,
+        exit_code: ev.exitCode, outcome: ev.outcome, git_head_sha: gitHeadSha,
+        dirty_tree_digest: dirtyTreeDigest, covered_paths_sha256_json: JSON.stringify(coveredShaMap),
+        duration_ms: ev.durationMs, error_sig_normalized: errorSig, output_excerpt: scrubbedOutput,
         origin: ev.captureTiming === "synchronous" ? "hook" : "observed_tool",
-        receipt_scope: ev.receiptScope,
-        capture_timing: ev.captureTiming,
-        freshness_state: freshnessState,
-        started_at: ev.startedAt,
-        completed_at: ev.completedAt,
-        executed_at: ev.completedAt,
-        is_stale: isStale,
+        receipt_scope: ev.receiptScope, capture_timing: ev.captureTiming, freshness_state: freshnessState,
+        started_at: ev.startedAt, completed_at: ev.completedAt, executed_at: ev.completedAt, is_stale: isStale,
       }
       upsertVerificationReceipt(db, newReceipt)
       receiptsPersisted += 1
@@ -433,34 +414,25 @@ export function persistObservedCommandEventsInTx(
       if (isStale === 0 && newReceipt.outcome === "pass" && prevSameCmd && (prevSameCmd.exit_code !== 0 || prevSameCmd.outcome === "fail")) {
         const diff = collectPassiveDiffStats(proj.canonical_root, prevSameCmd.git_head_sha, newReceipt.git_head_sha, snap?.dirtyFiles ?? [])
         const validation = validateLearnedPatternChain({
-          failingReceipt: prevSameCmd,
-          passingReceipt: newReceipt,
+          failingReceipt: prevSameCmd, passingReceipt: newReceipt,
           rawErrorOutput: prevSameCmd.output_excerpt || prevSameCmd.error_sig_normalized || "",
-          changedFiles: diff.files,
-          changedLoc: diff.loc,
-          repairDiffSummary: `${diff.files.length} file(s), ${diff.loc} LOC changed`,
-          failingBranch: proj.default_branch,
-          passingBranch: proj.default_branch,
+          changedFiles: diff.files, changedLoc: diff.loc, repairDiffSummary: `${diff.files.length} file(s), ${diff.loc} LOC changed`,
+          failingBranch: proj.default_branch, passingBranch: proj.default_branch,
         })
         if (validation.valid) {
           const category = inferPassivePatternCategory(ev.command)
           const patModuleId = resolveMatchingModuleId(projectModules, diff.files) ?? newReceipt.module_id ?? prevSameCmd.module_id
           upsertLearnedPattern(db, {
             pattern_id: mintPatternId(category, sha256Hex(`${projectId}:${validation.signature.errorSignatureHash}:${ev.command}`).slice(0, 10)),
-            project_id: projectId,
-            module_id: patModuleId,
-            category,
+            project_id: projectId, module_id: patModuleId, category,
             trigger_glob: diff.files.length === 1 ? diff.files[0]! : "**/*",
-            normalized_sig: validation.signature.normalizedSignature,
-            symptom: validation.signature.symptomSummary,
+            normalized_sig: validation.signature.normalizedSignature, symptom: validation.signature.symptomSummary,
             root_cause: `Resolved failure on ${ev.command} (${validation.signature.errorClass})`,
-            failing_receipt_id: prevSameCmd.receipt_id,
-            repair_diff_summary: validation.repairDiffSummary,
+            failing_receipt_id: prevSameCmd.receipt_id, repair_diff_summary: validation.repairDiffSummary,
             repair_commit_sha: newReceipt.git_head_sha !== UNBORN_SHA ? newReceipt.git_head_sha : null,
             passing_receipt_id: newReceipt.receipt_id,
             fix_rule: `Check ${diff.files.slice(0, 3).join(", ")} and re-run "${ev.command}"`,
-            occurrences: 1,
-            last_seen_at: newReceipt.executed_at,
+            occurrences: 1, last_seen_at: newReceipt.executed_at,
           })
           patternsSynthesized += 1
         }
@@ -480,10 +452,7 @@ export function reconcileOrphanRunningRunsInTx(db: Database, nowMs = Date.now(),
   let updated = 0
   runImmediate(db, () => {
     const stmt = db.query("UPDATE execution_run SET status = 'stale_snapshot' WHERE run_id = ? AND status IN ('running', 'compacting')")
-    for (const row of toUpdate) {
-      stmt.run(row.run_id)
-      updated += 1
-    }
+    for (const row of toUpdate) { stmt.run(row.run_id); updated += 1 }
   })
   return updated
 }
@@ -505,6 +474,133 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
   let pollCount = 0
   const maintenanceEveryPolls = Math.max(1, Math.trunc(options.maintenanceEveryPolls ?? DEFAULT_MAINTENANCE_EVERY_POLLS))
   let cachedEmbedderPromise: Promise<LocalEmbedder> | null = options.embedder ? Promise.resolve(options.embedder) : null
+  let openCodeWorker: Worker | null = null
+  let openCodeWorkerUrl: string | null = null
+  let nextWorkerReqId = 1
+  const pendingWorkerReqs = new Map<number, { resolve: (v: unknown) => void; reject: (err: Error) => void }>()
+
+  const terminateOpenCodeWorker = (): void => {
+    for (const p of pendingWorkerReqs.values()) p.reject(new Error("Hivemind daemon poller stopped"))
+    pendingWorkerReqs.clear()
+    if (openCodeWorker) {
+      try {
+        openCodeWorker.terminate()
+      } catch {
+        // intentional: best-effort worker termination during shutdown
+      }
+      openCodeWorker = null
+    }
+    if (openCodeWorkerUrl) {
+      try {
+        URL.revokeObjectURL(openCodeWorkerUrl)
+      } catch {
+        // intentional: best-effort Blob URL cleanup
+      }
+      openCodeWorkerUrl = null
+    }
+  }
+
+  const getPollerWorker = (): Worker | null => {
+    if (typeof Worker === "undefined") return null
+    if (openCodeWorker) return openCodeWorker
+    const observersHref = pathToFileURL(path.resolve(import.meta.dir, "../../observers/index.ts")).href
+    const gitIntelHref = pathToFileURL(path.resolve(import.meta.dir, "../../git-intel/index.ts")).href
+    const loopsHref = pathToFileURL(path.resolve(import.meta.dir, "./poller-loops.ts")).href
+    if (!existsSync(path.resolve(import.meta.dir, "../../observers/index.ts")) || !existsSync(path.resolve(import.meta.dir, "../../git-intel/index.ts"))) return null
+    const workerCode = [
+      `import { Database } from "bun:sqlite";`,
+      `import { observeOpenCodeDb } from ${JSON.stringify(observersHref)};`,
+      `import { indexCommitHistory } from ${JSON.stringify(gitIntelHref)};`,
+      `import { refreshEngineBProjectViews } from ${JSON.stringify(loopsHref)};`,
+      `self.onmessage = (ev) => {`,
+      `  const id = ev.data.id;`,
+      `  try {`,
+      `    if (ev.data.op === "indexCommits") {`,
+      `      const wdb = new Database(ev.data.dbPath);`,
+      `      wdb.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");`,
+      `      try {`,
+      `        const r = indexCommitHistory({ ...ev.data.opts, db: wdb, workstreamSlugToId: new Map(ev.data.opts.workstreamSlugToIdEntries) });`,
+      `        self.postMessage({ id, ok: true, res: { batches: r.batches } });`,
+      `      } finally { wdb.close(); }`,
+      `      return;`,
+      `    }`,
+      `    if (ev.data.op === "refreshViews") {`,
+      `      const wdb = new Database(ev.data.dbPath, { readonly: true });`,
+      `      wdb.exec("PRAGMA busy_timeout = 5000;");`,
+      `      try {`,
+      `        const r = refreshEngineBProjectViews(wdb, ev.data.homeDir, ev.data.projectId, ev.data.canonicalRoot, ev.data.explicitPortable);`,
+      `        self.postMessage({ id, ok: true, res: r });`,
+      `      } finally { wdb.close(); }`,
+      `      return;`,
+      `    }`,
+      `    self.postMessage({ id, ok: true, res: observeOpenCodeDb(ev.data.dbPath, ev.data.observeOpts) });`,
+      `  } catch (err) {`,
+      `    self.postMessage({ id, ok: false, message: err instanceof Error ? err.message : String(err), name: err instanceof Error ? err.name : "Error" });`,
+      `  }`,
+      `};`,
+    ].join("\n")
+    openCodeWorkerUrl = URL.createObjectURL(new Blob([workerCode], { type: "application/typescript" }))
+    openCodeWorker = new Worker(openCodeWorkerUrl)
+    openCodeWorker.onmessage = (ev: MessageEvent<{ id: number; ok: boolean; res?: unknown; message?: string; name?: string }>) => {
+      const pending = pendingWorkerReqs.get(ev.data?.id)
+      if (!pending) return
+      pendingWorkerReqs.delete(ev.data.id)
+      if (ev.data.ok && ev.data.res !== undefined) pending.resolve(ev.data.res)
+      else {
+        const err = new Error(ev.data?.message ?? "Poller worker failed")
+        if (ev.data?.name) err.name = ev.data.name
+        pending.reject(err)
+      }
+    }
+    openCodeWorker.onerror = (ev) => {
+      const msg = ev.message || "Poller worker error"
+      for (const p of pendingWorkerReqs.values()) p.reject(new Error(msg))
+      pendingWorkerReqs.clear()
+      terminateOpenCodeWorker()
+    }
+    return openCodeWorker
+  }
+
+  const runWorkerTask = async <T>(payload: Record<string, unknown>): Promise<T> => {
+    const worker = getPollerWorker()
+    if (!worker) throw new Error("Poller worker unavailable")
+    const id = nextWorkerReqId++
+    return await new Promise<T>((resolve, reject) => {
+      pendingWorkerReqs.set(id, { resolve: resolve as (v: unknown) => void, reject })
+      worker.postMessage({ ...payload, id })
+    })
+  }
+
+  const observeOpenCodeDbOffThread = async (dbPath: string | undefined, observeOpts: ObserveOpenCodeDbOptions): Promise<OpenCodeObservationResult> => {
+    const targetPath = dbPath ?? defaultOpenCodeDbPath()
+    if (!existsSync(targetPath)) return observeOpenCodeDb(dbPath, observeOpts)
+    try {
+      return await runWorkerTask<OpenCodeObservationResult>({ op: "observeOpenCode", dbPath, observeOpts })
+    } catch {
+      // intentional: fall back to direct read-only observer if Worker thread fails
+      terminateOpenCodeWorker()
+      return observeOpenCodeDb(dbPath, observeOpts)
+    }
+  }
+
+  const dbFilePath = options.db.filename
+  const canUseWorker = Boolean(dbFilePath && dbFilePath !== ":memory:" && typeof Worker !== "undefined")
+  const indexCommitsOffThread = canUseWorker
+    ? async (opts: OffThreadCommitIndexOptions) => await runWorkerTask<{ batches: readonly IndexedCommitBatchLite[] }>({ op: "indexCommits", dbPath: dbFilePath, opts })
+    : undefined
+  const refreshViewsAsync = async (projectId: string, canonicalRoot: string): Promise<void> => {
+    if (canUseWorker) {
+      try {
+        await runWorkerTask({ op: "refreshViews", dbPath: dbFilePath, homeDir: options.homeDir, projectId, canonicalRoot, explicitPortable: false })
+        return
+      } catch {
+        // intentional: fall back to direct view refresh if Worker fails
+      }
+    }
+    await options.runSerialWrite(() => {
+      if (!isClosed()) refreshEngineBProjectViews(options.db, options.homeDir, projectId, canonicalRoot, false)
+    })
+  }
 
   const isClosed = (): boolean => stopped || options.isStopping?.() === true
   const resolveVecDb = (): Database | null =>
@@ -512,43 +608,41 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
   const getEmbedder = (): Promise<LocalEmbedder> =>
     (cachedEmbedderPromise ??= createLocalEmbedder({ homeDir: options.homeDir }))
 
-  const refreshPalaceProject = (projectId: string, runTunnels: boolean): void => {
+  const refreshPalaceProjectAsync = async (projectId: string, runTunnels: boolean): Promise<void> => {
     if (isClosed()) return
-    const vecDb = resolveVecDb()
-    if (vecDb) enqueueProjectMemoryChunks(options.db, vecDb, projectId)
-    if (runTunnels) mineDualMemoryTunnels(options.db, vecDb, { projectId })
-    const project = options.db.query("SELECT * FROM project WHERE project_id = ? LIMIT 1").get(projectId) as
-      | ProjectRecord
-      | null
-    if (!project) return
-    const warmup = craftSessionWarmup(options.db, vecDb, {
-      repoPath: project.canonical_root,
-      projectId: project.project_id,
-      mode: "main",
+    const vecDb = await options.runSerialWrite(() => {
+      if (isClosed()) return null
+      const vdb = resolveVecDb()
+      if (vdb) enqueueProjectMemoryChunks(options.db, vdb, projectId)
+      return vdb
     })
-    writeWarmupView(options.homeDir, project, { mode: "main", summaryMarkdown: warmup.summaryMarkdown })
+    await yieldEventLoop()
+    if (isClosed()) return
+    await options.runSerialWrite(() => {
+      if (isClosed()) return
+      if (runTunnels) mineDualMemoryTunnels(options.db, vecDb, { projectId })
+      const project = options.db.query("SELECT * FROM project WHERE project_id = ? LIMIT 1").get(projectId) as ProjectRecord | null
+      if (!project) return
+      const warmup = craftSessionWarmup(options.db, vecDb, { repoPath: project.canonical_root, projectId: project.project_id, mode: "main" })
+      writeWarmupView(options.homeDir, project, { mode: "main", summaryMarkdown: warmup.summaryMarkdown })
+    })
   }
 
   const handleGitChange = async (canonicalRoot: string): Promise<void> => {
     if (isClosed() || !existsSync(canonicalRoot)) return
     if (isIgnoredRepoPath(canonicalRoot, loadIgnoredRepos(options.homeDir))) return
-    await options.runSerialWrite(async () => {
+    try {
+      const digest = await computeDirtyTreeDigest(canonicalRoot)
       if (isClosed()) return
-      try {
-        const digest = await computeDirtyTreeDigest(canonicalRoot)
+      const result = await options.runSerialWrite(() => {
+        if (isClosed()) return null
         const scan = runStageADeterministicScan({
           repoRoot: canonicalRoot,
           db: options.db,
           computeAsyncPatchIds: true,
-          scheduleAsyncWrite: (fn) =>
-            options.runSerialWrite(() => {
-              if (isClosed()) return
-              fn()
-            }),
+          scheduleAsyncWrite: (fn) => options.runSerialWrite(() => { if (!isClosed()) fn() }),
         })
-        if (scan.pendingPatchIdPromise) {
-          options.trackBackgroundTask?.(scan.pendingPatchIdPromise)
-        }
+        if (scan.pendingPatchIdPromise) options.trackBackgroundTask?.(scan.pendingPatchIdPromise)
         const liveHead = digest.headSha ?? scan.project.last_head_sha ?? "0".repeat(40)
         runImmediate(options.db, () => {
           invalidateStaleReceiptsInTx(options.db, canonicalRoot, scan.project.project_id, liveHead, digest.dirtyTreeDigest)
@@ -557,18 +651,19 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
           turnAnchors: [],
           taskDispatches: [],
           commandEvents: [],
+          projectId: scan.project.project_id,
+          forceCommitCheck: true,
         })
         refreshEngineBProjectViews(options.db, options.homeDir, scan.project.project_id, canonicalRoot, false)
-        refreshPalaceProject(scan.project.project_id, true)
-        options.sse.publish("hubUpdated", {
-          projectId: scan.project.project_id,
-          kind: "git_watch",
-          headSha: liveHead,
-        })
-      } catch (err) {
-        console.warn(`[hivemind-daemon] git watch refresh skipped for ${canonicalRoot}: ${err instanceof Error ? err.message : String(err)}`)
-      }
-    })
+        return { projectId: scan.project.project_id, liveHead }
+      })
+      if (!result || isClosed()) return
+      await yieldEventLoop()
+      await refreshPalaceProjectAsync(result.projectId, true)
+      if (!isClosed()) options.sse.publish("hubUpdated", { projectId: result.projectId, kind: "git_watch", headSha: result.liveHead })
+    } catch (err) {
+      console.warn(`[hivemind-daemon] git watch refresh skipped for ${canonicalRoot}: ${err instanceof Error ? err.message : String(err)}`)
+    }
   }
 
   const ensureWatched = (canonicalRoot: string): void => {
@@ -606,28 +701,18 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
       const autoRegistered = await options.runSerialWrite(() => {
         if (isClosed()) return []
         return autoRegisterObservedRepos({
-          db: options.db,
-          homeDir: options.homeDir,
-          opencodeDbPath: options.opencodeDbPath,
-          geminiDirs: options.geminiDirs,
-          stewardAccountsDir: options.stewardAccountsDir,
-          t3DbPath: options.t3DbPath,
-          attemptedFailedRoots,
-          ensureWatched,
-          scheduleAsyncWrite: (fn) =>
-            options.runSerialWrite(() => {
-              if (isClosed()) return
-              fn()
-            }),
-          trackBackgroundTask: options.trackBackgroundTask,
+          db: options.db, homeDir: options.homeDir, opencodeDbPath: options.opencodeDbPath,
+          geminiDirs: options.geminiDirs, stewardAccountsDir: options.stewardAccountsDir, t3DbPath: options.t3DbPath,
+          attemptedFailedRoots, ensureWatched, trackBackgroundTask: options.trackBackgroundTask,
+          scheduleAsyncWrite: (fn) => options.runSerialWrite(() => { if (!isClosed()) fn() }),
         })
       })
       if (autoRegistered.length > 0) {
-        options.sse.publish("hubUpdated", {
-          kind: "auto_register",
-          projects: autoRegistered.map((r) => r.projectId),
-        })
+        options.sse.publish("hubUpdated", { kind: "auto_register", projects: autoRegistered.map((r) => r.projectId) })
       }
+
+      await yieldEventLoop()
+      if (isClosed()) return { updated: false, runsPersisted: 0 }
 
       const ignoredPaths = loadIgnoredRepos(options.homeDir)
       const allProjects = options.db
@@ -678,92 +763,93 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
       const observedTaskDispatches: ObservedTaskDispatch[] = []
       const userUploadsBySessionId = new Map<string, ObservedAttachmentRef[]>()
 
-      try {
-        const oc = observeOpenCodeDb(options.opencodeDbPath, {
-          projectIdsByRoot,
-          headShaByProjectId,
-          activeSessionIds: activeOpenCodeSessionIds,
-          existingRunsByUri,
-          includeRawKv: false,
-          previousStat: openCodeStat,
-          sinceMs: openCodeSinceMs !== undefined ? Math.max(0, openCodeSinceMs - 2000) : undefined,
-        })
+      if (openCodeSinceMs === undefined) {
+        const row = options.db.query(
+          `SELECT MAX(last_event_at) AS maxTs FROM execution_run WHERE harness = 'opencode'
+           AND EXISTS (SELECT 1 FROM workflow_loop LIMIT 1) AND EXISTS (SELECT 1 FROM turn_anchor LIMIT 1)
+           AND NOT EXISTS (SELECT 1 FROM execution_run WHERE harness = 'opencode' AND workflow_loop_id IS NULL LIMIT 1)`,
+        ).get() as { maxTs: number | null } | null
+        if (typeof row?.maxTs === "number" && row.maxTs > 60_000) openCodeSinceMs = row.maxTs - 60_000
+      }
+
+      const prevStewardCount = cachedStewardBindingsByKey.size
+      const ocPromise = observeOpenCodeDbOffThread(options.opencodeDbPath, {
+        projectIdsByRoot, headShaByProjectId, activeSessionIds: activeOpenCodeSessionIds,
+        existingRunsByUri, includeRawKv: false, previousStat: openCodeStat,
+        sinceMs: openCodeSinceMs !== undefined ? Math.max(0, openCodeSinceMs - 2000) : undefined,
+      })
+      const agyOpts = (extraGeminiDirs?: readonly string[]) => ({
+        projectIdsByRoot, headShaByProjectId, existingRunsByUri,
+        stewardBindings: [...cachedStewardBindingsByKey.values()],
+        fileCache: antigravityFileCache, yieldEvery: 10,
+        ...(extraGeminiDirs !== undefined ? { geminiDirs: extraGeminiDirs } : options.geminiDirs ? { geminiDirs: options.geminiDirs } : {}),
+        ...(options.stewardAccountsDir ? { stewardAccountsDir: options.stewardAccountsDir } : {}),
+      })
+      const agyPromise = observeAntigravitySourcesAsync(agyOpts())
+      const t3Promise = (async () => {
+        await yieldEventLoop()
+        return observeT3CodeDb(options.t3DbPath, { projectIdsByRoot, headShaByProjectId, includeBatch: false, previousStat: t3Stat })
+      })()
+      const eagerSnapsPromise =
+        openCodeStat === undefined && openCodeSinceMs === undefined
+          ? prepareLiveProjectGitSnapshots(options.db, projects.map((p) => p.project_id))
+          : null
+
+      const [ocResult, agyInitialResult, t3Result] = await Promise.allSettled([ocPromise, agyPromise, t3Promise])
+      if (isClosed()) return { updated: false, runsPersisted: 0 }
+
+      if (ocResult.status === "fulfilled") {
+        const oc = ocResult.value
         if (oc.fileStat) openCodeStat = oc.fileStat
         if (oc.exists && !oc.skippedUnchanged) {
           openCodeSinceMs = Date.now()
           for (const binding of oc.stewardBindings) {
-            setBoundedMapEntry(
-              cachedStewardBindingsByKey,
-              `${binding.hostRunId}\0${binding.foreignSessionId}`,
-              binding,
-              MAX_STEWARD_BINDINGS_CACHE,
-            )
+            setBoundedMapEntry(cachedStewardBindingsByKey, `${binding.hostRunId}\0${binding.foreignSessionId}`, binding, MAX_STEWARD_BINDINGS_CACHE)
           }
           bundles.push(oc)
           if (oc.turnAnchors.length > 0) observedTurnAnchors.push(...oc.turnAnchors)
           if (oc.taskDispatches.length > 0) observedTaskDispatches.push(...oc.taskDispatches)
         }
-      } catch (err) {
-        console.warn(`[hivemind-daemon] OpenCode observer warning: ${err instanceof Error ? err.message : String(err)}`)
+      } else {
+        console.warn(`[hivemind-daemon] OpenCode observer warning: ${ocResult.reason instanceof Error ? ocResult.reason.message : String(ocResult.reason)}`)
       }
 
-      await Bun.sleep(0)
-      if (isClosed()) return { updated: false, runsPersisted: 0 }
-
-      try {
-        const agy = await observeAntigravitySourcesAsync({
-          projectIdsByRoot,
-          headShaByProjectId,
-          existingRunsByUri,
-          stewardBindings: [...cachedStewardBindingsByKey.values()],
-          fileCache: antigravityFileCache,
-          yieldEvery: 10,
-          ...(options.geminiDirs ? { geminiDirs: options.geminiDirs } : {}),
-          ...(options.stewardAccountsDir ? { stewardAccountsDir: options.stewardAccountsDir } : {}),
-        })
-        if (
-          agy.runs.length > 0 ||
-          agy.foreignRunLinks.length > 0 ||
-          agy.compactionEpochs.length > 0 ||
-          agy.turnAnchors.length > 0 ||
-          agy.taskDispatches.length > 0 ||
-          (agy.commandEvents?.length ?? 0) > 0
-        ) {
+      const consumeAgy = (res: PromiseSettledResult<Awaited<ReturnType<typeof observeAntigravitySourcesAsync>>>): void => {
+        if (res.status !== "fulfilled") {
+          console.warn(`[hivemind-daemon] Antigravity observer warning: ${res.reason instanceof Error ? res.reason.message : String(res.reason)}`)
+          return
+        }
+        const agy = res.value
+        if (agy.runs.length > 0 || agy.foreignRunLinks.length > 0 || agy.compactionEpochs.length > 0 || agy.turnAnchors.length > 0 || agy.taskDispatches.length > 0 || (agy.commandEvents?.length ?? 0) > 0) {
           bundles.push(agy)
         }
         if (agy.turnAnchors.length > 0) observedTurnAnchors.push(...agy.turnAnchors)
         if (agy.taskDispatches.length > 0) observedTaskDispatches.push(...agy.taskDispatches)
         for (const [convId, paths] of agy.userUploadsByConversationId) {
           if (paths.length === 0) continue
-          const refs: ObservedAttachmentRef[] = paths.map((p) => ({
-            name: path.basename(p),
-            mime: null,
-            path: p,
-          }))
+          const refs: ObservedAttachmentRef[] = paths.map((p) => ({ name: path.basename(p), mime: null, path: p }))
           userUploadsBySessionId.set(convId, refs)
           const mappedRunId = agy.conversationRunIds.get(convId)
           if (mappedRunId) userUploadsBySessionId.set(mappedRunId, refs)
         }
-      } catch (err) {
-        console.warn(`[hivemind-daemon] Antigravity observer warning: ${err instanceof Error ? err.message : String(err)}`)
+      }
+      consumeAgy(agyInitialResult)
+      if (cachedStewardBindingsByKey.size > prevStewardCount) {
+        await yieldEventLoop()
+        if (isClosed()) return { updated: false, runsPersisted: 0 }
+        try {
+          consumeAgy({ status: "fulfilled", value: await observeAntigravitySourcesAsync(agyOpts([])) })
+        } catch (err) {
+          consumeAgy({ status: "rejected", reason: err })
+        }
       }
 
-      await Bun.sleep(0)
-      if (isClosed()) return { updated: false, runsPersisted: 0 }
-
-      try {
-        const t3 = observeT3CodeDb(options.t3DbPath, {
-          projectIdsByRoot,
-          headShaByProjectId,
-          includeBatch: false,
-          previousStat: t3Stat,
-        })
+      if (t3Result.status === "fulfilled") {
+        const t3 = t3Result.value
         if (t3.fileStat) t3Stat = t3.fileStat
-        if (t3.exists && !t3.skippedUnchanged && t3.runs.length > 0) {
-          bundles.push(t3)
-        }
-      } catch (err) {
-        console.warn(`[hivemind-daemon] T3 observer warning: ${err instanceof Error ? err.message : String(err)}`)
+        if (t3.exists && !t3.skippedUnchanged && t3.runs.length > 0) bundles.push(t3)
+      } else {
+        console.warn(`[hivemind-daemon] T3 observer warning: ${t3Result.reason instanceof Error ? t3Result.reason.message : String(t3Result.reason)}`)
       }
 
       if (isClosed()) return { updated: false, runsPersisted: 0 }
@@ -785,114 +871,107 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
 
       const snapshotsByProjectId =
         observedCommandEvents.length > 0
-          ? await prepareLiveProjectGitSnapshots(
-              options.db,
-              projects.map((p) => p.project_id),
-            )
+          ? eagerSnapsPromise
+            ? await eagerSnapsPromise
+            : await prepareLiveProjectGitSnapshots(options.db, projects.map((p) => p.project_id))
           : new Map<string, LiveProjectGitSnapshot>()
 
       if (isClosed()) return { updated: false, runsPersisted: 0 }
 
-      const { runsPersisted, receiptsPersisted, orphansReconciled, distilledCount, handoffsStaged, affectedProjectIds } =
-        await options.runSerialWrite(() => {
-          if (isClosed()) {
-            return {
-              runsPersisted: 0,
-              receiptsPersisted: 0,
-              orphansReconciled: 0,
-              distilledCount: 0,
-              handoffsStaged: 0,
-              affectedProjectIds: [] as readonly string[],
+      let runsPersisted = 0
+      for (const bundle of bundles) {
+        if (bundle.runs.length > 250) {
+          for (let i = 0; i < bundle.runs.length; i += 250) {
+            if (isClosed()) return { updated: false, runsPersisted: 0 }
+            const isLast = i + 250 >= bundle.runs.length
+            const sliceBundle: ObservedRunBundle = {
+              ...bundle,
+              runs: bundle.runs.slice(i, i + 250),
+              foreignRunLinks: isLast ? bundle.foreignRunLinks : [],
+              compactionEpochs: isLast ? bundle.compactionEpochs : [],
+              graphEdges: isLast ? bundle.graphEdges : [],
             }
+            runsPersisted += await options.runSerialWrite(() => (isClosed() ? 0 : persistObservedBundles(options.db, [sliceBundle], persistedRunDigestById)))
+            await yieldEventLoop()
           }
-          const runsCount = bundles.length > 0 ? persistObservedBundles(options.db, bundles, persistedRunDigestById) : 0
+        } else {
+          if (isClosed()) return { updated: false, runsPersisted: 0 }
+          runsPersisted += await options.runSerialWrite(() => (isClosed() ? 0 : persistObservedBundles(options.db, [bundle], persistedRunDigestById)))
+          await yieldEventLoop()
+        }
+      }
+      const { receiptsPersisted, orphansReconciled } =
+        await options.runSerialWrite(() => {
+          if (isClosed()) return { receiptsPersisted: 0, orphansReconciled: 0 }
           const orphans = reconcileOrphanRunningRunsInTx(options.db, Date.now(), refreshedActiveRunIds)
           const rcptRes = observedCommandEvents.length > 0
             ? persistObservedCommandEventsInTx(options.db, observedCommandEvents, snapshotsByProjectId)
             : { receiptsPersisted: 0, patternsSynthesized: 0 }
-          const distilled = distillEngineBInTx(options.db, options.homeDir, {
-            turnAnchors: observedTurnAnchors,
-            taskDispatches: observedTaskDispatches,
-            commandEvents: observedCommandEvents,
-            userUploadsBySessionId,
-            snapshotsByProjectId,
-          })
-          for (const projId of distilled.affectedProjectIds) {
-            const root = projects.find((p) => p.project_id === projId)?.canonical_root
-            if (root) refreshEngineBProjectViews(options.db, options.homeDir, projId, root, false)
-          }
-          const palaceRefreshIds = new Set<string>(distilled.affectedProjectIds)
-          for (const reg of autoRegistered) palaceRefreshIds.add(reg.projectId)
-          if (shouldRunMaintenance) {
-            for (const p of projects) palaceRefreshIds.add(p.project_id)
-          }
-          for (const projId of palaceRefreshIds) {
-            refreshPalaceProject(projId, true)
-          }
-          if (shouldRunMaintenance) runStoreMaintenance(options.db)
-          return {
-            runsPersisted: runsCount,
-            receiptsPersisted: rcptRes.receiptsPersisted,
-            orphansReconciled: orphans,
-            distilledCount: distilled.distilledCount,
-            handoffsStaged: distilled.handoffsStaged,
-            affectedProjectIds: distilled.affectedProjectIds,
-          }
+          return { receiptsPersisted: rcptRes.receiptsPersisted, orphansReconciled: orphans }
         })
-      const updated =
-        autoRegistered.length > 0 ||
-        runsPersisted > 0 ||
-        receiptsPersisted > 0 ||
-        orphansReconciled > 0 ||
-        distilledCount > 0 ||
-        handoffsStaged > 0
-      if (updated) {
-        options.sse.publish("hubUpdated", {
-          kind: "observer_poll",
-          runsPersisted,
-          receiptsPersisted,
-          orphansReconciled,
-          distilledCount,
-          handoffsStaged,
-          affectedProjectIds,
-        })
-      }
-      const vecDb = resolveVecDb()
-      if (vecDb && !isClosed()) {
-        const embedder = await getEmbedder()
-        const embedRes = await processPendingEmbeddingsBatch(options.db, vecDb, embedder, { batchSize: 8 })
-        if (!isClosed() && embedRes.embedded > 0) {
-          await options.runSerialWrite(() => {
-            if (!isClosed()) mineDualMemoryTunnels(options.db, vecDb)
-          })
+      await yieldEventLoop()
+      if (isClosed()) return { updated: false, runsPersisted: 0 }
+
+      let distilledCount = 0
+      let handoffsStaged = 0
+      const affectedProjectIds: string[] = []
+      const autoRegProjectIds = new Set(autoRegistered.map((r) => r.projectId))
+
+      for (const proj of projects) {
+        if (isClosed()) return { updated: false, runsPersisted: 0 }
+        const distilled = await distillEngineBProjectAsync(
+          options.db, options.homeDir, proj.project_id,
+          { turnAnchors: observedTurnAnchors, taskDispatches: observedTaskDispatches, commandEvents: observedCommandEvents, userUploadsBySessionId, snapshotsByProjectId, projectId: proj.project_id, indexCommitsOffThread },
+          options.runSerialWrite, yieldEventLoop, isClosed,
+        )
+        distilledCount += distilled.distilledCount
+        handoffsStaged += distilled.handoffsStaged
+        const wasAffected = distilled.affectedProjectIds.includes(proj.project_id)
+        if (wasAffected) affectedProjectIds.push(proj.project_id)
+        await yieldEventLoop()
+        if (isClosed()) return { updated: false, runsPersisted: 0 }
+        if (wasAffected) {
+          await refreshViewsAsync(proj.project_id, proj.canonical_root)
+          await yieldEventLoop()
+          if (isClosed()) return { updated: false, runsPersisted: 0 }
+        }
+        if (wasAffected || autoRegProjectIds.has(proj.project_id) || shouldRunMaintenance) {
+          await refreshPalaceProjectAsync(proj.project_id, false)
+          await yieldEventLoop()
+          if (isClosed()) return { updated: false, runsPersisted: 0 }
         }
       }
+      if ((affectedProjectIds.length > 0 || autoRegistered.length > 0 || shouldRunMaintenance) && !isClosed()) {
+        await options.runSerialWrite(() => { if (!isClosed()) mineDualMemoryTunnels(options.db, resolveVecDb()) })
+        await yieldEventLoop()
+      }
+      if (shouldRunMaintenance && !isClosed()) {
+        await options.runSerialWrite(() => { if (!isClosed()) runStoreMaintenance(options.db) })
+        await yieldEventLoop()
+      }
+      const updated = autoRegistered.length > 0 || runsPersisted > 0 || receiptsPersisted > 0 || orphansReconciled > 0 || distilledCount > 0 || handoffsStaged > 0
+      if (updated) options.sse.publish("hubUpdated", { kind: "observer_poll", runsPersisted, receiptsPersisted, orphansReconciled, distilledCount, handoffsStaged, affectedProjectIds })
+      const vecDb = resolveVecDb()
+      if (vecDb && !isClosed()) {
+        const embedRes = await processPendingEmbeddingsBatch(options.db, vecDb, await getEmbedder(), { batchSize: 8 })
+        if (!isClosed() && embedRes.embedded > 0) await options.runSerialWrite(() => { if (!isClosed()) mineDualMemoryTunnels(options.db, vecDb) })
+      }
       return { updated, runsPersisted }
-    } finally {
-      observerInFlight = false
-    }
+    } finally { observerInFlight = false }
   }
-
   syncWatchedProjects()
   const intervalMs = Math.max(250, Math.trunc(options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS))
-  observerTimer = setInterval(() => {
-    void pollObserversNow()
-  }, intervalMs)
+  observerTimer = setInterval(() => { void pollObserversNow() }, intervalMs)
   observerTimer.unref?.()
-
   return {
-    ensureWatched,
-    syncWatchedProjects,
-    pollObserversNow,
+    ensureWatched, syncWatchedProjects, pollObserversNow,
     stop(): void {
       if (stopped) return
       stopped = true
-      if (observerTimer) {
-        clearInterval(observerTimer)
-        observerTimer = null
-      }
+      if (observerTimer) { clearInterval(observerTimer); observerTimer = null }
       for (const watcher of watchers.values()) watcher.close()
       watchers.clear()
+      terminateOpenCodeWorker()
       if (options.vecDb === undefined) closeDaemonVectorDb(options.db)
     },
   }

@@ -145,6 +145,17 @@ export function evaluateProjectRunsStaleness(
     batchBySha.set(row.commit_sha, row)
     if (row.is_reachable === 1) reachableBatches.push(row)
   }
+  reachableBatches.sort((a, b) => a.seq_order - b.seq_order)
+  const findFirstSeqGreaterThan = (targetSeq: number): number => {
+    let lo = 0
+    let hi = reachableBatches.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (reachableBatches[mid]!.seq_order <= targetSeq) lo = mid + 1
+      else hi = mid
+    }
+    return lo
+  }
 
   const headSha = input.currentHeadSha?.trim() || null
   const headBatch = headSha ? (batchBySha.get(headSha) ?? null) : null
@@ -199,9 +210,9 @@ export function evaluateProjectRunsStaleness(
     if (anchor && headSha && anchor !== headSha) {
       if (anchorBatch && headBatch) {
         if (headBatch.seq_order > anchorBatch.seq_order) {
-          const newer = reachableBatches.filter(
-            (b) => b.seq_order > anchorBatch.seq_order && b.seq_order <= headBatch.seq_order,
-          )
+          const startIdx = findFirstSeqGreaterThan(anchorBatch.seq_order)
+          const endIdx = findFirstSeqGreaterThan(headBatch.seq_order)
+          const newer = reachableBatches.slice(startIdx, endIdx)
           newerCommits = newer.length
           newerShas = newer.map((b) => b.commit_sha)
           for (const sha of newerShas) allNeededShas.add(sha)
@@ -233,15 +244,40 @@ export function evaluateProjectRunsStaleness(
     }
   }
 
+  const materialOwnersByPath = new Map<string, Set<string | null>>()
+  for (const delta of deltas) {
+    if (delta.materiality !== "material") continue
+    let owners = materialOwnersByPath.get(delta.rel_path)
+    if (!owners) {
+      owners = new Set<string | null>()
+      materialOwnersByPath.set(delta.rel_path, owners)
+    }
+    owners.add(delta.attributing_run_id)
+  }
+  const sharedExternalDeltaPaths: string[] = []
+  const singleOwnerDeltaPaths = new Map<string, string[]>()
+  for (const [relPath, owners] of materialOwnersByPath) {
+    if (owners.size === 1) {
+      const onlyOwner = owners.values().next().value ?? null
+      if (onlyOwner) {
+        const list = singleOwnerDeltaPaths.get(onlyOwner) ?? []
+        list.push(relPath)
+        singleOwnerDeltaPaths.set(onlyOwner, list)
+        continue
+      }
+    }
+    sharedExternalDeltaPaths.push(relPath)
+  }
+
   for (const run of input.runs) {
     const meta = runMeta.get(run.run_id)!
-    const externallyChanged = new Set<string>()
+    const externallyChanged = new Set<string>(sharedExternalDeltaPaths)
     for (const sha of meta.newerShas) {
       for (const relPath of committedPathsBySha.get(sha) ?? []) externallyChanged.add(relPath)
     }
-    for (const delta of deltas) {
-      if (delta.materiality === "material" && delta.attributing_run_id !== run.run_id) {
-        externallyChanged.add(delta.rel_path)
+    for (const [ownerId, paths] of singleOwnerDeltaPaths) {
+      if (ownerId !== run.run_id) {
+        for (const relPath of paths) externallyChanged.add(relPath)
       }
     }
     const superseded =
@@ -318,14 +354,24 @@ export function evaluateEcosystemStaleness(
   const workstreamById = new Map(workstreams.map((w) => [w.workstream_id, w]))
   const moduleById = new Map(modules.map((m) => [m.module_id, m]))
 
+  const dispatchesByRunId = new Map<string, TaskDispatchRecord[]>()
+  for (const d of dispatches) {
+    const pArr = dispatchesByRunId.get(d.parent_run_id) ?? []
+    pArr.push(d)
+    dispatchesByRunId.set(d.parent_run_id, pArr)
+    if (d.child_run_id && d.child_run_id !== d.parent_run_id) {
+      const cArr = dispatchesByRunId.get(d.child_run_id) ?? []
+      cArr.push(d)
+      dispatchesByRunId.set(d.child_run_id, cArr)
+    }
+  }
+
   const activeWriters = runs
     .filter((r) => ACTIVE_RUN_STATUSES.has(r.status))
     .map((r) => ({
       runId: r.run_id,
       worktreeId: r.worktree_id,
-      scopePaths: dispatches
-        .filter((d) => d.parent_run_id === r.run_id || d.child_run_id === r.run_id)
-        .flatMap((d) => safeParsePaths(d.scope_paths_json)),
+      scopePaths: (dispatchesByRunId.get(r.run_id) ?? []).flatMap((d) => safeParsePaths(d.scope_paths_json)),
       moduleIds: [] as string[],
     }))
 
@@ -458,6 +504,21 @@ export function evaluateEcosystemStaleness(
         concurrentWriters: activeWriters.length >= 2 ? activeWriters : undefined,
       }),
     )
+  }
+
+  const activeLoopsByWs = new Map<string, WorkflowLoopRecord[]>()
+  for (const loop of loops) {
+    if (!loop.workstream_id || loop.exit_gate_status === "closed") continue
+    const arr = activeLoopsByWs.get(loop.workstream_id) ?? []
+    arr.push(loop)
+    activeLoopsByWs.set(loop.workstream_id, arr)
+  }
+  const activeArtifactsByWs = new Map<string, LivingArtifactRecord[]>()
+  for (const art of artifacts) {
+    if (!art.workstream_id || art.lifecycle_status === "archived" || art.lifecycle_status === "superseded") continue
+    const arr = activeArtifactsByWs.get(art.workstream_id) ?? []
+    arr.push(art)
+    activeArtifactsByWs.set(art.workstream_id, arr)
   }
 
   const maxIterations = Math.max(4, artifacts.length + loops.length + workstreams.length + 2)
@@ -593,17 +654,13 @@ export function evaluateEcosystemStaleness(
         }
       }
       if (ws.status !== "done" && ws.status !== "superseded") {
-        for (const loop of loops) {
-          if (loop.workstream_id === id && loop.exit_gate_status !== "closed") {
-            const le = loopEval.get(loop.workflow_loop_id)!
-            bump(workstreamEval, id, le.verdict === "SUPERSEDED" ? "VALID" : le.verdict, le.conflict, `Active loop ${loop.workflow_loop_id} state.`)
-          }
+        for (const loop of activeLoopsByWs.get(id) ?? []) {
+          const le = loopEval.get(loop.workflow_loop_id)!
+          bump(workstreamEval, id, le.verdict === "SUPERSEDED" ? "VALID" : le.verdict, le.conflict, `Active loop ${loop.workflow_loop_id} state.`)
         }
-        for (const art of artifacts) {
-          if (art.workstream_id === id && art.lifecycle_status !== "archived" && art.lifecycle_status !== "superseded") {
-            const ae = artifactEval.get(art.artifact_id)!
-            bump(workstreamEval, id, ae.verdict === "SUPERSEDED" ? "VALID" : ae.verdict, ae.conflict, `Linked artifact ${art.artifact_id} state.`)
-          }
+        for (const art of activeArtifactsByWs.get(id) ?? []) {
+          const ae = artifactEval.get(art.artifact_id)!
+          bump(workstreamEval, id, ae.verdict === "SUPERSEDED" ? "VALID" : ae.verdict, ae.conflict, `Linked artifact ${art.artifact_id} state.`)
         }
       }
     }

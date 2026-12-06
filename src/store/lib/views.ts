@@ -191,8 +191,15 @@ export function resolveProjectAttachmentsDir(homeDirInput: string | undefined, p
 }
 
 function writeFileAtomic(dstPath: string, content: string | Uint8Array): void {
+  if (typeof content === "string" && existsSync(dstPath)) {
+    try {
+      if (readFileSync(dstPath, "utf8") === content) return
+    } catch {
+      // intentional: fall through to atomic rewrite when existing file cannot be read
+    }
+  }
   const dir = path.dirname(dstPath)
-  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 })
   const tmpPath = path.join(dir, `.${path.basename(dstPath)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
   try {
     writeFileSync(tmpPath, content, typeof content === "string" ? { encoding: "utf8", mode: 0o600 } : { mode: 0o600 })

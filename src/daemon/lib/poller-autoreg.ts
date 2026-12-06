@@ -601,9 +601,26 @@ export function persistObservedBundles(
 
   let persisted = 0
   runImmediate(db, () => {
-    const knownRunIds = new Set(
-      (db.query("SELECT run_id FROM execution_run").all() as Array<{ run_id: string }>).map((r) => r.run_id),
-    )
+    const existingRunRows = db
+      .query(
+        "SELECT run_id, status, step_count, tok_in, tok_out, last_event_at, title, model_ref, end_head_sha, parent_run_id, supersedes_run_id, worktree_id FROM execution_run",
+      )
+      .all() as Array<{
+      run_id: string
+      status: string
+      step_count: number
+      tok_in: number
+      tok_out: number
+      last_event_at: number
+      title: string
+      model_ref: string | null
+      end_head_sha: string | null
+      parent_run_id: string | null
+      supersedes_run_id: string | null
+      worktree_id: string | null
+    }>
+    const knownRunIds = new Set(existingRunRows.map((r) => r.run_id))
+    const existingRunRowById = new Map(existingRunRows.map((r) => [r.run_id, r]))
     const knownWorktreeIds = new Set(
       (db.query("SELECT worktree_id FROM worktree").all() as Array<{ worktree_id: string }>).map((r) => r.worktree_id),
     )
@@ -627,8 +644,31 @@ export function persistObservedBundles(
         worktree_id: worktreeId,
       }
       const fp = computeRunFingerprint(run)
-      if (knownRunIds.has(run.run_id) && persistedRunDigestById?.get(run.run_id) === fp) {
-        continue
+      if (knownRunIds.has(run.run_id)) {
+        if (persistedRunDigestById?.get(run.run_id) === fp) {
+          continue
+        }
+        const prevRow = existingRunRowById.get(run.run_id)
+        if (
+          prevRow &&
+          prevRow.status === run.status &&
+          prevRow.step_count === run.step_count &&
+          prevRow.tok_in === run.tok_in &&
+          prevRow.tok_out === run.tok_out &&
+          prevRow.last_event_at === run.last_active_at &&
+          prevRow.title === run.title &&
+          (prevRow.model_ref ?? null) === (run.model_ref ?? null) &&
+          (prevRow.parent_run_id ?? null) === (run.parent_run_id ?? null) &&
+          (prevRow.supersedes_run_id ?? null) === (run.supersedes_run_id ?? null) &&
+          (prevRow.worktree_id ?? null) === (run.worktree_id ?? null) &&
+          ((prevRow.end_head_sha ?? null) === (run.last_head_sha ?? null) ||
+            (prevRow.end_head_sha !== null && run.last_active_at <= prevRow.last_event_at))
+        ) {
+          if (persistedRunDigestById) {
+            setBoundedMapEntry(persistedRunDigestById, run.run_id, fp, MAX_PERSISTED_RUN_DIGESTS)
+          }
+          continue
+        }
       }
       upsertExecutionRun(db, run)
       knownRunIds.add(run.run_id)
@@ -638,24 +678,56 @@ export function persistObservedBundles(
       persisted += 1
     }
 
-    for (const link of allLinks) {
-      if (knownRunIds.has(link.host_run_id) && knownRunIds.has(link.foreign_run_id)) {
+    if (allLinks.length > 0) {
+      const existingLinks = new Map<string, number>(
+        (
+          db.query("SELECT host_run_id, foreign_run_id, last_verified_at FROM foreign_run_link").all() as Array<{
+            host_run_id: string
+            foreign_run_id: string
+            last_verified_at: number
+          }>
+        ).map((l) => [`${l.host_run_id}\0${l.foreign_run_id}`, l.last_verified_at]),
+      )
+      for (const link of allLinks) {
+        if (!knownRunIds.has(link.host_run_id) || !knownRunIds.has(link.foreign_run_id)) continue
+        const prevVerified = existingLinks.get(`${link.host_run_id}\0${link.foreign_run_id}`)
+        if (prevVerified !== undefined && prevVerified >= link.observed_at) continue
         upsertForeignRunLink(db, link)
       }
     }
-    for (const ep of allEpochs) {
-      if (knownRunIds.has(ep.run_id)) {
+    if (allEpochs.length > 0) {
+      const existingEpochIds = new Set(
+        (db.query("SELECT epoch_id FROM compaction_epoch").all() as Array<{ epoch_id: string }>).map(
+          (e) => e.epoch_id,
+        ),
+      )
+      for (const ep of allEpochs) {
+        if (!knownRunIds.has(ep.run_id) || existingEpochIds.has(ep.epoch_id)) continue
         upsertCompactionEpoch(db, ep)
+        existingEpochIds.add(ep.epoch_id)
       }
     }
-    const isRegisteredEdgeEndpoint = (id: string): boolean => {
-      if (id.startsWith("run_")) return knownRunIds.has(id)
-      if (id.startsWith("prj_")) return registeredProjects.has(id)
-      return knownRunIds.has(id) || registeredProjects.has(id)
-    }
-    for (const edge of allEdges) {
-      if (isRegisteredEdgeEndpoint(edge.src_id) && isRegisteredEdgeEndpoint(edge.dst_id)) {
+    if (allEdges.length > 0) {
+      const isRegisteredEdgeEndpoint = (id: string): boolean => {
+        if (id.startsWith("run_")) return knownRunIds.has(id)
+        if (id.startsWith("prj_")) return registeredProjects.has(id)
+        return knownRunIds.has(id) || registeredProjects.has(id)
+      }
+      const existingGraphEdges = new Set(
+        (
+          db.query("SELECT src_id, dst_id, edge_kind FROM ecosystem_edge WHERE valid_to IS NULL").all() as Array<{
+            src_id: string
+            dst_id: string
+            edge_kind: string
+          }>
+        ).map((e) => `${e.src_id}\0${e.dst_id}\0${e.edge_kind}`),
+      )
+      for (const edge of allEdges) {
+        if (!isRegisteredEdgeEndpoint(edge.src_id) || !isRegisteredEdgeEndpoint(edge.dst_id)) continue
+        const key = `${edge.src_id}\0${edge.dst_id}\0${edge.edge_kind}`
+        if (existingGraphEdges.has(key)) continue
         upsertGraphEdge(db, edge)
+        existingGraphEdges.add(key)
       }
     }
   })
