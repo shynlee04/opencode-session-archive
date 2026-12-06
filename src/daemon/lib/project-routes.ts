@@ -167,18 +167,40 @@ export async function buildProjectsSummary(db: Database): Promise<Array<Record<s
          FROM worktree WHERE project_id = ?`,
       )
       .get(proj.project_id) as { material?: number; noise?: number } | null
-    const latestReceipt = db
-      .query("SELECT * FROM verification_receipt WHERE project_id = ? ORDER BY executed_at DESC LIMIT 1")
-      .get(proj.project_id) as VerificationReceiptRecord | null
+    const rawLatestReceipt = db
+      .query("SELECT * FROM verification_receipt WHERE project_id = ? ORDER BY completed_at DESC LIMIT 1")
+      .get(proj.project_id) as Record<string, unknown> | null
+    const latestReceipt: VerificationReceiptRecord | null = rawLatestReceipt
+      ? {
+          ...(rawLatestReceipt as unknown as VerificationReceiptRecord),
+          work_unit_id: (rawLatestReceipt.workstream_id as string | null | undefined) ?? null,
+          executed_at: Number(rawLatestReceipt.completed_at ?? rawLatestReceipt.executed_at ?? 0),
+        }
+      : null
 
-    const visibleRuns = db
+    const visibleRunRows = db
       .query(
         `SELECT * FROM execution_run
          WHERE project_id = ?
            AND NOT EXISTS (SELECT 1 FROM foreign_run_link fl WHERE fl.foreign_run_id = execution_run.run_id)
-         ORDER BY last_active_at DESC LIMIT 40`,
+         ORDER BY last_event_at DESC LIMIT 40`,
       )
-      .all(proj.project_id) as ExecutionRunRecord[]
+      .all(proj.project_id) as Array<Record<string, unknown>>
+    const visibleRuns: ExecutionRunRecord[] = visibleRunRows.map((row) => ({
+      ...(row as unknown as ExecutionRunRecord),
+      work_unit_id: (row.workstream_id as string | null | undefined) ?? null,
+      last_head_sha: (row.end_head_sha as string | null | undefined) ?? null,
+      started_at: Number(row.active_started_at || row.created_at || 0),
+      last_active_at: Number(row.last_event_at ?? 0),
+    }))
+    const projectEpochs = (
+      db
+        .query("SELECT * FROM compaction_epoch WHERE project_id = ? ORDER BY ended_at DESC LIMIT 40")
+        .all(proj.project_id) as Array<Record<string, unknown>>
+    ).map((row) => ({
+      ...(row as unknown as CompactionEpochRecord),
+      created_at: Number(row.ended_at ?? row.started_at ?? 0),
+    }))
 
     let liveHead = proj.last_head_sha
     let effectiveReceipt: VerificationReceiptRecord | null = latestReceipt
@@ -213,6 +235,7 @@ export async function buildProjectsSummary(db: Database): Promise<Array<Record<s
       projectId: proj.project_id,
       currentHeadSha: liveHead,
       runs: visibleRuns,
+      epochs: projectEpochs,
     })
     const worstStalenessVerdict = worstVerdictFromMap(stalenessByRun.values())
 
@@ -239,9 +262,14 @@ export async function buildProjectsSummary(db: Database): Promise<Array<Record<s
 export async function handleGetHub(ctx: DaemonRouterContext, projectId: string): Promise<Response> {
   const project = resolveProjectByIdOrThrow(ctx.db, projectId)
   const snap = queryHubSnapshot(ctx.db, { projectId })
-  const epochs = ctx.db
-    .query("SELECT * FROM compaction_epoch WHERE project_id = ? ORDER BY created_at DESC LIMIT 40")
-    .all(projectId) as CompactionEpochRecord[]
+  const epochs = (
+    ctx.db
+      .query("SELECT * FROM compaction_epoch WHERE project_id = ? ORDER BY ended_at DESC LIMIT 40")
+      .all(projectId) as Array<Record<string, unknown>>
+  ).map((row) => ({
+    ...(row as unknown as CompactionEpochRecord),
+    created_at: Number(row.ended_at ?? row.started_at ?? 0),
+  }))
 
   const linkedForeignIds = new Set<string>()
   const foreignByHost = new Map<string, Array<{ foreign_run_id: string; harness: string; link_kind: string }>>()
@@ -420,8 +448,9 @@ export async function handlePostInit(
     worktrees: scan.worktrees.length,
     commits_indexed: scan.commitBatches.length,
     modules: scan.modules.length,
+    living_artifacts: scan.livingArtifacts.length,
     cochange_edges: scan.cochangeEdges.length,
-    repo_docs: scan.docs.length,
+    repo_docs: scan.docs.length || scan.livingArtifacts.length,
     deltas: scan.deltas.length,
   })
 }
@@ -491,14 +520,18 @@ export async function handlePostHandoff(
   const sourceRunId = typeof body.source_run_id === "string" && body.source_run_id.trim() ? body.source_run_id.trim() : null
   const goal = typeof body.goal === "string" && body.goal.trim() ? body.goal.trim() : `Continue work on ${project.name}`
   const requestedWorkUnitId =
-    typeof body.work_unit_id === "string" && body.work_unit_id.trim() ? body.work_unit_id.trim() : null
+    typeof body.workstream_id === "string" && body.workstream_id.trim()
+      ? body.workstream_id.trim()
+      : typeof body.work_unit_id === "string" && body.work_unit_id.trim()
+        ? body.work_unit_id.trim()
+        : null
   if (requestedWorkUnitId) {
     const wu = ctx.db
-      .query("SELECT work_unit_id FROM work_unit WHERE work_unit_id = ? AND project_id = ?")
+      .query("SELECT workstream_id FROM workstream WHERE workstream_id = ? AND project_id = ?")
       .get(requestedWorkUnitId, project.project_id)
     if (!wu) {
       throw new ValidationError(
-        `Unknown work_unit_id "${requestedWorkUnitId}" for project ${project.project_id}`,
+        `Unknown workstream_id "${requestedWorkUnitId}" for project ${project.project_id}`,
         "work_unit_id",
       )
     }
@@ -531,11 +564,18 @@ export async function handlePostHandoff(
 
   let successorRunId: string | null = null
   if (sourceRunId && body.create_successor_run !== false) {
-    const sourceRun = ctx.db
+    const sourceRunRaw = ctx.db
       .query("SELECT * FROM execution_run WHERE run_id = ? AND project_id = ?")
-      .get(sourceRunId, project.project_id) as ExecutionRunRecord | null
-    if (!sourceRun) {
+      .get(sourceRunId, project.project_id) as Record<string, unknown> | null
+    if (!sourceRunRaw) {
       throw new ValidationError(`Unknown source_run_id "${sourceRunId}" for project ${project.project_id}`, "source_run_id")
+    }
+    const sourceRun: ExecutionRunRecord = {
+      ...(sourceRunRaw as unknown as ExecutionRunRecord),
+      work_unit_id: (sourceRunRaw.workstream_id as string | null | undefined) ?? null,
+      last_head_sha: (sourceRunRaw.end_head_sha as string | null | undefined) ?? null,
+      started_at: Number(sourceRunRaw.active_started_at || sourceRunRaw.created_at || 0),
+      last_active_at: Number(sourceRunRaw.last_event_at ?? 0),
     }
     const now = Date.now()
     successorRunId =
@@ -605,23 +645,43 @@ export async function handlePostAutoSplit(
 
   const requestedRunId = typeof body.run_id === "string" && body.run_id.trim() ? body.run_id.trim() : null
   const linkedForeignIds = new Set(snap.foreignRunLinks.map((fl) => fl.foreign_run_id))
-  const targetRun = requestedRunId
+  const rawRequestedRun = requestedRunId
     ? (ctx.db
         .query("SELECT * FROM execution_run WHERE run_id = ? AND project_id = ?")
-        .get(requestedRunId, project.project_id) as ExecutionRunRecord | null)
-    : (snap.runs.find(
-        (r) =>
-          !linkedForeignIds.has(r.run_id) &&
-          (r.status === "running" || r.status === "waiting_human" || r.status === "compacting"),
-      ) ?? null)
+        .get(requestedRunId, project.project_id) as Record<string, unknown> | null)
+    : null
+  const targetRun: ExecutionRunRecord | null = rawRequestedRun
+    ? {
+        ...(rawRequestedRun as unknown as ExecutionRunRecord),
+        work_unit_id: (rawRequestedRun.workstream_id as string | null | undefined) ?? null,
+        last_head_sha: (rawRequestedRun.end_head_sha as string | null | undefined) ?? null,
+        started_at: Number(rawRequestedRun.active_started_at || rawRequestedRun.created_at || 0),
+        last_active_at: Number(rawRequestedRun.last_event_at ?? 0),
+      }
+    : !requestedRunId
+      ? (snap.runs.find(
+          (r) =>
+            !linkedForeignIds.has(r.run_id) &&
+            (r.status === "running" || r.status === "waiting_human" || r.status === "compacting"),
+        ) ?? null)
+      : null
 
   let derivedNewerCommits: number | undefined
   let derivedExternalOverlapRatio: number | undefined
   if (targetRun) {
+    const autoSplitEpochs = (
+      ctx.db
+        .query("SELECT * FROM compaction_epoch WHERE project_id = ? ORDER BY ended_at DESC LIMIT 40")
+        .all(project.project_id) as Array<Record<string, unknown>>
+    ).map((row) => ({
+      ...(row as unknown as CompactionEpochRecord),
+      created_at: Number(row.ended_at ?? row.started_at ?? 0),
+    }))
     const stalenessMap = evaluateProjectRunsStaleness(ctx.db, {
       projectId: project.project_id,
       currentHeadSha: typeof body.headSha === "string" ? body.headSha : project.last_head_sha,
       runs: [targetRun],
+      epochs: autoSplitEpochs,
       deltas: snap.deltas,
     })
     const evalRes = stalenessMap.get(targetRun.run_id)

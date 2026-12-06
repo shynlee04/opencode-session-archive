@@ -1,49 +1,64 @@
-import { existsSync, lstatSync, readFileSync } from "node:fs"
+import { lstatSync, readFileSync } from "node:fs"
 import path from "node:path"
 import {
   NotAGitRepoError,
+  isExcludedNoisePath,
   mintModuleId,
   normalizeRepoPath,
-  type ModuleKind,
   type ModuleNodeRecord,
 } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
+import {
+  DOCKERFILE_RE,
+  MANIFEST_PRIORITY,
+  TF_FILE_RE,
+  WORKFLOW_YAML_RE,
+  expandWorkspaceDirs,
+  inferModuleKind,
+  matchOwnerHint,
+  parseCodeowners,
+  parseManifestDetails,
+} from "./module-manifests.ts"
 
 export interface ScanModulesOptions {
   readonly repoRoot: string
   readonly projectId: string
   readonly headSha?: string | null
   readonly trackedFiles?: readonly string[]
+  readonly nowMs?: number
 }
 
-const MANIFEST_NAMES = new Set([
-  "package.json",
-  "Cargo.toml",
-  "pyproject.toml",
-  "setup.py",
-  "go.mod",
-  "pom.xml",
-  "build.gradle",
-  "build.gradle.kts",
-  "Gemfile",
-  "Package.swift",
-  "composer.json",
-  "mix.exs",
-  "Makefile",
-  "CMakeLists.txt",
-  "BUILD.bazel",
-])
+export type ScannedModuleNode = ModuleNodeRecord & {
+  readonly parent_module_id: string | null
+  readonly contract_fingerprint: string | null
+  readonly valid_from: number
+  readonly valid_to: number | null
+  readonly duration_ms: number
+  readonly last_scan_duration_ms: number
+  readonly updated_at: number
+}
+
+const TIER_B_ROOTS = new Set(["src", "packages", "services", "apps", "internal"])
 
 const EXT_TO_LANG: Readonly<Record<string, string>> = {
   ".ts": "typescript",
   ".tsx": "typescript",
+  ".mts": "typescript",
+  ".cts": "typescript",
   ".js": "javascript",
   ".jsx": "javascript",
+  ".mjs": "javascript",
+  ".cjs": "javascript",
   ".rs": "rust",
   ".py": "python",
   ".go": "go",
   ".java": "java",
   ".kt": "kotlin",
+  ".kts": "kotlin",
+  ".sql": "sql",
+  ".tf": "terraform",
+  ".yml": "yaml",
+  ".yaml": "yaml",
   ".rb": "ruby",
   ".swift": "swift",
   ".php": "php",
@@ -65,109 +80,85 @@ export function listTrackedRepoFiles(repoRoot: string): string[] {
     .filter(Boolean)
 }
 
-function parseCodeowners(repoRoot: string): Array<{ pattern: string; owner: string }> {
-  const rules: Array<{ pattern: string; owner: string }> = []
-  for (const rel of [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"]) {
-    const abs = path.join(repoRoot, rel)
-    if (!existsSync(abs)) continue
-    try {
-      for (const rawLine of readFileSync(abs, "utf8").split(/\r?\n/)) {
-        const line = rawLine.trim()
-        if (!line || line.startsWith("#")) continue
-        const parts = line.split(/\s+/)
-        if (parts.length >= 2) {
-          rules.push({ pattern: parts[0]!.replace(/^\/+/, "").replace(/\/+$/, ""), owner: parts.slice(1).join(" ") })
-        }
+export function resolveOwningModule<T extends Pick<ModuleNodeRecord, "module_id" | "root_path">>(
+  relPath: string,
+  modules: readonly T[],
+): T | null {
+  const norm = normalizeRepoPath(relPath)
+  if (!norm) return null
+  let best: T | null = null
+  let bestLen = -1
+  for (const mod of modules) {
+    if (mod.root_path === ".") {
+      if (bestLen < 0) {
+        best = mod
+        bestLen = 0
       }
-      break
-    } catch {
-      // intentional: unreadable CODEOWNERS falls back to empty owner hints
+      continue
+    }
+    if (norm === mod.root_path || norm.startsWith(`${mod.root_path}/`)) {
+      if (mod.root_path.length > bestLen) {
+        best = mod
+        bestLen = mod.root_path.length
+      }
     }
   }
-  return rules
+  return best
 }
 
-function matchOwnerHint(rootPath: string, rules: ReadonlyArray<{ pattern: string; owner: string }>): string | null {
-  const norm = rootPath === "." ? "" : rootPath.replace(/\/+$/, "")
-  for (let i = rules.length - 1; i >= 0; i -= 1) {
-    const rule = rules[i]!
-    const pat = rule.pattern.replace(/\*+$/, "").replace(/\/+$/, "")
-    if (!pat && norm === "") return rule.owner
-    if (pat && (norm === pat || norm.startsWith(`${pat}/`) || pat.startsWith(`${norm}/`))) return rule.owner
-  }
-  return null
-}
-
-function inferModuleKind(rootPath: string, manifestName: string, rawManifest: string): ModuleKind {
-  if (manifestName === "package.json" && /"workspaces"\s*:/.test(rawManifest)) return "workspace"
-  if (manifestName === "Cargo.toml" && /\[workspace\]/.test(rawManifest)) return "workspace"
-  if (/^(?:apps?)\//.test(rootPath)) return "app"
-  if (/^(?:services?)\//.test(rootPath)) return "service"
-  if (/^(?:shared|common|libs?)\//.test(rootPath)) return "shared"
-  if (/^(?:infra|deploy|k8s|terraform)\//.test(rootPath)) return "infra"
-  if (/^(?:src\/[^/]+|domains?\/)/.test(rootPath)) return "domain"
-  return "package"
-}
-
-function parseManifestDetails(
-  manifestName: string,
-  raw: string,
-  fallbackName: string,
-): { name: string; testCommands: string[]; entrypoints: string[]; langHint: string } {
-  if (manifestName === "package.json") {
-    try {
-      const pkg = JSON.parse(raw) as { name?: string; main?: string; bin?: unknown; scripts?: Record<string, string> }
-      const testCommands = pkg.scripts?.test ? [pkg.scripts.test] : []
-      const entrypoints: string[] = []
-      if (typeof pkg.main === "string") entrypoints.push(pkg.main)
-      if (typeof pkg.bin === "string") entrypoints.push(pkg.bin)
-      else if (pkg.bin && typeof pkg.bin === "object") {
-        for (const v of Object.values(pkg.bin as Record<string, unknown>)) if (typeof v === "string") entrypoints.push(v)
-      }
-      return { name: pkg.name?.trim() || fallbackName, testCommands, entrypoints, langHint: "typescript" }
-    } catch {
-      // intentional: malformed package.json falls back to directory name
-      return { name: fallbackName, testCommands: [], entrypoints: [], langHint: "javascript" }
-    }
-  }
-  if (manifestName === "Cargo.toml") {
-    const nameMatch = /^\s*name\s*=\s*"([^"]+)"/m.exec(raw)
-    return { name: nameMatch?.[1] ?? fallbackName, testCommands: ["cargo test"], entrypoints: [], langHint: "rust" }
-  }
-  if (manifestName === "pyproject.toml" || manifestName === "setup.py") {
-    const nameMatch = /^\s*name\s*=\s*["']([^"']+)["']/m.exec(raw)
-    const testCommands = /pytest/i.test(raw) ? ["pytest"] : ["python -m unittest"]
-    return { name: nameMatch?.[1] ?? fallbackName, testCommands, entrypoints: [], langHint: "python" }
-  }
-  if (manifestName === "go.mod") {
-    const modMatch = /^module\s+(\S+)/m.exec(raw)
-    return { name: modMatch?.[1]?.split("/").pop() ?? fallbackName, testCommands: ["go test ./..."], entrypoints: [], langHint: "go" }
-  }
-  if (manifestName === "Makefile") {
-    return { name: fallbackName, testCommands: /^test\s*:/m.test(raw) ? ["make test"] : [], entrypoints: [], langHint: "polyglot" }
-  }
-  if (manifestName === "BUILD.bazel") {
-    return { name: fallbackName, testCommands: ["bazel test //..."], entrypoints: [], langHint: "polyglot" }
-  }
-  return { name: fallbackName, testCommands: [], entrypoints: [], langHint: "unknown" }
-}
-
-export function scanModuleNodes(options: ScanModulesOptions): ModuleNodeRecord[] {
+export function scanModuleNodes(options: ScanModulesOptions): ScannedModuleNode[] {
+  const t0 = performance.now()
   const { repoRoot, projectId } = options
-  const tracked = options.trackedFiles ?? listTrackedRepoFiles(repoRoot)
+  const now = options.nowMs ?? Date.now()
+  const rawTracked = options.trackedFiles ?? listTrackedRepoFiles(repoRoot)
+  const tracked = rawTracked.filter((rel) => !isExcludedNoisePath(rel))
   const ownerRules = parseCodeowners(repoRoot)
   const manifestByDir = new Map<string, string>()
+  const trackedDirs = new Set<string>()
 
   for (const rel of tracked) {
-    const base = path.posix.basename(rel)
-    if (!MANIFEST_NAMES.has(base)) continue
     const dir = path.posix.dirname(rel)
-    if (!manifestByDir.has(dir)) manifestByDir.set(dir, rel)
+    const parts = dir === "." ? [] : dir.split("/")
+    for (let i = 1; i <= parts.length; i += 1) trackedDirs.add(parts.slice(0, i).join("/"))
+    const base = path.posix.basename(rel)
+    const isManifest = MANIFEST_PRIORITY[base] !== undefined || DOCKERFILE_RE.test(base)
+    const isInfraTrigger = WORKFLOW_YAML_RE.test(rel) || TF_FILE_RE.test(base)
+    if (!isManifest && !isInfraTrigger) continue
+
+    const existing = manifestByDir.get(dir)
+    if (!existing) {
+      manifestByDir.set(dir, rel)
+    } else {
+      const prevPri = MANIFEST_PRIORITY[path.posix.basename(existing)] ?? 10
+      const nextPri = MANIFEST_PRIORITY[base] ?? (isInfraTrigger ? 6 : 10)
+      if (nextPri < prevPri) manifestByDir.set(dir, rel)
+    }
   }
   if (manifestByDir.size === 0) manifestByDir.set(".", "")
 
-  const filesByModule = new Map<string, string[]>()
+  for (const [rootPath, manifestPath] of [...manifestByDir.entries()]) {
+    if (!manifestPath) continue
+    const base = path.posix.basename(manifestPath)
+    if (base !== "package.json" && base !== "Cargo.toml") continue
+    try {
+      const raw = readFileSync(path.join(repoRoot, manifestPath), "utf8")
+      const details = parseManifestDetails(base, raw, rootPath)
+      if (details.workspaceGlobs.length > 0) expandWorkspaceDirs(rootPath, details.workspaceGlobs, trackedDirs, manifestByDir)
+    } catch {
+      // intentional: unreadable workspace manifest falls back to static discovery
+    }
+  }
+
+  for (const rel of tracked) {
+    const parts = rel.split("/")
+    if (parts.length >= 3 && TIER_B_ROOTS.has(parts[0]!)) {
+      const pkgDir = `${parts[0]}/${parts[1]}`
+      if (!manifestByDir.has(pkgDir)) manifestByDir.set(pkgDir, "")
+    }
+  }
+
   const sortedRoots = [...manifestByDir.keys()].sort((a, b) => (a === "." ? 1 : b === "." ? -1 : b.length - a.length))
+  const filesByModule = new Map<string, string[]>()
   for (const rel of tracked) {
     const ownerDir = sortedRoots.find((r) => r === "." || rel === r || rel.startsWith(`${r}/`)) ?? "."
     const list = filesByModule.get(ownerDir) ?? []
@@ -175,9 +166,22 @@ export function scanModuleNodes(options: ScanModulesOptions): ModuleNodeRecord[]
     filesByModule.set(ownerDir, list)
   }
 
-  const modules: ModuleNodeRecord[] = []
-  for (const [rootPath, manifestPath] of [...manifestByDir.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-    const manifestName = manifestPath ? path.posix.basename(manifestPath) : ""
+  const orderedDirs = [...manifestByDir.keys()].sort((a, b) => {
+    const depthA = a === "." ? 0 : a.split("/").length
+    const depthB = b === "." ? 0 : b.split("/").length
+    return depthA - depthB || a.localeCompare(b)
+  })
+  const moduleIdByRoot = new Map<string, string>()
+  for (const rootPath of orderedDirs) {
+    moduleIdByRoot.set(rootPath, mintModuleId(sha256Hex(`${projectId}:${rootPath}`).slice(0, 12)))
+  }
+
+  const scanDurationMs = Math.max(0, Math.round(performance.now() - t0))
+  const modules: ScannedModuleNode[] = []
+
+  for (const rootPath of orderedDirs) {
+    const manifestPath = manifestByDir.get(rootPath) ?? ""
+    const manifestName = manifestPath ? (WORKFLOW_YAML_RE.test(manifestPath) ? manifestPath : path.posix.basename(manifestPath)) : ""
     let rawManifest = ""
     if (manifestPath) {
       try {
@@ -211,9 +215,27 @@ export function scanModuleNodes(options: ScanModulesOptions): ModuleNodeRecord[]
       }
     }
 
+    let parentModuleId: string | null = null
+    if (rootPath !== ".") {
+      const parts = rootPath.split("/")
+      for (let len = parts.length - 1; len >= 1; len -= 1) {
+        const candidate = parts.slice(0, len).join("/")
+        if (moduleIdByRoot.has(candidate)) {
+          parentModuleId = moduleIdByRoot.get(candidate)!
+          break
+        }
+      }
+      if (!parentModuleId && moduleIdByRoot.has(".")) parentModuleId = moduleIdByRoot.get(".")!
+    }
+
+    const contractFingerprint = sha256Hex(
+      `${rootPath}\0${manifestPath}\0${parsed.entrypoints.join(",")}\0${parsed.testCommands.join(",")}`,
+    ).slice(0, 16)
+
     modules.push({
-      module_id: mintModuleId(sha256Hex(`${projectId}:${rootPath}`).slice(0, 12)),
+      module_id: moduleIdByRoot.get(rootPath)!,
       project_id: projectId,
+      parent_module_id: parentModuleId,
       root_path: rootPath,
       name: parsed.name,
       kind: inferModuleKind(rootPath, manifestName, rawManifest),
@@ -224,7 +246,13 @@ export function scanModuleNodes(options: ScanModulesOptions): ModuleNodeRecord[]
       owner_hint: matchOwnerHint(rootPath, ownerRules),
       loc_approx: totalBytes > 0 ? Math.max(1, Math.round(totalBytes / 38)) : 0,
       source: "deterministic",
+      contract_fingerprint: contractFingerprint,
       updated_commit_sha: options.headSha ?? null,
+      valid_from: now,
+      valid_to: null,
+      duration_ms: 0,
+      last_scan_duration_ms: scanDurationMs,
+      updated_at: now,
     })
   }
   return modules

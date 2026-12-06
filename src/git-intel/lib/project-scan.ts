@@ -1,40 +1,43 @@
 import type { Database } from "bun:sqlite"
 import { existsSync } from "node:fs"
 import path from "node:path"
-import {
-  ValidationError,
-  mintDecisionId,
-  mintModuleId,
-  normalizeRepoPath,
-  type CoChangeEdgeRecord,
-  type CommitBatchRecord,
-  type GitFileEventRecord,
-  type ModuleKind,
-  type ModuleNodeRecord,
-  type ProjectRecord,
-  type RepoDocRecord,
-  type RetrospectiveNoteRecord,
-  type WorkingTreeDeltaRecord,
-  type WorktreeRecord,
+import type {
+  ClassificationTagRecord,
+  CoChangeEdgeRecord,
+  CommitBatchRecord,
+  GitFileEventRecord,
+  LivingArtifactFamily,
+  LivingArtifactRecord,
+  ModuleNodeRecord,
+  ProjectRecord,
+  RepoDocFreshness,
+  RepoDocKind,
+  RepoDocRecord,
+  WorkingTreeDeltaRecord,
+  WorktreeRecord,
 } from "../../core/index.ts"
-import { sha256Hex } from "../../core/crypto.ts"
 import {
   runImmediate,
+  upsertClassificationTagsBatch,
+  upsertEcosystemEdgesBatch,
+  upsertLivingArtifactsBatch,
   upsertModuleNode,
   upsertProject,
-  upsertRepoDocsBatch,
-  upsertRetrospectiveNote,
+  upsertWorkingTreeDelta,
   upsertWorktree,
+  type WorktreeFileEntryRecord,
 } from "../../store/index.ts"
+import { scanCodeAtlas, type EcosystemEdgeInput } from "./blob-atlas.ts"
 import { computePolyglotCoChange } from "./cochange.ts"
 import { indexCommitHistory } from "./commit-batch.ts"
 import { scanWorkingTreeDeltas } from "./delta-attr.ts"
-import { inferRepoDocKind, scanRepoDocs, type ScanRepoDocsOptions } from "./doc-scan.ts"
 import { enumerateWorktrees, inspectRepositoryGitIdentity, type WorktreeDeltaCounts } from "./git-watch.ts"
+import { scanLivingArtifacts, type ScanLivingArtifactsOptions } from "./living-artifacts.ts"
 import { listTrackedRepoFiles, scanModuleNodes, type ScanModulesOptions } from "./module-scan.ts"
+import { validateAndIngestStageBMap, type StageBIngestOptions, type StageBIngestResult } from "./stage-b-ingest.ts"
 
-export type { ScanModulesOptions, ScanRepoDocsOptions }
-export { inferRepoDocKind, scanModuleNodes, scanRepoDocs }
+export type { ScanLivingArtifactsOptions, ScanModulesOptions, StageBIngestOptions, StageBIngestResult }
+export { scanModuleNodes, validateAndIngestStageBMap }
 
 export interface StageAScanOptions {
   readonly repoRoot: string
@@ -50,6 +53,12 @@ export interface StageAScanResult {
   readonly worktrees: readonly WorktreeRecord[]
   readonly modules: readonly ModuleNodeRecord[]
   readonly docs: readonly RepoDocRecord[]
+  readonly livingArtifacts: readonly LivingArtifactRecord[]
+  readonly classificationTags: readonly ClassificationTagRecord[]
+  readonly blobCacheHits: number
+  readonly blobCacheMisses: number
+  readonly worktreeFileEntries: readonly WorktreeFileEntryRecord[]
+  readonly atlasEdges: readonly EcosystemEdgeInput[]
   readonly commitBatches: readonly CommitBatchRecord[]
   readonly fileEvents: readonly GitFileEventRecord[]
   readonly deltas: readonly WorkingTreeDeltaRecord[]
@@ -58,17 +67,38 @@ export interface StageAScanResult {
   readonly elapsedMs: number
 }
 
-export interface StageBIngestOptions {
-  readonly db?: Database
-  readonly nowMs?: number
+function toCompatDocKind(family: LivingArtifactFamily, subtype: string): RepoDocKind {
+  switch (family) {
+    case "constitution": return "constitution"
+    case "architecture_decision": return subtype === "adr" ? "adr" : "architecture"
+    case "product_breakdown": return "spec"
+    case "execution_plan": return "plan"
+    case "ticket": return "ticket"
+    default: return "notes"
+  }
 }
 
-export interface StageBIngestResult {
-  readonly projectId: string
-  readonly modulesUpdated: number
-  readonly docsUpdated: number
-  readonly decisionsRecorded: number
-  readonly baseCommitSha: string | null
+function toCompatFreshness(verdict: LivingArtifactRecord["fact_verdict"]): RepoDocFreshness {
+  if (verdict === "CONTRADICTS_CODE") return "stale"
+  if (verdict === "PARTIAL_DRIFT") return "code_drifted"
+  return "current"
+}
+
+function toCompatRepoDoc(art: LivingArtifactRecord): RepoDocRecord {
+  return {
+    doc_id: art.artifact_id,
+    project_id: art.project_id,
+    rel_path: art.rel_path,
+    inferred_kind: toCompatDocKind(art.artifact_family, art.artifact_subtype),
+    title: art.title,
+    headings_json: "[]",
+    summary_1line: art.artifact_subtype || art.title,
+    content_sha256: art.content_sha256,
+    last_commit_sha: art.checked_at_head_sha,
+    linked_modules_json: art.owning_module_id ? JSON.stringify([art.owning_module_id]) : "[]",
+    freshness_state: toCompatFreshness(art.fact_verdict),
+    updated_at: art.updated_at,
+  }
 }
 
 export function runStageADeterministicScan(options: StageAScanOptions): StageAScanResult {
@@ -76,8 +106,13 @@ export function runStageADeterministicScan(options: StageAScanOptions): StageASc
   const now = options.nowMs ?? Date.now()
   const identity = inspectRepositoryGitIdentity(options.repoRoot)
   const trackedFiles = listTrackedRepoFiles(identity.canonicalRoot)
-  const modules = scanModuleNodes({ repoRoot: identity.canonicalRoot, projectId: identity.projectId, headSha: identity.headSha, trackedFiles })
-  const docs = scanRepoDocs({ repoRoot: identity.canonicalRoot, projectId: identity.projectId, modules, trackedFiles, nowMs: now })
+  const modules = scanModuleNodes({
+    repoRoot: identity.canonicalRoot,
+    projectId: identity.projectId,
+    headSha: identity.headSha,
+    trackedFiles,
+    nowMs: now,
+  })
 
   const rawWorktrees = enumerateWorktrees(identity.canonicalRoot, identity.projectId, { updatedAt: now })
   const allDeltas: WorkingTreeDeltaRecord[] = []
@@ -87,7 +122,14 @@ export function runStageADeterministicScan(options: StageAScanOptions): StageASc
     allDeltas.push(...scanned.deltas)
     countsMap.set(wt.path, { material: scanned.materialDirtyCount, noise: scanned.noiseDirtyCount, digest: null })
   }
-  const worktrees = enumerateWorktrees(identity.canonicalRoot, identity.projectId, { deltasByWorktreePath: countsMap, updatedAt: now })
+  const worktrees = enumerateWorktrees(identity.canonicalRoot, identity.projectId, {
+    deltasByWorktreePath: countsMap,
+    updatedAt: now,
+  })
+
+  const workflowTier = existsSync(path.join(identity.canonicalRoot, "docs/agents/artifacts.md"))
+    ? "1_standardized"
+    : "0_default"
   const project: ProjectRecord = {
     project_id: identity.projectId,
     canonical_root: identity.canonicalRoot,
@@ -101,17 +143,60 @@ export function runStageADeterministicScan(options: StageAScanOptions): StageASc
 
   if (options.db) {
     runImmediate(options.db, () => {
-      upsertProject(options.db!, project)
+      upsertProject(options.db!, { ...project, workflow_contract_tier: workflowTier, last_indexed_at: now })
       for (const wt of worktrees) upsertWorktree(options.db!, wt)
       for (const mod of modules) upsertModuleNode(options.db!, mod)
-      upsertRepoDocsBatch(options.db!, docs)
-      options.db!.query("DELETE FROM working_tree_delta WHERE worktree_id IN (SELECT worktree_id FROM worktree WHERE project_id = ?)").run(project.project_id)
-      const insertDelta = options.db!.query(
-        "INSERT OR REPLACE INTO working_tree_delta (worktree_id, rel_path, base_head_sha, op, sector, module_id, materiality, attribution_kind, attributing_run_id, content_sha256, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      )
-      for (const d of allDeltas) {
-        insertDelta.run(d.worktree_id, d.rel_path, d.base_head_sha, d.op, d.sector, d.module_id, d.materiality, d.attribution_kind, d.attributing_run_id, d.content_sha256, d.updated_at)
+      options.db!
+        .query("DELETE FROM working_tree_delta WHERE worktree_id IN (SELECT worktree_id FROM worktree WHERE project_id = ?)")
+        .run(project.project_id)
+      for (const d of allDeltas) upsertWorkingTreeDelta(options.db!, d)
+    })
+  }
+
+  const atlas = scanCodeAtlas({
+    repoRoot: identity.canonicalRoot,
+    projectId: identity.projectId,
+    worktrees,
+    modules,
+    db: options.db,
+    nowMs: now,
+  })
+
+  const living = scanLivingArtifacts({
+    repoRoot: identity.canonicalRoot,
+    projectId: identity.projectId,
+    modules,
+    trackedFiles,
+    headSymbols: atlas.headSymbols,
+    headSha: identity.headSha,
+    nowMs: now,
+  })
+
+  if (options.db) {
+    runImmediate(options.db, () => {
+      const admittedIds = new Set(living.artifacts.map((a) => a.artifact_id))
+      const existingArts = options.db!
+        .query("SELECT artifact_id FROM living_artifact WHERE project_id = ?")
+        .all(project.project_id) as Array<{ artifact_id: string }>
+      const delArt = options.db!.prepare("DELETE FROM living_artifact WHERE artifact_id = ?")
+      try {
+        for (const row of existingArts) {
+          if (!admittedIds.has(row.artifact_id)) delArt.run(row.artifact_id)
+        }
+      } finally {
+        delArt.finalize()
       }
+      upsertLivingArtifactsBatch(options.db!, living.artifacts)
+      options.db!
+        .query("DELETE FROM classification_tag WHERE project_id = ? AND entity_kind = 'living_artifact'")
+        .run(project.project_id)
+      upsertClassificationTagsBatch(options.db!, living.tags)
+      options.db!
+        .query(
+          "DELETE FROM ecosystem_edge WHERE src_project_id = ? AND src_kind = 'living_artifact' AND edge_kind IN ('breaks_down_to', 'specifies', 'verifies')",
+        )
+        .run(project.project_id)
+      upsertEcosystemEdgesBatch(options.db!, living.edges)
     })
   }
 
@@ -132,134 +217,38 @@ export function runStageADeterministicScan(options: StageAScanOptions): StageASc
     commitsOverride: history.batches.map((b) => ({
       hash: b.commit_sha,
       files: JSON.parse(b.paths_json) as string[],
+      committedAt: b.committed_at,
     })),
     nowMs: now,
   })
+
+  const elapsedMs = performance.now() - t0
+  if (options.db) {
+    runImmediate(options.db, () => {
+      options.db!
+        .query("UPDATE project SET last_index_duration_ms = ? WHERE project_id = ?")
+        .run(Math.max(0, Math.round(elapsedMs)), project.project_id)
+    })
+  }
 
   return {
     project,
     worktrees,
     modules,
-    docs,
+    docs: living.artifacts.map(toCompatRepoDoc),
+    livingArtifacts: living.artifacts,
+    classificationTags: living.tags,
+    blobCacheHits: atlas.cacheHits,
+    blobCacheMisses: atlas.cacheMisses,
+    worktreeFileEntries: atlas.fileEntries,
+    atlasEdges: [...atlas.edges, ...living.edges],
     commitBatches: history.batches,
     fileEvents: history.fileEvents,
     deltas: allDeltas,
     cochangeEdges: cochange.edges,
     pendingPatchIdPromise: history.pendingPatchIdPromise,
-    elapsedMs: performance.now() - t0,
+    elapsedMs,
   }
 }
 
-function assertRepoPathExists(repoRoot: string, trackedSet: ReadonlySet<string>, rawPath: string, field: string): string {
-  const norm = normalizeRepoPath(rawPath, repoRoot)
-  if (!norm || norm.includes("..")) {
-    throw new ValidationError(`Invalid or escaping Stage B path: "${rawPath}"`, field)
-  }
-  if (norm === "." || trackedSet.has(norm) || existsSync(path.join(repoRoot, norm))) {
-    return norm
-  }
-  throw new ValidationError(`Stage B referenced non-existent path: "${rawPath}"`, field)
-}
-
-function assertGitCommitExists(repoRoot: string, rawSha: string, field: string): string {
-  const sha = rawSha.trim().toLowerCase()
-  if (!/^[0-9a-f]{7,40}$/.test(sha)) {
-    throw new ValidationError(`Invalid Stage B commit SHA "${rawSha}"`, field)
-  }
-  const proc = Bun.spawnSync(["git", "cat-file", "-t", sha], { cwd: repoRoot, stdout: "pipe", stderr: "pipe" })
-  if (proc.exitCode !== 0 || proc.stdout.toString("utf8").trim() !== "commit") {
-    throw new ValidationError(`Stage B referenced unknown commit SHA "${rawSha}"`, field)
-  }
-  return sha
-}
-
-export function validateAndIngestStageBMap(
-  repoRoot: string,
-  payload: unknown,
-  options: StageBIngestOptions = {},
-): StageBIngestResult {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-    throw new ValidationError("Stage B map payload must be a JSON object", "payload")
-  }
-  const identity = inspectRepositoryGitIdentity(repoRoot)
-  const trackedSet = new Set(listTrackedRepoFiles(identity.canonicalRoot))
-  const obj = payload as Record<string, unknown>
-  const now = options.nowMs ?? Date.now()
-  const baseCommitSha = typeof obj.base_commit_sha === "string" && obj.base_commit_sha.trim()
-    ? assertGitCommitExists(identity.canonicalRoot, obj.base_commit_sha, "base_commit_sha")
-    : identity.headSha
-
-  const moduleRecords: ModuleNodeRecord[] = []
-  if (Array.isArray(obj.modules)) {
-    for (let i = 0; i < obj.modules.length; i += 1) {
-      const m = obj.modules[i] as Record<string, unknown>
-      if (!m || typeof m.root_path !== "string") throw new ValidationError(`modules[${i}].root_path is required`, "modules")
-      const rootPath = assertRepoPathExists(identity.canonicalRoot, trackedSet, m.root_path, `modules[${i}].root_path`)
-      const entrypoints = Array.isArray(m.entrypoints)
-        ? m.entrypoints.map((ep, j) => assertRepoPathExists(identity.canonicalRoot, trackedSet, String(ep ?? ""), `modules[${i}].entrypoints[${j}]`))
-        : []
-      const updSha = typeof m.updated_commit_sha === "string" && m.updated_commit_sha.trim()
-        ? assertGitCommitExists(identity.canonicalRoot, m.updated_commit_sha, `modules[${i}].updated_commit_sha`)
-        : baseCommitSha
-      moduleRecords.push({
-        module_id: mintModuleId(sha256Hex(`${identity.projectId}:${rootPath}`).slice(0, 12)),
-        project_id: identity.projectId,
-        root_path: rootPath,
-        name: typeof m.name === "string" && m.name.trim() ? m.name.trim() : path.posix.basename(rootPath),
-        kind: (typeof m.kind === "string" ? m.kind : "package") as ModuleKind,
-        language_primary: typeof m.language_primary === "string" ? m.language_primary : "unknown",
-        manifest_path: typeof m.manifest_path === "string" ? assertRepoPathExists(identity.canonicalRoot, trackedSet, m.manifest_path, `modules[${i}].manifest_path`) : null,
-        entrypoints_json: JSON.stringify(entrypoints),
-        test_commands_json: JSON.stringify(Array.isArray(m.test_commands) ? m.test_commands.map(String) : []),
-        owner_hint: typeof m.owner_hint === "string" ? m.owner_hint : null,
-        loc_approx: typeof m.loc_approx === "number" ? m.loc_approx : 0,
-        source: "agent_enriched",
-        updated_commit_sha: updSha,
-      })
-    }
-  }
-
-  const decisionRecords: RetrospectiveNoteRecord[] = []
-  if (Array.isArray(obj.decisions)) {
-    for (let i = 0; i < obj.decisions.length; i += 1) {
-      const d = obj.decisions[i] as Record<string, unknown>
-      if (!d || typeof d.summary !== "string" || !d.summary.trim()) throw new ValidationError(`decisions[${i}].summary is required`, "decisions")
-      const targetRef = assertRepoPathExists(identity.canonicalRoot, trackedSet, String(d.target_ref ?? ""), `decisions[${i}].target_ref`)
-      const evRefRaw = String(d.evidence_ref ?? "").trim()
-      const evidenceRef = /^[0-9a-f]{7,40}$/i.test(evRefRaw)
-        ? assertGitCommitExists(identity.canonicalRoot, evRefRaw, `decisions[${i}].evidence_ref`)
-        : assertRepoPathExists(identity.canonicalRoot, trackedSet, evRefRaw, `decisions[${i}].evidence_ref`)
-      decisionRecords.push({
-        retro_id: mintDecisionId(sha256Hex(`${identity.projectId}:${targetRef}:${d.summary}`).slice(0, 12)),
-        project_id: identity.projectId,
-        kind: "decision",
-        scope: "project",
-        target_ref: targetRef,
-        category: typeof d.category === "string" && d.category ? d.category : "architecture",
-        summary: d.summary.trim(),
-        evidence_ref: evidenceRef,
-        status: "active",
-        updated_at: now,
-      })
-    }
-  }
-
-  if (options.db) {
-    runImmediate(options.db, () => {
-      upsertProject(options.db!, {
-        project_id: identity.projectId,
-        canonical_root: identity.canonicalRoot,
-        name: identity.name,
-        git_remote_fp: identity.gitRemoteFp,
-        default_branch: identity.defaultBranch,
-        init_stage: "B_enriched",
-        last_head_sha: baseCommitSha,
-        updated_at: now,
-      })
-      for (const m of moduleRecords) upsertModuleNode(options.db!, m)
-      for (const dec of decisionRecords) upsertRetrospectiveNote(options.db!, dec)
-    })
-  }
-
-  return { projectId: identity.projectId, modulesUpdated: moduleRecords.length, docsUpdated: 0, decisionsRecorded: decisionRecords.length, baseCommitSha }
-}
+export const runDeterministicInit = runStageADeterministicScan

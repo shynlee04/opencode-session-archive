@@ -4,7 +4,7 @@ id: E42-01
 uri: hm://coding-projects/hivemind-substrate/tickets/E42-01
 phase: code-atlas-living-artifacts-and-ecosystem-ddl
 title: "src/core/ 9-Family LivingArtifact Classifier, DocFactVerdict & EQL-1..5 Audit Types"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -54,11 +54,11 @@ github_issue: null
 
 - **Automated command:** `bun test test/core.test.ts && bun run lint:boundaries && bun run typecheck`
 - **Failing direction (RED):** Fails if `.audit/foo.md`, `.planning/archive/bar.md`, or `notes/scratch.md` returns non-null from `classifyLivingArtifact`, if nested `src/daemon/AGENTS.md` or `docs/ways-of-work/plan/e1/epic.md` fails classification, or if `src/core/index.ts` imports `node:*`/`bun:*`.
-- [ ] `REQ-E4-05`: `classifyLivingArtifact` admits all 9 families (`docs/ways-of-work/plan/**`, `.planning/**`, nested `**/AGENTS.md`/`**/GLOSSARY.md`) and returns `null` (`NOISE`) on `.audit/`, archives, scratch notes, and `session-*.{md,json}`.
-- [ ] `REQ-E4-05`: `ecosystem-audit.ts` encodes the complete `25`-object `EQL-1..5` registry and staged check rules.
-- [ ] Verification: `bun test test/core.test.ts && bun run lint:boundaries && bun run typecheck` exits `0`.
+- [x] `REQ-E4-05`: `classifyLivingArtifact` admits all 9 families (`docs/ways-of-work/plan/**`, `.planning/**`, nested `**/AGENTS.md`/`**/GLOSSARY.md`) and returns `null` (`NOISE`) on `.audit/`, archives, scratch notes, and `session-*.{md,json}`.
+- [x] `REQ-E4-05`: `ecosystem-audit.ts` encodes the complete `25`-object `EQL-1..5` registry and staged check rules.
+- [x] Verification: `bun test test/core.test.ts && bun run lint:boundaries && bun run typecheck` exits `0`.
 
 ## Runtime / UAT
 
 - **Real journey:** Eliminates E3's `1,555` `.audit/` noise files from polluting active artifact tables (`S11`).
-- **Gate status:** `todo`.
+- **Gate status:** `done`.

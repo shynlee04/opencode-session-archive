@@ -90,6 +90,185 @@ export type AutoSplitSignalKind =
   | "TOPIC_SWITCH"
   | "MULTI_SLICE_SPLIT"
 
+// --- E4 Canonical Domain Types ---
+
+export type DevelopmentStage =
+  | "intake"
+  | "research"
+  | "design"
+  | "spec"
+  | "implement"
+  | "review"
+  | "remediate"
+  | "verify"
+  | "commit"
+  | "uat"
+  | "closed"
+
+export type LivingArtifactFamily =
+  | "constitution"
+  | "skeleton"
+  | "domain_vocabulary"
+  | "architecture_decision"
+  | "product_breakdown"
+  | "execution_plan"
+  | "ticket"
+  | "discovery_research"
+  | "quality_loop_artifact"
+
+export type DocFactVerdict = "GROUNDED" | "PARTIAL_DRIFT" | "CONTRADICTS_CODE" | "NOISE"
+export type AdmittedDocFactVerdict = Exclude<DocFactVerdict, "NOISE">
+
+export type WorkflowContractTier = "0_default" | "1_standardized"
+
+export type ArtifactLifecycleStatus = "draft" | "active" | "verified" | "superseded" | "archived"
+
+export type IntentClass =
+  | "new_capability"
+  | "architecture_redesign"
+  | "bug_fix"
+  | "bug_triage"
+  | "deep_debug"
+  | "spec_slicing"
+  | "slice_implementation"
+  | "audit_review"
+  | "refactor"
+  | "verification_gate"
+  | "atomic_commit_closure"
+  | "uat_acceptance"
+  | "doc_alignment"
+  | "onboarding"
+  | "continuation"
+
+export type WorkflowLoopKind =
+  | "delivery"
+  | "discovery"
+  | "research"
+  | "design"
+  | "breakdown"
+  | "spec"
+  | "ticket_sync"
+  | "implement"
+  | "tdd"
+  | "review_remediate"
+  | "debug"
+  | "verify"
+  | "commit"
+  | "uat"
+  | "triage"
+  | "handoff"
+
+export type OrchestrationPattern =
+  | "interactive"
+  | "teamwork"
+  | "boost"
+  | "swarm"
+  | "workflow"
+  | "subagent"
+  | "headless"
+
+export type EcosystemEdgeKind =
+  | "imports"
+  | "contract_ref"
+  | "test_covers"
+  | "specifies"
+  | "breaks_down_to"
+  | "implements"
+  | "blocks"
+  | "verifies"
+  | "reads_artifact"
+  | "mutates_artifact"
+  | "touches_module"
+  | "produces_commit"
+  | "gated_by_receipt"
+  | "impacts_downstream"
+  | "precedes_loop"
+  | "splits_from"
+  | "continues"
+  | "supersedes"
+  | "conflicts_with"
+  | "tunnel_structural"
+  | "tunnel_similar"
+
+export type ClassificationTagNamespace =
+  | "github_label"
+  | "triage_role"
+  | "actor_role"
+  | "skill"
+  | "loop_tag"
+  | "domain_facet"
+
+export type TriageRole =
+  | "needs-triage"
+  | "needs-info"
+  | "ready-for-agent"
+  | "ready-for-human"
+  | "wontfix"
+
+export type MultiFactorStalenessVerdict =
+  | "VALID"
+  | "BEHIND_CLEAN"
+  | "PARTIAL_DRIFT"
+  | "PRECEDENT_INVALIDATED"
+  | "SUPERSEDED"
+
+export type ConflictVerdict =
+  | "NONE"
+  | "CONCURRENT_WRITER_OVERLAP"
+  | "ARTIFACT_CODE_CONTRADICTION"
+  | "DECISION_CONTRADICTION"
+  | "GATE_REGRESSION"
+
+export type PalaceHall =
+  | "code_contracts"
+  | "living_artifacts"
+  | "glossary_terms"
+  | "loops_gates"
+  | "turns_intents"
+  | "deliverables"
+  | "commits_trailers"
+  | "decisions_patterns"
+
+export interface LivingArtifactRecord {
+  readonly artifact_id: string
+  readonly project_id: string
+  readonly parent_artifact_id: string | null
+  readonly owning_module_id: string | null
+  readonly workstream_id: string | null
+  readonly last_mutating_loop_id: string | null
+  readonly rel_path: string
+  readonly artifact_family: LivingArtifactFamily
+  readonly artifact_subtype: string
+  readonly title: string
+  readonly lifecycle_status: ArtifactLifecycleStatus
+  readonly fact_verdict: AdmittedDocFactVerdict
+  readonly staleness_verdict: MultiFactorStalenessVerdict
+  readonly conflict_state: ConflictVerdict
+  readonly covered_digest: string | null
+  readonly github_issue_num: number | null
+  readonly semantic_hash: string
+  readonly content_sha256: string
+  readonly checked_at_head_sha: string | null
+  readonly created_at: number
+  readonly updated_at: number
+  readonly ended_at: number | null
+  readonly lifecycle_duration_ms: number
+  readonly last_verified_at: number
+}
+
+export interface ClassificationTagRecord {
+  readonly tag_id?: string
+  readonly project_id: string
+  readonly entity_kind: string
+  readonly entity_id: string
+  readonly tag_namespace: ClassificationTagNamespace
+  readonly tag_value: string
+  readonly source: string
+  readonly applied_at: number
+  readonly valid_to: number | null
+  readonly duration_ms: number
+}
+
 export interface ProjectRecord {
   readonly project_id: string
   readonly canonical_root: string

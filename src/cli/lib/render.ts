@@ -8,7 +8,7 @@ export interface CliCommandOutcome {
 
 export const ORIENT_TOKEN_CEILING = 600
 export const TRAVERSE_TOKEN_CEILING = 800
-export const IMPACT_TOKEN_CEILING = 600
+export const IMPACT_TOKEN_CEILING = 800
 export const RECORD_TOKEN_CEILING = 300
 
 export function clampTokenBudget(requested: number | undefined, ceiling: number, floor = 64): number {

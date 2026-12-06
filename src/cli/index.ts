@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import path from "node:path"
 import { runDaemonCommand } from "./lib/commands-daemon.ts"
 import { runHookCommand } from "./lib/commands-hook.ts"
-import { runInitCommand, runIngestMapCommand, runRebuildCommand } from "./lib/commands-init.ts"
+import { runDoctorCommand, runIgnoreCommand, runInitCommand, runIngestMapCommand, runRebuildCommand } from "./lib/commands-init.ts"
 import { runImpactCommand, runOrientCommand, runTraverseCommand } from "./lib/commands-query.ts"
 import { runRecordCommand, runVerifyCommand } from "./lib/commands-record.ts"
 import { buildMcpStdioServerConfig, runMcpStdioCommand } from "./lib/mcp-stdio.ts"
@@ -62,6 +62,10 @@ export async function runCli(
         return await runRebuildCommand(args, options.hivemindHome, options.homeDir)
       case "ingest-map":
         return await runIngestMapCommand(args, options.stdinText, options.hivemindHome)
+      case "ignore":
+        return runIgnoreCommand(args, options.hivemindHome)
+      case "doctor":
+        return runDoctorCommand(args, options.hivemindHome)
       case "orient":
         return await runOrientCommand(args, options.hivemindHome)
       case "traverse":

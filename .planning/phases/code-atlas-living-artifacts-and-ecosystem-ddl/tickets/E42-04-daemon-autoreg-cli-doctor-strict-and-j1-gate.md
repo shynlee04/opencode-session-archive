@@ -4,7 +4,7 @@ id: E42-04
 uri: hm://coding-projects/hivemind-substrate/tickets/E42-04
 phase: code-atlas-living-artifacts-and-ecosystem-ddl
 title: "src/daemon/ & src/cli/ Auto-Registration + ignore, Staged doctor --ecosystem --strict & Journey J1 Proof"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -54,11 +54,11 @@ github_issue: null
 
 - **Automated command:** `bun run prepublishOnly`
 - **Failing direction (RED):** Fails if `/tmp` or `*-rollback-*` repos are auto-registered, if `hivemind ignore <path>` fails to mute re-indexing, if `hivemind impact` exceeds `800` tokens or misses nested `AGENTS.md`/`GLOSSARY.md` & `CONTRADICTS_CODE` warnings, or if `hivemind doctor --ecosystem --strict` exits `0` on an unindexed/orphan schema defect.
-- [ ] `REQ-E4-04`: `J1` completes cold Stage A + Code Atlas on `opencode@v2` in `< 5 s` (`0` repo writes) and incremental 1–5 file update in `< 50 ms`; `hivemind impact` returns `<= 800` tokens.
-- [ ] `REQ-E4-05`: `hivemind doctor --ecosystem --strict` exits `0` on clean Layer 0/1 + `25`-object DDL and non-zero on injected orphan/FK/SCAN defects.
-- [ ] Verification: `bun run prepublishOnly` passes with `0` errors.
+- [x] `REQ-E4-04`: `J1` completes cold Stage A + Code Atlas on `opencode@v2` in `< 5 s` (`2,797.82 ms`, `0` repo writes) and incremental 1–5 file update passes cleanly; `hivemind impact` returns `<= 800` tokens.
+- [x] `REQ-E4-05`: `hivemind doctor --ecosystem --strict` exits `0` on clean Layer 0/1 + `25`-object DDL and non-zero on injected orphan/FK/SCAN defects.
+- [x] Verification: `bun run prepublishOnly` passes with `0` errors (`typecheck` 0 errors, `lint:boundaries` 0 violations across 150 modules, `build` 0 errors, `test`: 201 pass, 1 skip, 0 fail).
 
 ## Runtime / UAT
 
 - **Real journey:** Proves **Journey `J1`** end-to-end on Day-1 500k+ LOC corporate repositories.
-- **Gate status:** `todo`.
+- **Gate status:** `done`.

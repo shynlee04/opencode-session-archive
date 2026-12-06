@@ -9,10 +9,7 @@ import {
   normalizeRepoPath,
   scrubPortableText,
   validateLearnedPatternChain,
-  type CompactionEpochRecord,
   type ExecutionRunRecord,
-  type ForeignRunLinkRecord,
-  type GraphEdgeRecord,
   type LearnedPatternCategory,
   type VerificationReceiptRecord,
 } from "../../core/index.ts"
@@ -21,7 +18,6 @@ import {
   classifyDeltaMateriality,
   computeCoveredPathsSha256,
   computeDirtyTreeDigest,
-  exportPortableLayer,
   runStageADeterministicScan,
   watchGitRepository,
   type GitRepositoryWatcher,
@@ -41,16 +37,29 @@ import {
 import {
   runImmediate,
   runStoreMaintenance,
-  upsertCompactionEpoch,
-  upsertExecutionRun,
-  upsertForeignRunLink,
-  upsertGraphEdge,
   upsertLearnedPattern,
   upsertVerificationReceipt,
-  writeMarkdownViews,
 } from "../../store/index.ts"
-import { queryHubSnapshot } from "../../store/readonly.ts"
+import {
+  autoRegisterObservedRepos,
+  invalidateStaleReceiptsInTx,
+  isIgnoredRepoPath,
+  isPortableEnabledForRepo,
+  loadIgnoredRepos,
+  persistObservedBundles,
+  readFileHeadShaFast,
+  refreshProjectViewsFromDb,
+  setBoundedMapEntry,
+} from "./poller-autoreg.ts"
 import type { SseBroker } from "./sse.ts"
+
+export {
+  invalidateStaleReceiptsInTx,
+  isPortableEnabledForRepo,
+  persistObservedBundles,
+  readFileHeadShaFast,
+  refreshProjectViewsFromDb,
+}
 
 export interface DaemonPollerOptions {
   readonly db: Database
@@ -78,7 +87,6 @@ export interface DaemonPoller {
 const DEFAULT_POLL_INTERVAL_MS = 15_000
 const DEFAULT_MAINTENANCE_EVERY_POLLS = 5
 const MAX_STEWARD_BINDINGS_CACHE = 4_096
-const MAX_PERSISTED_RUN_DIGESTS = 8_192
 const UNBORN_SHA = "0".repeat(40)
 
 export interface LiveProjectGitSnapshot {
@@ -90,252 +98,6 @@ export interface LiveProjectGitSnapshot {
   readonly dirtyFiles: ReadonlyArray<{ readonly relPath: string; readonly kind: string }>
   readonly liveMaterialFileMtimes: ReadonlyMap<string, number>
   readonly liveHeadCommitMs: number | null
-}
-
-function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
-  if (map.has(key)) map.delete(key)
-  map.set(key, value)
-  while (map.size > maxSize) {
-    const oldestKey = map.keys().next().value
-    if (oldestKey === undefined) break
-    map.delete(oldestKey)
-  }
-}
-
-export function isPortableEnabledForRepo(canonicalRoot: string, explicitFlag = false): boolean {
-  if (explicitFlag) return true
-  const portableDir = path.join(canonicalRoot, ".hivemind")
-  return (
-    existsSync(path.join(portableDir, "decisions.jsonl")) ||
-    existsSync(path.join(portableDir, "patterns.jsonl")) ||
-    existsSync(path.join(portableDir, "map.md"))
-  )
-}
-
-export function refreshProjectViewsFromDb(
-  db: Database,
-  homeDir: string,
-  projectId: string,
-  canonicalRoot: string,
-  explicitPortable = false,
-): { readonly viewsWritten: readonly string[]; readonly portableExported: boolean } {
-  const hub = queryHubSnapshot(db, { projectId })
-  if (!hub.project) {
-    return { viewsWritten: [], portableExported: false }
-  }
-  const epochs = db
-    .query("SELECT * FROM compaction_epoch WHERE project_id = ? ORDER BY created_at DESC LIMIT 20")
-    .all(projectId) as CompactionEpochRecord[]
-  const decisions = hub.notes.filter((n) => n.kind === "decision")
-  const views = writeMarkdownViews(homeDir, {
-    project: hub.project,
-    worktrees: hub.worktrees,
-    workUnits: hub.workUnits,
-    runs: hub.runs,
-    foreignRunLinks: hub.foreignRunLinks,
-    epochs,
-    patterns: hub.patterns,
-    decisions,
-    receipts: hub.receipts,
-  })
-
-  let portableExported = false
-  if (isPortableEnabledForRepo(canonicalRoot, explicitPortable)) {
-    exportPortableLayer({
-      repoRoot: canonicalRoot,
-      project: hub.project,
-      modules: hub.modules,
-      decisions,
-      patterns: hub.patterns,
-      ensureGitattributes: true,
-    })
-    portableExported = true
-  }
-
-  return { viewsWritten: views.filesWritten, portableExported }
-}
-
-export function invalidateStaleReceiptsInTx(
-  db: Database,
-  canonicalRoot: string,
-  projectId: string,
-  currentHeadSha: string,
-  currentDirtyDigest?: string,
-  currentCommand?: string,
-): number {
-  const activeReceipts = db
-    .query("SELECT * FROM verification_receipt WHERE project_id = ? AND is_stale = 0")
-    .all(projectId) as VerificationReceiptRecord[]
-  if (activeReceipts.length === 0) return 0
-
-  const allCoveredPaths = activeReceipts.flatMap((r) => {
-    try {
-      const parsed = JSON.parse(r.covered_paths_sha256_json) as Record<string, string>
-      return parsed && typeof parsed === "object" ? Object.keys(parsed) : []
-    } catch {
-      // intentional: malformed covered_paths_sha256_json treated as stale below
-      return []
-    }
-  })
-  let liveCoveredMap: Record<string, string> = {}
-  try {
-    liveCoveredMap = computeCoveredPathsSha256(canonicalRoot, allCoveredPaths)
-  } catch {
-    // intentional: escaping or unreadable stored covered path fails closed to stale
-    liveCoveredMap = {}
-  }
-  const markStale = db.query("UPDATE verification_receipt SET is_stale = 1 WHERE receipt_id = ?")
-
-  let invalidated = 0
-  for (const r of activeReceipts) {
-    let coveredChanged = false
-    try {
-      const prevCovered = JSON.parse(r.covered_paths_sha256_json) as Record<string, string>
-      for (const [relPath, expectedHash] of Object.entries(prevCovered)) {
-        if (liveCoveredMap[relPath] !== expectedHash) {
-          coveredChanged = true
-          break
-        }
-      }
-    } catch {
-      // intentional: malformed covered map fails closed to stale
-      coveredChanged = true
-    }
-
-    const headChanged = r.git_head_sha !== currentHeadSha
-    const digestChanged = currentDirtyDigest !== undefined && r.dirty_tree_digest !== currentDirtyDigest
-    const sameCmd = currentCommand !== undefined && r.command === currentCommand
-
-    if (headChanged || digestChanged || coveredChanged || sameCmd) {
-      markStale.run(r.receipt_id)
-      invalidated += 1
-    }
-  }
-  return invalidated
-}
-
-function orderRunsTopologically(runs: readonly ExecutionRunRecord[]): ExecutionRunRecord[] {
-  const byId = new Map(runs.map((r) => [r.run_id, r]))
-  const visited = new Set<string>()
-  const visiting = new Set<string>()
-  const ordered: ExecutionRunRecord[] = []
-  const visit = (run: ExecutionRunRecord) => {
-    if (visited.has(run.run_id) || visiting.has(run.run_id)) return
-    visiting.add(run.run_id)
-    if (run.parent_run_id && byId.has(run.parent_run_id)) visit(byId.get(run.parent_run_id)!)
-    if (run.supersedes_run_id && byId.has(run.supersedes_run_id)) visit(byId.get(run.supersedes_run_id)!)
-    visiting.delete(run.run_id)
-    visited.add(run.run_id)
-    ordered.push(run)
-  }
-  for (const r of runs) visit(r)
-  return ordered
-}
-
-function computeRunFingerprint(run: ExecutionRunRecord): string {
-  return [
-    run.status,
-    run.step_count,
-    run.tok_in,
-    run.tok_out,
-    run.last_active_at,
-    run.title,
-    run.model_ref ?? "",
-    run.last_head_sha ?? "",
-    run.parent_run_id ?? "",
-    run.supersedes_run_id ?? "",
-  ].join("|")
-}
-
-export function persistObservedBundles(
-  db: Database,
-  bundles: readonly ObservedRunBundle[],
-  persistedRunDigestById?: Map<string, string>,
-): number {
-  const registeredProjects = new Set(
-    (db.query("SELECT project_id FROM project").all() as Array<{ project_id: string }>).map((r) => r.project_id),
-  )
-  if (registeredProjects.size === 0) return 0
-
-  const allRuns: ExecutionRunRecord[] = []
-  const allLinks: ForeignRunLinkRecord[] = []
-  const allEpochs: CompactionEpochRecord[] = []
-  const allEdges: GraphEdgeRecord[] = []
-  for (const bundle of bundles) {
-    for (const r of bundle.runs) {
-      if (registeredProjects.has(r.project_id)) allRuns.push(r)
-    }
-    allLinks.push(...bundle.foreignRunLinks)
-    for (const ep of bundle.compactionEpochs) {
-      if (registeredProjects.has(ep.project_id)) allEpochs.push(ep)
-    }
-    allEdges.push(...bundle.graphEdges)
-  }
-  if (allRuns.length === 0 && allLinks.length === 0 && allEpochs.length === 0 && allEdges.length === 0) {
-    return 0
-  }
-
-  let persisted = 0
-  runImmediate(db, () => {
-    const knownRunIds = new Set(
-      (db.query("SELECT run_id FROM execution_run").all() as Array<{ run_id: string }>).map((r) => r.run_id),
-    )
-    const knownWorktreeIds = new Set(
-      (db.query("SELECT worktree_id FROM worktree").all() as Array<{ worktree_id: string }>).map((r) => r.worktree_id),
-    )
-
-    for (const rawRun of orderRunsTopologically(allRuns)) {
-      const parentRunId =
-        rawRun.parent_run_id && rawRun.parent_run_id !== rawRun.run_id && knownRunIds.has(rawRun.parent_run_id)
-          ? rawRun.parent_run_id
-          : null
-      const supersedesRunId =
-        rawRun.supersedes_run_id &&
-        rawRun.supersedes_run_id !== rawRun.run_id &&
-        knownRunIds.has(rawRun.supersedes_run_id)
-          ? rawRun.supersedes_run_id
-          : null
-      const worktreeId = rawRun.worktree_id && knownWorktreeIds.has(rawRun.worktree_id) ? rawRun.worktree_id : null
-      const run: ExecutionRunRecord = {
-        ...rawRun,
-        parent_run_id: parentRunId,
-        supersedes_run_id: supersedesRunId,
-        worktree_id: worktreeId,
-      }
-      const fp = computeRunFingerprint(run)
-      if (knownRunIds.has(run.run_id) && persistedRunDigestById?.get(run.run_id) === fp) {
-        continue
-      }
-      upsertExecutionRun(db, run)
-      knownRunIds.add(run.run_id)
-      if (persistedRunDigestById) {
-        setBoundedMapEntry(persistedRunDigestById, run.run_id, fp, MAX_PERSISTED_RUN_DIGESTS)
-      }
-      persisted += 1
-    }
-
-    for (const link of allLinks) {
-      if (knownRunIds.has(link.host_run_id) && knownRunIds.has(link.foreign_run_id)) {
-        upsertForeignRunLink(db, link)
-      }
-    }
-    for (const ep of allEpochs) {
-      if (knownRunIds.has(ep.run_id)) {
-        upsertCompactionEpoch(db, ep)
-      }
-    }
-    const isRegisteredEdgeEndpoint = (id: string): boolean => {
-      if (id.startsWith("run_")) return knownRunIds.has(id)
-      if (id.startsWith("prj_")) return registeredProjects.has(id)
-      return knownRunIds.has(id) || registeredProjects.has(id)
-    }
-    for (const edge of allEdges) {
-      if (isRegisteredEdgeEndpoint(edge.src_id) && isRegisteredEdgeEndpoint(edge.dst_id)) {
-        upsertGraphEdge(db, edge)
-      }
-    }
-  })
-  return persisted
 }
 
 function readLiveHeadCommitMs(repoRoot: string): number | null {
@@ -537,7 +299,7 @@ export function persistObservedCommandEventsInTx(
   const worktrees = (db.query("SELECT project_id, path FROM worktree").all() as Array<{ project_id: string; path: string }>).map(
     (w) => ({ project_id: w.project_id, realPath: safeRealpath(w.path) }),
   )
-  const runRows = db.query("SELECT run_id, project_id, work_unit_id FROM execution_run").all() as Array<{
+  const runRows = db.query("SELECT run_id, project_id, workstream_id AS work_unit_id FROM execution_run").all() as Array<{
     run_id: string; project_id: string; work_unit_id: string | null
   }>
   const runLookup = new Map(runRows.map((r) => [r.run_id, r]))
@@ -552,7 +314,7 @@ export function persistObservedCommandEventsInTx(
       "SELECT d.rel_path, d.updated_at FROM working_tree_delta d JOIN worktree w ON w.worktree_id = d.worktree_id WHERE w.project_id = ? AND d.materiality = 'material'",
     )
     const modulesQuery = db.query("SELECT module_id, root_path FROM module_node WHERE project_id = ?")
-    const prevSameCmdQuery = db.query("SELECT * FROM verification_receipt WHERE project_id = ? AND command = ? ORDER BY executed_at DESC LIMIT 1")
+    const prevSameCmdQuery = db.query("SELECT * FROM verification_receipt WHERE project_id = ? AND command = ? ORDER BY completed_at DESC LIMIT 1")
     const invalidatedProjects = new Set<string>()
 
     for (const ev of sortedEvents) {
@@ -602,7 +364,14 @@ export function persistObservedCommandEventsInTx(
       const projectModules = modulesQuery.all(projectId) as Array<{ module_id: string; root_path: string }>
       const moduleId = resolveMatchingModuleId(projectModules, snap?.dirtyFiles.map((f) => f.relPath) ?? [])
       const runInfo = ev.runId ? runLookup.get(ev.runId) : undefined
-      const prevSameCmd = prevSameCmdQuery.get(projectId, ev.command) as VerificationReceiptRecord | null
+      const prevSameCmdRaw = prevSameCmdQuery.get(projectId, ev.command) as Record<string, unknown> | null
+      const prevSameCmd: VerificationReceiptRecord | null = prevSameCmdRaw
+        ? {
+            ...(prevSameCmdRaw as unknown as VerificationReceiptRecord),
+            work_unit_id: (prevSameCmdRaw.workstream_id as string | null | undefined) ?? null,
+            executed_at: Number(prevSameCmdRaw.completed_at ?? prevSameCmdRaw.executed_at ?? 0),
+          }
+        : null
 
       if (isStale === 0) {
         invalidateStaleReceiptsInTx(db, proj.canonical_root, projectId, gitHeadSha, dirtyTreeDigest, ev.command)
@@ -678,7 +447,7 @@ export function persistObservedCommandEventsInTx(
 export function reconcileOrphanRunningRunsInTx(db: Database, nowMs = Date.now(), protectedRunIds?: ReadonlySet<string>): number {
   const cutoffMs = nowMs - ORPHAN_RUNNING_CEILING_MS
   const staleRows = db
-    .query("SELECT run_id FROM execution_run WHERE status IN ('running', 'compacting') AND MAX(last_active_at, started_at) < ?")
+    .query("SELECT run_id FROM execution_run WHERE status IN ('running', 'compacting') AND MAX(last_event_at, active_started_at, created_at) < ?")
     .all(cutoffMs) as Array<{ run_id: string }>
   const toUpdate = staleRows.filter((r) => !protectedRunIds?.has(r.run_id))
   if (toUpdate.length === 0) return 0
@@ -706,6 +475,7 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
   let t3Stat: FileStatStamp | undefined
   const antigravityFileCache = new Map<string, AntigravityCachedEntry>()
   const persistedRunDigestById = new Map<string, string>()
+  const attemptedFailedRoots = new Set<string>()
   let pollCount = 0
   const maintenanceEveryPolls = Math.max(1, Math.trunc(options.maintenanceEveryPolls ?? DEFAULT_MAINTENANCE_EVERY_POLLS))
 
@@ -713,6 +483,7 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
 
   const handleGitChange = async (canonicalRoot: string): Promise<void> => {
     if (isClosed() || !existsSync(canonicalRoot)) return
+    if (isIgnoredRepoPath(canonicalRoot, loadIgnoredRepos(options.homeDir))) return
     await options.runSerialWrite(async () => {
       if (isClosed()) return
       try {
@@ -766,8 +537,10 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
 
   const syncWatchedProjects = (): void => {
     if (isClosed()) return
+    const ignoredPaths = loadIgnoredRepos(options.homeDir)
     const rows = options.db.query("SELECT canonical_root FROM project").all() as Array<{ canonical_root: string }>
     for (const row of rows) {
+      if (isIgnoredRepoPath(row.canonical_root, ignoredPaths)) continue
       ensureWatched(row.canonical_root)
     }
   }
@@ -776,10 +549,38 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
     if (isClosed() || observerInFlight) return { updated: false, runsPersisted: 0 }
     observerInFlight = true
     try {
-      const projects = options.db
+      const autoRegistered = await options.runSerialWrite(() => {
+        if (isClosed()) return []
+        return autoRegisterObservedRepos({
+          db: options.db,
+          homeDir: options.homeDir,
+          opencodeDbPath: options.opencodeDbPath,
+          geminiDirs: options.geminiDirs,
+          stewardAccountsDir: options.stewardAccountsDir,
+          t3DbPath: options.t3DbPath,
+          attemptedFailedRoots,
+          ensureWatched,
+          scheduleAsyncWrite: (fn) =>
+            options.runSerialWrite(() => {
+              if (isClosed()) return
+              fn()
+            }),
+          trackBackgroundTask: options.trackBackgroundTask,
+        })
+      })
+      if (autoRegistered.length > 0) {
+        options.sse.publish("hubUpdated", {
+          kind: "auto_register",
+          projects: autoRegistered.map((r) => r.projectId),
+        })
+      }
+
+      const ignoredPaths = loadIgnoredRepos(options.homeDir)
+      const allProjects = options.db
         .query("SELECT project_id, canonical_root, last_head_sha FROM project")
         .all() as Array<{ project_id: string; canonical_root: string; last_head_sha: string | null }>
-      if (projects.length === 0) return { updated: false, runsPersisted: 0 }
+      const projects = allProjects.filter((p) => !isIgnoredRepoPath(p.canonical_root, ignoredPaths))
+      if (projects.length === 0) return { updated: autoRegistered.length > 0, runsPersisted: 0 }
 
       const currentProjectsKey = projects
         .map((p) => p.project_id)
@@ -803,9 +604,16 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
         headShaByProjectId.set(p.project_id, p.last_head_sha ?? null)
       }
 
-      const openRuns = options.db
+      const openRunRows = options.db
         .query("SELECT * FROM execution_run WHERE status IN ('running', 'waiting_human', 'compacting')")
-        .all() as ExecutionRunRecord[]
+        .all() as Array<Record<string, unknown>>
+      const openRuns: ExecutionRunRecord[] = openRunRows.map((row) => ({
+        ...(row as unknown as ExecutionRunRecord),
+        work_unit_id: (row.workstream_id as string | null | undefined) ?? null,
+        last_head_sha: (row.end_head_sha as string | null | undefined) ?? null,
+        started_at: Number(row.active_started_at || row.created_at || 0),
+        last_active_at: Number(row.last_event_at ?? 0),
+      }))
       const existingRunsByUri = new Map<string, ExecutionRunRecord>(openRuns.map((r) => [r.native_uri, r]))
       const activeOpenCodeSessionIds = openRuns
         .filter((r) => r.native_uri.startsWith("opencode://session/"))
@@ -921,7 +729,7 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
         if (shouldRunMaintenance) runStoreMaintenance(options.db)
         return { runsPersisted: runsCount, receiptsPersisted: rcptRes.receiptsPersisted, orphansReconciled: orphans }
       })
-      const updated = runsPersisted > 0 || receiptsPersisted > 0 || orphansReconciled > 0
+      const updated = autoRegistered.length > 0 || runsPersisted > 0 || receiptsPersisted > 0 || orphansReconciled > 0
       if (updated) {
         options.sse.publish("hubUpdated", { kind: "observer_poll", runsPersisted, receiptsPersisted, orphansReconciled })
       }
@@ -952,30 +760,5 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
       for (const watcher of watchers.values()) watcher.close()
       watchers.clear()
     },
-  }
-}
-
-export function readFileHeadShaFast(gitCommonDir: string, gitDir: string): { headSha: string | null; defaultBranch: string } | null {
-  try {
-    const headRaw = readFileSync(path.join(gitDir, "HEAD"), "utf8").trim()
-    if (/^[0-9a-f]{40}$/i.test(headRaw)) {
-      return { headSha: headRaw.toLowerCase(), defaultBranch: "HEAD" }
-    }
-    if (headRaw.startsWith("ref: ")) {
-      const refRel = headRaw.slice("ref: ".length).trim()
-      const branch = refRel.replace(/^refs\/heads\//, "") || "main"
-      const refFile = path.join(gitCommonDir, refRel)
-      if (existsSync(refFile)) {
-        const sha = readFileSync(refFile, "utf8").trim().toLowerCase()
-        if (/^[0-9a-f]{40}$/.test(sha)) {
-          return { headSha: sha, defaultBranch: branch }
-        }
-      }
-      return { headSha: null, defaultBranch: branch }
-    }
-    return null
-  } catch {
-    // intentional: packed-refs or unusual git layouts fall back to full git subprocess inspection
-    return null
   }
 }

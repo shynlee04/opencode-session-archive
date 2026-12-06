@@ -18,10 +18,17 @@ const CHECKSUM_FIELD_NAMES = new Set([
   "base_head_sha",
   "last_head_sha",
   "start_head_sha",
+  "end_head_sha",
+  "checked_at_head_sha",
   "repair_commit_sha",
   "superseded_by_sha",
   "expected_sha256",
   "sha256",
+  "covered_digest",
+  "semantic_hash",
+  "tree_digest",
+  "content_fingerprint",
+  "contract_fingerprint",
 ])
 
 const INLINE_CHECKSUM_KEY_RE = new RegExp(

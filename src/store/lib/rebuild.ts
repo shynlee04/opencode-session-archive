@@ -1,34 +1,71 @@
 import type { Database } from "bun:sqlite"
-import { existsSync, readFileSync, renameSync, rmSync } from "node:fs"
+import { existsSync, renameSync, rmSync } from "node:fs"
 import path from "node:path"
 import {
   ValidationError,
-  mintDecisionId,
-  mintPatternId,
-  type CoChangeEdgeRecord,
+  classifyTestCommandScope,
+  type ClassificationTagRecord,
   type CommitBatchRecord,
   type CompactionEpochRecord,
   type ExecutionRunRecord,
   type ForeignRunLinkRecord,
-  type GitFileEventRecord,
   type GraphEdgeRecord,
-  type LearnedPatternCategory,
   type LearnedPatternRecord,
-  type ModuleNodeRecord,
-  type ProjectRecord,
+  type LivingArtifactRecord,
   type RepoDocRecord,
   type RetrospectiveNoteRecord,
   type RetrospectiveNoteScope,
-  type RetrospectiveNoteStatus,
   type VerificationReceiptRecord,
   type WorkUnitRecord,
-  type WorkingTreeDeltaRecord,
-  type WorktreeRecord,
 } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
-import { EXPECTED_TABLE_COLUMNS, type CanonicalSchemaObject } from "./ddl.ts"
-import { upsertFtsEntriesBatch, upsertFtsEntry, type FtsIndexEntry } from "./fts.ts"
+import { upsertFtsEntry } from "./fts.ts"
 import { listTableRowCountsFromDb, type TableRowCountsResult } from "./queries.ts"
+import type { BlobParseCacheRecord, ModuleNodeE4Record, WorktreeFileEntryRecord } from "./queries-atlas.ts"
+import type {
+  EcosystemEdgeRecord,
+  HandoffBundleRecord,
+  TaskDispatchRecord,
+  TurnAnchorRecord,
+  WorkflowLoopRecord,
+  WorkstreamRecord,
+} from "./queries-artifacts.ts"
+import {
+  getUpsertSqlForTable,
+  joinJsonArrayText,
+  readPortableDecisions,
+  readPortablePatterns,
+  upsertBlobParseCacheBatch,
+  upsertClassificationTag,
+  upsertClassificationTagsBatch,
+  upsertCoChangeEdgesBatch,
+  upsertCommitBatchesBatch,
+  upsertE4FtsEntry,
+  upsertEcosystemEdge,
+  upsertEcosystemEdgesBatch,
+  upsertGitFileEventsBatch,
+  upsertGraphEdge,
+  upsertLivingArtifactsBatch,
+  upsertModuleNode,
+  upsertProject,
+  upsertRepoDocsBatch,
+  upsertWorkingTreeDelta,
+  upsertWorktree,
+  upsertWorktreeFileEntriesBatch,
+  type CoChangeEdgeE4Input,
+  type CommitBatchE4Input,
+  type GitFileEventE4Input,
+  type ProjectE4Input,
+  type WorkingTreeDeltaE4Input,
+  type WorktreeE4Input,
+} from "./rebuild-atlas.ts"
+export {
+  upsertClassificationTag,
+  upsertClassificationTagsBatch,
+  upsertEcosystemEdge,
+  upsertEcosystemEdgesBatch,
+  upsertGraphEdge,
+} from "./rebuild-atlas.ts"
 import { writeMarkdownViews } from "./views.ts"
 import {
   checkpointAndClose,
@@ -38,34 +75,6 @@ import {
   resolveHivemindHome,
   runImmediate,
 } from "./wal.ts"
-
-const upsertSqlCache = new Map<string, string>()
-
-function getUpsertSql(table: CanonicalSchemaObject, conflictCols: readonly string[]): string {
-  const key = `${table}:${conflictCols.join(",")}`
-  const cached = upsertSqlCache.get(key)
-  if (cached) return cached
-  const cols = EXPECTED_TABLE_COLUMNS[table]
-  const conflictSet = new Set(conflictCols)
-  const placeholders = cols.map(() => "?").join(", ")
-  const updates = cols
-    .filter((c) => !conflictSet.has(c))
-    .map((c) => `${c} = excluded.${c}`)
-    .join(", ")
-  const sql = `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${placeholders}) ON CONFLICT(${conflictCols.join(", ")}) DO UPDATE SET ${updates}`
-  upsertSqlCache.set(key, sql)
-  return sql
-}
-
-function joinJsonArray(rawJson: string): string {
-  try {
-    const parsed = JSON.parse(rawJson)
-    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string").join(" ") : ""
-  } catch {
-    // intentional: malformed JSON array falls back to empty FTS text
-    return ""
-  }
-}
 
 function joinJsonKeys(rawJson: string): string {
   try {
@@ -79,46 +88,19 @@ function joinJsonKeys(rawJson: string): string {
   }
 }
 
-const UPSERT_PROJECT_SQL = `
-INSERT INTO project (project_id, canonical_root, name, git_remote_fp, default_branch, init_stage, last_head_sha, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(project_id) DO UPDATE SET
-  canonical_root = excluded.canonical_root,
-  name = excluded.name,
-  git_remote_fp = excluded.git_remote_fp,
-  default_branch = excluded.default_branch,
-  init_stage = CASE
-    WHEN project.init_stage = 'B_enriched' AND excluded.init_stage = 'A_deterministic' THEN 'B_enriched'
-    ELSE excluded.init_stage
-  END,
-  last_head_sha = excluded.last_head_sha,
-  updated_at = excluded.updated_at
-`
-
-const UPSERT_MODULE_NODE_SQL = `
-INSERT INTO module_node (module_id, project_id, root_path, name, kind, language_primary, manifest_path, entrypoints_json, test_commands_json, owner_hint, loc_approx, source, updated_commit_sha)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(module_id) DO UPDATE SET
-  project_id = excluded.project_id,
-  root_path = excluded.root_path,
-  name = CASE WHEN module_node.source = 'agent_enriched' AND excluded.source = 'deterministic' THEN module_node.name ELSE excluded.name END,
-  kind = CASE WHEN module_node.source = 'agent_enriched' AND excluded.source = 'deterministic' THEN module_node.kind ELSE excluded.kind END,
-  language_primary = CASE WHEN module_node.source = 'agent_enriched' AND excluded.source = 'deterministic' AND module_node.language_primary != 'unknown' THEN module_node.language_primary ELSE excluded.language_primary END,
-  manifest_path = COALESCE(excluded.manifest_path, module_node.manifest_path),
-  entrypoints_json = CASE WHEN module_node.source = 'agent_enriched' AND excluded.source = 'deterministic' THEN module_node.entrypoints_json ELSE excluded.entrypoints_json END,
-  test_commands_json = CASE WHEN module_node.source = 'agent_enriched' AND excluded.source = 'deterministic' THEN module_node.test_commands_json ELSE excluded.test_commands_json END,
-  owner_hint = CASE WHEN module_node.source = 'agent_enriched' AND excluded.source = 'deterministic' THEN module_node.owner_hint ELSE excluded.owner_hint END,
-  loc_approx = excluded.loc_approx,
-  source = CASE WHEN module_node.source = 'agent_enriched' AND excluded.source = 'deterministic' THEN module_node.source ELSE excluded.source END,
-  updated_commit_sha = excluded.updated_commit_sha
-`
-
 const UPSERT_EXECUTION_RUN_SQL = `
-INSERT INTO execution_run (run_id, project_id, work_unit_id, root_run_id, parent_run_id, supersedes_run_id, depth, harness, driver, mode, role, model_ref, worktree_id, title, status, native_uri, start_head_sha, last_head_sha, step_count, tok_in, tok_cache_read, tok_out, started_at, last_active_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO execution_run (
+  run_id, project_id, workstream_id, workflow_loop_id, root_run_id, parent_run_id,
+  supersedes_run_id, depth, harness, driver, mode, role, model_ref, worktree_id,
+  canonical_namespace, assignment_state, candidate_workstream_ids_json, title, status,
+  native_uri, start_head_sha, end_head_sha, step_count, tok_in, tok_cache_read, tok_out,
+  created_at, active_started_at, completed_at, duration_ms, last_event_at
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(run_id) DO UPDATE SET
   project_id = excluded.project_id,
-  work_unit_id = excluded.work_unit_id,
+  workstream_id = excluded.workstream_id,
+  workflow_loop_id = COALESCE(excluded.workflow_loop_id, execution_run.workflow_loop_id),
   root_run_id = CASE
     WHEN excluded.parent_run_id IS NULL AND execution_run.parent_run_id IS NOT NULL THEN execution_run.root_run_id
     ELSE excluded.root_run_id
@@ -132,54 +114,104 @@ ON CONFLICT(run_id) DO UPDATE SET
   role = excluded.role,
   model_ref = excluded.model_ref,
   worktree_id = excluded.worktree_id,
+  canonical_namespace = COALESCE(excluded.canonical_namespace, execution_run.canonical_namespace),
+  assignment_state = excluded.assignment_state,
+  candidate_workstream_ids_json = excluded.candidate_workstream_ids_json,
   title = excluded.title,
   status = excluded.status,
   native_uri = excluded.native_uri,
   start_head_sha = COALESCE(execution_run.start_head_sha, excluded.start_head_sha),
-  last_head_sha = CASE
-    WHEN excluded.last_active_at > execution_run.last_active_at AND excluded.last_head_sha IS NOT NULL THEN excluded.last_head_sha
-    ELSE COALESCE(execution_run.last_head_sha, excluded.last_head_sha)
+  end_head_sha = CASE
+    WHEN excluded.last_event_at > execution_run.last_event_at AND excluded.end_head_sha IS NOT NULL THEN excluded.end_head_sha
+    ELSE COALESCE(execution_run.end_head_sha, excluded.end_head_sha)
   END,
   step_count = excluded.step_count,
   tok_in = excluded.tok_in,
   tok_cache_read = excluded.tok_cache_read,
   tok_out = excluded.tok_out,
-  started_at = excluded.started_at,
-  last_active_at = excluded.last_active_at
+  active_started_at = CASE
+    WHEN execution_run.active_started_at > 0 THEN execution_run.active_started_at
+    ELSE excluded.active_started_at
+  END,
+  completed_at = COALESCE(excluded.completed_at, execution_run.completed_at),
+  duration_ms = excluded.duration_ms,
+  last_event_at = excluded.last_event_at
 `
 
-export function upsertProject(db: Database, r: ProjectRecord): void {
-  runImmediate(db, () => {
-    db.query(UPSERT_PROJECT_SQL).run(
-      r.project_id, r.canonical_root, r.name, r.git_remote_fp,
-      r.default_branch, r.init_stage, r.last_head_sha, r.updated_at,
-    )
-  })
+export type ExecutionRunE4Input = ExecutionRunRecord & {
+  readonly workstream_id?: string | null
+  readonly workflow_loop_id?: string | null
+  readonly canonical_namespace?: string | null
+  readonly assignment_state?: "confirmed" | "ambiguous"
+  readonly candidate_workstream_ids_json?: string
+  readonly end_head_sha?: string | null
+  readonly created_at?: number
+  readonly active_started_at?: number
+  readonly completed_at?: number | null
+  readonly duration_ms?: number
+  readonly last_event_at?: number
 }
 
-export function upsertWorktree(db: Database, r: WorktreeRecord): void {
-  runImmediate(db, () => {
-    db.query(getUpsertSql("worktree", ["worktree_id"])).run(
-      r.worktree_id, r.project_id, r.path, r.branch, r.head_sha, r.upstream_ref,
-      r.ahead_count, r.behind_count, r.material_dirty_count, r.noise_dirty_count, r.tree_digest, r.updated_at,
-    )
-  })
+export type ForeignRunLinkE4Input = ForeignRunLinkRecord & {
+  readonly project_id?: string
+  readonly foreign_harness?: string
+  readonly bridge_kind?: string
+  readonly linked_at?: number
+  readonly last_verified_at?: number
+  readonly valid_to?: number | null
+  readonly duration_ms?: number
 }
 
-export function upsertModuleNode(db: Database, r: ModuleNodeRecord): void {
+export type CompactionEpochE4Input = CompactionEpochRecord & {
+  readonly content_fingerprint?: string
+  readonly started_at?: number
+  readonly ended_at?: number
+  readonly duration_ms?: number
+}
+
+export type LearnedPatternE4Input = LearnedPatternRecord & {
+  readonly first_seen_at?: number
+  readonly valid_from?: number
+  readonly valid_to?: number | null
+  readonly duration_ms?: number
+}
+
+export type RetrospectiveNoteE4Input = Omit<RetrospectiveNoteRecord, "scope"> & {
+  readonly scope: RetrospectiveNoteScope | "loop"
+  readonly workflow_loop_id?: string | null
+  readonly superseded_by_id?: string | null
+  readonly created_at?: number
+  readonly valid_from?: number
+  readonly valid_to?: number | null
+  readonly duration_ms?: number
+}
+
+export function upsertWorkstream(db: Database, r: WorkstreamRecord): void {
   runImmediate(db, () => {
-    db.query(UPSERT_MODULE_NODE_SQL).run(
-      r.module_id, r.project_id, r.root_path, r.name, r.kind, r.language_primary, r.manifest_path,
-      r.entrypoints_json, r.test_commands_json, r.owner_hint, r.loc_approx, r.source, r.updated_commit_sha,
+    db.query(getUpsertSqlForTable("workstream", ["workstream_id"])).run(
+      r.workstream_id, r.project_id, r.parent_workstream_id, r.slug, r.title, r.kind,
+      r.external_ref, r.current_stage, r.status, r.assignment_state,
+      r.candidate_workstream_ids_json, r.branch, r.base_commit_sha, r.latest_commit_sha,
+      r.target_modules_json, r.staleness_verdict, r.conflict_state,
+      r.started_at, r.ended_at, r.duration_ms, r.last_active_at, r.updated_at,
     )
+    upsertE4FtsEntry(db, {
+      entityId: r.workstream_id,
+      entityKind: "workstream",
+      projectId: r.project_id,
+      title: r.title,
+      body: [r.kind, r.current_stage, r.status, r.slug, r.external_ref ?? "", r.branch ?? ""].join(" "),
+      paths: joinJsonArrayText(r.target_modules_json),
+    })
   })
 }
 
 export function upsertWorkUnit(db: Database, r: WorkUnitRecord): void {
   runImmediate(db, () => {
-    db.query(getUpsertSql("work_unit", ["work_unit_id"])).run(
-      r.work_unit_id, r.project_id, r.slug, r.title, r.kind, r.external_ref,
-      r.status, r.branch, r.base_commit_sha, r.latest_commit_sha, r.target_modules_json, r.updated_at,
+    db.query(getUpsertSqlForTable("workstream", ["workstream_id"])).run(
+      r.work_unit_id, r.project_id, null, r.slug, r.title, r.kind, r.external_ref,
+      "intake", r.status, "confirmed", "[]", r.branch, r.base_commit_sha, r.latest_commit_sha,
+      r.target_modules_json, "VALID", "NONE", r.updated_at, null, 0, r.updated_at, r.updated_at,
     )
     upsertFtsEntry(db, {
       entityId: r.work_unit_id,
@@ -187,36 +219,62 @@ export function upsertWorkUnit(db: Database, r: WorkUnitRecord): void {
       projectId: r.project_id,
       title: r.title,
       body: [r.kind, r.status, r.slug, r.external_ref ?? "", r.branch ?? ""].join(" "),
-      paths: joinJsonArray(r.target_modules_json),
+      paths: joinJsonArrayText(r.target_modules_json),
     })
   })
 }
 
-export function upsertGraphEdge(db: Database, r: GraphEdgeRecord): void {
+export function upsertWorkflowLoop(db: Database, r: WorkflowLoopRecord): void {
   runImmediate(db, () => {
-    db.query(getUpsertSql("graph_edge", ["src_id", "dst_id", "edge_kind"])).run(
-      r.src_id, r.dst_id, r.edge_kind, r.weight, r.confidence, r.evidence_ref, r.updated_at,
+    db.query(getUpsertSqlForTable("workflow_loop", ["workflow_loop_id"])).run(
+      r.workflow_loop_id, r.parent_loop_id, r.root_loop_id, r.preceding_loop_id, r.depth,
+      r.iteration_seq, r.project_id, r.workstream_id, r.primary_run_id, r.loop_kind,
+      r.orchestration_pattern, r.intent_class, r.stage, r.primary_actor_role,
+      r.preflight_gate_status, r.preflight_evidence_json, r.exit_gate_status,
+      r.next_recommended_loop_kind, r.next_continuation_target, r.staleness_verdict,
+      r.conflict_state, r.started_at, r.ended_at, r.duration_ms, r.updated_at,
     )
+    upsertE4FtsEntry(db, {
+      entityId: r.workflow_loop_id,
+      entityKind: "workflow_loop",
+      projectId: r.project_id,
+      title: `${r.loop_kind} (${r.orchestration_pattern}) #${r.iteration_seq}`,
+      body: [r.intent_class, r.stage, r.primary_actor_role, r.exit_gate_status, r.next_continuation_target ?? ""].join(" "),
+      paths: "",
+    })
   })
 }
 
-export function upsertExecutionRun(db: Database, r: ExecutionRunRecord): void {
+export function upsertExecutionRun(db: Database, r: ExecutionRunE4Input): void {
+  const createdAt = r.created_at ?? r.started_at
+  const activeStartedAt = r.active_started_at ?? r.started_at
+  const lastEventAt = r.last_event_at ?? r.last_active_at
+  const completedAt =
+    r.completed_at !== undefined
+      ? r.completed_at
+      : r.status === "completed" || r.status === "failed" || r.status === "cancelled"
+        ? lastEventAt
+        : null
+  const durationMs =
+    r.duration_ms ?? (completedAt !== null ? Math.max(0, completedAt - createdAt) : Math.max(0, lastEventAt - createdAt))
+  const workstreamId = r.workstream_id !== undefined ? r.workstream_id : r.work_unit_id
+
   runImmediate(db, () => {
     db.query(UPSERT_EXECUTION_RUN_SQL).run(
-      r.run_id, r.project_id, r.work_unit_id, r.root_run_id, r.parent_run_id, r.supersedes_run_id,
-      r.depth, r.harness, r.driver, r.mode, r.role, r.model_ref, r.worktree_id, r.title, r.status, r.native_uri,
-      r.start_head_sha, r.last_head_sha, r.step_count, r.tok_in, r.tok_cache_read, r.tok_out,
-      r.started_at, r.last_active_at,
+      r.run_id, r.project_id, workstreamId, r.workflow_loop_id ?? null, r.root_run_id,
+      r.parent_run_id, r.supersedes_run_id, r.depth, r.harness, r.driver, r.mode, r.role,
+      r.model_ref, r.worktree_id, r.canonical_namespace ?? null, r.assignment_state ?? "confirmed",
+      r.candidate_workstream_ids_json ?? "[]", r.title, r.status, r.native_uri, r.start_head_sha,
+      r.end_head_sha !== undefined ? r.end_head_sha : r.last_head_sha, r.step_count, r.tok_in,
+      r.tok_cache_read, r.tok_out, createdAt, activeStartedAt, completedAt, durationMs, lastEventAt,
     )
     if (r.supersedes_run_id) {
-      upsertGraphEdge(db, {
-        src_id: r.run_id,
-        dst_id: r.supersedes_run_id,
-        edge_kind: "supersedes",
-        weight: 1.0,
-        confidence: 1.0,
-        evidence_ref: null,
-        updated_at: r.last_active_at,
+      upsertEcosystemEdge(db, {
+        src_id: r.run_id, dst_id: r.supersedes_run_id, src_kind: "execution_run",
+        dst_kind: "execution_run", edge_kind: "supersedes", src_project_id: r.project_id,
+        dst_project_id: r.project_id, is_tunnel: 0, weight: 1.0, confidence: 1.0,
+        evidence_ref: null, superseded_by_id: null, created_at: lastEventAt,
+        updated_at: lastEventAt, valid_from: lastEventAt, valid_to: null, duration_ms: 0,
       })
     }
     upsertFtsEntry(db, {
@@ -230,213 +288,118 @@ export function upsertExecutionRun(db: Database, r: ExecutionRunRecord): void {
   })
 }
 
-export function upsertForeignRunLink(db: Database, r: ForeignRunLinkRecord): void {
+export function upsertForeignRunLink(db: Database, r: ForeignRunLinkE4Input): void {
   runImmediate(db, () => {
-    db.query(getUpsertSql("foreign_run_link", ["host_run_id", "foreign_run_id"])).run(
-      r.host_run_id, r.foreign_run_id, r.harness, r.link_kind, r.observed_at,
+    let projectId = r.project_id
+    if (!projectId) {
+      const host = db.query("SELECT project_id FROM execution_run WHERE run_id = ?").get(r.host_run_id) as {
+        project_id: string
+      } | null
+      projectId = host?.project_id ?? ""
+    }
+    const linkedAt = r.linked_at ?? r.observed_at
+    const lastVerifiedAt = r.last_verified_at ?? r.observed_at
+    db.query(getUpsertSqlForTable("foreign_run_link", ["host_run_id", "foreign_run_id"])).run(
+      r.host_run_id, r.foreign_run_id, projectId, r.foreign_harness ?? r.harness,
+      r.bridge_kind ?? r.link_kind, linkedAt, lastVerifiedAt, r.valid_to ?? null,
+      r.duration_ms ?? Math.max(0, lastVerifiedAt - linkedAt),
     )
   })
 }
 
-export function upsertCommitBatch(db: Database, r: CommitBatchRecord): void {
+export function upsertTurnAnchor(db: Database, r: TurnAnchorRecord): void {
   runImmediate(db, () => {
-    db.query(getUpsertSql("commit_batch", ["batch_id"])).run(
-      r.batch_id, r.project_id, r.work_unit_id, r.commit_sha, r.parent_shas_json, r.tree_sha, r.patch_id,
-      r.seq_order, r.sector, r.module_id, r.author_name, r.author_email, r.pr_number, r.trailers_json,
-      r.attributed_harness, r.attributed_run_id, r.file_count, r.additions, r.deletions, r.paths_json,
-      r.summary, r.is_reachable, r.superseded_by_sha, r.committed_at,
+    db.query(getUpsertSqlForTable("turn_anchor", ["turn_id"])).run(
+      r.turn_id, r.run_id, r.project_id, r.workflow_loop_id, r.turn_seq, r.pivot_kind,
+      r.intent_class, r.intent_summary, r.rejected_claims_json, r.attachment_refs_json,
+      r.assistant_outcome_summary, r.started_at, r.ended_at, r.duration_ms,
     )
-    upsertFtsEntry(db, {
-      entityId: r.batch_id,
-      entityKind: "commit_batch",
+    upsertE4FtsEntry(db, {
+      entityId: r.turn_id,
+      entityKind: "turn_anchor",
       projectId: r.project_id,
-      title: `${r.commit_sha.slice(0, 12)} ${r.summary}`.trim(),
-      body: [r.sector, r.attributed_harness, r.author_name, r.summary, r.trailers_json].join(" "),
-      paths: joinJsonArray(r.paths_json),
+      title: `Turn ${r.turn_seq} (${r.pivot_kind}): ${r.intent_summary.slice(0, 80)}`,
+      body: [r.intent_class, r.intent_summary, joinJsonArrayText(r.rejected_claims_json), r.assistant_outcome_summary].join(" "),
+      paths: "",
     })
   })
 }
 
-export function upsertCommitBatchesBatch(db: Database, records: readonly CommitBatchRecord[]): void {
-  if (records.length === 0) return
+export function upsertTaskDispatch(db: Database, r: TaskDispatchRecord): void {
   runImmediate(db, () => {
-    const stmt = db.prepare(getUpsertSql("commit_batch", ["batch_id"]))
-    const ftsEntries: FtsIndexEntry[] = []
-    try {
-      for (const r of records) {
-        stmt.run(
-          r.batch_id, r.project_id, r.work_unit_id, r.commit_sha, r.parent_shas_json, r.tree_sha, r.patch_id,
-          r.seq_order, r.sector, r.module_id, r.author_name, r.author_email, r.pr_number, r.trailers_json,
-          r.attributed_harness, r.attributed_run_id, r.file_count, r.additions, r.deletions, r.paths_json,
-          r.summary, r.is_reachable, r.superseded_by_sha, r.committed_at,
-        )
-        ftsEntries.push({
-          entityId: r.batch_id,
-          entityKind: "commit_batch",
-          projectId: r.project_id,
-          title: `${r.commit_sha.slice(0, 12)} ${r.summary}`.trim(),
-          body: [r.sector, r.attributed_harness, r.author_name, r.summary, r.trailers_json].join(" "),
-          paths: joinJsonArray(r.paths_json),
-        })
-      }
-    } finally {
-      stmt.finalize()
-    }
-    upsertFtsEntriesBatch(db, ftsEntries)
-  })
-}
-
-export function upsertGitFileEvent(db: Database, r: GitFileEventRecord): void {
-  runImmediate(db, () => {
-    db.query(getUpsertSql("git_file_event", ["project_id", "rel_path", "commit_sha"])).run(
-      r.project_id, r.rel_path, r.commit_sha, r.op, r.old_path, r.sector,
-      r.module_id, r.additions, r.deletions, r.committed_at,
+    db.query(getUpsertSqlForTable("task_dispatch", ["dispatch_id"])).run(
+      r.dispatch_id, r.project_id, r.parent_run_id, r.turn_seq, r.child_run_id,
+      r.workflow_loop_id, r.role, r.model_ref, r.task_title, r.task_prompt_anchor,
+      r.scope_paths_json, r.reported_outcome, r.verified_outcome, r.commit_shas_json,
+      r.deliverable_card_path, r.started_at, r.ended_at, r.duration_ms,
     )
-  })
-}
-
-export function upsertGitFileEventsBatch(db: Database, records: readonly GitFileEventRecord[]): void {
-  if (records.length === 0) return
-  runImmediate(db, () => {
-    const stmt = db.prepare(getUpsertSql("git_file_event", ["project_id", "rel_path", "commit_sha"]))
-    try {
-      for (const r of records) {
-        stmt.run(
-          r.project_id, r.rel_path, r.commit_sha, r.op, r.old_path, r.sector,
-          r.module_id, r.additions, r.deletions, r.committed_at,
-        )
-      }
-    } finally {
-      stmt.finalize()
-    }
-  })
-}
-
-export function upsertWorkingTreeDelta(db: Database, r: WorkingTreeDeltaRecord): void {
-  runImmediate(db, () => {
-    db.query(getUpsertSql("working_tree_delta", ["worktree_id", "rel_path"])).run(
-      r.worktree_id, r.rel_path, r.base_head_sha, r.op, r.sector, r.module_id,
-      r.materiality, r.attribution_kind, r.attributing_run_id, r.content_sha256, r.updated_at,
-    )
-  })
-}
-
-export function replaceWorkingTreeDeltas(
-  db: Database,
-  worktreeId: string,
-  deltas: readonly WorkingTreeDeltaRecord[],
-): void {
-  runImmediate(db, () => {
-    db.query("DELETE FROM working_tree_delta WHERE worktree_id = ?").run(worktreeId)
-    for (const delta of deltas) upsertWorkingTreeDelta(db, delta)
-  })
-}
-
-export function upsertRepoDoc(db: Database, r: RepoDocRecord): void {
-  runImmediate(db, () => {
-    db.query(getUpsertSql("repo_doc", ["doc_id"])).run(
-      r.doc_id, r.project_id, r.rel_path, r.inferred_kind, r.title, r.headings_json, r.summary_1line,
-      r.content_sha256, r.last_commit_sha, r.linked_modules_json, r.freshness_state, r.updated_at,
-    )
-    upsertFtsEntry(db, {
-      entityId: r.doc_id,
-      entityKind: "repo_doc",
+    upsertE4FtsEntry(db, {
+      entityId: r.dispatch_id,
+      entityKind: "task_dispatch",
       projectId: r.project_id,
-      title: r.title,
-      body: [r.inferred_kind, r.freshness_state, r.summary_1line, joinJsonArray(r.headings_json)].join(" "),
-      paths: [r.rel_path, joinJsonArray(r.linked_modules_json)].filter(Boolean).join(" "),
+      title: `${r.role}: ${r.task_title}`,
+      body: [r.task_prompt_anchor, r.reported_outcome, r.verified_outcome, r.model_ref ?? ""].join(" "),
+      paths: joinJsonArrayText(r.scope_paths_json),
     })
   })
 }
 
-export function upsertRepoDocsBatch(db: Database, records: readonly RepoDocRecord[]): void {
-  if (records.length === 0) return
+export function upsertCompactionEpoch(db: Database, r: CompactionEpochE4Input): void {
+  const startedAt = r.started_at ?? r.created_at
+  const endedAt = r.ended_at ?? r.created_at
+  const fingerprint =
+    r.content_fingerprint ?? sha256Hex(`${r.epoch_id}\0${r.summary_md}\0${r.touched_paths_json}`)
   runImmediate(db, () => {
-    const stmt = db.prepare(getUpsertSql("repo_doc", ["doc_id"]))
-    const ftsEntries: FtsIndexEntry[] = []
-    try {
-      for (const r of records) {
-        stmt.run(
-          r.doc_id, r.project_id, r.rel_path, r.inferred_kind, r.title, r.headings_json, r.summary_1line,
-          r.content_sha256, r.last_commit_sha, r.linked_modules_json, r.freshness_state, r.updated_at,
-        )
-        ftsEntries.push({
-          entityId: r.doc_id,
-          entityKind: "repo_doc",
-          projectId: r.project_id,
-          title: r.title,
-          body: [r.inferred_kind, r.freshness_state, r.summary_1line, joinJsonArray(r.headings_json)].join(" "),
-          paths: [r.rel_path, joinJsonArray(r.linked_modules_json)].filter(Boolean).join(" "),
-        })
-      }
-    } finally {
-      stmt.finalize()
-    }
-    upsertFtsEntriesBatch(db, ftsEntries)
-  })
-}
-
-export function upsertCoChangeEdge(db: Database, r: CoChangeEdgeRecord): void {
-  if (!(r.path_a < r.path_b)) {
-    throw new ValidationError(
-      `cochange_edge requires canonical ordering path_a < path_b (got "${r.path_a}" vs "${r.path_b}")`,
-      "path_a",
-    )
-  }
-  runImmediate(db, () => {
-    db.query(getUpsertSql("cochange_edge", ["project_id", "path_a", "path_b"])).run(
-      r.project_id, r.path_a, r.path_b, r.co_commits, r.prob_a_given_b, r.prob_b_given_a, r.updated_at,
-    )
-  })
-}
-
-export function upsertCoChangeEdgesBatch(db: Database, records: readonly CoChangeEdgeRecord[]): void {
-  if (records.length === 0) return
-  for (const r of records) {
-    if (!(r.path_a < r.path_b)) {
-      throw new ValidationError(
-        `cochange_edge requires canonical ordering path_a < path_b (got "${r.path_a}" vs "${r.path_b}")`,
-        "path_a",
-      )
-    }
-  }
-  runImmediate(db, () => {
-    const stmt = db.prepare(getUpsertSql("cochange_edge", ["project_id", "path_a", "path_b"]))
-    try {
-      for (const r of records) {
-        stmt.run(
-          r.project_id, r.path_a, r.path_b, r.co_commits, r.prob_a_given_b, r.prob_b_given_a, r.updated_at,
-        )
-      }
-    } finally {
-      stmt.finalize()
-    }
-  })
-}
-
-export function upsertCompactionEpoch(db: Database, r: CompactionEpochRecord): void {
-  runImmediate(db, () => {
-    db.query(getUpsertSql("compaction_epoch", ["epoch_id"])).run(
+    db.query(getUpsertSqlForTable("compaction_epoch", ["epoch_id"])).run(
       r.epoch_id, r.run_id, r.project_id, r.seq, r.kind, r.git_head_sha, r.worktree_tree_sha,
-      r.summary_md, r.touched_paths_json, r.decisions_json, r.open_blockers_json, r.raw_source_ref, r.created_at,
+      r.summary_md, r.touched_paths_json, r.decisions_json, r.open_blockers_json,
+      r.raw_source_ref, fingerprint, startedAt, endedAt,
+      r.duration_ms ?? Math.max(0, endedAt - startedAt),
     )
     upsertFtsEntry(db, {
       entityId: r.epoch_id,
       entityKind: "compaction_epoch",
       projectId: r.project_id,
       title: `Epoch ${r.seq} (${r.kind})`,
-      body: [r.summary_md, joinJsonArray(r.decisions_json), joinJsonArray(r.open_blockers_json)].join(" "),
-      paths: joinJsonArray(r.touched_paths_json),
+      body: [r.summary_md, joinJsonArrayText(r.decisions_json), joinJsonArrayText(r.open_blockers_json)].join(" "),
+      paths: joinJsonArrayText(r.touched_paths_json),
+    })
+  })
+}
+
+export function upsertHandoffBundle(db: Database, r: HandoffBundleRecord): void {
+  runImmediate(db, () => {
+    db.query(getUpsertSqlForTable("handoff_bundle", ["handoff_id"])).run(
+      r.handoff_id, r.project_id, r.workstream_id, r.source_run_id, r.target_run_id,
+      r.source_loop_id, r.target_loop_id, r.trigger_signal, r.stage_from, r.stage_to,
+      r.delivery_status, r.manifest_path, r.attachments_json, r.git_head_sha,
+      r.dirty_tree_digest, r.created_at, r.bound_at, r.duration_ms,
+    )
+    upsertE4FtsEntry(db, {
+      entityId: r.handoff_id,
+      entityKind: "handoff_bundle",
+      projectId: r.project_id,
+      title: `Handoff ${r.stage_from} -> ${r.stage_to} (${r.trigger_signal})`,
+      body: [r.delivery_status, r.trigger_signal, r.manifest_path].join(" "),
+      paths: r.manifest_path,
     })
   })
 }
 
 export function upsertVerificationReceipt(db: Database, r: VerificationReceiptRecord): void {
+  const workstreamId = r.workstream_id !== undefined ? r.workstream_id : r.work_unit_id
+  const completedAt = r.completed_at ?? r.executed_at
+  const startedAt = r.started_at ?? Math.max(0, completedAt - r.duration_ms)
+  const scope = r.receipt_scope ?? classifyTestCommandScope(r.command)
+  const captureTiming = r.capture_timing ?? "synchronous"
+  const freshnessState = r.freshness_state ?? (r.is_stale === 1 ? "stale_by_edit" : "current")
+
   runImmediate(db, () => {
-    db.query(getUpsertSql("verification_receipt", ["receipt_id"])).run(
-      r.receipt_id, r.project_id, r.work_unit_id, r.run_id, r.module_id, r.command, r.exit_code, r.outcome,
-      r.git_head_sha, r.dirty_tree_digest, r.covered_paths_sha256_json, r.duration_ms,
-      r.error_sig_normalized, r.output_excerpt, r.origin, r.executed_at, r.is_stale,
+    db.query(getUpsertSqlForTable("verification_receipt", ["receipt_id"])).run(
+      r.receipt_id, r.project_id, workstreamId, r.workflow_loop_id ?? null, r.run_id,
+      r.module_id, r.command, r.exit_code, r.outcome, r.origin, scope, captureTiming,
+      freshnessState, r.git_head_sha, r.dirty_tree_digest, r.covered_paths_sha256_json,
+      r.error_sig_normalized, r.output_excerpt, startedAt, completedAt, r.duration_ms, r.is_stale,
     )
     upsertFtsEntry(db, {
       entityId: r.receipt_id,
@@ -449,12 +412,15 @@ export function upsertVerificationReceipt(db: Database, r: VerificationReceiptRe
   })
 }
 
-export function upsertLearnedPattern(db: Database, r: LearnedPatternRecord): void {
+export function upsertLearnedPattern(db: Database, r: LearnedPatternE4Input): void {
+  const firstSeen = r.first_seen_at ?? r.last_seen_at
+  const validFrom = r.valid_from ?? firstSeen
   runImmediate(db, () => {
-    db.query(getUpsertSql("learned_pattern", ["pattern_id"])).run(
-      r.pattern_id, r.project_id, r.module_id, r.category, r.trigger_glob, r.normalized_sig, r.symptom,
-      r.root_cause, r.failing_receipt_id, r.repair_diff_summary, r.repair_commit_sha, r.passing_receipt_id,
-      r.fix_rule, r.occurrences, r.last_seen_at,
+    db.query(getUpsertSqlForTable("learned_pattern", ["pattern_id"])).run(
+      r.pattern_id, r.project_id, r.module_id, r.category, r.trigger_glob, r.normalized_sig,
+      r.symptom, r.root_cause, r.failing_receipt_id, r.repair_diff_summary, r.repair_commit_sha,
+      r.passing_receipt_id, r.fix_rule, r.occurrences, firstSeen, r.last_seen_at,
+      validFrom, r.valid_to ?? null, r.duration_ms ?? Math.max(0, r.last_seen_at - firstSeen),
     )
     upsertFtsEntry(db, {
       entityId: r.pattern_id,
@@ -467,17 +433,28 @@ export function upsertLearnedPattern(db: Database, r: LearnedPatternRecord): voi
   })
 }
 
-export function upsertRetrospectiveNote(db: Database, r: RetrospectiveNoteRecord): void {
+export function upsertRetrospectiveNote(db: Database, r: RetrospectiveNoteE4Input): void {
   if (r.kind === "decision" && !r.retro_id.startsWith("dec_")) {
     throw new ValidationError(`Decision note must use dec_* ID (got "${r.retro_id}")`, "retro_id")
   }
   if (r.kind === "retrospective" && !r.retro_id.startsWith("retro_")) {
     throw new ValidationError(`Retrospective note must use retro_* ID (got "${r.retro_id}")`, "retro_id")
   }
+  const createdAt = r.created_at ?? r.updated_at
+  const validFrom = r.valid_from ?? createdAt
+  const validTo =
+    r.valid_to !== undefined
+      ? r.valid_to
+      : r.status === "superseded" || r.status === "obsolete"
+        ? r.updated_at
+        : null
+
   runImmediate(db, () => {
-    db.query(getUpsertSql("retrospective_note", ["retro_id"])).run(
-      r.retro_id, r.project_id, r.kind, r.scope, r.target_ref, r.category,
-      r.summary, r.evidence_ref, r.status, r.updated_at,
+    db.query(getUpsertSqlForTable("retrospective_note", ["retro_id"])).run(
+      r.retro_id, r.project_id, r.workflow_loop_id ?? null, r.superseded_by_id ?? null,
+      r.kind, r.scope, r.target_ref, r.category, r.summary, r.evidence_ref, r.status,
+      createdAt, r.updated_at, validFrom, validTo,
+      r.duration_ms ?? Math.max(0, r.updated_at - createdAt),
     )
     upsertFtsEntry(db, {
       entityId: r.retro_id,
@@ -491,29 +468,40 @@ export function upsertRetrospectiveNote(db: Database, r: RetrospectiveNoteRecord
 }
 
 export interface RebuildProjectInput {
-  readonly project: ProjectRecord
-  readonly worktrees?: readonly WorktreeRecord[]
-  readonly modules?: readonly ModuleNodeRecord[]
+  readonly project: ProjectE4Input
+  readonly worktrees?: readonly WorktreeE4Input[]
+  readonly modules?: readonly ModuleNodeE4Record[]
+  readonly blobParseCaches?: readonly BlobParseCacheRecord[]
+  readonly worktreeFileEntries?: readonly WorktreeFileEntryRecord[]
+  readonly livingArtifacts?: readonly LivingArtifactRecord[]
   readonly docs?: readonly RepoDocRecord[]
+  readonly workstreams?: readonly WorkstreamRecord[]
   readonly workUnits?: readonly WorkUnitRecord[]
-  readonly runs?: readonly ExecutionRunRecord[]
-  readonly foreignRunLinks?: readonly ForeignRunLinkRecord[]
-  readonly commitBatches?: readonly CommitBatchRecord[]
-  readonly gitFileEvents?: readonly GitFileEventRecord[]
-  readonly workingTreeDeltas?: readonly WorkingTreeDeltaRecord[]
-  readonly cochangeEdges?: readonly CoChangeEdgeRecord[]
-  readonly compactionEpochs?: readonly CompactionEpochRecord[]
+  readonly workflowLoops?: readonly WorkflowLoopRecord[]
+  readonly runs?: readonly ExecutionRunE4Input[]
+  readonly foreignRunLinks?: readonly ForeignRunLinkE4Input[]
+  readonly turnAnchors?: readonly TurnAnchorRecord[]
+  readonly taskDispatches?: readonly TaskDispatchRecord[]
+  readonly handoffBundles?: readonly HandoffBundleRecord[]
+  readonly commitBatches?: readonly CommitBatchE4Input[]
+  readonly gitFileEvents?: readonly GitFileEventE4Input[]
+  readonly workingTreeDeltas?: readonly WorkingTreeDeltaE4Input[]
+  readonly cochangeEdges?: readonly CoChangeEdgeE4Input[]
+  readonly compactionEpochs?: readonly CompactionEpochE4Input[]
+  readonly ecosystemEdges?: readonly EcosystemEdgeRecord[]
   readonly graphEdges?: readonly GraphEdgeRecord[]
+  readonly classificationTags?: readonly ClassificationTagRecord[]
   readonly verificationReceipts?: readonly VerificationReceiptRecord[]
-  readonly learnedPatterns?: readonly LearnedPatternRecord[]
-  readonly retrospectiveNotes?: readonly RetrospectiveNoteRecord[]
+  readonly learnedPatterns?: readonly LearnedPatternE4Input[]
+  readonly retrospectiveNotes?: readonly RetrospectiveNoteE4Input[]
   readonly portableDir?: string
 }
 
 export interface RebuildObserverData {
-  readonly runs?: readonly ExecutionRunRecord[]
-  readonly foreignRunLinks?: readonly ForeignRunLinkRecord[]
-  readonly compactionEpochs?: readonly CompactionEpochRecord[]
+  readonly runs?: readonly ExecutionRunE4Input[]
+  readonly foreignRunLinks?: readonly ForeignRunLinkE4Input[]
+  readonly compactionEpochs?: readonly CompactionEpochE4Input[]
+  readonly ecosystemEdges?: readonly EcosystemEdgeRecord[]
   readonly graphEdges?: readonly GraphEdgeRecord[]
 }
 
@@ -538,101 +526,12 @@ export interface RebuildControlPlaneResult {
   readonly viewsWritten: readonly string[]
 }
 
-const VALID_SCOPES = new Set<RetrospectiveNoteScope>(["project", "module", "harness"])
-const VALID_STATUSES = new Set<RetrospectiveNoteStatus>(["active", "promoted", "superseded", "obsolete"])
-const VALID_CATEGORIES = new Set<LearnedPatternCategory>(["pitfall", "build", "test", "contract", "tool_quirk"])
-
-function readPortableDecisions(portableDir: string, project: ProjectRecord): RetrospectiveNoteRecord[] {
-  const filePath = path.join(portableDir, "decisions.jsonl")
-  if (!existsSync(filePath)) return []
-  const out: RetrospectiveNoteRecord[] = []
-  for (const line of readFileSync(filePath, "utf8").split(/\r?\n/)) {
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    let rawParsed: unknown
-    try {
-      rawParsed = JSON.parse(trimmed)
-    } catch {
-      throw new ValidationError(`Invalid JSON line in ${filePath}`, "decisions.jsonl")
-    }
-    if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
-      throw new ValidationError(`Expected JSON object line in ${filePath}`, "decisions.jsonl")
-    }
-    const parsed = rawParsed as Record<string, unknown>
-    const rawId = typeof parsed.retro_id === "string" ? parsed.retro_id : typeof parsed.id === "string" ? parsed.id : ""
-    const retroId = rawId.startsWith("dec_") ? rawId : mintDecisionId(sha256Hex(trimmed).slice(0, 12))
-    const scope = VALID_SCOPES.has(parsed.scope as RetrospectiveNoteScope)
-      ? (parsed.scope as RetrospectiveNoteScope)
-      : "project"
-    const status = VALID_STATUSES.has(parsed.status as RetrospectiveNoteStatus)
-      ? (parsed.status as RetrospectiveNoteStatus)
-      : "active"
-    out.push({
-      retro_id: retroId,
-      project_id: project.project_id,
-      kind: "decision",
-      scope,
-      target_ref: typeof parsed.target_ref === "string" ? parsed.target_ref : project.canonical_root,
-      category: typeof parsed.category === "string" && parsed.category ? parsed.category : "architecture",
-      summary: typeof parsed.summary === "string" ? parsed.summary : String(parsed.title ?? ""),
-      evidence_ref: typeof parsed.evidence_ref === "string" ? parsed.evidence_ref : "",
-      status,
-      updated_at: typeof parsed.updated_at === "number" ? parsed.updated_at : Date.now(),
-    })
-  }
-  return out
-}
-
-function readPortablePatterns(portableDir: string, project: ProjectRecord): LearnedPatternRecord[] {
-  const filePath = path.join(portableDir, "patterns.jsonl")
-  if (!existsSync(filePath)) return []
-  const out: LearnedPatternRecord[] = []
-  for (const line of readFileSync(filePath, "utf8").split(/\r?\n/)) {
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    let rawParsed: unknown
-    try {
-      rawParsed = JSON.parse(trimmed)
-    } catch {
-      throw new ValidationError(`Invalid JSON line in ${filePath}`, "patterns.jsonl")
-    }
-    if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
-      throw new ValidationError(`Expected JSON object line in ${filePath}`, "patterns.jsonl")
-    }
-    const parsed = rawParsed as Record<string, unknown>
-    const category = VALID_CATEGORIES.has(parsed.category as LearnedPatternCategory)
-      ? (parsed.category as LearnedPatternCategory)
-      : "pitfall"
-    const rawId =
-      typeof parsed.pattern_id === "string" ? parsed.pattern_id : typeof parsed.id === "string" ? parsed.id : ""
-    const patternId = rawId.startsWith("pat_") ? rawId : mintPatternId(category, sha256Hex(trimmed).slice(0, 10))
-    out.push({
-      pattern_id: patternId,
-      project_id: project.project_id,
-      module_id: typeof parsed.module_id === "string" ? parsed.module_id : null,
-      category,
-      trigger_glob: typeof parsed.trigger_glob === "string" && parsed.trigger_glob ? parsed.trigger_glob : "**/*",
-      normalized_sig: typeof parsed.normalized_sig === "string" ? parsed.normalized_sig : "",
-      symptom: typeof parsed.symptom === "string" ? parsed.symptom : "",
-      root_cause: typeof parsed.root_cause === "string" ? parsed.root_cause : "",
-      failing_receipt_id: typeof parsed.failing_receipt_id === "string" ? parsed.failing_receipt_id : null,
-      repair_diff_summary: typeof parsed.repair_diff_summary === "string" ? parsed.repair_diff_summary : "",
-      repair_commit_sha: typeof parsed.repair_commit_sha === "string" ? parsed.repair_commit_sha : null,
-      passing_receipt_id: typeof parsed.passing_receipt_id === "string" ? parsed.passing_receipt_id : null,
-      fix_rule: typeof parsed.fix_rule === "string" ? parsed.fix_rule : "",
-      occurrences: typeof parsed.occurrences === "number" ? parsed.occurrences : 1,
-      last_seen_at: typeof parsed.last_seen_at === "number" ? parsed.last_seen_at : Date.now(),
-    })
-  }
-  return out
-}
-
-function orderRunsTopologically(runs: readonly ExecutionRunRecord[]): ExecutionRunRecord[] {
+function orderRunsTopologically(runs: readonly ExecutionRunE4Input[]): ExecutionRunE4Input[] {
   const byId = new Map(runs.map((r) => [r.run_id, r]))
   const visited = new Set<string>()
   const visiting = new Set<string>()
-  const ordered: ExecutionRunRecord[] = []
-  const visit = (run: ExecutionRunRecord) => {
+  const ordered: ExecutionRunE4Input[] = []
+  const visit = (run: ExecutionRunE4Input) => {
     if (visited.has(run.run_id) || visiting.has(run.run_id)) return
     visiting.add(run.run_id)
     if (run.root_run_id && byId.has(run.root_run_id)) visit(byId.get(run.root_run_id)!)
@@ -684,17 +583,19 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
       const knownProjects = new Set<string>()
       const knownWorktrees = new Set<string>()
       const knownModules = new Set<string>()
-      const knownWorkUnits = new Set<string>()
+      const knownWorkstreams = new Set<string>()
+      const knownLoops = new Set<string>()
       const knownRuns = new Set<string>()
       const knownReceipts = new Set<string>()
 
-      const allRuns: ExecutionRunRecord[] = [...(observerData.runs ?? [])]
-      const allForeignLinks: ForeignRunLinkRecord[] = [...(observerData.foreignRunLinks ?? [])]
-      const allEpochs: CompactionEpochRecord[] = [...(observerData.compactionEpochs ?? [])]
+      const allRuns: ExecutionRunE4Input[] = [...(observerData.runs ?? [])]
+      const allForeignLinks: ForeignRunLinkE4Input[] = [...(observerData.foreignRunLinks ?? [])]
+      const allEpochs: CompactionEpochE4Input[] = [...(observerData.compactionEpochs ?? [])]
+      const allEcoEdges: EcosystemEdgeRecord[] = [...(observerData.ecosystemEdges ?? [])]
       const allGraphEdges: GraphEdgeRecord[] = [...(observerData.graphEdges ?? [])]
       const allReceipts: VerificationReceiptRecord[] = []
-      const allPatterns: LearnedPatternRecord[] = []
-      const allNotes: RetrospectiveNoteRecord[] = []
+      const allPatterns: LearnedPatternE4Input[] = []
+      const allNotes: RetrospectiveNoteE4Input[] = []
 
       for (const entry of projectInputs) {
         upsertProject(db, entry.project)
@@ -709,27 +610,62 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
           upsertModuleNode(db, mod)
           knownModules.add(mod.module_id)
         }
+        if (entry.blobParseCaches?.length) upsertBlobParseCacheBatch(db, entry.blobParseCaches)
+        if (entry.worktreeFileEntries?.length) {
+          upsertWorktreeFileEntriesBatch(
+            db,
+            entry.worktreeFileEntries.filter(
+              (wfe) => knownProjects.has(wfe.project_id) && knownWorktrees.has(wfe.worktree_id),
+            ),
+          )
+        }
+        for (const ws of entry.workstreams ?? []) {
+          if (!knownProjects.has(ws.project_id)) continue
+          upsertWorkstream(db, ws)
+          knownWorkstreams.add(ws.workstream_id)
+        }
         for (const wu of entry.workUnits ?? []) {
           if (!knownProjects.has(wu.project_id)) continue
           upsertWorkUnit(db, wu)
-          knownWorkUnits.add(wu.work_unit_id)
+          knownWorkstreams.add(wu.work_unit_id)
+        }
+        for (const loop of entry.workflowLoops ?? []) {
+          if (!knownProjects.has(loop.project_id)) continue
+          upsertWorkflowLoop(db, {
+            ...loop,
+            workstream_id: loop.workstream_id && knownWorkstreams.has(loop.workstream_id) ? loop.workstream_id : null,
+            primary_run_id: null,
+          })
+          knownLoops.add(loop.workflow_loop_id)
+        }
+        if (entry.livingArtifacts?.length) {
+          upsertLivingArtifactsBatch(
+            db,
+            entry.livingArtifacts
+              .filter((a) => knownProjects.has(a.project_id))
+              .map((a) => ({
+                ...a,
+                owning_module_id: a.owning_module_id && knownModules.has(a.owning_module_id) ? a.owning_module_id : null,
+                workstream_id: a.workstream_id && knownWorkstreams.has(a.workstream_id) ? a.workstream_id : null,
+                last_mutating_loop_id:
+                  a.last_mutating_loop_id && knownLoops.has(a.last_mutating_loop_id) ? a.last_mutating_loop_id : null,
+              })),
+          )
         }
         if (entry.docs?.length) {
-          upsertRepoDocsBatch(
-            db,
-            entry.docs.filter((d) => knownProjects.has(d.project_id)),
-          )
+          upsertRepoDocsBatch(db, entry.docs.filter((d) => knownProjects.has(d.project_id)))
         }
         if (entry.cochangeEdges?.length) {
-          upsertCoChangeEdgesBatch(
-            db,
-            entry.cochangeEdges.filter((e) => knownProjects.has(e.project_id)),
-          )
+          upsertCoChangeEdgesBatch(db, entry.cochangeEdges.filter((e) => knownProjects.has(e.project_id)))
+        }
+        if (entry.classificationTags?.length) {
+          upsertClassificationTagsBatch(db, entry.classificationTags.filter((t) => knownProjects.has(t.project_id)))
         }
 
         allRuns.push(...(entry.runs ?? []))
         allForeignLinks.push(...(entry.foreignRunLinks ?? []))
         allEpochs.push(...(entry.compactionEpochs ?? []))
+        allEcoEdges.push(...(entry.ecosystemEdges ?? []))
         allGraphEdges.push(...(entry.graphEdges ?? []))
         allReceipts.push(...(entry.verificationReceipts ?? []))
 
@@ -738,7 +674,6 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
         const portablePatterns = loadPortable ? readPortablePatterns(portableDir, entry.project) : []
         decisionsRestored += portableDecisions.length
         patternsRestored += portablePatterns.length
-
         allNotes.push(...(entry.retrospectiveNotes ?? []), ...portableDecisions)
         allPatterns.push(...(entry.learnedPatterns ?? []), ...portablePatterns)
       }
@@ -762,9 +697,14 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
             : parentRunId
               ? (resolvedRootByRunId.get(parentRunId) ?? parentRunId)
               : rawRun.run_id
-        const sanitizedRun: ExecutionRunRecord = {
+        const rawWsId = rawRun.workstream_id !== undefined ? rawRun.workstream_id : rawRun.work_unit_id
+        const wsId = rawWsId && knownWorkstreams.has(rawWsId) ? rawWsId : null
+        const sanitizedRun: ExecutionRunE4Input = {
           ...rawRun,
-          work_unit_id: rawRun.work_unit_id && knownWorkUnits.has(rawRun.work_unit_id) ? rawRun.work_unit_id : null,
+          work_unit_id: wsId,
+          workstream_id: wsId,
+          workflow_loop_id:
+            rawRun.workflow_loop_id && knownLoops.has(rawRun.workflow_loop_id) ? rawRun.workflow_loop_id : null,
           worktree_id: rawRun.worktree_id && knownWorktrees.has(rawRun.worktree_id) ? rawRun.worktree_id : null,
           root_run_id: resolvedRootRunId,
           parent_run_id: parentRunId,
@@ -781,18 +721,53 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
       }
 
       for (const entry of projectInputs) {
+        for (const ta of entry.turnAnchors ?? []) {
+          if (!knownProjects.has(ta.project_id) || !knownRuns.has(ta.run_id)) continue
+          upsertTurnAnchor(db, {
+            ...ta,
+            workflow_loop_id: ta.workflow_loop_id && knownLoops.has(ta.workflow_loop_id) ? ta.workflow_loop_id : null,
+          })
+        }
+        for (const td of entry.taskDispatches ?? []) {
+          if (!knownProjects.has(td.project_id) || !knownRuns.has(td.parent_run_id)) continue
+          upsertTaskDispatch(db, {
+            ...td,
+            child_run_id: td.child_run_id && knownRuns.has(td.child_run_id) ? td.child_run_id : null,
+            workflow_loop_id: td.workflow_loop_id && knownLoops.has(td.workflow_loop_id) ? td.workflow_loop_id : null,
+          })
+        }
+        for (const hb of entry.handoffBundles ?? []) {
+          if (!knownProjects.has(hb.project_id) || !knownWorkstreams.has(hb.workstream_id)) continue
+          upsertHandoffBundle(db, {
+            ...hb,
+            source_run_id: hb.source_run_id && knownRuns.has(hb.source_run_id) ? hb.source_run_id : null,
+            target_run_id: hb.target_run_id && knownRuns.has(hb.target_run_id) ? hb.target_run_id : null,
+            source_loop_id: hb.source_loop_id && knownLoops.has(hb.source_loop_id) ? hb.source_loop_id : null,
+            target_loop_id: hb.target_loop_id && knownLoops.has(hb.target_loop_id) ? hb.target_loop_id : null,
+          })
+        }
         if (entry.commitBatches?.length) {
           upsertCommitBatchesBatch(
             db,
             entry.commitBatches
               .filter((b) => knownProjects.has(b.project_id))
-              .map((b) => ({
-                ...b,
-                work_unit_id: b.work_unit_id && knownWorkUnits.has(b.work_unit_id) ? b.work_unit_id : null,
-                module_id: b.module_id && knownModules.has(b.module_id) ? b.module_id : null,
-                attributed_run_id:
-                  b.attributed_run_id && knownRuns.has(b.attributed_run_id) ? b.attributed_run_id : null,
-              })),
+              .map((b) => {
+                const rawWs = b.workstream_id !== undefined ? b.workstream_id : b.work_unit_id
+                const wsId = rawWs && knownWorkstreams.has(rawWs) ? rawWs : null
+                const rawMod = b.primary_module_id !== undefined ? b.primary_module_id : b.module_id
+                const modId = rawMod && knownModules.has(rawMod) ? rawMod : null
+                return {
+                  ...b,
+                  work_unit_id: wsId,
+                  workstream_id: wsId,
+                  workflow_loop_id:
+                    b.workflow_loop_id && knownLoops.has(b.workflow_loop_id) ? b.workflow_loop_id : null,
+                  module_id: modId,
+                  primary_module_id: modId,
+                  attributed_run_id:
+                    b.attributed_run_id && knownRuns.has(b.attributed_run_id) ? b.attributed_run_id : null,
+                }
+              }),
           )
         }
         if (entry.gitFileEvents?.length) {
@@ -811,6 +786,10 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
           upsertWorkingTreeDelta(db, {
             ...delta,
             module_id: delta.module_id && knownModules.has(delta.module_id) ? delta.module_id : null,
+            workstream_id:
+              delta.workstream_id && knownWorkstreams.has(delta.workstream_id) ? delta.workstream_id : null,
+            workflow_loop_id:
+              delta.workflow_loop_id && knownLoops.has(delta.workflow_loop_id) ? delta.workflow_loop_id : null,
             attributing_run_id:
               delta.attributing_run_id && knownRuns.has(delta.attributing_run_id) ? delta.attributing_run_id : null,
           })
@@ -823,9 +802,14 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
       }
       for (const rcpt of allReceipts) {
         if (!knownProjects.has(rcpt.project_id)) continue
+        const rawWs = rcpt.workstream_id !== undefined ? rcpt.workstream_id : rcpt.work_unit_id
+        const wsId = rawWs && knownWorkstreams.has(rawWs) ? rawWs : null
         upsertVerificationReceipt(db, {
           ...rcpt,
-          work_unit_id: rcpt.work_unit_id && knownWorkUnits.has(rcpt.work_unit_id) ? rcpt.work_unit_id : null,
+          work_unit_id: wsId,
+          workstream_id: wsId,
+          workflow_loop_id:
+            rcpt.workflow_loop_id && knownLoops.has(rcpt.workflow_loop_id) ? rcpt.workflow_loop_id : null,
           run_id: rcpt.run_id && knownRuns.has(rcpt.run_id) ? rcpt.run_id : null,
           module_id: rcpt.module_id && knownModules.has(rcpt.module_id) ? rcpt.module_id : null,
         })
@@ -844,8 +828,13 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
       }
       for (const note of allNotes) {
         if (!knownProjects.has(note.project_id)) continue
-        upsertRetrospectiveNote(db, note)
+        upsertRetrospectiveNote(db, {
+          ...note,
+          workflow_loop_id:
+            note.workflow_loop_id && knownLoops.has(note.workflow_loop_id) ? note.workflow_loop_id : null,
+        })
       }
+      for (const edge of allEcoEdges) upsertEcosystemEdge(db, edge)
       for (const edge of allGraphEdges) upsertGraphEdge(db, edge)
     })
 
@@ -891,6 +880,9 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
       const viewResult = writeMarkdownViews(homeDir, {
         project: entry.project,
         worktrees: entry.worktrees,
+        modules: entry.modules,
+        livingArtifacts: entry.livingArtifacts,
+        workstreams: entry.workstreams,
         workUnits: entry.workUnits,
         runs: [...(entry.runs ?? []), ...observerRuns.filter((r) => r.project_id === pid)],
         foreignRunLinks: [...(entry.foreignRunLinks ?? []), ...observerLinks],

@@ -49,13 +49,37 @@ export {
 } from "./lib/cochange.ts"
 
 export {
-  inferRepoDocKind,
+  DEFAULT_BLOB_EXTRACTOR_VERSION,
+  createLexicalBlobExtractor,
+  detectBlobLanguage,
+  type BlobExtractionOutput,
+  type BlobExtractor,
+} from "./lib/blob-extractors.ts"
+
+export {
+  scanCodeAtlas,
+  type EcosystemEdgeInput,
+  type ScanCodeAtlasOptions,
+  type ScanCodeAtlasResult,
+} from "./lib/blob-atlas.ts"
+
+export {
+  scanLivingArtifacts,
+  type ScanLivingArtifactsOptions,
+  type ScanLivingArtifactsResult,
+} from "./lib/living-artifacts.ts"
+
+export {
+  resolveOwningModule,
+  type ScannedModuleNode,
+} from "./lib/module-scan.ts"
+
+export {
+  runDeterministicInit,
   runStageADeterministicScan,
   scanModuleNodes,
-  scanRepoDocs,
   validateAndIngestStageBMap,
   type ScanModulesOptions,
-  type ScanRepoDocsOptions,
   type StageAScanOptions,
   type StageAScanResult,
   type StageBIngestOptions,

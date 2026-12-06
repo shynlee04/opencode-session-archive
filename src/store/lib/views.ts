@@ -8,9 +8,12 @@ import {
   isExcludedNoisePath,
   sanitizeHumanText,
   scrubPortableText,
+  type CoChangeEdgeRecord,
   type CompactionEpochRecord,
   type ForeignRunLinkRecord,
   type LearnedPatternRecord,
+  type LivingArtifactRecord,
+  type ModuleNodeRecord,
   type ProjectRecord,
   type RetrospectiveNoteRecord,
   type VerificationReceiptRecord,
@@ -19,23 +22,29 @@ import {
   type WorktreeRecord,
 } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
+import type { WorkstreamRecord } from "./queries-artifacts.ts"
 import { resolveHivemindHome } from "./wal.ts"
 
 export interface MarkdownViewsSnapshot {
   readonly project: ProjectRecord
   readonly worktrees?: readonly WorktreeRecord[]
+  readonly modules?: readonly ModuleNodeRecord[]
+  readonly cochangeEdges?: readonly CoChangeEdgeRecord[]
+  readonly livingArtifacts?: readonly LivingArtifactRecord[]
+  readonly workstreams?: readonly WorkstreamRecord[]
   readonly workUnits?: readonly WorkUnitRecord[]
   readonly runs?: readonly {
     readonly run_id: string
     readonly harness: string
     readonly status: string
     readonly title: string
-    readonly last_active_at: number
+    readonly last_active_at?: number
+    readonly last_event_at?: number
   }[]
   readonly foreignRunLinks?: readonly Pick<ForeignRunLinkRecord, "foreign_run_id">[]
   readonly epochs?: readonly CompactionEpochRecord[]
   readonly patterns?: readonly LearnedPatternRecord[]
-  readonly decisions?: readonly RetrospectiveNoteRecord[]
+  readonly decisions?: readonly { readonly retro_id: string; readonly kind: string; readonly summary: string }[]
   readonly receipts?: readonly VerificationReceiptRecord[]
   readonly deltas?: readonly WorkingTreeDeltaRecord[]
 }
@@ -51,7 +60,7 @@ export interface WriteMarkdownViewsResult {
 }
 
 const DEFAULT_VIEW_TOKEN_CAP = 450
-const MAX_VIEW_TOKEN_CAP = 500
+const MAX_VIEW_TOKEN_CAP = 800
 
 function sanitizeViewText(raw: string): string {
   const scrubbed = scrubPortableText(raw, { allowSecretOnly: true })
@@ -92,6 +101,10 @@ function slugifyFileSegment(raw: string, fallback = "item"): string {
 
 function resolveWorkUnitFileSlug(wu: Pick<WorkUnitRecord, "slug" | "work_unit_id">): string {
   return slugifyFileSegment(wu.slug, slugifyFileSegment(wu.work_unit_id, "item"))
+}
+
+function resolveWorkstreamFileSlug(ws: Pick<WorkstreamRecord, "slug" | "workstream_id">): string {
+  return slugifyFileSegment(ws.slug, slugifyFileSegment(ws.workstream_id, "item"))
 }
 
 function sanitizeEpochFileStem(epochId: string): string {
@@ -145,7 +158,10 @@ function renderBudgetedMarkdown(lines: string[], maxTokens: number): string {
 
 function buildIndexMarkdown(snapshot: MarkdownViewsSnapshot, maxTokens: number): string {
   const { project } = snapshot
+  const workstreams = snapshot.workstreams ?? []
   const workUnits = snapshot.workUnits ?? []
+  const modules = snapshot.modules ?? []
+  const artifacts = snapshot.livingArtifacts ?? []
   const foreignRunIds = new Set((snapshot.foreignRunLinks ?? []).map((link) => link.foreign_run_id))
   const seenRunIds = new Set<string>()
   const runs = (snapshot.runs ?? []).filter((run) => {
@@ -172,14 +188,24 @@ function buildIndexMarkdown(snapshot: MarkdownViewsSnapshot, maxTokens: number):
   const lines: string[] = [
     `# ${sanitizeViewText(project.name)} (${project.project_id})`,
     `Root: \`${scrubPortableText(project.canonical_root, { allowSecretOnly: true })}\` | Branch: \`${project.default_branch}\` | HEAD: \`${headShort}\``,
-    `Stage: ${project.init_stage} | Verification: ${receiptSummary} | Dirty: ${materialDirty}`,
+    `Stage: ${project.init_stage} | Verification: ${receiptSummary} | Dirty: ${materialDirty} | Modules: ${modules.length} | Artifacts: ${artifacts.length}`,
     "",
-    `## Active Work Units (${workUnits.length})`,
-    ...(workUnits.length > 0
-      ? workUnits.slice(0, 6).map(
-          (wu) => `- [${wu.status}] ${sanitizeViewText(wu.title)} -> \`work-units/wu_${resolveWorkUnitFileSlug(wu)}.md\``,
-        )
-      : ["- none"]),
+    ...(workstreams.length > 0
+      ? [
+          `## Active Workstreams (${workstreams.length})`,
+          ...workstreams.slice(0, 6).map(
+            (ws) =>
+              `- [${ws.current_stage}/${ws.status}] ${sanitizeViewText(ws.title)} -> \`workstreams/${resolveWorkstreamFileSlug(ws)}.md\``,
+          ),
+        ]
+      : [
+          `## Active Work Units (${workUnits.length})`,
+          ...(workUnits.length > 0
+            ? workUnits.slice(0, 6).map(
+                (wu) => `- [${wu.status}] ${sanitizeViewText(wu.title)} -> \`work-units/wu_${resolveWorkUnitFileSlug(wu)}.md\``,
+              )
+            : ["- none"]),
+        ]),
     "",
     `## Recent Runs (${runs.length})`,
     ...(runs.length > 0
@@ -190,6 +216,74 @@ function buildIndexMarkdown(snapshot: MarkdownViewsSnapshot, maxTokens: number):
     ...(decisions.length > 0
       ? decisions.slice(0, 3).map((d) => `- [${d.retro_id}] ${sanitizeViewText(d.summary)}`)
       : ["- no active decisions"]),
+  ]
+  return renderBudgetedMarkdown(lines, maxTokens)
+}
+
+function buildAtlasMarkdown(snapshot: MarkdownViewsSnapshot, maxTokens: number): string {
+  const { project } = snapshot
+  const modules = snapshot.modules ?? []
+  const artifacts = snapshot.livingArtifacts ?? []
+  const cochanges = snapshot.cochangeEdges ?? []
+  const lines: string[] = [
+    `# Code Atlas: ${sanitizeViewText(project.name)}`,
+    `Modules: ${modules.length} | Living Artifacts: ${artifacts.length} | Co-change Edges: ${cochanges.length}`,
+    "",
+    "## Modules",
+    ...(modules.length > 0
+      ? modules.slice(0, 12).map(
+          (m) =>
+            `- \`${m.root_path}\` (${m.kind}/${m.language_primary}, ~${m.loc_approx} LOC) -> \`modules/${slugifyFileSegment(m.root_path, m.module_id)}.md\``,
+        )
+      : ["- none"]),
+    "",
+    "## Living Artifacts",
+    ...(artifacts.length > 0
+      ? artifacts.slice(0, 12).map(
+          (a) =>
+            `- [${a.artifact_family}/${a.fact_verdict}] \`${a.rel_path}\` -> \`artifacts/${slugifyFileSegment(a.artifact_id, "art")}.md\``,
+        )
+      : ["- none"]),
+  ]
+  return renderBudgetedMarkdown(lines, maxTokens)
+}
+
+function buildModuleMarkdown(mod: ModuleNodeRecord, maxTokens: number, canonicalRoot: string): string {
+  const entrypoints = filterNoiseJsonPaths(mod.entrypoints_json, canonicalRoot, true)
+  const testCommands = sanitizeViewText(mod.test_commands_json)
+  const lines: string[] = [
+    `# Module: ${sanitizeViewText(mod.name)} (${mod.module_id})`,
+    `Root: \`${mod.root_path}\` | Kind: ${mod.kind} | Lang: ${mod.language_primary} | LOC: ${mod.loc_approx}`,
+    ...(mod.manifest_path ? [`Manifest: \`${mod.manifest_path}\``] : []),
+    ...(mod.owner_hint ? [`Owner: ${sanitizeViewText(mod.owner_hint)}`] : []),
+    `Entrypoints: ${sanitizeViewText(entrypoints)}`,
+    `Tests: ${testCommands}`,
+  ]
+  return renderBudgetedMarkdown(lines, maxTokens)
+}
+
+function buildArtifactMarkdown(art: LivingArtifactRecord, maxTokens: number): string {
+  const lines: string[] = [
+    `# Artifact: ${sanitizeViewText(art.title)} (${art.artifact_id})`,
+    `Path: \`${art.rel_path}\` | Family: ${art.artifact_family} (${art.artifact_subtype || "standard"})`,
+    `Status: ${art.lifecycle_status} | Fact: ${art.fact_verdict} | Staleness: ${art.staleness_verdict} | Conflict: ${art.conflict_state}`,
+    ...(art.owning_module_id ? [`Module: \`${art.owning_module_id}\``] : []),
+    ...(art.parent_artifact_id ? [`Parent: \`${art.parent_artifact_id}\``] : []),
+    ...(art.github_issue_num !== null ? [`GitHub Issue: #${art.github_issue_num}`] : []),
+    ...(art.covered_digest ? [`Covered Digest: \`${art.covered_digest.slice(0, 12)}\``] : []),
+  ]
+  return renderBudgetedMarkdown(lines, maxTokens)
+}
+
+function buildWorkstreamMarkdown(ws: WorkstreamRecord, maxTokens: number, canonicalRoot: string): string {
+  const targetModules = filterNoiseJsonPaths(ws.target_modules_json, canonicalRoot, true)
+  const lines: string[] = [
+    `# Workstream: ${sanitizeViewText(ws.title)}`,
+    `ID: \`${ws.workstream_id}\` | Kind: ${ws.kind} | Stage: ${ws.current_stage} | Status: ${ws.status}`,
+    `Staleness: ${ws.staleness_verdict} | Conflict: ${ws.conflict_state} | Assignment: ${ws.assignment_state}`,
+    `Branch: \`${ws.branch ?? "detached"}\` | Base: \`${ws.base_commit_sha?.slice(0, 12) ?? "none"}\` | Latest: \`${ws.latest_commit_sha?.slice(0, 12) ?? "none"}\``,
+    ...(ws.external_ref ? [`Ref: ${sanitizeViewText(ws.external_ref)}`] : []),
+    `Target Modules: ${sanitizeViewText(targetModules)}`,
   ]
   return renderBudgetedMarkdown(lines, maxTokens)
 }
@@ -246,6 +340,8 @@ export function writeMarkdownViews(
 
   const requestedCap = options.maxTokensPerView ?? DEFAULT_VIEW_TOKEN_CAP
   const maxTokens = Math.max(80, Math.min(MAX_VIEW_TOKEN_CAP, Math.trunc(requestedCap)))
+  const atlasMaxTokens = options.maxTokensPerView !== undefined ? maxTokens : 800
+  const cardMaxTokens = options.maxTokensPerView !== undefined ? maxTokens : 400
   const projectDir = path.join(homeDir, "projects", resolveProjectViewDirName(snapshot.project))
   const resolvedProjectDir = path.resolve(projectDir)
   const filesWritten: string[] = []
@@ -263,6 +359,43 @@ export function writeMarkdownViews(
   }
 
   recordWrite("00-INDEX.md", buildIndexMarkdown(snapshot, maxTokens))
+
+  if ((snapshot.modules?.length ?? 0) > 0 || (snapshot.livingArtifacts?.length ?? 0) > 0) {
+    recordWrite("01-ATLAS.md", buildAtlasMarkdown(snapshot, atlasMaxTokens))
+  }
+
+  const usedModNames = new Set<string>()
+  for (const mod of snapshot.modules ?? []) {
+    const baseSlug = slugifyFileSegment(mod.root_path === "." ? "root" : mod.root_path, "mod")
+    let fileName = `${baseSlug}.md`
+    if (usedModNames.has(fileName)) {
+      fileName = `${baseSlug}-${sha256Hex(mod.module_id).slice(0, 6)}.md`
+    }
+    usedModNames.add(fileName)
+    recordWrite(
+      path.join("modules", fileName),
+      buildModuleMarkdown(mod, cardMaxTokens, snapshot.project.canonical_root),
+    )
+  }
+
+  const usedArtNames = new Set<string>()
+  for (const art of snapshot.livingArtifacts ?? []) {
+    const baseStem = slugifyFileSegment(art.artifact_id, "art")
+    let fileName = `${baseStem}.md`
+    if (usedArtNames.has(fileName)) {
+      fileName = `${baseStem}-${sha256Hex(art.rel_path).slice(0, 6)}.md`
+    }
+    usedArtNames.add(fileName)
+    recordWrite(path.join("artifacts", fileName), buildArtifactMarkdown(art, cardMaxTokens))
+  }
+
+  for (const ws of snapshot.workstreams ?? []) {
+    const wsSlug = resolveWorkstreamFileSlug(ws)
+    recordWrite(
+      path.join("workstreams", `${wsSlug}.md`),
+      buildWorkstreamMarkdown(ws, maxTokens, snapshot.project.canonical_root),
+    )
+  }
 
   for (const wu of snapshot.workUnits ?? []) {
     const wuSlug = resolveWorkUnitFileSlug(wu)

@@ -5,7 +5,17 @@ import { builtinModules } from "node:module"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import ts from "typescript"
-import { checkpointAndClose, openControlPlaneStore } from "../src/store/index.ts"
+import {
+  CANONICAL_E4_CONTROL_PLANE_OBJECTS,
+  CANONICAL_E4_SCHEMA_OBJECTS,
+  CANONICAL_E4_VECTOR_OBJECTS,
+} from "../src/core/index.ts"
+import {
+  checkpointAndClose,
+  openControlPlaneStore,
+  openVectorPalaceStore,
+  runEcosystemConnectivityCheck,
+} from "../src/store/index.ts"
 
 export const HARD_LOC_CEILING = 1000
 
@@ -1292,25 +1302,7 @@ export const E3_WAVE1_MODULE_RE = /^(?:src\/(?:core|store|git-intel|cli)\/|packa
 export const E3_WAVE2_MODULE_RE =
   /^(?:src\/(?:core|store|git-intel|observers|daemon|cli)\/|src\/surfaces\/(?:opencode\.ts|lib\/opencode\/)|packages\/acp-contract\/)/
 
-export const CANONICAL_E3_SCHEMA_OBJECTS = [
-  "cochange_edge",
-  "commit_batch",
-  "compaction_epoch",
-  "execution_run",
-  "foreign_run_link",
-  "git_file_event",
-  "graph_edge",
-  "hivemind_fts",
-  "learned_pattern",
-  "module_node",
-  "project",
-  "repo_doc",
-  "retrospective_note",
-  "verification_receipt",
-  "work_unit",
-  "working_tree_delta",
-  "worktree",
-] as const
+export { CANONICAL_E4_SCHEMA_OBJECTS, CANONICAL_E4_CONTROL_PLANE_OBJECTS, CANONICAL_E4_VECTOR_OBJECTS }
 
 export function isWave1E3Module(relPath: string): boolean {
   return E3_WAVE1_MODULE_RE.test(normalizePosix(relPath))
@@ -1565,13 +1557,19 @@ export function checkStewardCredentialBoundaries(
   return violations
 }
 
-export interface E3DocInputs {
+export interface E4DocInputs {
   readonly glossary: string
   readonly spec: string
   readonly blueprint: string
   readonly adr007: string
   readonly adr008: string
+  readonly adr009?: string
+  readonly adr010?: string
+  readonly adr011?: string
+  readonly adr012?: string
+  readonly adr013?: string
   readonly storeDdl?: string
+  readonly vectorsDdl?: string
 }
 
 export function extractSqlSchemaObjectNames(sqlSource: string): string[] {
@@ -1584,14 +1582,17 @@ export function extractSqlSchemaObjectNames(sqlSource: string): string[] {
   return [...names].sort()
 }
 
-export function checkE3DocConsistency(docs: E3DocInputs): readonly BoundaryViolation[] {
+export function checkE4DocConsistency(docs: E4DocInputs): readonly BoundaryViolation[] {
   const violations: BoundaryViolation[] = []
 
   const glossaryChecks: ReadonlyArray<{ readonly label: string; readonly re: RegExp }> = [
     { label: "repo source file path", re: /\b(?:src|packages|test|scripts)\/[a-zA-Z0-9_./-]+/ },
     { label: "code/db filename extension", re: /\b[a-zA-Z0-9_-]+\.(?:tsx?|c?js|sqlite)\b/ },
     { label: "CLI flag", re: /(?:^|[\s`(])(--[a-z][a-z0-9-]+)\b/ },
-    { label: "programmatic ID prefix", re: /\b(?:prj|wu|run|ep|rcpt|pat|dec|retro)_\*?\b/ },
+    {
+      label: "programmatic ID prefix",
+      re: /\b(?:prj|wu|ws|loop|run|turn|disp|ep|hnd|art|rcpt|pat|dec|retro|edge|chk)_\*?\b/,
+    },
   ]
   for (const check of glossaryChecks) {
     const hit = check.re.exec(docs.glossary)
@@ -1605,7 +1606,7 @@ export function checkE3DocConsistency(docs: E3DocInputs): readonly BoundaryViola
   }
 
   const blueprintTables = extractSqlSchemaObjectNames(docs.blueprint)
-  if (JSON.stringify(blueprintTables) !== JSON.stringify([...CANONICAL_E3_SCHEMA_OBJECTS])) {
+  if (JSON.stringify(blueprintTables) !== JSON.stringify([...CANONICAL_E4_SCHEMA_OBJECTS].sort())) {
     violations.push({
       rule: "doc-consistency-violation",
       file: ".planning/architecture/CONTROL-PLANE-BLUEPRINT.md",
@@ -1613,7 +1614,7 @@ export function checkE3DocConsistency(docs: E3DocInputs): readonly BoundaryViola
     })
   }
 
-  for (const tableName of CANONICAL_E3_SCHEMA_OBJECTS) {
+  for (const tableName of CANONICAL_E4_SCHEMA_OBJECTS) {
     const tableMentionRe = new RegExp(`\\\`${tableName}\\\``)
     if (!tableMentionRe.test(docs.spec)) {
       violations.push({
@@ -1626,7 +1627,7 @@ export function checkE3DocConsistency(docs: E3DocInputs): readonly BoundaryViola
 
   if (docs.storeDdl !== undefined) {
     const storeTables = extractSqlSchemaObjectNames(docs.storeDdl)
-    if (JSON.stringify(storeTables) !== JSON.stringify([...CANONICAL_E3_SCHEMA_OBJECTS])) {
+    if (JSON.stringify(storeTables) !== JSON.stringify([...CANONICAL_E4_CONTROL_PLANE_OBJECTS].sort())) {
       violations.push({
         rule: "doc-consistency-violation",
         file: "src/store/lib/ddl.ts",
@@ -1635,12 +1636,54 @@ export function checkE3DocConsistency(docs: E3DocInputs): readonly BoundaryViola
     }
   }
 
+  if (docs.vectorsDdl !== undefined) {
+    const vecTables = extractSqlSchemaObjectNames(docs.vectorsDdl)
+    if (JSON.stringify(vecTables) !== JSON.stringify([...CANONICAL_E4_VECTOR_OBJECTS].sort())) {
+      violations.push({
+        rule: "doc-consistency-violation",
+        file: "src/store/lib/vectors.ts",
+        detail: `src/store/lib/vectors.ts schema object mismatch: got [${vecTables.join(", ")}]`,
+      })
+    }
+  }
+
   const volatileCitationRe = /hivemind-steward-oc-devin-dev\/[^\s`)]+:[0-9]+/
-  for (const [docPath, content] of [
+  const docPairs: Array<readonly [string, string]> = [
     [".planning/architecture/CONTROL-PLANE-BLUEPRINT.md", docs.blueprint],
     [".planning/architecture/ADR-007-repo-git-first-control-plane-and-out-of-repo-storage.md", docs.adr007],
     [".planning/architecture/ADR-008-desktop-control-center-steward-cosurface-and-auto-split.md", docs.adr008],
-  ] as const) {
+  ]
+  if (docs.adr009 !== undefined) {
+    docPairs.push([
+      ".planning/architecture/ADR-009-dual-engine-code-atlas-and-zero-ceremony-programmatic-projection.md",
+      docs.adr009,
+    ])
+  }
+  if (docs.adr010 !== undefined) {
+    docPairs.push([
+      ".planning/architecture/ADR-010-two-axis-trajectory-turn-dispatch-anchors-and-stage-namespacing.md",
+      docs.adr010,
+    ])
+  }
+  if (docs.adr011 !== undefined) {
+    docPairs.push([
+      ".planning/architecture/ADR-011-stage-boundary-auto-split-durable-handoff-bundles-and-workstream-gui.md",
+      docs.adr011,
+    ])
+  }
+  if (docs.adr012 !== undefined) {
+    docPairs.push([
+      ".planning/architecture/ADR-012-living-artifact-skills-nested-loops-and-ecosystem-laws.md",
+      docs.adr012,
+    ])
+  }
+  if (docs.adr013 !== undefined) {
+    docPairs.push([
+      ".planning/architecture/ADR-013-local-vector-memory-palace-warmup-and-minimal-mcp-surface.md",
+      docs.adr013,
+    ])
+  }
+  for (const [docPath, content] of docPairs) {
     const m = volatileCitationRe.exec(content)
     if (m) {
       violations.push({
@@ -1746,8 +1789,8 @@ describe("E33-03 Global Wave 3 E3 structural gates (RED proof + live global chec
   })
 
   test("GLOSSARY.md & schema doc-consistency synthetic negative proof: catches leaked paths/flags/IDs, schema drift, and volatile line citations", () => {
-    const badViolations = checkE3DocConsistency({
-      glossary: "- **Bad:** `src/core/index.ts` via `--portable` with `prj_*`\n",
+    const badViolations = checkE4DocConsistency({
+      glossary: "- **Bad:** `src/core/index.ts` via `--portable` with `prj_*` `ws_*`\n",
       spec: "`project` `worktree`",
       blueprint: "CREATE TABLE IF NOT EXISTS project (project_id TEXT PRIMARY KEY);",
       adr007: "clean",
@@ -1761,7 +1804,7 @@ describe("E33-03 Global Wave 3 E3 structural gates (RED proof + live global chec
     expect(badViolations.some((v) => v.file.includes("ADR-008") && v.detail.includes(":42"))).toBe(true)
   })
 
-  test("Live Global Wave 3 E3 gate: zero import cycles, zero bare empty catch {}, exact 17-object SQLite schema, GLOSSARY/schema docs, and packaging/snapshot parity", () => {
+  test("Live Global Wave 3 E4 gate: zero import cycles, zero bare empty catch {}, exact 25-object SQLite schema, GLOSSARY/schema docs, and packaging/snapshot parity", () => {
     expect(e3AllFiles.some((f) => f.relPath === "packages/acp-contract/steward-kv.ts")).toBe(true)
     expect(e3AllFiles.some((f) => f.relPath === "src/observers/index.ts")).toBe(true)
     expect(e3AllFiles.some((f) => f.relPath === "src/daemon/index.ts")).toBe(true)
@@ -1778,32 +1821,51 @@ describe("E33-03 Global Wave 3 E3 structural gates (RED proof + live global chec
     const gitIntelLibs = e3AllFiles.filter((f) => f.relPath.startsWith("src/git-intel/lib/"))
     expect(gitIntelLibs.every((f) => countLoc(f.content) < 400)).toBe(true)
 
-    // Exact 16 relational tables + hivemind_fts sqlite_master check through src/store/index.ts
+    // Exact 23 relational tables + hivemind_fts (control-plane.sqlite) + memory_chunk (vectors.sqlite) = 25 objects
     const tempDbDir = mkdtempSync(path.join(tmpdir(), "hm-schema-gate-"))
     try {
       const db = openControlPlaneStore(path.join(tempDbDir, "control-plane.sqlite"))
+      const vecDb = openVectorPalaceStore(path.join(tempDbDir, "vectors.sqlite"))
       try {
         const rows = db
           .query(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'hivemind_fts_%' ORDER BY name",
           )
           .all() as Array<{ name: string }>
-        expect(rows.map((r) => r.name)).toEqual([...CANONICAL_E3_SCHEMA_OBJECTS])
+        expect(rows.map((r) => r.name)).toEqual([...CANONICAL_E4_CONTROL_PLANE_OBJECTS].sort())
+
+        const vecRows = vecDb
+          .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+          .all() as Array<{ name: string }>
+        expect(vecRows.map((r) => r.name)).toEqual([...CANONICAL_E4_VECTOR_OBJECTS])
+
+        const audit = runEcosystemConnectivityCheck(db, vecDb, "schema_only")
+        expect(audit.ok).toBe(true)
+        expect(audit.registryViolations).toEqual([])
+        expect(audit.runtimeViolations).toEqual([])
       } finally {
         checkpointAndClose(db)
+        vecDb.close()
       }
     } finally {
       rmSync(tempDbDir, { recursive: true, force: true })
     }
 
     const storeDdlPath = path.join(REPO_ROOT, "src/store/lib/ddl.ts")
-    const docViolations = checkE3DocConsistency({
+    const vectorsDdlPath = path.join(REPO_ROOT, "src/store/lib/vectors.ts")
+    const docViolations = checkE4DocConsistency({
       glossary: readFileSync(path.join(REPO_ROOT, "GLOSSARY.md"), "utf8"),
       spec: readFileSync(path.join(REPO_ROOT, ".planning/SPEC.md"), "utf8"),
       blueprint: readFileSync(path.join(REPO_ROOT, ".planning/architecture/CONTROL-PLANE-BLUEPRINT.md"), "utf8"),
       adr007: readFileSync(path.join(REPO_ROOT, ".planning/architecture/ADR-007-repo-git-first-control-plane-and-out-of-repo-storage.md"), "utf8"),
       adr008: readFileSync(path.join(REPO_ROOT, ".planning/architecture/ADR-008-desktop-control-center-steward-cosurface-and-auto-split.md"), "utf8"),
+      adr009: readFileSync(path.join(REPO_ROOT, ".planning/architecture/ADR-009-dual-engine-code-atlas-and-zero-ceremony-programmatic-projection.md"), "utf8"),
+      adr010: readFileSync(path.join(REPO_ROOT, ".planning/architecture/ADR-010-two-axis-trajectory-turn-dispatch-anchors-and-stage-namespacing.md"), "utf8"),
+      adr011: readFileSync(path.join(REPO_ROOT, ".planning/architecture/ADR-011-stage-boundary-auto-split-durable-handoff-bundles-and-workstream-gui.md"), "utf8"),
+      adr012: readFileSync(path.join(REPO_ROOT, ".planning/architecture/ADR-012-living-artifact-skills-nested-loops-and-ecosystem-laws.md"), "utf8"),
+      adr013: readFileSync(path.join(REPO_ROOT, ".planning/architecture/ADR-013-local-vector-memory-palace-warmup-and-minimal-mcp-surface.md"), "utf8"),
       ...(existsSync(storeDdlPath) ? { storeDdl: readFileSync(storeDdlPath, "utf8") } : {}),
+      ...(existsSync(vectorsDdlPath) ? { vectorsDdl: readFileSync(vectorsDdlPath, "utf8") } : {}),
     })
     expect(docViolations).toEqual([])
 
@@ -1948,7 +2010,7 @@ describe("PLAN-E33-STAB-01 boundary hardening: ban non-literal dynamic import() 
   })
 })
 
-describe("E41-04 boundaries: zero eager/alwaysLoad in setup & MCP schemas while preserving CANONICAL_E3_SCHEMA_OBJECTS", () => {
+describe("E41-04 boundaries: zero eager/alwaysLoad in setup & MCP schemas while preserving CANONICAL_E4_SCHEMA_OBJECTS", () => {
   test("setup-readiness.ts, setup.ts, mcp-stdio.ts, and mcp-schemas.ts emit zero eager:true or antigravity/alwaysLoad flags", () => {
     const checkedFiles = [
       "src/daemon/lib/setup-readiness.ts",
@@ -1960,6 +2022,6 @@ describe("E41-04 boundaries: zero eager/alwaysLoad in setup & MCP schemas while 
       const content = readFileSync(path.join(REPO_ROOT, rel), "utf8")
       expect(content).not.toMatch(/antigravity\/alwaysLoad|\beagerOrient\b|\beager\s*:\s*true/)
     }
-    expect(CANONICAL_E3_SCHEMA_OBJECTS).toHaveLength(17)
+    expect(CANONICAL_E4_SCHEMA_OBJECTS).toHaveLength(25)
   })
 })

@@ -47,6 +47,26 @@ import {
   verifyCloseoutReceipts,
   type ReceiptHealth,
   type VerificationReceiptRecord,
+  CANONICAL_E4_CONTROL_PLANE_OBJECTS,
+  CANONICAL_E4_SCHEMA_OBJECTS,
+  CANONICAL_E4_VECTOR_OBJECTS,
+  E4_ID_PREFIXES,
+  ECOSYSTEM_QUALIFICATION_REGISTRY,
+  classifyLivingArtifact,
+  evaluateEcosystemAuditReport,
+  extractLivingArtifactMetadata,
+  gradeDocFactVerdict,
+  inspectQueryPlanText,
+  isE4ProgrammaticId,
+  isProgrammaticId,
+  mintArtifactId,
+  mintClassificationTagId,
+  mintHandoffBundleId,
+  mintMemoryChunkId,
+  mintTaskDispatchId,
+  mintTurnAnchorId,
+  mintWorkflowLoopId,
+  mintWorkstreamId,
 } from "../src/core/index.ts"
 import { buildMcpStdioServerConfig, runCli } from "../src/cli/index.ts"
 import {
@@ -1266,5 +1286,337 @@ describe("E41-01 unified noise exclusions, multi-lane ReceiptHealth, CloseoutRec
     expect(cfg.tools).toBeUndefined()
     expect(JSON.stringify(cfg)).not.toContain("eager")
     expect(typeof runCli).toBe("function")
+  })
+})
+
+describe("E42-01 E4 ID minters, scrubber exemptions, 9-family LivingArtifact classifier, DocFactVerdict & 25-object EQL-1..5 registry", () => {
+  test("mints all 8 E4 IDs deterministically and exempts them + E4 checksum fields from secret mis-redaction", () => {
+    const digest = sha256Hex("e4-living-artifact-seed")
+    const art = mintArtifactId(digest)
+    const ws = mintWorkstreamId("very-long-workstream-slug-for-entropy-test", digest)
+    const loop = mintWorkflowLoopId(digest)
+    const turn = mintTurnAnchorId(digest)
+    const td = mintTaskDispatchId(digest)
+    const ho = mintHandoffBundleId(digest)
+    const tag = mintClassificationTagId(digest)
+    const chunk = mintMemoryChunkId(digest)
+
+    expect(art).toBe(`art_${digest.slice(0, 12)}`)
+    expect(ws).toBe(`ws_very-long-workstream-slug-for-entropy-test_${digest.slice(0, 8)}`)
+    expect(loop).toBe(`loop_${digest.slice(0, 12)}`)
+    expect(turn).toBe(`turn_${digest.slice(0, 12)}`)
+    expect(td).toBe(`td_${digest.slice(0, 12)}`)
+    expect(ho).toBe(`ho_${digest.slice(0, 12)}`)
+    expect(tag).toBe(`tag_${digest.slice(0, 12)}`)
+    expect(chunk).toBe(`chunk_${digest.slice(0, 12)}`)
+
+    expect(E4_ID_PREFIXES).toEqual(["art_", "ws_", "loop_", "turn_", "td_", "ho_", "tag_", "chunk_"])
+    for (const id of [art, ws, loop, turn, td, ho, tag, chunk]) {
+      expect(isE4ProgrammaticId(id)).toBe(true)
+      expect(isProgrammaticId(id)).toBe(true)
+    }
+
+    expect(() => mintArtifactId("not-hex")).toThrow(ValidationError)
+    expect(() => mintWorkstreamId("!!!", digest)).toThrow(ValidationError)
+
+    const fakeGh = ["ghp_", "1234567890abcdef1234567890"].join("")
+    const e4Payload = {
+      artifact_id: art,
+      workstream_id: ws,
+      workflow_loop_id: loop,
+      turn_anchor_id: turn,
+      task_dispatch_id: td,
+      handoff_id: ho,
+      tag_id: tag,
+      chunk_id: chunk,
+      covered_digest: digest,
+      semantic_hash: digest,
+      tree_digest: digest,
+      content_fingerprint: digest,
+      contract_fingerprint: digest,
+      summary: `Linked ${[art, ws, loop, turn, td, ho, tag, chunk].join(" ")} token=${fakeGh}`,
+    }
+
+    const scrubbed = scrubPortableRecord(e4Payload)
+    expect(scrubbed.artifact_id).toBe(art)
+    expect(scrubbed.workstream_id).toBe(ws)
+    expect(scrubbed.covered_digest).toBe(digest)
+    expect(scrubbed.semantic_hash).toBe(digest)
+    expect(scrubbed.content_fingerprint).toBe(digest)
+    for (const id of [art, ws, loop, turn, td, ho, tag, chunk]) {
+      expect(scrubbed.summary).toContain(id)
+    }
+    expect(scrubbed.summary).not.toContain(fakeGh)
+    expect(scrubbed.summary).toContain("[REDACTED:GITHUB_TOKEN]")
+  })
+
+  test("classifyLivingArtifact rejects noise pre-insert (null) and admits all 9 canonical families across gsd-core, breakdown-*, and nested modules", () => {
+    const noisePaths = [
+      ".audit/foo.md",
+      ".audit/nested/report.md",
+      ".planning/archive/bar.md",
+      ".planning/archive/e2/SPEC.md",
+      "milestone-archive.md",
+      ".planning/milestone-archive.md",
+      "notes/scratch.md",
+      "docs/notes/meeting.md",
+      "README.md",
+      "packages/acp-contract/README.md",
+      "CONTRIBUTING.md",
+      "session-1.md",
+      "session-cosmic.json",
+      ".obsidian/workspace.json",
+      "docs/random-scratch.md",
+      "src/core/index.ts",
+    ]
+    for (const p of noisePaths) {
+      expect(classifyLivingArtifact(p)).toBeNull()
+    }
+
+    const expectedFamilies: ReadonlyArray<readonly [string, string, boolean?]> = [
+      // 1. constitution
+      ["AGENTS.md", "constitution", false],
+      ["CLAUDE.md", "constitution", false],
+      ["src/daemon/AGENTS.md", "constitution", true],
+      ["docs/agents/artifacts.md", "constitution", false],
+      // 2. skeleton
+      [".planning/PROJECT.md", "skeleton"],
+      [".planning/ROADMAP.md", "skeleton"],
+      [".planning/MILESTONES.md", "skeleton"],
+      [".planning/STATE.md", "skeleton"],
+      ["STRUCTURE.md", "skeleton"],
+      // 3. domain_vocabulary
+      ["GLOSSARY.md", "domain_vocabulary", false],
+      ["GLOSSARY-MAP.md", "domain_vocabulary", false],
+      ["src/store/GLOSSARY.md", "domain_vocabulary", true],
+      // 4. architecture_decision
+      [".planning/architecture/ADR-012-living-artifact.md", "architecture_decision"],
+      [".planning/decisions.tsv", "architecture_decision"],
+      ["docs/ways-of-work/plan/e4/arch.md", "architecture_decision"],
+      [".planning/architecture/CODEBASE-DESIGN-E4.md", "architecture_decision"],
+      [".planning/architecture/CONTROL-PLANE-BLUEPRINT.md", "architecture_decision"],
+      // 5. product_breakdown
+      ["docs/ways-of-work/plan/e4/epic.md", "product_breakdown"],
+      ["docs/ways-of-work/plan/e4/atlas/prd.md", "product_breakdown"],
+      [".planning/SPEC.md", "product_breakdown"],
+      [".planning/UI-SPEC.md", "product_breakdown"],
+      [".planning/AI-SPEC.md", "product_breakdown"],
+      [".planning/phases/e4/e4-SPEC.md", "product_breakdown"],
+      [".planning/phases/e4/UI-SPEC.md", "product_breakdown"],
+      [".planning/phases/e4/e4-AI-SPEC.md", "product_breakdown"],
+      // 6. execution_plan
+      ["docs/ways-of-work/plan/e4/atlas/implementation-plan.md", "execution_plan"],
+      [".planning/phases/e4/PLAN.md", "execution_plan"],
+      [".planning/phases/e4/e4-01-PLAN.md", "execution_plan"],
+      [".planning/plans/01-bootstrap.md", "execution_plan"],
+      [".planning/phases/e4/TICKET-INDEX.md", "execution_plan"],
+      // 7. ticket
+      [".planning/phases/e4/tickets/E42-01.md", "ticket"],
+      [".planning/phases/code-atlas-living-artifacts-and-ecosystem-ddl/tickets/E42-01-core-living-artifacts-doc-fact-and-eql-audit.md", "ticket"],
+      // 8. discovery_research
+      [".planning/wayfinder/map.md", "discovery_research"],
+      [".planning/research/SUMMARY.md", "discovery_research"],
+      [".planning/research/STACK.md", "discovery_research"],
+      [".planning/research/RF-SUB-11-live-session-forensics.md", "discovery_research"],
+      [".planning/codebase/STACK.md", "discovery_research"],
+      [".planning/codebase/ARCHITECTURE.md", "discovery_research"],
+      [".planning/phases/e4/e4-RESEARCH.md", "discovery_research"],
+      [".planning/phases/e4/CONTEXT.md", "discovery_research"],
+      // 9. quality_loop_artifact
+      [".planning/phases/e4/e4-VALIDATION.md", "quality_loop_artifact"],
+      [".planning/phases/e4/VALIDATION.md", "quality_loop_artifact"],
+      [".planning/debug/phantom-runs.md", "quality_loop_artifact"],
+      [".planning/phases/e4/e4-VERIFICATION.md", "quality_loop_artifact"],
+      [".planning/phases/e4/VERIFICATION.md", "quality_loop_artifact"],
+      [".planning/phases/e4/UAT.md", "quality_loop_artifact"],
+      [".planning/phases/e4/e4-01-SUMMARY.md", "quality_loop_artifact"],
+      [".planning/HANDOFF.md", "quality_loop_artifact"],
+      [".planning/phases/e4/continue-here.md", "quality_loop_artifact"],
+    ]
+
+    for (const [relPath, family, requiresModuleBinding] of expectedFamilies) {
+      const classified = classifyLivingArtifact(relPath)
+      expect(classified).not.toBeNull()
+      expect(classified!.family).toBe(family as never)
+      if (requiresModuleBinding !== undefined) {
+        expect(classified!.requiresModuleBinding).toBe(requiresModuleBinding)
+      }
+    }
+
+    // Tier-1 ProjectArtifactContract custom inclusion & exclusion
+    const custom = classifyLivingArtifact("docs/rfcs/RFC-001.md", {
+      tier: "1_standardized",
+      customFamilyPatterns: { architecture_decision: ["docs/rfcs/*.md"] },
+      excludedPatterns: [".planning/wayfinder/draft-*"],
+    })
+    expect(custom?.family).toBe("architecture_decision")
+    expect(custom?.tier).toBe("1_standardized")
+    expect(
+      classifyLivingArtifact(".planning/wayfinder/draft-scratch.md", {
+        excludedPatterns: [".planning/wayfinder/draft-*"],
+      }),
+    ).toBeNull()
+  })
+
+  test("gradeDocFactVerdict & extractLivingArtifactMetadata verify code citations, covered_digest, github_issue_num, parent_ref & classification_tag facets", () => {
+    const headPaths = new Set([
+      "src/core/index.ts",
+      "src/core/lib/ids.ts",
+      "src/store/index.ts",
+      "packages/acp-contract/index.ts",
+      "test/core.test.ts",
+    ])
+    const headSymbols = new Set(["classifyLivingArtifact", "openControlPlaneStore"])
+
+    expect(
+      gradeDocFactVerdict(
+        "Uses `src/core/index.ts:10`, `src/core/`, `packages/acp-contract/index.ts`, `bun test test/core.test.ts`, and `classifyLivingArtifact()`. Ignores template `.planning/phases/<slug>/SPEC.md`.",
+        headPaths,
+        headSymbols,
+      ),
+    ).toBe("GROUNDED")
+
+    expect(
+      gradeDocFactVerdict(
+        "Touches `src/core/index.ts`, `src/store/index.ts`, and deleted `src/git-intel/lib/doc-scan.ts`.",
+        headPaths,
+      ),
+    ).toBe("PARTIAL_DRIFT")
+
+    expect(
+      gradeDocFactVerdict(
+        "Depends on `src/legacy/tui.tsx` and calls `removedTuiRenderer()`.",
+        headPaths,
+        headSymbols,
+      ),
+    ).toBe("CONTRADICTS_CODE")
+
+    const ticketMd = [
+      "---",
+      "kind: ticket",
+      "id: E42-01",
+      "phase: code-atlas-living-artifacts-and-ecosystem-ddl",
+      "spec_anchor: .planning/SPEC.md",
+      "github_issue: 128",
+      "covered_digest: " + "a".repeat(64),
+      "labels: [ticket, phase:code-atlas-living-artifacts-and-ecosystem-ddl, ready-for-agent, loop:review]",
+      "triage_role: ready-for-agent",
+      "slices: [E4.2]",
+      "requirements: [REQ-E4-05, REQ-E4-12]",
+      "owner: executor",
+      "skills: [tdd, code-review]",
+      "---",
+      "# E42-01: Living Artifacts",
+    ].join("\n")
+
+    const meta = extractLivingArtifactMetadata(
+      ".planning/phases/code-atlas-living-artifacts-and-ecosystem-ddl/tickets/E42-01.md",
+      ticketMd,
+    )
+    expect(meta.coveredDigest).toBe("a".repeat(64))
+    expect(meta.githubIssueNum).toBe(128)
+    expect(meta.parentRef).toBe(".planning/SPEC.md")
+    expect(meta.tags).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ namespace: "github_label", value: "ticket" }),
+        expect.objectContaining({
+          namespace: "github_label",
+          value: "phase:code-atlas-living-artifacts-and-ecosystem-ddl",
+        }),
+        expect.objectContaining({ namespace: "triage_role", value: "ready-for-agent" }),
+        expect.objectContaining({ namespace: "loop_tag", value: "loop:review" }),
+        expect.objectContaining({ namespace: "domain_facet", value: "E4.2" }),
+        expect.objectContaining({ namespace: "domain_facet", value: "REQ-E4-05" }),
+        expect.objectContaining({ namespace: "actor_role", value: "executor" }),
+        expect.objectContaining({ namespace: "skill", value: "tdd" }),
+      ]),
+    )
+  })
+
+  test("ECOSYSTEM_QUALIFICATION_REGISTRY & evaluateEcosystemAuditReport enforce 25-object EQL-1..5 laws across stages", () => {
+    expect(CANONICAL_E4_CONTROL_PLANE_OBJECTS).toHaveLength(24)
+    expect(CANONICAL_E4_VECTOR_OBJECTS).toEqual(["memory_chunk"])
+    expect(CANONICAL_E4_SCHEMA_OBJECTS).toHaveLength(25)
+    expect(CANONICAL_E4_CONTROL_PLANE_OBJECTS).toContain("classification_tag")
+    expect(CANONICAL_E4_CONTROL_PLANE_OBJECTS).toContain("living_artifact")
+    expect(CANONICAL_E4_CONTROL_PLANE_OBJECTS).toContain("ecosystem_edge")
+    expect(CANONICAL_E4_CONTROL_PLANE_OBJECTS).toContain("hivemind_fts")
+
+    for (const name of CANONICAL_E4_SCHEMA_OBJECTS) {
+      const spec = ECOSYSTEM_QUALIFICATION_REGISTRY[name]
+      expect(spec).toBeDefined()
+      expect(spec.hierarchyKey.length).toBeGreaterThan(0)
+      expect(spec.crossLayerLinks.length).toBeGreaterThan(0)
+      expect(spec.disclosureTiers.length).toBeGreaterThan(0)
+      expect(spec.pipelineRole.length).toBeGreaterThan(0)
+      expect(spec.activationTrigger.length).toBeGreaterThan(0)
+      expect(spec.producers.length).toBeGreaterThan(0)
+      expect(spec.consumers.length).toBeGreaterThan(0)
+      expect(spec.temporalColumns.length).toBeGreaterThan(0)
+      expect(spec.classificationIndexes.length).toBeGreaterThan(0)
+    }
+
+    const healthyLayer1Stats = Object.fromEntries(
+      CANONICAL_E4_SCHEMA_OBJECTS.map((name) => [
+        name,
+        ECOSYSTEM_QUALIFICATION_REGISTRY[name].auditStage === "layer1"
+          ? { rowCount: 2, producerObserved: true, consumerObserved: true }
+          : { rowCount: 0, producerObserved: false, consumerObserved: false },
+      ]),
+    )
+
+    const layer1Ok = evaluateEcosystemAuditReport(
+      {
+        controlPlaneObjects: [...CANONICAL_E4_CONTROL_PLANE_OBJECTS],
+        vectorObjects: [...CANONICAL_E4_VECTOR_OBJECTS],
+        foreignKeyViolations: [],
+        queryPlans: [
+          inspectQueryPlanText("living_artifact_family", [
+            "SEARCH living_artifact USING INDEX idx_living_artifact_family (project_id=? AND artifact_family=?)",
+          ]),
+        ],
+        objectStats: healthyLayer1Stats,
+        userVersion: 4,
+        autoVacuumMode: 2,
+      },
+      "layer1",
+    )
+    expect(layer1Ok.ok).toBe(true)
+    expect(layer1Ok.missingObjects).toEqual([])
+    expect(layer1Ok.runtimeViolations).toEqual([])
+
+    // Same snapshot fails at full stage because Layer 2 & memory_chunk producers/consumers are not active
+    const fullFail = evaluateEcosystemAuditReport(
+      {
+        controlPlaneObjects: [...CANONICAL_E4_CONTROL_PLANE_OBJECTS],
+        vectorObjects: [...CANONICAL_E4_VECTOR_OBJECTS],
+        foreignKeyViolations: [],
+        queryPlans: [
+          inspectQueryPlanText("bad_scan", ["SCAN living_artifact"]),
+        ],
+        objectStats: healthyLayer1Stats,
+        userVersion: 4,
+        autoVacuumMode: 2,
+      },
+      "full",
+    )
+    expect(fullFail.ok).toBe(false)
+    expect(fullFail.runtimeViolations.some((v) => v.law === "EQL-5" && v.code === "UNINDEXED_SCAN")).toBe(true)
+    expect(fullFail.runtimeViolations.some((v) => v.objectName === "memory_chunk")).toBe(true)
+
+    // Missing object + FK violation fails even at layer1
+    const brokenSchema = evaluateEcosystemAuditReport(
+      {
+        controlPlaneObjects: CANONICAL_E4_CONTROL_PLANE_OBJECTS.filter((o) => o !== "classification_tag"),
+        vectorObjects: [],
+        foreignKeyViolations: ["living_artifact row 1 -> missing parent"],
+      },
+      "layer1",
+    )
+    expect(brokenSchema.ok).toBe(false)
+    expect(brokenSchema.missingObjects).toEqual(["classification_tag", "memory_chunk"])
+    expect(brokenSchema.runtimeViolations.some((v) => v.law === "EQL-1" && v.code === "FOREIGN_KEY_VIOLATION")).toBe(
+      true,
+    )
   })
 })

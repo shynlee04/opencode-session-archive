@@ -272,11 +272,16 @@ export async function handlePostRun(
     })
   }
 
-  const workUnitId = typeof body.work_unit_id === "string" && body.work_unit_id.trim() ? body.work_unit_id.trim() : null
+  const workUnitId =
+    typeof body.workstream_id === "string" && body.workstream_id.trim()
+      ? body.workstream_id.trim()
+      : typeof body.work_unit_id === "string" && body.work_unit_id.trim()
+        ? body.work_unit_id.trim()
+        : null
   const runId = typeof body.run_id === "string" && body.run_id.trim() ? body.run_id.trim() : null
   if (workUnitId) {
     const wu = ctx.db
-      .query("SELECT work_unit_id FROM work_unit WHERE work_unit_id = ? AND project_id = ?")
+      .query("SELECT workstream_id FROM workstream WHERE workstream_id = ? AND project_id = ?")
       .get(workUnitId, project.project_id)
     if (!wu) {
       throw new ValidationError(`Unknown work_unit_id "${workUnitId}" for project ${project.project_id}`, "work_unit_id")
@@ -425,9 +430,16 @@ export async function handlePostRun(
     const identity = inspectRepositoryGitIdentity(project.canonical_root)
 
     runImmediate(ctx.db, () => {
-      const prevSameCmd = ctx.db
-        .query("SELECT * FROM verification_receipt WHERE project_id = ? AND command = ? ORDER BY executed_at DESC LIMIT 1")
-        .get(project.project_id, commandLabel) as VerificationReceiptRecord | null
+      const prevSameCmdRaw = ctx.db
+        .query("SELECT * FROM verification_receipt WHERE project_id = ? AND command = ? ORDER BY completed_at DESC LIMIT 1")
+        .get(project.project_id, commandLabel) as Record<string, unknown> | null
+      const prevSameCmd: VerificationReceiptRecord | null = prevSameCmdRaw
+        ? {
+            ...(prevSameCmdRaw as unknown as VerificationReceiptRecord),
+            work_unit_id: (prevSameCmdRaw.workstream_id as string | null | undefined) ?? null,
+            executed_at: Number(prevSameCmdRaw.completed_at ?? prevSameCmdRaw.executed_at ?? 0),
+          }
+        : null
 
       staleCount = invalidateStaleReceiptsInTx(
         ctx.db,
@@ -447,9 +459,15 @@ export async function handlePostRun(
         newReceipt,
         dirtyFiles: digest.dirtyFiles,
       })
-      recentRows = ctx.db
-        .query("SELECT * FROM verification_receipt WHERE project_id = ? ORDER BY executed_at DESC LIMIT 50")
-        .all(project.project_id) as VerificationReceiptRecord[]
+      recentRows = (
+        ctx.db
+          .query("SELECT * FROM verification_receipt WHERE project_id = ? ORDER BY completed_at DESC LIMIT 50")
+          .all(project.project_id) as Array<Record<string, unknown>>
+      ).map((row) => ({
+        ...(row as unknown as VerificationReceiptRecord),
+        work_unit_id: (row.workstream_id as string | null | undefined) ?? null,
+        executed_at: Number(row.completed_at ?? row.executed_at ?? 0),
+      }))
     })
 
     refreshProjectViewsFromDb(ctx.db, ctx.homeDir, project.project_id, project.canonical_root, false)

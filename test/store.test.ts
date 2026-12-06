@@ -17,18 +17,27 @@ import {
   StoreLockError,
   ValidationError,
   estimateTokens,
+  mintArtifactId,
   mintCommitBatchId,
   mintDecisionId,
   mintDocId,
+  mintEcosystemEdgeId,
   mintEpochId,
+  mintHandoffBundleId,
+  mintMemoryChunkId,
   mintModuleId,
   mintPatternId,
   mintProjectId,
   mintReceiptId,
   mintRetroId,
   mintRunId,
+  mintTaskDispatchId,
+  mintTurnAnchorId,
   mintWorkUnitId,
+  mintWorkflowLoopId,
+  mintWorkstreamId,
   mintWorktreeId,
+  type ClassificationTagRecord,
   type CommitBatchRecord,
   type CompactionEpochRecord,
   type CoChangeEdgeRecord,
@@ -37,6 +46,7 @@ import {
   type GitFileEventRecord,
   type GraphEdgeRecord,
   type LearnedPatternRecord,
+  type LivingArtifactRecord,
   type ModuleNodeRecord,
   type ProjectRecord,
   type RepoDocRecord,
@@ -49,33 +59,50 @@ import {
 import { sha256Hex } from "../src/core/crypto.ts"
 import {
   CANONICAL_SCHEMA_OBJECTS,
+  CANONICAL_VECTOR_OBJECTS,
   checkpointAndClose,
+  dequantizeInt8Vector,
   openControlPlaneStore,
+  openVectorPalaceStore,
+  quantizeNormalizedVectorInt8,
   rebuildControlPlane,
   resolveControlPlaneDbPath,
   resolveHivemindHome,
+  resolveVectorDbPath,
+  runEcosystemConnectivityCheck,
   runImmediate,
   runStoreMaintenance,
+  upsertBlobParseCacheBatch,
+  upsertClassificationTagsBatch,
   upsertCoChangeEdge,
   upsertCoChangeEdgesBatch,
   upsertCommitBatch,
   upsertCommitBatchesBatch,
   upsertCompactionEpoch,
+  upsertEcosystemEdge,
   upsertExecutionRun,
   upsertForeignRunLink,
   upsertGitFileEvent,
   upsertGitFileEventsBatch,
   upsertGraphEdge,
+  upsertHandoffBundle,
   upsertLearnedPattern,
+  upsertLivingArtifactsBatch,
+  upsertMemoryChunk,
   upsertModuleNode,
   upsertProject,
   upsertRepoDoc,
   upsertRepoDocsBatch,
   upsertRetrospectiveNote,
+  upsertTaskDispatch,
+  upsertTurnAnchor,
   upsertVerificationReceipt,
   upsertWorkUnit,
+  upsertWorkflowLoop,
   upsertWorkingTreeDelta,
+  upsertWorkstream,
   upsertWorktree,
+  upsertWorktreeFileEntriesBatch,
   upsertFtsEntriesBatch,
   upsertFtsEntry,
   writeMarkdownViews,
@@ -85,11 +112,24 @@ import {
   evaluateProjectRunsStaleness,
   listTableRowCounts,
   openReadOnlyControlPlane,
+  openReadOnlyVectorPalace,
+  queryBlobParseCacheBatch,
+  queryClassificationTags,
+  queryEcosystemEdges,
   queryGraphInspect,
+  queryHandoffBundles,
   queryHubSnapshot,
   queryImpactData,
+  queryLivingArtifacts,
+  queryModuleHierarchy,
   queryOrientData,
+  queryTaskDispatches,
+  queryTurnAnchors,
+  queryWorkflowLoops,
+  queryWorkstreams,
+  queryWorktreeFileEntries,
   searchFts5,
+  searchVectorPalaceExact,
 } from "../src/store/readonly.ts"
 
 const tempDirs: string[] = []
@@ -549,7 +589,11 @@ describe("E31-03 src/store/: out-of-repo 16-table + hivemind_fts WAL store, view
         )
         .all() as Array<{ name: string }>
       expect(tables.map((t) => t.name)).toEqual([...CANONICAL_SCHEMA_OBJECTS])
-      expect(tables).toHaveLength(17)
+      expect(tables).toHaveLength(24)
+      const uvRow = db.query("PRAGMA user_version").get() as { user_version: number }
+      const avRow = db.query("PRAGMA auto_vacuum").get() as { auto_vacuum: number }
+      expect(uvRow.user_version).toBe(4)
+      expect(avRow.auto_vacuum).toBe(2)
     } finally {
       checkpointAndClose(db)
     }
@@ -672,16 +716,16 @@ describe("E31-03 src/store/: out-of-repo 16-table + hivemind_fts WAL store, view
       expect(counts.tables.project).toBe(1)
       expect(counts.tables.worktree).toBe(1)
       expect(counts.tables.module_node).toBe(1)
-      expect(counts.tables.work_unit).toBe(1)
+      expect(counts.tables.workstream).toBe(1)
       expect(counts.tables.execution_run).toBe(3)
       expect(counts.tables.foreign_run_link).toBe(1)
       expect(counts.tables.commit_batch).toBe(1)
       expect(counts.tables.git_file_event).toBe(1)
       expect(counts.tables.working_tree_delta).toBe(1)
-      expect(counts.tables.repo_doc).toBe(1)
+      expect(counts.tables.living_artifact).toBe(1)
       expect(counts.tables.cochange_edge).toBe(1)
       expect(counts.tables.compaction_epoch).toBe(1)
-      expect(counts.tables.graph_edge).toBe(2) // 1 explicit + 1 mirrored supersedes edge
+      expect(counts.tables.ecosystem_edge).toBe(2) // 1 explicit + 1 mirrored supersedes edge
       expect(counts.tables.verification_receipt).toBe(2)
       expect(counts.tables.learned_pattern).toBe(1)
       expect(counts.tables.retrospective_note).toBe(2)
@@ -910,7 +954,7 @@ describe("E31-03 src/store/: out-of-repo 16-table + hivemind_fts WAL store, view
     // Confirm 1:1 retrospective_note(kind='decision') restoration + FTS5 recall
     const hub = queryHubSnapshot(dbPath, { projectId: data.project.project_id })
     const restoredDecision = hub.notes.find((n) => n.retro_id === portableDecision.retro_id)
-    expect(restoredDecision).toEqual(portableDecision)
+    expect(restoredDecision).toMatchObject(portableDecision)
 
     const ftsDecisionHits = searchFts5(dbPath, {
       query: "WAL custody",
@@ -988,7 +1032,7 @@ describe("E31-03 src/store/: out-of-repo 16-table + hivemind_fts WAL store, view
       const counts = listTableRowCounts(db)
       expect(counts.tables.commit_batch).toBe(2)
       expect(counts.tables.git_file_event).toBe(2)
-      expect(counts.tables.repo_doc).toBe(2)
+      expect(counts.tables.living_artifact).toBe(2)
       expect(counts.tables.cochange_edge).toBe(2)
 
       const hits = searchFts5(db, { query: "Prepared Statement Batching", projectId: data.project.project_id })
@@ -1099,7 +1143,7 @@ describe("E31-03 src/store/: out-of-repo 16-table + hivemind_fts WAL store, view
         last_active_at: 10_000,
       })
       let row = db
-        .query("SELECT start_head_sha, last_head_sha FROM execution_run WHERE run_id = ?")
+        .query("SELECT start_head_sha, end_head_sha AS last_head_sha FROM execution_run WHERE run_id = ?")
         .get(baseRun.run_id) as { start_head_sha: string | null; last_head_sha: string | null }
       expect(row.start_head_sha).toBe(sha1)
       expect(row.last_head_sha).toBe(sha1)
@@ -1112,7 +1156,7 @@ describe("E31-03 src/store/: out-of-repo 16-table + hivemind_fts WAL store, view
         last_active_at: 20_000,
       })
       row = db
-        .query("SELECT start_head_sha, last_head_sha FROM execution_run WHERE run_id = ?")
+        .query("SELECT start_head_sha, end_head_sha AS last_head_sha FROM execution_run WHERE run_id = ?")
         .get(baseRun.run_id) as { start_head_sha: string | null; last_head_sha: string | null }
       expect(row.start_head_sha).toBe(sha1)
       expect(row.last_head_sha).toBe(sha3)
@@ -1125,7 +1169,7 @@ describe("E31-03 src/store/: out-of-repo 16-table + hivemind_fts WAL store, view
         last_active_at: 30_000,
       })
       row = db
-        .query("SELECT start_head_sha, last_head_sha FROM execution_run WHERE run_id = ?")
+        .query("SELECT start_head_sha, end_head_sha AS last_head_sha FROM execution_run WHERE run_id = ?")
         .get(baseRun.run_id) as { start_head_sha: string | null; last_head_sha: string | null }
       expect(row.start_head_sha).toBe(sha1)
       expect(row.last_head_sha).toBe(sha3)
@@ -1828,7 +1872,7 @@ describe("E41-02 src/store/: auto_vacuum=INCREMENTAL migration, fingerprinted FT
       expect(batchChangesAfter).toBe(batchChangesBefore)
 
       runImmediate(db, () => {
-        db.exec("DELETE FROM repo_doc")
+        db.exec("DELETE FROM living_artifact")
         db.exec("DELETE FROM hivemind_fts WHERE entity_kind = 'repo_doc'")
       })
 
@@ -1846,6 +1890,625 @@ describe("E41-02 src/store/: auto_vacuum=INCREMENTAL migration, fingerprinted FT
       expect(freelistAfter).toBe(0)
     } finally {
       checkpointAndClose(db)
+    }
+  })
+
+  test("E4.2 user_version < 4 cutover recreates control-plane.sqlite cleanly while preserving operator retrospective_note & learned_pattern rows and initializing vectors.sqlite", () => {
+    const dir = makeTempDir("hm-uv4-cutover-")
+    const cpPath = path.join(dir, "control-plane.sqlite")
+    const vecPath = resolveVectorDbPath(cpPath)
+    const now = 1_760_100_000_000
+
+    // Seed a legacy E3 DB with user_version = 3 and old E3 tables + operator rows
+    const legacy = new Database(cpPath, { create: true, readwrite: true })
+    legacy.exec(`
+      CREATE TABLE project (
+        project_id TEXT PRIMARY KEY,
+        canonical_root TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        git_remote_fp TEXT,
+        default_branch TEXT NOT NULL DEFAULT 'main',
+        init_stage TEXT NOT NULL DEFAULT 'A_deterministic',
+        last_head_sha TEXT,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE work_unit (work_unit_id TEXT PRIMARY KEY);
+      CREATE TABLE repo_doc (doc_id TEXT PRIMARY KEY);
+      CREATE TABLE graph_edge (src_id TEXT NOT NULL, dst_id TEXT NOT NULL, edge_kind TEXT NOT NULL);
+      CREATE TABLE learned_pattern (
+        pattern_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        module_id TEXT,
+        category TEXT NOT NULL,
+        trigger_glob TEXT NOT NULL,
+        normalized_sig TEXT NOT NULL,
+        symptom TEXT NOT NULL,
+        root_cause TEXT NOT NULL,
+        failing_receipt_id TEXT,
+        repair_diff_summary TEXT NOT NULL,
+        repair_commit_sha TEXT,
+        passing_receipt_id TEXT,
+        fix_rule TEXT NOT NULL,
+        occurrences INTEGER NOT NULL,
+        last_seen_at INTEGER NOT NULL
+      );
+      CREATE TABLE retrospective_note (
+        retro_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        target_ref TEXT NOT NULL,
+        category TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        evidence_ref TEXT NOT NULL,
+        status TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      PRAGMA user_version = 3;
+    `)
+    const prjId = mintProjectId(sha256Hex(path.join(dir, "repo-legacy")).slice(0, 8), "repo-legacy")
+    const decId = mintDecisionId(sha256Hex("cutover-dec-1").slice(0, 12))
+    const retroId = mintRetroId(sha256Hex("cutover-retro-1").slice(0, 12))
+    const patId = mintPatternId("build", sha256Hex("cutover-pat-1").slice(0, 10))
+    legacy
+      .query("INSERT INTO project (project_id, canonical_root, name, default_branch, init_stage, updated_at) VALUES (?, ?, ?, 'main', 'B_enriched', ?)")
+      .run(prjId, path.join(dir, "repo-legacy"), "legacy-repo", now)
+    legacy
+      .query("INSERT INTO retrospective_note (retro_id, project_id, kind, scope, target_ref, category, summary, evidence_ref, status, updated_at) VALUES (?, ?, 'decision', 'project', 'src/store', 'architecture', 'Keep out-of-repo SQLite custody across E4 upgrade', 'adr-007', 'active', ?)")
+      .run(decId, prjId, now)
+    legacy
+      .query("INSERT INTO retrospective_note (retro_id, project_id, kind, scope, target_ref, category, summary, evidence_ref, status, updated_at) VALUES (?, ?, 'retrospective', 'module', 'src/core', 'quality', 'Finalize prepared statements before checkpointing', 'gate-1', 'promoted', ?)")
+      .run(retroId, prjId, now)
+    legacy
+      .query("INSERT INTO learned_pattern (pattern_id, project_id, module_id, category, trigger_glob, normalized_sig, symptom, root_cause, failing_receipt_id, repair_diff_summary, repair_commit_sha, passing_receipt_id, fix_rule, occurrences, last_seen_at) VALUES (?, ?, NULL, 'build', 'src/store/**/*.ts', 'sqlite_lock_upgrade', 'WAL lock during upgrade', 'Unclosed handle', NULL, 'Close before rename', NULL, NULL, 'Always checkpoint and close before atomic rename', 3, ?)")
+      .run(patId, prjId, now)
+    legacy.close(false)
+
+    // Opening via E4 openControlPlaneStore triggers user_version < 4 atomic cutover
+    const db = openControlPlaneStore(cpPath)
+    try {
+      const uv = (db.query("PRAGMA user_version").get() as { user_version: number }).user_version
+      const av = (db.query("PRAGMA auto_vacuum").get() as { auto_vacuum: number }).auto_vacuum
+      expect(uv).toBe(4)
+      expect(av).toBe(2)
+
+      const counts = listTableRowCounts(db)
+      expect(counts.tables.project).toBe(1)
+      expect(counts.tables.retrospective_note).toBe(2)
+      expect(counts.tables.learned_pattern).toBe(1)
+      expect(counts.tables.hivemind_fts).toBeGreaterThanOrEqual(3)
+
+      const hits = searchFts5(db, { query: "out-of-repo SQLite custody", projectId: prjId })
+      expect(hits.some((h) => h.entityId === decId)).toBe(true)
+
+      expect(existsSync(vecPath)).toBe(true)
+      const vecRo = openReadOnlyVectorPalace(vecPath)
+      expect(vecRo).not.toBeNull()
+      try {
+        const vecTables = vecRo!
+          .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+          .all() as Array<{ name: string }>
+        expect(vecTables.map((t) => t.name)).toEqual([...CANONICAL_VECTOR_OBJECTS])
+      } finally {
+        vecRo!.close()
+      }
+    } finally {
+      checkpointAndClose(db)
+    }
+
+    // Subsequent zombie table at user_version = 4 still fails loudly with SchemaDriftError
+    const drifted = new Database(cpPath)
+    drifted.exec("CREATE TABLE bad_e4_drift (id TEXT PRIMARY KEY)")
+    drifted.close(false)
+    expect(() => openControlPlaneStore(cpPath)).toThrow(SchemaDriftError)
+  })
+
+  test("E4.2 Vector Memory Palace: quantized Int8 storage, content-fingerprint skip, room/wing/hall/history exact cosine search", () => {
+    const dir = makeTempDir("hm-vec-palace-")
+    const vecPath = path.join(dir, "vectors.sqlite")
+    const vecDb = openVectorPalaceStore(vecPath)
+    const now = 1_760_200_000_000
+
+    try {
+      const av = (vecDb.query("PRAGMA auto_vacuum").get() as { auto_vacuum: number }).auto_vacuum
+      expect(av).toBe(2)
+
+      const rawVecA = new Float32Array([0.9, 0.2, 0.05, 0.0])
+      const qA = quantizeNormalizedVectorInt8(rawVecA)
+      const restoredA = dequantizeInt8Vector(qA.bytes, qA.scale)
+      expect(restoredA).toHaveLength(4)
+      expect(Math.abs(restoredA[0]! - rawVecA[0]!)).toBeLessThan(0.03)
+
+      const rawVecB = new Float32Array([0.1, 0.95, 0.2, 0.05])
+      const qB = quantizeNormalizedVectorInt8(rawVecB)
+
+      const chk1 = mintMemoryChunkId(sha256Hex("palace-chunk-1").slice(0, 12))
+      const chk2 = mintMemoryChunkId(sha256Hex("palace-chunk-2").slice(0, 12))
+      const chkExpired = mintMemoryChunkId(sha256Hex("palace-chunk-expired").slice(0, 12))
+
+      const firstWrite = upsertMemoryChunk(vecDb, {
+        chunk_id: chk1,
+        parent_chunk_id: null,
+        wing_project_id: "prj_alpha_11111111",
+        room_id: "src/store",
+        hall: "code_contracts",
+        entity_kind: "module_node",
+        entity_id: "mod_store_11111111",
+        chunk_seq: 0,
+        text_body: "WAL custody and single-writer control-plane DDL",
+        vec: qA.bytes,
+        scale: qA.scale,
+        embed_model: "local-test-4d",
+        embed_status: "ready",
+        content_fingerprint: sha256Hex("chunk-1-v1"),
+        staleness_verdict: "VALID",
+        conflict_state: "NONE",
+        created_at: now,
+        updated_at: now,
+        embedded_at: now,
+        embed_duration_ms: 4,
+        valid_from: now,
+        valid_to: null,
+      })
+      expect(firstWrite).toBe(true)
+
+      // Identical content_fingerprint is skipped cleanly (0 redundant writes)
+      const secondWrite = upsertMemoryChunk(vecDb, {
+        chunk_id: chk1,
+        parent_chunk_id: null,
+        wing_project_id: "prj_alpha_11111111",
+        room_id: "src/store",
+        hall: "code_contracts",
+        entity_kind: "module_node",
+        entity_id: "mod_store_11111111",
+        chunk_seq: 0,
+        text_body: "WAL custody and single-writer control-plane DDL",
+        vec: qA.bytes,
+        scale: qA.scale,
+        embed_model: "local-test-4d",
+        embed_status: "ready",
+        content_fingerprint: sha256Hex("chunk-1-v1"),
+        staleness_verdict: "VALID",
+        conflict_state: "NONE",
+        created_at: now,
+        updated_at: now + 100,
+        embedded_at: now + 100,
+        embed_duration_ms: 4,
+        valid_from: now,
+        valid_to: null,
+      })
+      expect(secondWrite).toBe(false)
+
+      upsertMemoryChunk(vecDb, {
+        chunk_id: chk2,
+        parent_chunk_id: null,
+        wing_project_id: "prj_alpha_11111111",
+        room_id: "src/core",
+        hall: "living_artifacts",
+        entity_kind: "living_artifact",
+        entity_id: "art_spec_22222222",
+        chunk_seq: 0,
+        text_body: "Pure domain staleness & artifact classifiers",
+        vec: qB.bytes,
+        scale: qB.scale,
+        embed_model: "local-test-4d",
+        embed_status: "ready",
+        content_fingerprint: sha256Hex("chunk-2-v1"),
+        staleness_verdict: "VALID",
+        conflict_state: "NONE",
+        created_at: now,
+        updated_at: now,
+        embedded_at: now,
+        embed_duration_ms: 5,
+        valid_from: now,
+        valid_to: null,
+      })
+
+      // Superseded historical chunk (valid_to != null) must be excluded unless includeHistory = true
+      upsertMemoryChunk(vecDb, {
+        chunk_id: chkExpired,
+        parent_chunk_id: chk1,
+        wing_project_id: "prj_alpha_11111111",
+        room_id: "src/store",
+        hall: "code_contracts",
+        entity_kind: "module_node",
+        entity_id: "mod_store_expired",
+        chunk_seq: 0,
+        text_body: "Retired legacy schema",
+        vec: qA.bytes,
+        scale: qA.scale,
+        embed_model: "local-test-4d",
+        embed_status: "ready",
+        content_fingerprint: sha256Hex("chunk-exp"),
+        staleness_verdict: "SUPERSEDED",
+        conflict_state: "NONE",
+        created_at: now - 5000,
+        updated_at: now - 1000,
+        embedded_at: now - 1000,
+        embed_duration_ms: 2,
+        valid_from: now - 5000,
+        valid_to: now - 1000,
+      })
+    } finally {
+      checkpointAndClose(vecDb)
+    }
+
+    const roVec = openReadOnlyVectorPalace(vecPath)
+    expect(roVec).not.toBeNull()
+    try {
+      const topRoom = searchVectorPalaceExact(
+        roVec!,
+        new Float32Array([0.95, 0.1, 0.0, 0.0]),
+        {
+          wingProjectId: "prj_alpha_11111111",
+          roomId: "src/store",
+          hall: "code_contracts",
+          limit: 10,
+        },
+      )
+      expect(topRoom.map((h) => h.entityId)).toEqual(["mod_store_11111111"])
+      expect(topRoom[0]!.score).toBeGreaterThan(0.95)
+
+      const withHistory = searchVectorPalaceExact(
+        roVec!,
+        new Float32Array([0.95, 0.1, 0.0, 0.0]),
+        {
+          wingProjectId: "prj_alpha_11111111",
+          includeHistory: true,
+          limit: 5,
+        },
+      )
+      expect(withHistory.map((h) => h.entityId)).toContain("mod_store_expired")
+    } finally {
+      roVec!.close()
+    }
+  })
+
+  test("E4.2 full 25-object Layer 1/2/3 upserts, queries, NOISE rejection, 01-ATLAS views, and runEcosystemConnectivityCheck", () => {
+    const dir = makeTempDir("hm-e4-full-")
+    process.env.HIVEMIND_HOME = dir
+    const cpPath = path.join(dir, "control-plane.sqlite")
+    const vecPath = resolveVectorDbPath(cpPath)
+    const db = openControlPlaneStore(cpPath)
+    const vecDb = openVectorPalaceStore(vecPath)
+    const repoRoot = path.join(dir, "repo-e4")
+    const data = buildSampleDataset(repoRoot)
+    const now = 1_760_300_000_000
+
+    try {
+      // RED: layer1 audit on empty tables fails with INACTIVE_PRODUCER / INACTIVE_CONSUMER
+      const emptyAudit = runEcosystemConnectivityCheck(db, vecDb, "layer1")
+      expect(emptyAudit.ok).toBe(false)
+      expect(emptyAudit.runtimeViolations.some((v) => v.code === "INACTIVE_PRODUCER")).toBe(true)
+
+      upsertProject(db, {
+        ...data.project,
+        workflow_contract_tier: "1_standardized",
+        created_at: now - 10_000,
+        last_indexed_at: now,
+        last_index_duration_ms: 42,
+        last_active_at: now,
+      })
+      upsertWorktree(db, {
+        ...data.worktree,
+        is_primary: 1,
+        created_at: now - 10_000,
+        removed_at: null,
+        valid_to: null,
+        duration_ms: 10_000,
+        last_sync_duration_ms: 15,
+      })
+      upsertModuleNode(db, {
+        ...data.moduleNode,
+        parent_module_id: null,
+        contract_fingerprint: sha256Hex("mod-contract-v1"),
+        valid_from: now - 5_000,
+        valid_to: null,
+        duration_ms: 5_000,
+        last_scan_duration_ms: 18,
+        updated_at: now,
+      })
+
+      const blobSha = sha256Hex("export function openControlPlaneStore() {}")
+      upsertBlobParseCacheBatch(db, [
+        {
+          blob_sha: blobSha,
+          extractor_version: "ts-ast-v1",
+          language: "typescript",
+          exports_json: JSON.stringify(["openControlPlaneStore", "openVectorPalaceStore"]),
+          imports_json: JSON.stringify(["../../core/index.ts"]),
+          contract_tokens_json: JSON.stringify(["WAL", "user_version=4"]),
+          test_targets_json: JSON.stringify(["test/store.test.ts"]),
+          loc_approx: 436,
+          indexed_at: now,
+          parse_duration_ms: 7,
+        },
+      ])
+      upsertWorktreeFileEntriesBatch(db, [
+        {
+          worktree_id: data.worktree.worktree_id,
+          rel_path: "src/store/index.ts",
+          project_id: data.project.project_id,
+          blob_sha: blobSha,
+          extractor_version: "ts-ast-v1",
+          module_id: data.moduleNode.module_id,
+          sector: "code",
+          is_dirty: 0,
+          first_observed_at: now - 2_000,
+          observed_at: now,
+          valid_to: null,
+          duration_ms: 2_000,
+        },
+      ])
+
+      const wsId = mintWorkstreamId("e4-control-plane", sha256Hex(data.project.project_id).slice(0, 8))
+      const loopRootId = mintWorkflowLoopId(sha256Hex("e4-root").slice(0, 12))
+      const loopChildId = mintWorkflowLoopId(sha256Hex("e4-child").slice(0, 12))
+      const artId = mintArtifactId(sha256Hex("e4-spec").slice(0, 12))
+      const turnId = mintTurnAnchorId(sha256Hex(`${data.runs[0].run_id}:1`).slice(0, 12))
+      const dispId = mintTaskDispatchId(sha256Hex(`${data.runs[0].run_id}:1:executor`).slice(0, 12))
+      const handoffId = mintHandoffBundleId(sha256Hex("e4-handoff").slice(0, 12))
+
+      upsertWorkstream(db, {
+        workstream_id: wsId,
+        project_id: data.project.project_id,
+        parent_workstream_id: null,
+        slug: "e4-control-plane",
+        title: "E4 Control Plane Cutover",
+        kind: "epic",
+        external_ref: "E4",
+        current_stage: "implement",
+        status: "active",
+        assignment_state: "confirmed",
+        candidate_workstream_ids_json: JSON.stringify([wsId]),
+        branch: "main",
+        base_commit_sha: data.project.last_head_sha,
+        latest_commit_sha: data.project.last_head_sha,
+        target_modules_json: JSON.stringify(["src/store"]),
+        staleness_verdict: "VALID",
+        conflict_state: "NONE",
+        started_at: now - 5_000,
+        ended_at: null,
+        duration_ms: 5_000,
+        last_active_at: now,
+        updated_at: now,
+      })
+
+      upsertExecutionRun(db, { ...data.runs[0], workstream_id: wsId })
+      upsertCommitBatchesBatch(db, [{ ...data.commitBatch, work_unit_id: wsId, workstream_id: wsId }])
+      upsertGitFileEventsBatch(db, [data.gitFileEvent])
+      upsertWorkingTreeDelta(db, { ...data.delta, workstream_id: wsId, attributing_run_id: data.runs[0].run_id })
+      upsertCoChangeEdgesBatch(db, [data.cochangeEdge])
+      upsertWorkflowLoop(db, {
+        workflow_loop_id: loopRootId,
+        parent_loop_id: null,
+        root_loop_id: loopRootId,
+        preceding_loop_id: null,
+        depth: 0,
+        iteration_seq: 1,
+        project_id: data.project.project_id,
+        workstream_id: wsId,
+        primary_run_id: data.runs[0].run_id,
+        loop_kind: "delivery",
+        orchestration_pattern: "interactive",
+        intent_class: "new_capability",
+        stage: "implement",
+        primary_actor_role: "orchestrator",
+        preflight_gate_status: "passed",
+        preflight_evidence_json: JSON.stringify({ specReview: "PASS" }),
+        exit_gate_status: "open",
+        next_recommended_loop_kind: "verify",
+        next_continuation_target: "E42-02",
+        staleness_verdict: "VALID",
+        conflict_state: "NONE",
+        started_at: now - 4_000,
+        ended_at: null,
+        duration_ms: 4_000,
+        updated_at: now,
+      })
+      upsertWorkflowLoop(db, {
+        workflow_loop_id: loopChildId,
+        parent_loop_id: loopRootId,
+        root_loop_id: loopRootId,
+        preceding_loop_id: null,
+        depth: 1,
+        iteration_seq: 1,
+        project_id: data.project.project_id,
+        workstream_id: wsId,
+        primary_run_id: data.runs[0].run_id,
+        loop_kind: "tdd",
+        orchestration_pattern: "subagent",
+        intent_class: "slice_implementation",
+        stage: "implement",
+        primary_actor_role: "executor",
+        preflight_gate_status: "passed",
+        preflight_evidence_json: "{}",
+        exit_gate_status: "open",
+        next_recommended_loop_kind: "review_remediate",
+        next_continuation_target: "E42-02",
+        staleness_verdict: "VALID",
+        conflict_state: "NONE",
+        started_at: now - 3_000,
+        ended_at: null,
+        duration_ms: 3_000,
+        updated_at: now,
+      })
+
+      const artifactRecord: LivingArtifactRecord = {
+        artifact_id: artId,
+        project_id: data.project.project_id,
+        parent_artifact_id: null,
+        owning_module_id: data.moduleNode.module_id,
+        workstream_id: wsId,
+        last_mutating_loop_id: loopChildId,
+        rel_path: ".planning/SPEC.md",
+        artifact_family: "product_breakdown",
+        artifact_subtype: "spec",
+        title: "E4 Product Specification",
+        lifecycle_status: "active",
+        fact_verdict: "GROUNDED",
+        staleness_verdict: "VALID",
+        conflict_state: "NONE",
+        covered_digest: sha256Hex("spec-covered"),
+        github_issue_num: 42,
+        semantic_hash: sha256Hex("spec-sem"),
+        content_sha256: sha256Hex("spec-content"),
+        checked_at_head_sha: data.project.last_head_sha,
+        created_at: now - 2_000,
+        updated_at: now,
+        ended_at: null,
+        lifecycle_duration_ms: 2_000,
+        last_verified_at: now,
+      }
+      upsertLivingArtifactsBatch(db, [artifactRecord])
+
+      // NOISE artifact family is explicitly rejected by EQL-2 / living_artifact guard
+      expect(() =>
+        upsertLivingArtifactsBatch(db, [
+          {
+            ...artifactRecord,
+            artifact_id: mintArtifactId(sha256Hex("noise-bad").slice(0, 12)),
+            rel_path: "package-lock.json",
+            artifact_family: "NOISE" as unknown as LivingArtifactRecord["artifact_family"],
+          },
+        ]),
+      ).toThrow(ValidationError)
+
+      const tagRecord: ClassificationTagRecord = {
+        project_id: data.project.project_id,
+        entity_kind: "living_artifact",
+        entity_id: artId,
+        tag_namespace: "domain_facet",
+        tag_value: "store-ddl",
+        source: "frontmatter",
+        applied_at: now,
+        valid_to: null,
+        duration_ms: 0,
+      }
+      upsertClassificationTagsBatch(db, [tagRecord])
+
+      upsertTurnAnchor(db, {
+        turn_id: turnId,
+        run_id: data.runs[0].run_id,
+        project_id: data.project.project_id,
+        workflow_loop_id: loopChildId,
+        turn_seq: 1,
+        pivot_kind: "initial",
+        intent_class: "slice_implementation",
+        intent_summary: "Implement E42-02 25-object DDL and migration",
+        rejected_claims_json: "[]",
+        attachment_refs_json: JSON.stringify([".planning/SPEC.md"]),
+        assistant_outcome_summary: "Created 25-object DDL",
+        started_at: now - 1_500,
+        ended_at: now,
+        duration_ms: 1_500,
+      })
+      upsertTaskDispatch(db, {
+        dispatch_id: dispId,
+        project_id: data.project.project_id,
+        parent_run_id: data.runs[0].run_id,
+        turn_seq: 1,
+        child_run_id: data.runs[0].run_id,
+        workflow_loop_id: loopChildId,
+        role: "executor",
+        model_ref: "inherit",
+        task_title: "Execute E42-02",
+        task_prompt_anchor: "Write DDL & vectors",
+        scope_paths_json: JSON.stringify(["src/store/lib/ddl.ts"]),
+        reported_outcome: "completed",
+        verified_outcome: "pass",
+        commit_shas_json: "[]",
+        deliverable_card_path: null,
+        started_at: now - 1_400,
+        ended_at: now,
+        duration_ms: 1_400,
+      })
+      upsertHandoffBundle(db, {
+        handoff_id: handoffId,
+        project_id: data.project.project_id,
+        workstream_id: wsId,
+        source_run_id: data.runs[0].run_id,
+        target_run_id: null,
+        source_loop_id: loopRootId,
+        target_loop_id: loopChildId,
+        trigger_signal: "gate_pass",
+        stage_from: "spec",
+        stage_to: "implement",
+        delivery_status: "bound",
+        manifest_path: ".planning/HANDOFF.md",
+        attachments_json: "[]",
+        git_head_sha: data.project.last_head_sha!,
+        dirty_tree_digest: "clean",
+        created_at: now - 1_000,
+        bound_at: now,
+        duration_ms: 1_000,
+      })
+      upsertEcosystemEdge(db, {
+        edge_id: mintEcosystemEdgeId(sha256Hex("spec-to-mod").slice(0, 12)),
+        src_id: artId,
+        dst_id: data.moduleNode.module_id,
+        src_kind: "living_artifact",
+        dst_kind: "module_node",
+        edge_kind: "governs",
+        src_project_id: data.project.project_id,
+        dst_project_id: data.project.project_id,
+        is_tunnel: 0,
+        weight: 1.0,
+        confidence: 1.0,
+        evidence_ref: ".planning/SPEC.md",
+        superseded_by_id: null,
+        created_at: now,
+        updated_at: now,
+        valid_from: now,
+        valid_to: null,
+        duration_ms: 0,
+      })
+
+      // GREEN: Layer 1 audit passes cleanly with ZERO unindexed SCANs and ZERO FK violations
+      const layer1Audit = runEcosystemConnectivityCheck(db, vecDb, "layer1")
+      expect(layer1Audit.ok).toBe(true)
+      expect(layer1Audit.registryViolations).toEqual([])
+      expect(layer1Audit.runtimeViolations).toEqual([])
+
+      // Read-only E4 queries roundtrip cleanly
+      expect(queryBlobParseCacheBatch(db, [{ blob_sha: blobSha, extractor_version: "ts-ast-v1" }]).size).toBe(1)
+      expect(
+        queryWorktreeFileEntries(db, { projectId: data.project.project_id, worktreeId: data.worktree.worktree_id }),
+      ).toHaveLength(1)
+      expect(queryModuleHierarchy(db, data.project.project_id)).toHaveLength(1)
+      expect(
+        queryLivingArtifacts(db, { projectId: data.project.project_id, family: "product_breakdown" }),
+      ).toHaveLength(1)
+      expect(
+        queryClassificationTags(db, { projectId: data.project.project_id, namespace: "domain_facet" }),
+      ).toHaveLength(1)
+      expect(queryWorkstreams(db, { projectId: data.project.project_id })).toHaveLength(1)
+      expect(queryWorkflowLoops(db, { projectId: data.project.project_id, workstreamId: wsId })).toHaveLength(2)
+      expect(queryTurnAnchors(db, { runId: data.runs[0].run_id })).toHaveLength(1)
+      expect(queryTaskDispatches(db, { parentRunId: data.runs[0].run_id })).toHaveLength(1)
+      expect(queryHandoffBundles(db, { projectId: data.project.project_id, workstreamId: wsId })).toHaveLength(1)
+      expect(queryEcosystemEdges(db, { projectId: data.project.project_id })).toHaveLength(1)
+
+      // Progressive-disclosure markdown views include 01-ATLAS.md, modules/*, artifacts/*, workstreams/*
+      const views = writeMarkdownViews(dir, {
+        project: data.project,
+        worktrees: [data.worktree],
+        modules: [data.moduleNode],
+        livingArtifacts: [artifactRecord],
+        workstreams: queryWorkstreams(db, { projectId: data.project.project_id }),
+        runs: [data.runs[0]],
+      })
+      expect(views.filesWritten.some((f) => f.endsWith("01-ATLAS.md"))).toBe(true)
+      expect(views.filesWritten.some((f) => f.includes(`${path.sep}modules${path.sep}`))).toBe(true)
+      expect(views.filesWritten.some((f) => f.includes(`${path.sep}artifacts${path.sep}`))).toBe(true)
+      expect(views.filesWritten.some((f) => f.includes(`${path.sep}workstreams${path.sep}`))).toBe(true)
+      const atlasMd = readFileSync(views.filesWritten.find((f) => f.endsWith("01-ATLAS.md"))!, "utf8")
+      expect(atlasMd).toContain(".planning/SPEC.md")
+      const artMd = readFileSync(views.filesWritten.find((f) => f.includes(`${path.sep}artifacts${path.sep}`))!, "utf8")
+      expect(artMd).toContain("E4 Product Specification")
+    } finally {
+      checkpointAndClose(db)
+      checkpointAndClose(vecDb)
     }
   })
 })

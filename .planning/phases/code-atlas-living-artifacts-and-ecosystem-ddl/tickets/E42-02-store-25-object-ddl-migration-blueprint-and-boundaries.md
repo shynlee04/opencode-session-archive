@@ -4,7 +4,7 @@ id: E42-02
 uri: hm://coding-projects/hivemind-substrate/tickets/E42-02
 phase: code-atlas-living-artifacts-and-ecosystem-ddl
 title: "src/store/ 25-Object DDL (user_version=4 + vectors.sqlite DDL), user_version < 4 Cutover & Blueprint/Boundaries Migration"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -55,12 +55,12 @@ github_issue: null
 
 - **Automated command:** `bun test test/store.test.ts test/boundaries.test.ts && bun run lint:boundaries && bun run typecheck`
 - **Failing direction (RED):** Fails if `sqlite_master` misses any of the 25 objects across `control-plane.sqlite` + `vectors.sqlite`, if `PRAGMA foreign_key_check` is non-empty, if `EXPLAIN QUERY PLAN` shows an unindexed `SCAN` on hot queries, if upgrading a `user_version = 3` DB drops operator `decision`/`retrospective` rows, or if `test/boundaries.test.ts` fails `checkE4DocConsistency`.
-- [ ] `REQ-E4-05`: `control-plane.sqlite` (`24` objects, `user_version = 4`, `auto_vacuum = 2`) and `vectors.sqlite` (`memory_chunk`) pass `PRAGMA foreign_key_check = 0` and `EXPLAIN QUERY PLAN` zero-`SCAN` checks.
-- [ ] `REQ-E4-02` / `REQ-E4-05`: Existing `user_version < 4` DB migration atomically recreates schema while preserving operator-authored `retrospective_note` and `learned_pattern` rows.
-- [ ] `REQ-E4-12`: `CONTROL-PLANE-BLUEPRINT.md` and `test/boundaries.test.ts` (`CANONICAL_E4_SCHEMA_OBJECTS`) pass 100%, with all `src/store/**` files `< 1,000` LOC.
-- [ ] Verification: `bun test test/store.test.ts test/boundaries.test.ts && bun run lint:boundaries && bun run typecheck` exits `0`.
+- [x] `REQ-E4-05`: `control-plane.sqlite` (`24` objects, `user_version = 4`, `auto_vacuum = 2`) and `vectors.sqlite` (`memory_chunk`) pass `PRAGMA foreign_key_check = 0` and `EXPLAIN QUERY PLAN` zero-`SCAN` checks.
+- [x] `REQ-E4-02` / `REQ-E4-05`: Existing `user_version < 4` DB migration atomically recreates schema while preserving operator-authored `retrospective_note` and `learned_pattern` rows.
+- [x] `REQ-E4-12`: `CONTROL-PLANE-BLUEPRINT.md` and `test/boundaries.test.ts` (`CANONICAL_E4_SCHEMA_OBJECTS`) pass 100%, with all `src/store/**` files `< 1,000` LOC.
+- [x] Verification: `bun test test/store.test.ts test/boundaries.test.ts && bun run lint:boundaries && bun run typecheck` exits `0`.
 
 ## Runtime / UAT
 
 - **Real journey:** Upgrades existing host `~/.hivemind/control-plane.sqlite` seamlessly to E4's 25-object schema without losing operator notes (`S11`).
-- **Gate status:** `todo`.
+- **Gate status:** `done`.

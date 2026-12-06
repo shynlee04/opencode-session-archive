@@ -4,7 +4,7 @@ id: E42-03
 uri: hm://coding-projects/hivemind-substrate/tickets/E42-03
 phase: code-atlas-living-artifacts-and-ecosystem-ddl
 title: "src/git-intel/ Blob-SHA Polyglot Code Atlas, Two-Tier ModuleBoundary, Filtered CoChange & LivingArtifactScanner"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -56,12 +56,12 @@ github_issue: null
 
 - **Automated command:** `bun test test/git-intel.test.ts && bun run lint:boundaries && bun run typecheck`
 - **Failing direction (RED):** Fails if a single-manifest multi-package repo collapses to `module_node = 1`, if linked worktrees clobber each other's `blob_parse_cache` entries, if `cochange_edge` records `co_commits = 1` or `.audit/` files, if `living_artifact` admits any `.audit/`/archive/scratch file, or if any `src/git-intel/lib/*.ts` file reaches `>= 400` LOC.
-- [ ] `REQ-E4-04`: Two-tier `ModuleBoundary` + `blob_parse_cache` + `worktree_file_entry` extracts imports, contracts, test coverage, and `co_commits >= 2` co-change across multi-branch worktrees with zero clobber.
-- [ ] `REQ-E4-05`: `scanLivingArtifacts` admits all 9 canonical families, binds nested `**/AGENTS.md` & `**/GLOSSARY.md` to `owning_module_id`, indexes labels in `classification_tag`, grades `DocFactVerdict`, and admits `0` noise rows.
-- [ ] `REQ-E4-12`: `doc-scan.ts` is deleted and every `src/git-intel/lib/*.ts` file is `< 400` LOC.
-- [ ] Verification: `bun test test/git-intel.test.ts && bun run lint:boundaries && bun run typecheck` exits `0`.
+- [x] `REQ-E4-04`: Two-tier `ModuleBoundary` + `blob_parse_cache` + `worktree_file_entry` extracts imports, contracts, test coverage, and `co_commits >= 2` co-change across multi-branch worktrees with zero clobber.
+- [x] `REQ-E4-05`: `scanLivingArtifacts` admits all 9 canonical families, binds nested `**/AGENTS.md` & `**/GLOSSARY.md` to `owning_module_id`, indexes labels in `classification_tag`, grades `DocFactVerdict`, and admits `0` noise rows.
+- [x] `REQ-E4-12`: `doc-scan.ts` is deleted and every `src/git-intel/lib/*.ts` file is `< 400` LOC.
+- [x] Verification: `bun test test/git-intel.test.ts && bun run lint:boundaries && bun run typecheck` exits `0`.
 
 ## Runtime / UAT
 
 - **Real journey:** Delivers Day-1 500k+ LOC Code & Artifact intelligence (`J1`, `S10`, `S11`) in `< 5 s` cold / `< 50 ms` incremental.
-- **Gate status:** `todo`.
+- **Gate status:** `done`.

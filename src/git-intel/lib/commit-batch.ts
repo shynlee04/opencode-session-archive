@@ -267,11 +267,11 @@ export function indexCommitHistory(options: IndexCommitHistoryOptions): IndexCom
   if (db) {
     validWorkUnitIds = new Set<string>()
     const wuRows = db
-      .query("SELECT work_unit_id, slug FROM work_unit WHERE project_id = ?")
-      .all(projectId) as Array<{ work_unit_id: string; slug: string }>
+      .query("SELECT workstream_id, slug FROM workstream WHERE project_id = ?")
+      .all(projectId) as Array<{ workstream_id: string; slug: string }>
     for (const row of wuRows) {
-      validWorkUnitIds.add(row.work_unit_id)
-      dbSlugToId.set(row.slug, row.work_unit_id)
+      validWorkUnitIds.add(row.workstream_id)
+      dbSlugToId.set(row.slug, row.workstream_id)
     }
   }
 

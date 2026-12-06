@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -900,7 +901,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       edges: Array<{ src_id: string; dst_id: string; edge_kind: string }>
     }>(`/api/projects/${pid}/graph?node_id=${encodeURIComponent(handoff.successor_run_id)}&depth=1`, { homeDir })
     expect(graph.exists).toBe(true)
-    expect(Object.keys(graph.tableCounts.tables).length).toBe(17)
+    expect(Object.keys(graph.tableCounts.tables).length).toBe(24)
     expect(
       graph.edges.some(
         (e) => e.src_id === handoff.successor_run_id && e.dst_id === sourceRunId && e.edge_kind === "supersedes",
@@ -1481,7 +1482,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
     const roDb = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
     try {
       const t3Run = roDb
-        .query("SELECT start_head_sha, last_head_sha FROM execution_run WHERE harness = 't3code' AND project_id = ?")
+        .query("SELECT start_head_sha, end_head_sha AS last_head_sha FROM execution_run WHERE harness = 't3code' AND project_id = ?")
         .get(projectId) as { start_head_sha: string | null; last_head_sha: string | null } | null
       expect(t3Run?.start_head_sha).toBe(headSha)
       expect(t3Run?.last_head_sha).toBe(headSha)
@@ -1590,7 +1591,11 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       expect(setup.acp_registry.quarantined_count).toBe(1)
       expect(setup.acp_registry.entries.find((e) => e.id === "devin")?.isQuarantined).toBe(true)
 
-      // 2. Register ONLY Repo A, poll -> Repo A Steward FK link joins; later registering Repo B triggers full backfill without changing opencode.db!
+      // 2. Register ONLY Repo A (mute Repo B temporarily via ignored-repos.json so auto-reg skips it), poll -> Repo A Steward FK link joins; later unmuting & registering Repo B triggers full backfill without changing opencode.db!
+      writeFileSync(
+        path.join(homeDir, "ignored-repos.json"),
+        JSON.stringify({ version: 1, updated_at: Date.now(), paths: [repoB] }, null, 2),
+      )
       const initA = await fetchDaemonApi<{ project_id: string }>("/api/projects/by-path/init", {
         homeDir,
         method: "POST",
@@ -1621,7 +1626,8 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       convDb.close()
       await daemon.pollObserversNow()
 
-      // Register Repo B AFTER daemon startup (without modifying opencode.db) -> full backfill pulls ses_b_hist!
+      // Unmute and register Repo B AFTER daemon startup (without modifying opencode.db) -> full backfill pulls ses_b_hist!
+      rmSync(path.join(homeDir, "ignored-repos.json"), { force: true })
       const initB = await fetchDaemonApi<{ project_id: string }>("/api/projects/by-path/init", {
         homeDir,
         method: "POST",
@@ -1974,7 +1980,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       const roDb = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
       try {
         const receipts = roDb
-          .query("SELECT * FROM verification_receipt WHERE project_id = ? ORDER BY executed_at ASC")
+          .query("SELECT * FROM verification_receipt WHERE project_id = ? ORDER BY completed_at ASC")
           .all(pid) as Array<{
           receipt_id: string
           origin: string
@@ -2145,7 +2151,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       try {
         const hookRcpt = roDbHook
           .query(
-            "SELECT origin, outcome, is_stale FROM verification_receipt WHERE project_id = ? AND origin = 'hook' ORDER BY executed_at DESC LIMIT 1",
+            "SELECT origin, outcome, is_stale FROM verification_receipt WHERE project_id = ? AND origin = 'hook' ORDER BY completed_at DESC LIMIT 1",
           )
           .get(pid) as { origin: string; outcome: string; is_stale: number } | null
         expect(hookRcpt?.origin).toBe("hook")
@@ -2221,6 +2227,88 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
     } finally {
       if (prevHome === undefined) delete process.env.HOME
       else process.env.HOME = prevHome
+    }
+  })
+
+  test("11. E42-04 (D-E4-2): daemon auto-registers valid Git repos from live harnesses while skipping /tmp, *-rollback-*, .hivemind, and ignored-repos.json", async () => {
+    const homeDir = makeTempDir("hm-daemon-autoreg-")
+    const fakeHome = makeTempDir("hm-daemon-autoreg-user-")
+    const { repoDir: validRepo } = createTempGitRepo("hm-autoreg-valid-")
+    const { repoDir: ignoredRepo } = createTempGitRepo("hm-autoreg-muted-")
+    const { repoDir: rollbackRepo } = createTempGitRepo("hm-autoreg-rollback-snap-")
+    const hivemindSubRepo = makeTempDir("hm-autoreg-hv-")
+    const nestedDotHivemindRepo = path.join(hivemindSubRepo, ".hivemind", "scratch-repo")
+    mkdirSync(nestedDotHivemindRepo, { recursive: true })
+    runGit(nestedDotHivemindRepo, ["init", "-b", "main"])
+    runGit(nestedDotHivemindRepo, ["config", "user.name", "Hivemind Test"])
+    runGit(nestedDotHivemindRepo, ["config", "user.email", "test@hivemind.local"])
+    writeFileSync(path.join(nestedDotHivemindRepo, "a.ts"), "export const x = 1\n", "utf8")
+    runGit(nestedDotHivemindRepo, ["add", "."])
+    runGit(nestedDotHivemindRepo, ["commit", "-m", "chore: dot-hivemind repo"])
+
+    const tmpSkippedRepo = mkdtempSync("/tmp/hm-autoreg-tmp-")
+    try {
+      runGit(tmpSkippedRepo, ["init", "-b", "main"])
+      runGit(tmpSkippedRepo, ["config", "user.name", "Hivemind Test"])
+      runGit(tmpSkippedRepo, ["config", "user.email", "test@hivemind.local"])
+      writeFileSync(path.join(tmpSkippedRepo, "b.ts"), "export const y = 2\n", "utf8")
+      runGit(tmpSkippedRepo, ["add", "."])
+      runGit(tmpSkippedRepo, ["commit", "-m", "chore: tmp repo"])
+
+      const ocDir = makeTempDir("hm-daemon-autoreg-oc-")
+      const { db: ocDb, dbPath: ocDbPath } = makeDbFile(ocDir)
+      const now = Date.now()
+      for (const [idx, dir] of [validRepo, ignoredRepo, rollbackRepo, nestedDotHivemindRepo, tmpSkippedRepo].entries()) {
+        addProject(ocDb, `oc_ar_${idx}`, dir)
+        addSession(ocDb, {
+          id: `ses_ar_${idx}`,
+          project_id: `oc_ar_${idx}`,
+          directory: dir,
+          title: `AutoReg ${idx}`,
+          time_created: now,
+          time_updated: now + 1000,
+        })
+      }
+      ocDb.close()
+
+      writeFileSync(
+        path.join(homeDir, "ignored-repos.json"),
+        JSON.stringify({ version: 1, updated_at: now, paths: [ignoredRepo] }, null, 2),
+      )
+
+      const daemon = await startControlPlaneDaemon({
+        homeDir,
+        port: 0,
+        pollIntervalMs: 60_000,
+        opencodeDbPath: ocDbPath,
+        geminiDirs: [path.join(fakeHome, "no-gemini")],
+        stewardAccountsDir: path.join(fakeHome, "no-steward"),
+        t3DbPath: path.join(fakeHome, "no-t3.sqlite"),
+      })
+      activeDaemons.push(daemon)
+
+      const pollRes = await daemon.pollObserversNow()
+      expect(pollRes.updated).toBe(true)
+      expect(pollRes.runsPersisted).toBeGreaterThanOrEqual(1)
+
+      const roDb = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
+      try {
+        const projects = roDb.query("SELECT canonical_root FROM project").all() as Array<{ canonical_root: string }>
+        const roots = projects.map((p) => p.canonical_root)
+        expect(roots).toContain(realpathSync(validRepo))
+        expect(roots).not.toContain(realpathSync(ignoredRepo))
+        expect(roots).not.toContain(realpathSync(rollbackRepo))
+        expect(roots).not.toContain(realpathSync(nestedDotHivemindRepo))
+        expect(roots.some((r) => r.startsWith("/tmp/") || r.startsWith("/private/tmp/"))).toBe(false)
+      } finally {
+        closeReadOnlyControlPlane(roDb)
+      }
+
+      // 0 files written inside auto-registered repo
+      expect(runGit(validRepo, ["status", "--porcelain"])).toBe("")
+      expect(existsSync(path.join(validRepo, ".hivemind"))).toBe(false)
+    } finally {
+      rmSync(tmpSkippedRepo, { recursive: true, force: true })
     }
   })
 })

@@ -7,6 +7,7 @@ import {
   mintRetroId,
   mintRunId,
   mintWorkUnitId,
+  mintWorkstreamId,
   normalizeErrorSignature,
   scrubPortableText,
   type CompactionEpochKind,
@@ -35,6 +36,7 @@ import {
   upsertRetrospectiveNote,
   upsertVerificationReceipt,
   upsertWorkUnit,
+  upsertWorkstream,
 } from "../../store/index.ts"
 import { callMcpTool, discoverDaemon, fetchDaemonApi } from "../../daemon/client.ts"
 import {
@@ -48,7 +50,7 @@ import { isPortableEnabled, refreshProjectViews } from "./commands-init.ts"
 import type { ParsedCliArgs } from "./parse.ts"
 import { RECORD_TOKEN_CEILING, clampTokenBudget, serializeBudgetedJson, type CliCommandOutcome } from "./render.ts"
 
-const VALID_RECORD_KINDS = new Set(["checkpoint", "decision", "pattern", "receipt", "retro", "work_unit"])
+const VALID_RECORD_KINDS = new Set(["checkpoint", "decision", "pattern", "receipt", "retro", "work_unit", "workstream"])
 const VALID_EPOCH_KINDS = new Set<CompactionEpochKind>(["auto", "manual", "checkpoint", "handoff"])
 const VALID_SCOPES = new Set<RetrospectiveNoteScope>(["project", "module", "harness"])
 const VALID_PATTERN_CATS = new Set<LearnedPatternCategory>(["pitfall", "build", "test", "contract", "tool_quirk"])
@@ -87,7 +89,7 @@ function assertScopedOptionalFks(
 ): void {
   if (workUnitId && !skipWorkUnitLookup) {
     const row = db
-      .query("SELECT work_unit_id FROM work_unit WHERE work_unit_id = ? AND project_id = ?")
+      .query("SELECT workstream_id FROM workstream WHERE workstream_id = ? AND project_id = ?")
       .get(workUnitId, projectId)
     if (!row) throw new ValidationError(`Unknown work_unit_id "${workUnitId}" for project ${projectId}`, "work_unit_id")
   }
@@ -146,9 +148,16 @@ function persistReceiptWithPatternInTx(
   },
 ): { readonly staleInvalidated: number; readonly synthesizedPatternId: string | null } {
   const { newReceipt } = params
-  const prevSameCmd = db
-    .query("SELECT * FROM verification_receipt WHERE project_id = ? AND command = ? ORDER BY executed_at DESC LIMIT 1")
-    .get(params.projectId, newReceipt.command) as VerificationReceiptRecord | null
+  const prevSameCmdRaw = db
+    .query("SELECT * FROM verification_receipt WHERE project_id = ? AND command = ? ORDER BY completed_at DESC LIMIT 1")
+    .get(params.projectId, newReceipt.command) as Record<string, unknown> | null
+  const prevSameCmd: VerificationReceiptRecord | null = prevSameCmdRaw
+    ? {
+        ...(prevSameCmdRaw as unknown as VerificationReceiptRecord),
+        work_unit_id: (prevSameCmdRaw.workstream_id as string | null | undefined) ?? null,
+        executed_at: Number(prevSameCmdRaw.completed_at ?? prevSameCmdRaw.executed_at ?? 0),
+      }
+    : null
 
   const staleInvalidated = invalidateStaleReceiptsInTx(
     db,
@@ -323,7 +332,7 @@ export async function runRecordCommand(
         let runId = effectiveRunId
         if (!runId) {
           const existingRun = db
-            .query("SELECT run_id FROM execution_run WHERE project_id = ? ORDER BY last_active_at DESC LIMIT 1")
+            .query("SELECT run_id FROM execution_run WHERE project_id = ? ORDER BY last_event_at DESC LIMIT 1")
             .get(identity.projectId) as { run_id?: string } | null
           if (existingRun?.run_id) {
             runId = existingRun.run_id
@@ -477,9 +486,9 @@ export async function runRecordCommand(
         })
         staleInvalidated = persisted.staleInvalidated
         synthesizedPatternId = persisted.synthesizedPatternId
-      } else if (kind === "work_unit") {
+      } else if (kind === "work_unit" || kind === "workstream") {
         const title = String(rawPayload.title ?? rawPayload.goal_summary ?? args.summary ?? "").trim()
-        if (!title) throw new ValidationError("work_unit record requires non-empty title or goal_summary", "title")
+        if (!title) throw new ValidationError(`${kind} record requires non-empty title or goal_summary`, "title")
         const rawSlug = String(rawPayload.slug ?? "").trim() || title
         const cleanSlug = rawSlug
           .toLowerCase()
@@ -488,12 +497,12 @@ export async function runRecordCommand(
           .replace(/^-+|-+$/g, "")
           .slice(0, 48)
           .replace(/-+$/g, "")
-        if (!cleanSlug) throw new ValidationError("work_unit slug must contain alphanumeric characters", "slug")
+        if (!cleanSlug) throw new ValidationError(`${kind} slug must contain alphanumeric characters`, "slug")
         const wuKind = String(rawPayload.kind ?? "ticket") as WorkUnitKind
-        if (!VALID_WU_KINDS.has(wuKind)) throw new ValidationError(`Invalid work_unit kind "${wuKind}"`, "kind")
+        if (!VALID_WU_KINDS.has(wuKind)) throw new ValidationError(`Invalid ${kind} kind "${wuKind}"`, "kind")
         const wuStatus = String(rawPayload.status ?? "active") as WorkUnitStatus
         if (!VALID_WU_STATUSES.has(wuStatus)) {
-          throw new ValidationError(`Invalid work_unit status "${wuStatus}"`, "status")
+          throw new ValidationError(`Invalid ${kind} status "${wuStatus}"`, "status")
         }
         const branchRaw = rawPayload.branch ?? rawPayload.branch_name
         const branch =
@@ -511,51 +520,85 @@ export async function runRecordCommand(
           : []
         const requestedId =
           args.workUnitId ??
-          (typeof rawPayload.work_unit_id === "string" && rawPayload.work_unit_id.trim()
-            ? rawPayload.work_unit_id.trim()
-            : undefined)
+          (typeof rawPayload.workstream_id === "string" && rawPayload.workstream_id.trim()
+            ? rawPayload.workstream_id.trim()
+            : typeof rawPayload.work_unit_id === "string" && rawPayload.work_unit_id.trim()
+              ? rawPayload.work_unit_id.trim()
+              : undefined)
         const existingBySlug = db
-          .query("SELECT work_unit_id FROM work_unit WHERE project_id = ? AND slug = ?")
-          .get(identity.projectId, cleanSlug) as { work_unit_id: string } | null
+          .query("SELECT workstream_id FROM workstream WHERE project_id = ? AND slug = ?")
+          .get(identity.projectId, cleanSlug) as { workstream_id: string } | null
         if (requestedId) {
-          if (!/^wu_[a-z0-9-]+_[0-9a-f]{8}$/.test(requestedId)) {
+          if (!/^w(?:u|s)_[a-z0-9-]+_[0-9a-f]{8}$/.test(requestedId)) {
             throw new ValidationError(`Invalid work_unit_id "${requestedId}"`, "work_unit_id")
           }
           const ownerRow = db
-            .query("SELECT project_id FROM work_unit WHERE work_unit_id = ?")
+            .query("SELECT project_id FROM workstream WHERE workstream_id = ?")
             .get(requestedId) as { project_id: string } | null
           if (ownerRow && ownerRow.project_id !== identity.projectId) {
             throw new ValidationError(`work_unit_id "${requestedId}" belongs to another project`, "work_unit_id")
           }
-          if (existingBySlug && existingBySlug.work_unit_id !== requestedId) {
+          if (existingBySlug && existingBySlug.workstream_id !== requestedId) {
             throw new ValidationError(
-              `slug "${cleanSlug}" already exists with work_unit_id "${existingBySlug.work_unit_id}"`,
+              `slug "${cleanSlug}" already exists with work_unit_id "${existingBySlug.workstream_id}"`,
               "slug",
             )
           }
           mintedId = requestedId
         } else {
           mintedId =
-            existingBySlug?.work_unit_id ??
-            mintWorkUnitId(cleanSlug, sha256Hex(`${identity.projectId}:${cleanSlug}`).slice(0, 8))
+            existingBySlug?.workstream_id ??
+            (kind === "workstream"
+              ? mintWorkstreamId(cleanSlug, sha256Hex(`${identity.projectId}:${cleanSlug}`).slice(0, 8))
+              : mintWorkUnitId(cleanSlug, sha256Hex(`${identity.projectId}:${cleanSlug}`).slice(0, 8)))
         }
-        upsertWorkUnit(db, {
-          work_unit_id: mintedId,
-          project_id: identity.projectId,
-          slug: cleanSlug,
-          title,
-          kind: wuKind,
-          external_ref:
-            typeof rawPayload.external_ref === "string" && rawPayload.external_ref.trim()
-              ? rawPayload.external_ref.trim()
-              : null,
-          status: wuStatus,
-          branch,
-          base_commit_sha: baseCommitSha,
-          latest_commit_sha: latestCommitSha,
-          target_modules_json: JSON.stringify(targetModules),
-          updated_at: now,
-        })
+        if (kind === "workstream" || mintedId.startsWith("ws_")) {
+          upsertWorkstream(db, {
+            workstream_id: mintedId,
+            project_id: identity.projectId,
+            parent_workstream_id: null,
+            slug: cleanSlug,
+            title,
+            kind: wuKind,
+            external_ref:
+              typeof rawPayload.external_ref === "string" && rawPayload.external_ref.trim()
+                ? rawPayload.external_ref.trim()
+                : null,
+            current_stage: "implement",
+            status: wuStatus,
+            assignment_state: "confirmed",
+            candidate_workstream_ids_json: "[]",
+            branch,
+            base_commit_sha: baseCommitSha,
+            latest_commit_sha: latestCommitSha,
+            target_modules_json: JSON.stringify(targetModules),
+            staleness_verdict: "VALID",
+            conflict_state: "NONE",
+            started_at: now,
+            ended_at: null,
+            duration_ms: 0,
+            last_active_at: now,
+            updated_at: now,
+          })
+        } else {
+          upsertWorkUnit(db, {
+            work_unit_id: mintedId,
+            project_id: identity.projectId,
+            slug: cleanSlug,
+            title,
+            kind: wuKind,
+            external_ref:
+              typeof rawPayload.external_ref === "string" && rawPayload.external_ref.trim()
+                ? rawPayload.external_ref.trim()
+                : null,
+            status: wuStatus,
+            branch,
+            base_commit_sha: baseCommitSha,
+            latest_commit_sha: latestCommitSha,
+            target_modules_json: JSON.stringify(targetModules),
+            updated_at: now,
+          })
+        }
       }
 
       if (kind !== "receipt") {

@@ -1,9 +1,11 @@
-import { existsSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 import {
+  ECOSYSTEM_QUALIFICATION_REGISTRY,
   NotAGitRepoError,
   ValidationError,
+  type CoChangeEdgeRecord,
   type CompactionEpochRecord,
   type ExecutionRunRecord,
   type ForeignRunLinkRecord,
@@ -34,9 +36,13 @@ import {
 import {
   checkpointAndClose,
   openControlPlaneStore,
+  openVectorPalaceStore,
   rebuildControlPlane,
   resolveControlPlaneDbPath,
   resolveHivemindHome,
+  resolveVectorDbPath,
+  runEcosystemConnectivityCheck,
+  runStoreMaintenance,
   writeMarkdownViews,
   type RebuildObserverData,
   type RebuildProjectInput,
@@ -45,6 +51,7 @@ import { discoverDaemon, fetchDaemonApi } from "../../daemon/client.ts"
 import {
   closeReadOnlyControlPlane,
   openReadOnlyControlPlane,
+  openReadOnlyVectorPalace,
   queryHubSnapshot,
 } from "../../store/readonly.ts"
 import { quiesceLiveDaemon, startDaemonDetached } from "./commands-daemon.ts"
@@ -74,20 +81,32 @@ export function refreshProjectViews(
   if (!hub.project) {
     return { viewsWritten: [], portableExported: false }
   }
-  const epochs = db
-    .query("SELECT * FROM compaction_epoch WHERE project_id = ? ORDER BY created_at DESC LIMIT 20")
-    .all(projectId) as CompactionEpochRecord[]
+  const epochRows = db
+    .query("SELECT * FROM compaction_epoch WHERE project_id = ? ORDER BY ended_at DESC LIMIT 20")
+    .all(projectId) as Array<Record<string, unknown>>
+  const epochs: CompactionEpochRecord[] = epochRows.map((row) => ({
+    ...(row as unknown as CompactionEpochRecord),
+    created_at: Number(row.ended_at ?? row.started_at ?? 0),
+  }))
+  const cochangeEdges = db
+    .query("SELECT * FROM cochange_edge WHERE project_id = ? ORDER BY co_commits DESC LIMIT 200")
+    .all(projectId) as CoChangeEdgeRecord[]
   const decisions = hub.notes.filter((n) => n.kind === "decision")
   const views = writeMarkdownViews(homeDir, {
     project: hub.project,
     worktrees: hub.worktrees,
     workUnits: hub.workUnits,
+    workstreams: hub.workstreams,
     runs: hub.runs,
     foreignRunLinks: hub.foreignRunLinks,
     epochs,
     patterns: hub.patterns,
     decisions,
     receipts: hub.receipts,
+    modules: hub.modules,
+    livingArtifacts: hub.livingArtifacts,
+    cochangeEdges,
+    deltas: hub.deltas,
   })
 
   let portableExported = false
@@ -125,6 +144,7 @@ export async function runInitCommand(args: ParsedCliArgs, homeDirInput?: string)
       worktrees: number
       commits_indexed: number
       modules: number
+      living_artifacts?: number
       cochange_edges: number
       repo_docs: number
       deltas: number
@@ -182,8 +202,9 @@ export async function runInitCommand(args: ParsedCliArgs, homeDirInput?: string)
       worktrees: scan.worktrees.length,
       commits_indexed: scan.commitBatches.length,
       modules: scan.modules.length,
+      living_artifacts: scan.livingArtifacts.length,
       cochange_edges: scan.cochangeEdges.length,
-      repo_docs: scan.docs.length,
+      repo_docs: scan.docs.length || scan.livingArtifacts.length,
       deltas: scan.deltas.length,
       runs_backfilled: Number(runsBackfilled),
       portable: portableExported,
@@ -376,9 +397,13 @@ export async function runRebuildCommand(
                   repoRoots.add(id.canonicalRoot)
                 }
                 const projSnap = queryHubSnapshot(roDb, { projectId: proj.project_id })
-                const epochs = roDb
-                  .query("SELECT * FROM compaction_epoch WHERE project_id = ? ORDER BY created_at DESC")
-                  .all(proj.project_id) as CompactionEpochRecord[]
+                const epochRows = roDb
+                  .query("SELECT * FROM compaction_epoch WHERE project_id = ? ORDER BY ended_at DESC")
+                  .all(proj.project_id) as Array<Record<string, unknown>>
+                const epochs: CompactionEpochRecord[] = epochRows.map((row) => ({
+                  ...(row as unknown as CompactionEpochRecord),
+                  created_at: Number(row.ended_at ?? row.started_at ?? 0),
+                }))
                 existingHubByRoot.set(id.canonicalRoot, {
                   initStage: proj.init_stage,
                   enrichedModules: projSnap.modules.filter((m) => m.source === "agent_enriched"),
@@ -587,5 +612,174 @@ export async function runIngestMapCommand(
     exitCode: 0,
     stdout: `Ingested Stage B map for ${out.project_id}: ${out.modules_updated} modules, ${out.decisions_recorded} decisions (HEAD ${out.base_commit_sha ?? "unborn"}).\n`,
     stderr: "",
+  }
+}
+
+function normalizeIgnoredCliPath(rawPath: string): string {
+  const resolved = path.resolve(rawPath.trim() || ".")
+  try {
+    return safeRealpath(resolved)
+  } catch {
+    // intentional: fall back to path.resolve when target path does not exist yet
+    return resolved
+  }
+}
+
+function readIgnoredRepoList(filePath: string): string[] {
+  if (!existsSync(filePath)) return []
+  try {
+    const raw = JSON.parse(readFileSync(filePath, "utf8")) as unknown
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === "object" && Array.isArray((raw as { paths?: unknown }).paths)
+        ? (raw as { paths: unknown[] }).paths
+        : []
+    const out = new Set<string>()
+    for (const item of list) {
+      if (typeof item === "string" && item.trim()) out.add(normalizeIgnoredCliPath(item))
+    }
+    return [...out].sort()
+  } catch {
+    // intentional: malformed ignored-repos.json degrades safely to empty ignore set
+    return []
+  }
+}
+
+function writeIgnoredRepoList(filePath: string, pathsList: readonly string[]): string[] {
+  mkdirSync(path.dirname(filePath), { recursive: true })
+  const deduped = [...new Set(pathsList.map(normalizeIgnoredCliPath).filter(Boolean))].sort()
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`
+  writeFileSync(
+    tmpPath,
+    `${JSON.stringify({ version: 1, updated_at: Date.now(), paths: deduped }, null, 2)}\n`,
+    { encoding: "utf8", mode: 0o600 },
+  )
+  renameSync(tmpPath, filePath)
+  return deduped
+}
+
+export function runIgnoreCommand(args: ParsedCliArgs, homeDirInput?: string): CliCommandOutcome {
+  const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
+  const filePath = path.join(homeDir, "ignored-repos.json")
+  const existing = readIgnoredRepoList(filePath)
+
+  if (args.list && args.positionals.length === 0) {
+    const out = { ok: true, ignored_file: filePath, paths: existing, count: existing.length }
+    return {
+      exitCode: 0,
+      stdout: args.json
+        ? `${JSON.stringify(out)}\n`
+        : existing.length === 0
+          ? "No ignored repositories configured.\n"
+          : `${existing.join("\n")}\n`,
+      stderr: "",
+    }
+  }
+
+  const rawTarget = args.positionals[0] ?? args.repo
+  let targetPath = normalizeIgnoredCliPath(rawTarget)
+  try {
+    targetPath = inspectRepositoryGitIdentity(rawTarget).canonicalRoot
+  } catch {
+    // intentional: allow muting non-git directories or paths not yet initialized as git repos
+  }
+
+  if (args.unignore) {
+    const rawResolved = path.resolve(rawTarget)
+    const next = existing.filter((p) => p !== targetPath && p !== rawResolved)
+    const removed = next.length !== existing.length
+    const updated = removed ? writeIgnoredRepoList(filePath, next) : existing
+    const out = {
+      ok: true,
+      action: "unignore",
+      removed,
+      path: targetPath,
+      ignored_file: filePath,
+      paths: updated,
+    }
+    return {
+      exitCode: 0,
+      stdout: args.json
+        ? `${JSON.stringify(out)}\n`
+        : `${removed ? "Unignored" : "Not ignored"}: ${targetPath} (${updated.length} ignored)\n`,
+      stderr: "",
+    }
+  }
+
+  const added = !existing.includes(targetPath)
+  const updated = added ? writeIgnoredRepoList(filePath, [...existing, targetPath]) : existing
+  const out = {
+    ok: true,
+    action: "ignore",
+    added,
+    path: targetPath,
+    ignored_file: filePath,
+    paths: updated,
+  }
+  return {
+    exitCode: 0,
+    stdout: args.json
+      ? `${JSON.stringify(out)}\n`
+      : `${added ? "Ignored" : "Already ignored"}: ${targetPath} (${updated.length} ignored)\n`,
+    stderr: "",
+  }
+}
+
+export function runDoctorCommand(args: ParsedCliArgs, homeDirInput?: string): CliCommandOutcome {
+  const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
+  const stage = args.stage ?? "layer1"
+  const dbPath = path.join(homeDir, "control-plane.sqlite")
+  const vecPath = path.join(homeDir, "vectors.sqlite")
+  const dbWasExisting = existsSync(dbPath)
+  const vecWasExisting = existsSync(vecPath)
+
+  const dbReadOnly = dbWasExisting && !args.gc
+  const vecReadOnly = vecWasExisting
+
+  const db = dbReadOnly
+    ? openReadOnlyControlPlane(dbPath) ?? openControlPlaneStore({ homeDir })
+    : openControlPlaneStore({ homeDir })
+  const vecDb = vecReadOnly
+    ? openReadOnlyVectorPalace(vecPath) ?? openVectorPalaceStore({ homeDir })
+    : openVectorPalaceStore({ homeDir })
+  try {
+    const maintenance = args.gc ? runStoreMaintenance(db) : null
+    const audit = runEcosystemConnectivityCheck(db, vecDb, stage)
+    const payload = {
+      ok: audit.ok,
+      strict: args.strict,
+      ecosystem: args.ecosystem || true,
+      stage: audit.stage,
+      checked_objects: audit.checkedObjects,
+      registry_objects: Object.keys(ECOSYSTEM_QUALIFICATION_REGISTRY).length,
+      active_stage_objects: audit.activeStageObjects,
+      missing_objects: audit.missingObjects,
+      unexpected_objects: audit.unexpectedObjects,
+      registry_violations: audit.registryViolations,
+      runtime_violations: audit.runtimeViolations,
+      warnings: audit.warnings,
+      maintenance,
+      summary: audit.summary,
+    }
+    const exitCode = args.strict && !audit.ok ? 1 : 0
+    if (args.json) {
+      return { exitCode, stdout: `${JSON.stringify(payload)}\n`, stderr: "" }
+    }
+    const lines = [
+      `${audit.summary} [registry=${payload.registry_objects}, checked=${audit.checkedObjects}]`,
+      ...audit.registryViolations.map((v) => `  [${v.law}/${v.code}] ${v.message}`),
+      ...audit.runtimeViolations.map((v) => `  [${v.law}/${v.code}] ${v.message}`),
+      ...audit.warnings.map((w) => `  [WARN:${w.code}] ${w.message}`),
+    ]
+    return {
+      exitCode,
+      stdout: `${lines.join("\n")}\n`,
+      stderr: exitCode === 0 ? "" : `${audit.summary}\n`,
+    }
+  } finally {
+    if (vecReadOnly) closeReadOnlyControlPlane(vecDb)
+    else checkpointAndClose(vecDb)
+    if (dbReadOnly) closeReadOnlyControlPlane(db)
+    else checkpointAndClose(db)
   }
 }

@@ -18,6 +18,13 @@ import {
   type OrientQueryOptions,
   type TableRowCountsResult,
 } from "./lib/queries.ts"
+import {
+  openReadOnlyVectorPalace,
+  resolveVectorDbPath,
+  searchVectorPalaceExact,
+  type VectorScoreHit,
+  type VectorSearchScope,
+} from "./lib/vectors.ts"
 import { resolveControlPlaneDbPath } from "./lib/wal.ts"
 
 export {
@@ -25,6 +32,42 @@ export {
   type EvaluateProjectRunsStalenessInput,
   type ProjectRunStaleness,
 } from "./lib/staleness.ts"
+
+export {
+  queryBlobParseCacheBatch,
+  queryCochangeNeighborsForPaths,
+  queryModuleHierarchy,
+  queryPathCommitHistory,
+  queryWorktreeFileEntries,
+  type BlobParseCacheRecord,
+  type ModuleNodeE4Record,
+  type WorktreeFileEntryRecord,
+} from "./lib/queries-atlas.ts"
+
+export {
+  queryClassificationTags,
+  queryEcosystemEdges,
+  queryHandoffBundles,
+  queryLivingArtifacts,
+  queryTaskDispatches,
+  queryTurnAnchors,
+  queryWorkflowLoops,
+  queryWorkstreams,
+  type EcosystemEdgeRecord,
+  type HandoffBundleRecord,
+  type TaskDispatchRecord,
+  type TurnAnchorRecord,
+  type WorkflowLoopRecord,
+  type WorkstreamRecord,
+} from "./lib/queries-artifacts.ts"
+
+export {
+  openReadOnlyVectorPalace,
+  resolveVectorDbPath,
+  searchVectorPalaceExact,
+  type VectorScoreHit,
+  type VectorSearchScope,
+}
 
 export type ReadOnlyControlPlaneSource = Database | string | null | undefined
 

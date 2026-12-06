@@ -3,7 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { estimateTokens } from "../src/core/index.ts"
+import { openControlPlaneStore } from "../src/store/index.ts"
 import { listTableRowCounts, openReadOnlyControlPlane, closeReadOnlyControlPlane, queryHubSnapshot } from "../src/store/readonly.ts"
+import { inspectRepositoryGitIdentity, runStageADeterministicScan } from "../src/git-intel/index.ts"
 import { runCli } from "../src/cli/index.ts"
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..")
@@ -110,7 +112,7 @@ describe("E31-05 Wave 1 CLI & bundled skill", () => {
     const repo = initGitRepo(makeTempDir("hm-repo-"))
     commitFile(repo, "package.json", JSON.stringify({ name: "demo-app", scripts: { test: "bun test" } }, null, 2), "chore: init pkg")
     commitFile(repo, "src/app.ts", "export const ok = true\n", "feat: add app")
-    commitFile(repo, "README.md", "# Demo App\n\nArchitecture overview.\n", "docs: add readme")
+    commitFile(repo, "AGENTS.md", "# Demo App\n\nFollow strict types.\n", "docs: add agent constitution")
 
     const nonGit = makeTempDir("hm-nongit-")
     const badRes = await runCli(["init", "--repo", nonGit, "--json"], { hivemindHome })
@@ -189,7 +191,8 @@ describe("E31-05 Wave 1 CLI & bundled skill", () => {
     rmSync(`${dbPath}-shm`, { force: true })
     expect(existsSync(dbPath)).toBe(false)
 
-    const rebuilt = await runCli(["rebuild", "--repo", repo, "--json"], { hivemindHome })
+    const fakeUserHome = makeTempDir("hm-portable-user-")
+    const rebuilt = await runCli(["rebuild", "--repo", repo, "--json"], { hivemindHome, homeDir: fakeUserHome })
     expect(rebuilt.exitCode).toBe(0)
     const rebuiltJson = JSON.parse(rebuilt.stdout) as { decisions_restored: number; projects_rebuilt: number }
     expect(rebuiltJson.projects_rebuilt).toBe(1)
@@ -1030,7 +1033,11 @@ describe("E31-05 Wave 1 CLI & bundled skill", () => {
       }),
     })
     expect(ingestStageB.exitCode).toBe(0)
-    const rebuiltReadable = await runCli(["rebuild", "--repo", repo, "--json"], { hivemindHome })
+    const fakeUserHome = makeTempDir("hm-remb-user-")
+    const rebuiltReadable = await runCli(["rebuild", "--repo", repo, "--json"], {
+      hivemindHome,
+      homeDir: fakeUserHome,
+    })
     expect(rebuiltReadable.exitCode).toBe(0)
     const hubAfterRebuild = queryHubSnapshot(dbPath, { canonicalRoot: repo })
     expect(hubAfterRebuild.project?.init_stage).toBe("B_enriched")
@@ -1114,4 +1121,293 @@ describe("E31-05 Wave 1 CLI & bundled skill", () => {
     expect(checkoutRes.stdout.toString("utf8")).toContain("already wired")
     expect(readFileSync(checkoutPath, "utf8")).toBe(checkoutRaw)
   })
+
+  test("E42-04: ignore / --list / --unignore persists ~/.hivemind/ignored-repos.json idempotently", async () => {
+    const hivemindHome = makeTempDir("hm-ignore-home-")
+    const repo = initGitRepo(makeTempDir("hm-ignore-repo-"))
+    commitFile(repo, "src/a.ts", "export const a = 1\n", "feat: init")
+
+    const ign = await runCli(["ignore", repo, "--json"], { hivemindHome })
+    expect(ign.exitCode).toBe(0)
+    const ignJson = JSON.parse(ign.stdout) as { ok: boolean; added: boolean; path: string; paths: string[] }
+    expect(ignJson.ok).toBe(true)
+    expect(ignJson.added).toBe(true)
+    expect(ignJson.paths).toContain(ignJson.path)
+    expect(existsSync(path.join(hivemindHome, "ignored-repos.json"))).toBe(true)
+
+    const listed = await runCli(["ignore", "--list", "--json"], { hivemindHome })
+    expect(listed.exitCode).toBe(0)
+    const listJson = JSON.parse(listed.stdout) as { paths: string[]; count: number }
+    expect(listJson.count).toBe(1)
+
+    const unign = await runCli(["ignore", repo, "--unignore", "--json"], { hivemindHome })
+    expect(unign.exitCode).toBe(0)
+    const unignJson = JSON.parse(unign.stdout) as { removed: boolean; paths: string[] }
+    expect(unignJson.removed).toBe(true)
+    expect(unignJson.paths).toEqual([])
+  })
+
+  test("E42-04: doctor --ecosystem --strict passes on live Layer 0/1 store and exits non-zero on injected FK or SCAN defect", async () => {
+    const hivemindHome = makeTempDir("hm-doctor-home-")
+    const repo = initGitRepo(makeTempDir("hm-doctor-repo-"))
+    commitFile(
+      repo,
+      "package.json",
+      JSON.stringify({ name: "doctor-ws", workspaces: ["packages/*"] }, null, 2),
+      "chore: root pkg",
+    )
+    commitFile(
+      repo,
+      "packages/core/package.json",
+      JSON.stringify({ name: "@doc/core", scripts: { test: "bun test packages/core" } }, null, 2),
+      "chore: core pkg",
+    )
+    commitFile(repo, "packages/core/src/index.ts", "export function verifyToken(): boolean { return true }\n", "feat: core v1")
+    commitFile(
+      repo,
+      "packages/app/package.json",
+      JSON.stringify({ name: "@doc/app", scripts: { test: "bun test packages/app" } }, null, 2),
+      "chore: app pkg",
+    )
+    commitFile(
+      repo,
+      "packages/app/src/index.ts",
+      'import { verifyToken } from "../../core/src/index.ts"\nexport const ok = verifyToken()\n',
+      "feat: pair1",
+    )
+    writeFileSync(path.join(repo, "packages/core/src/index.ts"), "export function verifyToken(): boolean { return true }\n// v2\n", "utf8")
+    writeFileSync(
+      path.join(repo, "packages/app/src/index.ts"),
+      'import { verifyToken } from "../../core/src/index.ts"\nexport const ok = verifyToken()\n// v2\n',
+      "utf8",
+    )
+    runGit(repo, ["add", "."])
+    runGit(repo, ["commit", "-m", "feat: cochange commit 2"])
+    writeFileSync(path.join(repo, "packages/core/src/index.ts"), "export function verifyToken(): boolean { return true }\n// v3\n", "utf8")
+    writeFileSync(
+      path.join(repo, "packages/app/src/index.ts"),
+      'import { verifyToken } from "../../core/src/index.ts"\nexport const ok = verifyToken()\n// v3\n',
+      "utf8",
+    )
+    runGit(repo, ["add", "."])
+    runGit(repo, ["commit", "-m", "feat: cochange commit 3"])
+    commitFile(repo, "AGENTS.md", "# Doctor Repo Rules\n\nverifyToken must stay pure.\n", "docs: AGENTS")
+    commitFile(
+      repo,
+      ".planning/phases/p1/tickets/P1-01.md",
+      "---\nlabels: [ticket]\nissue: #12\n---\n# P1-01\n\nImplement `packages/core/src/index.ts`.\n",
+      "docs: ticket with label tag",
+    )
+    writeFileSync(path.join(repo, "packages/core/src/dirty.ts"), "export const dirty = 1\n", "utf8")
+
+    const initRes = await runCli(["init", "--repo", repo, "--json"], { hivemindHome })
+    expect(initRes.exitCode).toBe(0)
+
+    const passDoc = await runCli(["doctor", "--ecosystem", "--strict", "--stage", "layer1", "--json"], { hivemindHome })
+    expect(passDoc.exitCode).toBe(0)
+    const passJson = JSON.parse(passDoc.stdout) as {
+      ok: boolean
+      checked_objects: number
+      registry_objects: number
+      registry_violations: unknown[]
+      runtime_violations: unknown[]
+    }
+    expect(passJson.ok).toBe(true)
+    expect(passJson.checked_objects).toBe(25)
+    expect(passJson.registry_objects).toBe(25)
+    expect(passJson.registry_violations).toEqual([])
+    expect(passJson.runtime_violations).toEqual([])
+
+    // Inject orphan FK violation -> --strict must exit non-zero
+    const { Database } = await import("bun:sqlite")
+    const fkDb = new Database(path.join(hivemindHome, "control-plane.sqlite"))
+    fkDb.exec("PRAGMA foreign_keys = OFF")
+    const now = Date.now()
+    fkDb.query(
+      `INSERT INTO living_artifact (
+        artifact_id, project_id, parent_artifact_id, owning_module_id, workstream_id, last_mutating_loop_id,
+        rel_path, artifact_family, artifact_subtype, title, lifecycle_status, fact_verdict,
+        staleness_verdict, conflict_state, covered_digest, github_issue_num, semantic_hash,
+        content_sha256, checked_at_head_sha, created_at, updated_at, ended_at, lifecycle_duration_ms, last_verified_at
+      ) VALUES (
+        'art_deadbeef0001', 'prj_nonexistent_00000000', NULL, NULL, NULL, NULL,
+        'ORPHAN.md', 'skeleton', 'orphan', 'Orphan', 'active', 'GROUNDED',
+        'VALID', 'NONE', NULL, NULL, 'h1', 'h2', NULL, ?, ?, NULL, 0, ?
+      )`,
+    ).run(now, now, now)
+    fkDb.close()
+
+    const fkDoc = await runCli(["doctor", "--ecosystem", "--strict", "--stage", "schema_only", "--json"], {
+      hivemindHome,
+    })
+    expect(fkDoc.exitCode).not.toBe(0)
+    const fkJson = JSON.parse(fkDoc.stdout) as {
+      ok: boolean
+      runtime_violations: Array<{ code: string }>
+    }
+    expect(fkJson.ok).toBe(false)
+    expect(fkJson.runtime_violations.some((v) => v.code === "FOREIGN_KEY_VIOLATION")).toBe(true)
+
+    // Remove orphan FK, drop index -> EXPLAIN QUERY PLAN unindexed SCAN triggers --strict failure
+    const scanDb = new Database(path.join(hivemindHome, "control-plane.sqlite"))
+    scanDb.query("DELETE FROM living_artifact WHERE artifact_id = 'art_deadbeef0001'").run()
+    scanDb.exec("DROP INDEX IF EXISTS idx_living_artifact_parent")
+    scanDb.close()
+
+    const scanDoc = await runCli(["doctor", "--ecosystem", "--strict", "--stage", "schema_only", "--json"], {
+      hivemindHome,
+    })
+    expect(scanDoc.exitCode).not.toBe(0)
+    const scanJson = JSON.parse(scanDoc.stdout) as {
+      ok: boolean
+      runtime_violations: Array<{ code: string }>
+    }
+    expect(scanJson.ok).toBe(false)
+    expect(scanJson.runtime_violations.some((v) => v.code === "UNINDEXED_SCAN")).toBe(true)
+  })
+
+  test("E42-04: Engine A hivemind impact returns <= 800 tok with contracts, nested AGENTS/GLOSSARY, callers, filtered co-change, tests, and CONTRADICTS_CODE", async () => {
+    const hivemindHome = makeTempDir("hm-impact-e4-home-")
+    const repo = initGitRepo(makeTempDir("hm-impact-e4-repo-"))
+    commitFile(
+      repo,
+      "package.json",
+      JSON.stringify({ name: "impact-ws", workspaces: ["packages/*"] }, null, 2),
+      "chore: root pkg",
+    )
+    commitFile(
+      repo,
+      "packages/auth/package.json",
+      JSON.stringify({ name: "@imp/auth", scripts: { test: "bun test packages/auth" } }, null, 2),
+      "chore: auth pkg",
+    )
+    commitFile(
+      repo,
+      "packages/auth/AGENTS.md",
+      "# Auth Rules\n\nAll callers MUST use `AuthSessionContract`.\n",
+      "docs: auth agents",
+    )
+    commitFile(
+      repo,
+      "packages/auth/GLOSSARY.md",
+      "# Auth Glossary\n\n`AuthSessionContract`: validated JWT token lease.\n",
+      "docs: auth glossary",
+    )
+    commitFile(
+      repo,
+      "packages/auth/ADR-001.md",
+      "# Auth ADR\n\nReplace `packages/auth/src/deleted-legacy.ts` and `legacyMissingAuthFn()` completely.\n",
+      "docs: contradicting adr",
+    )
+    commitFile(
+      repo,
+      "packages/auth/src/index.ts",
+      "export interface AuthSessionContract { readonly uid: string }\nexport function issueToken(uid: string): AuthSessionContract { return { uid } }\n",
+      "feat: auth contract",
+    )
+    commitFile(
+      repo,
+      "packages/api/package.json",
+      JSON.stringify({ name: "@imp/api", scripts: { test: "bun test packages/api" } }, null, 2),
+      "chore: api pkg",
+    )
+    commitFile(
+      repo,
+      "packages/api/src/handler.ts",
+      'import { issueToken, type AuthSessionContract } from "../../auth/src/index.ts"\nexport function handleLogin(): AuthSessionContract { return issueToken("u1") }\n',
+      "feat: api caller 1",
+    )
+    writeFileSync(
+      path.join(repo, "packages/auth/src/index.ts"),
+      "export interface AuthSessionContract { readonly uid: string; readonly exp?: number }\nexport function issueToken(uid: string): AuthSessionContract { return { uid } }\n",
+      "utf8",
+    )
+    writeFileSync(
+      path.join(repo, "packages/api/src/handler.ts"),
+      'import { issueToken, type AuthSessionContract } from "../../auth/src/index.ts"\nexport function handleLogin(u = "u1"): AuthSessionContract { return issueToken(u) }\n',
+      "utf8",
+    )
+    runGit(repo, ["add", "."])
+    runGit(repo, ["commit", "-m", "feat: cochange pair commit 2"])
+    writeFileSync(
+      path.join(repo, "packages/auth/src/index.ts"),
+      "export interface AuthSessionContract { readonly uid: string; readonly exp?: number; readonly iss?: string }\nexport function issueToken(uid: string): AuthSessionContract { return { uid } }\n",
+      "utf8",
+    )
+    writeFileSync(
+      path.join(repo, "packages/api/src/handler.ts"),
+      'import { issueToken, type AuthSessionContract } from "../../auth/src/index.ts"\nexport function handleLogin(u = "u2"): AuthSessionContract { return issueToken(u) }\n',
+      "utf8",
+    )
+    runGit(repo, ["add", "."])
+    runGit(repo, ["commit", "-m", "feat: cochange pair commit 3"])
+
+    const initRes = await runCli(["init", "--repo", repo, "--json"], { hivemindHome })
+    expect(initRes.exitCode).toBe(0)
+
+    const impRes = await runCli(
+      ["impact", "--repo", repo, "--paths", "packages/auth/src/index.ts", "--json"],
+      { hivemindHome },
+    )
+    expect(impRes.exitCode).toBe(0)
+    expect(estimateTokens(impRes.stdout)).toBeLessThanOrEqual(800)
+    const impJson = JSON.parse(impRes.stdout) as {
+      ok: boolean
+      affected_modules: Array<{ name: string; test_commands: string[]; contracts?: string[] }>
+      constraints?: Array<{ rel_path: string }>
+      cross_module_callers?: Array<{ from_module: string; to_module: string; edge_kind: string }>
+      cochange_neighbors: Array<{ co_commits: number }>
+      contradiction_warnings?: Array<{ rel_path: string; verdict: string }>
+    }
+    expect(impJson.ok).toBe(true)
+    expect(impJson.affected_modules.some((m) => m.test_commands.includes("bun test packages/auth"))).toBe(true)
+    expect(impJson.affected_modules.some((m) => (m.contracts ?? []).includes("issueToken"))).toBe(true)
+    expect(impJson.constraints?.some((c) => c.rel_path === "packages/auth/AGENTS.md")).toBe(true)
+    expect(impJson.constraints?.some((c) => c.rel_path === "packages/auth/GLOSSARY.md")).toBe(true)
+    expect(
+      impJson.cross_module_callers?.some(
+        (e) => e.from_module === "packages/api" && e.to_module === "packages/auth",
+      ),
+    ).toBe(true)
+    expect(impJson.cochange_neighbors.every((c) => c.co_commits >= 2)).toBe(true)
+    expect(
+      impJson.contradiction_warnings?.some(
+        (w) => w.rel_path === "packages/auth/ADR-001.md" && w.verdict === "CONTRADICTS_CODE",
+      ),
+    ).toBe(true)
+  })
+
+  test("E42-04 (J1): opencode@v2 Engine A impact <= 800 tok and incremental index latency check when local ref exists", async () => {
+    if (!existsSync(OPENCODE_V2_REF)) {
+      return
+    }
+    const hivemindHome = makeTempDir("hm-j1-scale-")
+    const db = openControlPlaneStore({ homeDir: hivemindHome })
+    try {
+      const scan = runStageADeterministicScan({
+        repoRoot: OPENCODE_V2_REF,
+        db,
+        computeAsyncPatchIds: false,
+      })
+      expect(scan.modules.length).toBeGreaterThan(1)
+      expect(scan.livingArtifacts.length).toBeGreaterThan(0)
+      expect(runGit(OPENCODE_V2_REF, ["status", "--porcelain"])).toBe("")
+
+      const id = inspectRepositoryGitIdentity(OPENCODE_V2_REF)
+      const targetEntry = scan.worktreeFileEntries.find((e) => e.rel_path.endsWith(".ts"))
+      expect(targetEntry).toBeDefined()
+
+      const incStart = performance.now()
+      const incImpact = await runCli(
+        ["impact", "--repo", id.canonicalRoot, "--paths", targetEntry!.rel_path, "--json"],
+        { hivemindHome },
+      )
+      const incElapsedMs = performance.now() - incStart
+      expect(incImpact.exitCode).toBe(0)
+      expect(estimateTokens(incImpact.stdout)).toBeLessThanOrEqual(800)
+      expect(incElapsedMs).toBeLessThan(1000)
+    } finally {
+      db.close()
+    }
+  }, 20_000)
 })

@@ -28,10 +28,17 @@ import { sha256Hex } from "../src/core/crypto.ts"
 import {
   checkpointAndClose,
   openControlPlaneStore,
+  queryBlobParseCacheBatch,
+  queryClassificationTags,
+  queryEcosystemEdges,
+  queryLivingArtifacts,
+  queryModuleHierarchy,
+  queryWorktreeFileEntries,
   upsertWorkUnit,
 } from "../src/store/index.ts"
 import { queryHubSnapshot } from "../src/store/readonly.ts"
 import {
+  DEFAULT_BLOB_EXTRACTOR_VERSION,
   applyPatchBlock,
   attributeDelta,
   classifyChangeSector,
@@ -40,20 +47,21 @@ import {
   computeCoveredPathsSha256,
   computeDirtyTreeDigest,
   computePolyglotCoChange,
+  createLexicalBlobExtractor,
   ensurePortableGitattributes,
   enumerateWorktrees,
   exportPortableLayer,
   formatGitTrailers,
   importPortableLayer,
   indexCommitHistory,
-  inferRepoDocKind,
   inspectRepositoryGitIdentity,
   parseGitTrailers,
   parsePatchBlocks,
   queryCoChangeNeighborsFromDb,
   runStageADeterministicScan,
+  scanCodeAtlas,
+  scanLivingArtifacts,
   scanModuleNodes,
-  scanRepoDocs,
   scanWorkingTreeDeltas,
   validateAndIngestStageBMap,
   watchGitRepository,
@@ -287,9 +295,9 @@ describe("E31-04 CommitBatch, patch-id rewrite tracking, trailers & 6 sectors", 
       expect(oldAmendRow.superseded_by_sha).toBe(postAmendSha)
 
       const newAmendRow = db
-        .query("SELECT work_unit_id FROM commit_batch WHERE project_id = ? AND commit_sha = ?")
-        .get(identity.projectId, postAmendSha) as { work_unit_id: string | null }
-      expect(newAmendRow.work_unit_id).toBe(wuId)
+        .query("SELECT workstream_id FROM commit_batch WHERE project_id = ? AND commit_sha = ?")
+        .get(identity.projectId, postAmendSha) as { workstream_id: string | null }
+      expect(newAmendRow.workstream_id).toBe(wuId)
 
       // 3) Squash-merge scenario
       runGit(repo, ["checkout", "main"])
@@ -334,9 +342,9 @@ describe("E31-04 CommitBatch, patch-id rewrite tracking, trailers & 6 sectors", 
       expect(sq2Row.superseded_by_sha).toBe(squashSha)
 
       const squashRow = db
-        .query("SELECT work_unit_id FROM commit_batch WHERE project_id = ? AND commit_sha = ?")
-        .get(identity.projectId, squashSha) as { work_unit_id: string | null }
-      expect(squashRow.work_unit_id).toBe(wuId)
+        .query("SELECT workstream_id FROM commit_batch WHERE project_id = ? AND commit_sha = ?")
+        .get(identity.projectId, squashSha) as { workstream_id: string | null }
+      expect(squashRow.workstream_id).toBe(wuId)
     } finally {
       checkpointAndClose(db)
     }
@@ -501,9 +509,11 @@ describe("E31-04 polyglot cochange, zero-YAML Stage A & Git-validated Stage B", 
         db,
         commitsOverride: commits,
       })
-      expect(res.edges.length).toBeGreaterThanOrEqual(4)
+      // E4 default: co_commits >= 2 filters out single-commit edges
+      expect(res.edges.length).toBe(1)
       for (const edge of res.edges) {
         expect(edge.path_a < edge.path_b).toBe(true)
+        expect(edge.co_commits).toBeGreaterThanOrEqual(2)
       }
       const pyTestEdge = res.edges.find(
         (e) => e.path_a === "src/worker.py" && e.path_b === "tests/test_worker.py",
@@ -550,7 +560,7 @@ describe("E31-04 polyglot cochange, zero-YAML Stage A & Git-validated Stage B", 
     writeFileSync(path.join(repo, "README.md"), "# Polyglot Repo\n\nOverview of billing-rs and ml-py.\n", "utf8")
     writeFileSync(path.join(repo, "AGENTS.md"), "# Agent Rules\n\nAlways verify before commit.\n", "utf8")
     writeFileSync(
-      path.join(repo, "docs/adr/0001-use-rust.md"),
+      path.join(repo, "docs/adr/ADR-0001-use-rust.md"),
       "# Use Rust for Billing\n\nWe use services/billing for latency.\n",
       "utf8",
     )
@@ -581,19 +591,17 @@ describe("E31-04 polyglot cochange, zero-YAML Stage A & Git-validated Stage B", 
       const modules = scanModuleNodes({ repoRoot: repo, projectId: scan.project.project_id, headSha })
       expect(modules.some((m) => m.language_primary === "rust" && m.owner_hint === "@billing-team")).toBe(true)
       expect(modules.some((m) => m.language_primary === "python")).toBe(true)
+      expect(modules.some((m) => m.root_path === ".github/workflows" && m.kind === "infra")).toBe(true)
 
-      const docs = scanRepoDocs({ repoRoot: repo, projectId: scan.project.project_id, modules })
-      const adrDoc = docs.find((d) => d.rel_path === "docs/adr/0001-use-rust.md")
-      const agentsDoc = docs.find((d) => d.rel_path === "AGENTS.md")
-      const ciDoc = docs.find((d) => d.rel_path === ".github/workflows/ci.yml")
-      expect(adrDoc?.inferred_kind).toBe("adr")
-      expect(adrDoc?.freshness_state).toBe("code_drifted")
-      expect(agentsDoc?.inferred_kind).toBe("constitution")
-      expect(ciDoc?.inferred_kind).toBe("ci")
-      expect(inferRepoDocKind("docs/specs/auth-spec.md")).toBe("spec")
-      expect(inferRepoDocKind(".planning/phases/e3/PLAN.md")).toBe("plan")
-      expect(inferRepoDocKind(".planning/phases/e3/tickets/E31-04.md")).toBe("ticket")
-      expect(inferRepoDocKind("docs/runbooks/deploy.md")).toBe("runbook")
+      const living = scanLivingArtifacts({ repoRoot: repo, projectId: scan.project.project_id, modules, headSha })
+      const adrArt = living.artifacts.find((a) => a.rel_path === "docs/adr/ADR-0001-use-rust.md")
+      const agentsArt = living.artifacts.find((a) => a.rel_path === "AGENTS.md")
+      expect(adrArt?.artifact_family).toBe("architecture_decision")
+      expect(adrArt?.artifact_subtype).toBe("adr")
+      expect(agentsArt?.artifact_family).toBe("constitution")
+      // README.md and .github/workflows/ci.yml must NOT be admitted as living_artifact
+      expect(living.artifacts.some((a) => a.rel_path === "README.md")).toBe(false)
+      expect(living.artifacts.some((a) => a.rel_path === ".github/workflows/ci.yml")).toBe(false)
 
       // Hallucinated path in Stage B must throw ValidationError with ZERO DB mutation
       expect(() =>
@@ -1092,5 +1100,434 @@ describe("PLAN-E33-STAB-01 git-intel truth: trailing trailers, FK-safe cold init
     // Indented block with no preceding trailer is not parsed as a trailer block
     const orphanIndent = parseGitTrailers("  indented line\nWork-Unit: wu_ignored_12345678", "chore: code sample")
     expect(orphanIndent.workUnitRef).toBeNull()
+  })
+})
+
+describe("E42-03 Engine A: Two-Tier ModuleBoundary, Blob-SHA Polyglot Code Atlas, Filtered CoChange & LivingArtifactScanner", () => {
+  test("Two-tier ModuleBoundary discovers > 1 module in single-manifest multi-package repo, expands workspaces, and links parent_module_id", () => {
+    const repo = initGitRepo(makeTempDir("hivemind-e4-modules-"))
+    writeFileSync(
+      path.join(repo, "package.json"),
+      JSON.stringify({ name: "mono-root", workspaces: ["packages/*", "apps/*"], scripts: { test: "bun test" } }, null, 2),
+      "utf8",
+    )
+    const files: Record<string, string> = {
+      "src/core/index.ts": "export const coreReady = true\n",
+      "src/store/index.ts": "export const storeReady = true\n",
+      "packages/shared/index.ts": "export const sharedId = 1\n",
+      "apps/web/main.ts": "export const appBoot = () => true\n",
+      "services/auth/server.go": "package auth\nfunc VerifyToken() bool { return true }\n",
+      "internal/metrics/collector.go": "package metrics\nfunc RecordGauge() {}\n",
+      "infra/terraform/main.tf": 'resource "aws_s3_bucket" "artifacts" {\n  bucket = "hm-artifacts"\n}\n',
+      "deploy/Dockerfile": "FROM oven/bun:1.2\nEXPOSE 8080\nENV HIVEMIND_PORT=8080\n",
+      ".github/workflows/ci.yml": "name: CI\non: [push]\njobs:\n  verify:\n    runs-on: ubuntu-latest\n",
+      ".github/CODEOWNERS": "/src/core/ @core-team\n/services/auth/ @auth-team\n",
+    }
+    for (const [rel, content] of Object.entries(files)) {
+      const abs = path.join(repo, rel)
+      mkdirSync(path.dirname(abs), { recursive: true })
+      writeFileSync(abs, content, "utf8")
+    }
+    runGit(repo, ["add", "."])
+    runGit(repo, ["commit", "-m", "feat: single-manifest multi-package monorepo"])
+
+    const dbPath = path.join(makeTempDir("hivemind-e4-mod-db-"), "control-plane.sqlite")
+    const db = openControlPlaneStore(dbPath)
+    try {
+      const scan = runStageADeterministicScan({ repoRoot: repo, db, computeAsyncPatchIds: false })
+      const mods = queryModuleHierarchy(db, scan.project.project_id)
+      expect(mods.length).toBeGreaterThanOrEqual(8)
+
+      const rootMod = mods.find((m) => m.root_path === ".")
+      expect(rootMod).toBeDefined()
+      expect(rootMod?.kind).toBe("workspace")
+      expect(rootMod?.parent_module_id).toBeNull()
+
+      for (const expectedRoot of [
+        "src/core",
+        "src/store",
+        "packages/shared",
+        "apps/web",
+        "services/auth",
+        "internal/metrics",
+        "infra/terraform",
+        "deploy",
+        ".github/workflows",
+      ]) {
+        const mod = mods.find((m) => m.root_path === expectedRoot)
+        expect(mod).toBeDefined()
+        expect(mod?.parent_module_id).toBe(rootMod!.module_id)
+      }
+      expect(mods.find((m) => m.root_path === "src/core")?.owner_hint).toBe("@core-team")
+      expect(mods.find((m) => m.root_path === "services/auth")?.owner_hint).toBe("@auth-team")
+    } finally {
+      checkpointAndClose(db)
+    }
+  })
+
+  test("Blob-SHA CodeAtlasEngine isolates per-worktree entries across branches, invalidates on extractorVersion bump, extracts polyglot exports/imports/contracts/test_covers, and caches incrementally", () => {
+    const repo = initGitRepo(makeTempDir("hivemind-e4-atlas-"))
+    writeFileSync(
+      path.join(repo, "package.json"),
+      JSON.stringify({ name: "atlas-repo", scripts: { test: "bun test" } }),
+      "utf8",
+    )
+    const initialFiles: Record<string, string> = {
+      "src/core/contracts.ts": [
+        "export interface UserPayload { id: string }",
+        'export const USER_ROUTE = "/api/v1/users"',
+        'export const DAEMON_CHANNEL = "hivemind-substrate.daemon"',
+        "export function getEnvPort() { return process.env.HIVEMIND_PORT }",
+      ].join("\n"),
+      "src/api/routes.ts": [
+        'import { USER_ROUTE, type UserPayload } from "../core/contracts.ts"',
+        'app.get("/api/v1/users", () => ({ ok: true }))',
+        'export async function handleUsers(p: UserPayload) { return `${USER_ROUTE}:${p.id}` }',
+      ].join("\n"),
+      "src/workers/sync.py": [
+        "import os",
+        "from typing import Dict",
+        'TABLE_SQL = "SELECT * FROM living_artifact WHERE project_id = ?"',
+        "def run_sync(cfg: Dict[str, str]):",
+        '    return os.environ["HIVEMIND_PORT"]',
+      ].join("\n"),
+      "services/auth/handler.go": [
+        "package auth",
+        'import "os"',
+        "func CheckSession() string {",
+        '    return os.Getenv("HIVEMIND_PORT")',
+        "}",
+      ].join("\n"),
+      "services/billing/lib.rs": [
+        "use std::env;",
+        "pub fn charge_invoice() -> bool {",
+        '    let _ = env::var("HIVEMIND_PORT");',
+        "    true",
+        "}",
+      ].join("\n"),
+      "services/jvm/Main.kt": [
+        "package com.hivemind.jvm",
+        "import kotlin.collections.List",
+        "class BillingController {",
+        "  fun health(): String = \"ok\"",
+        "}",
+      ].join("\n"),
+      "db/schema.sql": [
+        "CREATE TABLE IF NOT EXISTS living_artifact (artifact_id TEXT PRIMARY KEY);",
+        "SELECT artifact_id FROM living_artifact;",
+      ].join("\n"),
+      "infra/Dockerfile": "FROM oven/bun:1.2\nEXPOSE 9090\nENV HIVEMIND_PORT=9090\n",
+      "infra/main.tf": 'resource "aws_sqs_queue" "events" {\n  name = "events"\n}\n',
+      ".github/workflows/ci.yml": "name: CI\non: [push]\njobs:\n  unit_test:\n    runs-on: ubuntu-latest\n",
+      "test/api-routes.test.ts": [
+        'import { expect, test } from "bun:test"',
+        'import { handleUsers } from "../src/api/routes.ts"',
+        'test("handleUsers", async () => { expect(await handleUsers({ id: "1" })).toContain("/api/v1/users") })',
+      ].join("\n"),
+    }
+    for (const [rel, content] of Object.entries(initialFiles)) {
+      const abs = path.join(repo, rel)
+      mkdirSync(path.dirname(abs), { recursive: true })
+      writeFileSync(abs, content, "utf8")
+    }
+    runGit(repo, ["add", "."])
+    runGit(repo, ["commit", "-m", "feat: polyglot atlas baseline"])
+
+    // Create linked worktree on feat/alt with different content at src/core/contracts.ts
+    const wtParent = makeTempDir("hivemind-e4-wt-")
+    const featWt = path.join(wtParent, "feat-alt")
+    runGit(repo, ["worktree", "add", "-b", "feat/alt", featWt])
+    commitFile(
+      featWt,
+      "src/core/contracts.ts",
+      'export const FEAT_ONLY_TOKEN = "alt-branch"\nexport const USER_ROUTE = "/api/v2/users"\n',
+      "feat: diverge contracts on alt branch",
+    )
+
+    const dbPath = path.join(makeTempDir("hivemind-e4-atlas-db-"), "control-plane.sqlite")
+    const db = openControlPlaneStore(dbPath)
+    try {
+      const first = runStageADeterministicScan({ repoRoot: repo, db, computeAsyncPatchIds: false })
+      expect(first.blobCacheMisses).toBeGreaterThanOrEqual(10)
+
+      const mainWt = first.worktrees.find((w) => w.branch === "main")!
+      const altWt = first.worktrees.find((w) => w.branch === "feat/alt")!
+      expect(mainWt).toBeDefined()
+      expect(altWt).toBeDefined()
+
+      const mainEntries = queryWorktreeFileEntries(db, { projectId: first.project.project_id, worktreeId: mainWt.worktree_id })
+      const altEntries = queryWorktreeFileEntries(db, { projectId: first.project.project_id, worktreeId: altWt.worktree_id })
+      const mainContract = mainEntries.find((e) => e.rel_path === "src/core/contracts.ts")!
+      const altContract = altEntries.find((e) => e.rel_path === "src/core/contracts.ts")!
+      expect(mainContract.blob_sha).not.toBe(altContract.blob_sha)
+
+      const cachedMap = queryBlobParseCacheBatch(db, [
+        { blob_sha: mainContract.blob_sha, extractor_version: DEFAULT_BLOB_EXTRACTOR_VERSION },
+        { blob_sha: altContract.blob_sha, extractor_version: DEFAULT_BLOB_EXTRACTOR_VERSION },
+      ])
+      const mainParsed = cachedMap.get(`${mainContract.blob_sha}:${DEFAULT_BLOB_EXTRACTOR_VERSION}`)!
+      const altParsed = cachedMap.get(`${altContract.blob_sha}:${DEFAULT_BLOB_EXTRACTOR_VERSION}`)!
+      expect(JSON.parse(mainParsed.exports_json)).toContain("UserPayload")
+      expect(JSON.parse(altParsed.exports_json)).toContain("FEAT_ONLY_TOKEN")
+      expect(JSON.parse(altParsed.exports_json)).not.toContain("UserPayload")
+
+      // Verify polyglot language extraction (Python, Go, Rust, Kotlin, SQL, Docker, Terraform, YAML)
+      const pyEntry = mainEntries.find((e) => e.rel_path === "src/workers/sync.py")!
+      const goEntry = mainEntries.find((e) => e.rel_path === "services/auth/handler.go")!
+      const rsEntry = mainEntries.find((e) => e.rel_path === "services/billing/lib.rs")!
+      const ktEntry = mainEntries.find((e) => e.rel_path === "services/jvm/Main.kt")!
+      const sqlEntry = mainEntries.find((e) => e.rel_path === "db/schema.sql")!
+      const tfEntry = mainEntries.find((e) => e.rel_path === "infra/main.tf")!
+      const parsedPoly = queryBlobParseCacheBatch(db, [
+        { blob_sha: pyEntry.blob_sha, extractor_version: DEFAULT_BLOB_EXTRACTOR_VERSION },
+        { blob_sha: goEntry.blob_sha, extractor_version: DEFAULT_BLOB_EXTRACTOR_VERSION },
+        { blob_sha: rsEntry.blob_sha, extractor_version: DEFAULT_BLOB_EXTRACTOR_VERSION },
+        { blob_sha: ktEntry.blob_sha, extractor_version: DEFAULT_BLOB_EXTRACTOR_VERSION },
+        { blob_sha: sqlEntry.blob_sha, extractor_version: DEFAULT_BLOB_EXTRACTOR_VERSION },
+        { blob_sha: tfEntry.blob_sha, extractor_version: DEFAULT_BLOB_EXTRACTOR_VERSION },
+      ])
+      expect(JSON.parse(parsedPoly.get(`${pyEntry.blob_sha}:${DEFAULT_BLOB_EXTRACTOR_VERSION}`)!.exports_json)).toContain("run_sync")
+      expect(JSON.parse(parsedPoly.get(`${goEntry.blob_sha}:${DEFAULT_BLOB_EXTRACTOR_VERSION}`)!.exports_json)).toContain("CheckSession")
+      expect(JSON.parse(parsedPoly.get(`${rsEntry.blob_sha}:${DEFAULT_BLOB_EXTRACTOR_VERSION}`)!.exports_json)).toContain("charge_invoice")
+      expect(JSON.parse(parsedPoly.get(`${ktEntry.blob_sha}:${DEFAULT_BLOB_EXTRACTOR_VERSION}`)!.exports_json)).toContain("BillingController")
+      expect(JSON.parse(parsedPoly.get(`${sqlEntry.blob_sha}:${DEFAULT_BLOB_EXTRACTOR_VERSION}`)!.contract_tokens_json)).toContain("sql_table:living_artifact")
+      expect(JSON.parse(parsedPoly.get(`${tfEntry.blob_sha}:${DEFAULT_BLOB_EXTRACTOR_VERSION}`)!.contract_tokens_json)).toContain("tf_resource:aws_sqs_queue.events")
+
+      // Cross-module imports, contract_ref, and test_covers edges in ecosystem_edge
+      const coreMod = first.modules.find((m) => m.root_path === "src/core")!
+      const apiMod = first.modules.find((m) => m.root_path === "src/api")!
+      const apiEdges = queryEcosystemEdges(db, { nodeId: apiMod.module_id, projectId: first.project.project_id })
+      expect(apiEdges.some((e) => e.edge_kind === "imports" && e.src_id === apiMod.module_id && e.dst_id === coreMod.module_id)).toBe(true)
+      expect(apiEdges.some((e) => e.edge_kind === "contract_ref")).toBe(true)
+      expect(apiEdges.some((e) => e.edge_kind === "test_covers" && e.dst_id === apiMod.module_id)).toBe(true)
+
+      // Incremental re-scan with 1 changed blob hits cache for unchanged blobs
+      commitFile(repo, "src/api/routes.ts", 'import { USER_ROUTE } from "../core/contracts.ts"\nexport const v = 2\n', "chore: small edit")
+      const second = runStageADeterministicScan({ repoRoot: repo, db, computeAsyncPatchIds: false })
+      expect(second.blobCacheHits).toBeGreaterThanOrEqual(10)
+      expect(second.blobCacheMisses).toBe(1)
+
+      // Bumping extractorVersion invalidates stale cache entries cleanly
+      const baseExtractor = createLexicalBlobExtractor()
+      const bumpedAtlas = scanCodeAtlas({
+        repoRoot: repo,
+        projectId: first.project.project_id,
+        worktrees: second.worktrees,
+        modules: second.modules,
+        db,
+        extractor: {
+          version: "e4-lexical-v2",
+          canHandle: (p) => baseExtractor.canHandle(p),
+          extract: (inp) => baseExtractor.extract(inp),
+        },
+      })
+      expect(bumpedAtlas.cacheHits).toBe(0)
+      expect(bumpedAtlas.cacheMisses).toBeGreaterThanOrEqual(10)
+    } finally {
+      checkpointAndClose(db)
+    }
+  })
+
+  test("Filtered CoChangeEdge enforces co_commits >= 2, max_files <= 15, and excludes .audit/, STATE.md, STRUCTURE.md, UAT.md, and session-*.json", () => {
+    const repo = initGitRepo(makeTempDir("hivemind-e4-cochange-"))
+    const dbPath = path.join(makeTempDir("hivemind-e4-cochange-db-"), "control-plane.sqlite")
+    const db = openControlPlaneStore(dbPath)
+    try {
+      runGit(repo, ["commit", "--allow-empty", "-m", "empty"])
+      const identity = inspectRepositoryGitIdentity(repo)
+      runStageADeterministicScan({ repoRoot: repo, db, computeAsyncPatchIds: false })
+
+      const bulkFiles = Array.from({ length: 16 }, (_, idx) => `src/bulk_${idx}.ts`)
+      const res = computePolyglotCoChange({
+        repoRoot: repo,
+        projectId: identity.projectId,
+        db,
+        commitsOverride: [
+          { hash: "a".repeat(40), files: ["src/a.ts", "src/b.ts", ".audit/report.md", "STATE.md", "STRUCTURE.md", "UAT.md", "session-1.json"] },
+          { hash: "b".repeat(40), files: ["src/a.ts", "src/b.ts", ".audit/report.md", "STATE.md", "STRUCTURE.md", "UAT.md", "session-1.json"] },
+          { hash: "c".repeat(40), files: ["src/a.ts", "src/single.ts"] },
+          { hash: "d".repeat(40), files: bulkFiles },
+          { hash: "e".repeat(40), files: bulkFiles },
+        ],
+      })
+      expect(res.commitsSkippedBulk).toBe(2)
+      expect(res.edges).toHaveLength(1)
+      expect(res.edges[0]?.path_a).toBe("src/a.ts")
+      expect(res.edges[0]?.path_b).toBe("src/b.ts")
+      expect(res.edges[0]?.co_commits).toBe(2)
+    } finally {
+      checkpointAndClose(db)
+    }
+  })
+
+  test("LivingArtifactScanner admits all 9 families, rejects 100 .audit/ + session-*.json noise rows, binds nested AGENTS/GLOSSARY to modules, links parent hierarchy & covered_digest, indexes labels/triage roles, and flags CONTRADICTS_CODE", () => {
+    const repo = initGitRepo(makeTempDir("hivemind-e4-living-"))
+    const write = (rel: string, content: string) => {
+      const abs = path.join(repo, rel)
+      mkdirSync(path.dirname(abs), { recursive: true })
+      writeFileSync(abs, content, "utf8")
+    }
+
+    write("package.json", JSON.stringify({ name: "living-repo", scripts: { test: "bun test" } }))
+    write("src/auth/index.ts", "export function authenticateUser() { return true }\n")
+    write("AGENTS.md", "# Root Constitution\n\nFollow rules.\n")
+    write("src/auth/AGENTS.md", "# Auth Module Rules\n\nUses `src/auth/index.ts` and `authenticateUser()`.\n")
+    write("GLOSSARY.md", "# Root Glossary\n\n- **Token:** Auth token.\n")
+    write("src/auth/GLOSSARY.md", "# Auth Glossary\n\n- **Session:** `src/auth/index.ts` session.\n")
+    write(".planning/STATE.md", "# State\n\nActive.\n")
+    write(".planning/decisions.tsv", "id\tstatus\nADR-001\taccepted\n")
+    write("docs/ways-of-work/plan/auth-epic/epic.md", "---\ntitle: Auth Epic\n---\n# Auth Epic\n")
+    write("docs/ways-of-work/plan/auth-epic/arch.md", "---\ntitle: Auth Arch\n---\n# Auth Arch\n")
+    write("docs/ways-of-work/plan/auth-epic/login/prd.md", "---\ntitle: Login PRD\n---\n# Login PRD\n")
+    write("docs/ways-of-work/plan/auth-epic/login/implementation-plan.md", "---\ntitle: Login Plan\n---\n# Login Plan\n")
+    write(".planning/SPEC.md", "---\ntitle: Master Spec\n---\n# Master Spec\n")
+    write(".planning/phases/auth-p1/auth-p1-SPEC.md", "# Auth Phase Spec\n")
+    write(".planning/phases/auth-p1/TICKET-INDEX.md", "# Tickets\n")
+    write(
+      ".planning/phases/auth-p1/tickets/AUTH-01.md",
+      [
+        "---",
+        "title: Implement Auth Token",
+        "status: active",
+        "phase: auth-p1",
+        "epic: auth-epic",
+        "github_issue_num: 101",
+        "labels: [ticket, \"phase:auth-p1\", ready-for-agent, \"loop:implement\"]",
+        "owner: executor",
+        "---",
+        "# AUTH-01",
+        "",
+        "Covers `src/auth/index.ts` and `authenticateUser()`.",
+      ].join("\n"),
+    )
+    write(".planning/research/SUMMARY.md", "# Research Summary\n")
+    write(
+      ".planning/phases/auth-p1/auth-p1-VERIFICATION.md",
+      [
+        "---",
+        "title: Auth Verification",
+        `covered_digest: ${"a".repeat(64)}`,
+        "---",
+        "# Verification",
+        "",
+        "Stale reference to `src/auth/deleted-legacy.ts` and `missingLegacyFn()`.",
+      ].join("\n"),
+    )
+    // Non-living noise that MUST NEVER enter living_artifact
+    write("README.md", "# Readme\n")
+    write("notes/scratch.md", "# Scratch\n")
+    write("session-1.json", '{"turns":[]}\n')
+    for (let i = 0; i < 100; i += 1) {
+      write(`.audit/audit-${String(i).padStart(3, "0")}.md`, `# Audit ${i}\n`)
+    }
+
+    runGit(repo, ["add", "."])
+    runGit(repo, ["commit", "-m", "feat: living artifact ecosystem fixture"])
+
+    const dbPath = path.join(makeTempDir("hivemind-e4-living-db-"), "control-plane.sqlite")
+    const db = openControlPlaneStore(dbPath)
+    try {
+      const scan = runStageADeterministicScan({ repoRoot: repo, db, computeAsyncPatchIds: false })
+      const artifacts = queryLivingArtifacts(db, { projectId: scan.project.project_id, limit: 200 })
+
+      // 0 noise rows in living_artifact
+      expect(artifacts.some((a) => a.rel_path.includes(".audit/"))).toBe(false)
+      expect(artifacts.some((a) => a.rel_path.includes("session-1.json"))).toBe(false)
+      expect(artifacts.some((a) => a.rel_path === "README.md")).toBe(false)
+      expect(artifacts.some((a) => a.rel_path === "notes/scratch.md")).toBe(false)
+
+      // All 9 canonical families admitted
+      const families = new Set(artifacts.map((a) => a.artifact_family))
+      expect(families.size).toBe(9)
+
+      // Nested AGENTS.md & GLOSSARY.md bound to owning_module_id (src/auth)
+      const authMod = scan.modules.find((m) => m.root_path === "src/auth")!
+      expect(authMod).toBeDefined()
+      const nestedAgents = artifacts.find((a) => a.rel_path === "src/auth/AGENTS.md")!
+      const nestedGlossary = artifacts.find((a) => a.rel_path === "src/auth/GLOSSARY.md")!
+      expect(nestedAgents.owning_module_id).toBe(authMod.module_id)
+      expect(nestedGlossary.owning_module_id).toBe(authMod.module_id)
+
+      // Parent hierarchy: epic.md -> arch.md & prd.md -> implementation-plan.md; TICKET-INDEX.md -> Ticket
+      const epic = artifacts.find((a) => a.rel_path === "docs/ways-of-work/plan/auth-epic/epic.md")!
+      const arch = artifacts.find((a) => a.rel_path === "docs/ways-of-work/plan/auth-epic/arch.md")!
+      const prd = artifacts.find((a) => a.rel_path === "docs/ways-of-work/plan/auth-epic/login/prd.md")!
+      const implPlan = artifacts.find((a) => a.rel_path === "docs/ways-of-work/plan/auth-epic/login/implementation-plan.md")!
+      const ticketIdx = artifacts.find((a) => a.rel_path === ".planning/phases/auth-p1/TICKET-INDEX.md")!
+      const ticket = artifacts.find((a) => a.rel_path === ".planning/phases/auth-p1/tickets/AUTH-01.md")!
+      expect(arch.parent_artifact_id).toBe(epic.artifact_id)
+      expect(prd.parent_artifact_id).toBe(epic.artifact_id)
+      expect(implPlan.parent_artifact_id).toBe(prd.artifact_id)
+      expect(ticket.parent_artifact_id).toBe(ticketIdx.artifact_id)
+      expect(ticket.github_issue_num).toBe(101)
+
+      // Tags indexed in classification_tag (github_label & triage_role)
+      const ticketTags = queryClassificationTags(db, {
+        projectId: scan.project.project_id,
+        entityKind: "living_artifact",
+        entityId: ticket.artifact_id,
+      })
+      expect(ticketTags.some((t) => t.tag_namespace === "triage_role" && t.tag_value === "ready-for-agent")).toBe(true)
+      expect(ticketTags.some((t) => t.tag_namespace === "github_label" && t.tag_value === "phase:auth-p1")).toBe(true)
+      expect(ticketTags.some((t) => t.tag_namespace === "actor_role" && t.tag_value === "executor")).toBe(true)
+
+      // Verification covered_digest & CONTRADICTS_CODE
+      const verif = artifacts.find((a) => a.rel_path === ".planning/phases/auth-p1/auth-p1-VERIFICATION.md")!
+      expect(verif.covered_digest).toBe("a".repeat(64))
+      expect(verif.fact_verdict).toBe("CONTRADICTS_CODE")
+      expect(verif.conflict_state).toBe("ARTIFACT_CODE_CONTRADICTION")
+      expect(ticket.fact_verdict).toBe("GROUNDED")
+    } finally {
+      checkpointAndClose(db)
+    }
+  })
+
+  test("readBlobText skips git cat-file fallback for binary and oversized (> 512 KB) files present on disk", () => {
+    const repo = initGitRepo(makeTempDir("hivemind-e4-binary-oversize-"))
+    mkdirSync(path.join(repo, "assets"), { recursive: true })
+    mkdirSync(path.join(repo, "src"), { recursive: true })
+    writeFileSync(path.join(repo, "assets/icon.bin"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]))
+    writeFileSync(path.join(repo, "assets/huge.ts"), `export const s = "${"a".repeat(600_000)}"\n`, "utf8")
+    writeFileSync(path.join(repo, "src/ok.ts"), "export const ok = 1\n", "utf8")
+    runGit(repo, ["add", "."])
+    runGit(repo, ["commit", "-m", "chore: add binary and huge files"])
+
+    const dbPath = path.join(makeTempDir("hivemind-e4-bin-db-"), "control-plane.sqlite")
+    const db = openControlPlaneStore(dbPath)
+    const origSpawnSync = Bun.spawnSync
+    let catFileCalls = 0
+    ;(Bun as unknown as { spawnSync: typeof Bun.spawnSync }).spawnSync = ((cmd: unknown, ...rest: unknown[]) => {
+      if (Array.isArray(cmd) && cmd[0] === "git" && cmd[1] === "cat-file" && cmd[2] === "blob") {
+        catFileCalls += 1
+      }
+      return (origSpawnSync as (...a: unknown[]) => ReturnType<typeof Bun.spawnSync>)(cmd, ...rest)
+    }) as typeof Bun.spawnSync
+    try {
+      const scan = runStageADeterministicScan({ repoRoot: repo, db, computeAsyncPatchIds: false })
+      expect(catFileCalls).toBe(0)
+      expect(scan.worktreeFileEntries.length).toBe(3)
+      const entries = queryWorktreeFileEntries(db, { projectId: scan.project.project_id })
+      const binEntry = entries.find((e) => e.rel_path === "assets/icon.bin")!
+      const hugeEntry = entries.find((e) => e.rel_path === "assets/huge.ts")!
+      const cache = queryBlobParseCacheBatch(db, [
+        { blob_sha: binEntry.blob_sha, extractor_version: DEFAULT_BLOB_EXTRACTOR_VERSION },
+        { blob_sha: hugeEntry.blob_sha, extractor_version: DEFAULT_BLOB_EXTRACTOR_VERSION },
+      ])
+      expect(JSON.parse(cache.get(`${binEntry.blob_sha}:${DEFAULT_BLOB_EXTRACTOR_VERSION}`)!.exports_json)).toEqual([])
+      expect(JSON.parse(cache.get(`${hugeEntry.blob_sha}:${DEFAULT_BLOB_EXTRACTOR_VERSION}`)!.exports_json)).toEqual([])
+    } finally {
+      ;(Bun as unknown as { spawnSync: typeof Bun.spawnSync }).spawnSync = origSpawnSync
+      checkpointAndClose(db)
+    }
+  })
+
+  test("doc-scan.ts is deleted and every src/git-intel/lib/*.ts file is strictly < 400 LOC", () => {
+    const libDir = path.resolve(import.meta.dir, "../src/git-intel/lib")
+    expect(existsSync(path.join(libDir, "doc-scan.ts"))).toBe(false)
+    for (const file of readdirSync(libDir)) {
+      if (!file.endsWith(".ts")) continue
+      const lines = readFileSync(path.join(libDir, file), "utf8").replace(/\r?\n$/, "").split(/\r?\n/).length
+      expect(lines).toBeLessThan(400)
+    }
   })
 })

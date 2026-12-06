@@ -86,7 +86,7 @@ export function reconcileCommitRewrites(
 ): { readonly superseded: SupersededCommitInfo[]; readonly migratedWorkUnits: number } {
   const existing = db
     .query("SELECT * FROM commit_batch WHERE project_id = ? AND is_reachable = 1")
-    .all(projectId) as CommitBatchRecord[]
+    .all(projectId) as Array<CommitBatchRecord & { workstream_id?: string | null }>
   const unreachable = existing.filter((row) => !reachableSet.has(row.commit_sha))
   if (unreachable.length === 0) return { superseded: [], migratedWorkUnits: 0 }
 
@@ -107,9 +107,9 @@ export function reconcileCommitRewrites(
   let migratedWorkUnits = 0
   const markOld = db.query("UPDATE commit_batch SET is_reachable = 0, superseded_by_sha = ? WHERE batch_id = ?")
   const migrateNew = db.query(
-    "UPDATE commit_batch SET work_unit_id = COALESCE(work_unit_id, ?), attributed_harness = CASE WHEN attributed_harness = 'external_git' THEN ? ELSE attributed_harness END, attributed_run_id = COALESCE(attributed_run_id, ?) WHERE batch_id = ?",
+    "UPDATE commit_batch SET workstream_id = COALESCE(workstream_id, ?), attributed_harness = CASE WHEN attributed_harness = 'external_git' THEN ? ELSE attributed_harness END, attributed_run_id = COALESCE(attributed_run_id, ?) WHERE batch_id = ?",
   )
-  const updateWuSha = db.query("UPDATE work_unit SET latest_commit_sha = ? WHERE project_id = ? AND latest_commit_sha = ?")
+  const updateWuSha = db.query("UPDATE workstream SET latest_commit_sha = ? WHERE project_id = ? AND latest_commit_sha = ?")
 
   const findSquashOrAmendTarget = (oldRow: CommitBatchRecord): string | null => {
     const oldPaths = new Set(JSON.parse(oldRow.paths_json) as string[])
@@ -146,13 +146,14 @@ export function reconcileCommitRewrites(
   }
 
   for (const oldRow of unreachable) {
+    const oldWsId = oldRow.workstream_id ?? oldRow.work_unit_id ?? null
     let targetSha = (oldRow.patch_id ? reachableByPatchId.get(oldRow.patch_id)?.commit_sha : undefined) ?? null
     if (!targetSha) targetSha = squashPatchTarget.get(oldRow.commit_sha) ?? findSquashOrAmendTarget(oldRow)
     markOld.run(targetSha, oldRow.batch_id)
     if (targetSha) {
       const targetBatch = batches.find((b) => b.commit_sha === targetSha)
-      if (targetBatch && oldRow.work_unit_id) {
-        migrateNew.run(oldRow.work_unit_id, oldRow.attributed_harness, oldRow.attributed_run_id, targetBatch.batch_id)
+      if (targetBatch && oldWsId) {
+        migrateNew.run(oldWsId, oldRow.attributed_harness, oldRow.attributed_run_id, targetBatch.batch_id)
         updateWuSha.run(targetSha, projectId, oldRow.commit_sha)
         migratedWorkUnits += 1
       }
@@ -160,7 +161,7 @@ export function reconcileCommitRewrites(
     superseded.push({
       oldCommitSha: oldRow.commit_sha,
       supersededBySha: targetSha,
-      migratedWorkUnitId: targetSha ? oldRow.work_unit_id : null,
+      migratedWorkUnitId: targetSha ? oldWsId : null,
     })
   }
   return { superseded, migratedWorkUnits }

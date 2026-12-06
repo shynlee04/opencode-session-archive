@@ -14,6 +14,8 @@ export const CANONICAL_ID_PREFIXES = [
 
 export const INTERNAL_KEY_PREFIXES = ["wt_", "cb_", "mod_", "doc_"] as const
 
+export const E4_ID_PREFIXES = ["art_", "ws_", "loop_", "turn_", "td_", "ho_", "tag_", "chunk_"] as const
+
 const LEARNED_PATTERN_CATEGORIES: ReadonlySet<string> = new Set<LearnedPatternCategory>([
   "pitfall",
   "build",
@@ -26,6 +28,9 @@ const CANONICAL_ID_PATTERN =
   /^(?:prj_[a-z0-9-]+_[0-9a-f]{8}|wu_[a-z0-9-]+_[0-9a-f]{8}|run_[a-z0-9-]+_[0-9a-f]{12}|ep_[0-9a-f]{8}_[0-9]{3,}|rcpt_[0-9a-f]{12}|pat_(?:pitfall|build|test|contract|tool_quirk)_[0-9a-f]{10}|dec_[0-9a-f]{12}|retro_[0-9a-f]{12})$/
 
 const INTERNAL_KEY_PATTERN = /^(?:wt|cb|mod|doc)_[0-9a-f]{12}$/
+
+const E4_ID_PATTERN =
+  /^(?:ws_[a-z0-9-]+_[0-9a-f]{8}|(?:art|loop|turn|td|ho|tag|chunk|edge)_[0-9a-f]{12})$/
 
 function slugifySegment(raw: string, fieldName: string): string {
   const cleaned = raw
@@ -134,11 +139,53 @@ export function mintDocId(hash12: string): string {
   return `doc_${extractHexPrefix(hash12, 12, "hash12")}`
 }
 
+export function mintArtifactId(hash12: string): string {
+  return `art_${extractHexPrefix(hash12, 12, "hash12")}`
+}
+
+export function mintWorkstreamId(slug: string, hash8: string): string {
+  const cleanSlug = slugifySegment(slug, "slug")
+  const sha8 = extractHexPrefix(hash8, 8, "hash8")
+  return `ws_${cleanSlug}_${sha8}`
+}
+
+export function mintWorkflowLoopId(hash12: string): string {
+  return `loop_${extractHexPrefix(hash12, 12, "hash12")}`
+}
+
+export function mintTurnAnchorId(hash12: string): string {
+  return `turn_${extractHexPrefix(hash12, 12, "hash12")}`
+}
+
+export function mintTaskDispatchId(hash12: string): string {
+  return `td_${extractHexPrefix(hash12, 12, "hash12")}`
+}
+
+export function mintHandoffBundleId(hash12: string): string {
+  return `ho_${extractHexPrefix(hash12, 12, "hash12")}`
+}
+
+export function mintClassificationTagId(hash12: string): string {
+  return `tag_${extractHexPrefix(hash12, 12, "hash12")}`
+}
+
+export function mintMemoryChunkId(hash12: string): string {
+  return `chunk_${extractHexPrefix(hash12, 12, "hash12")}`
+}
+
+export function mintEcosystemEdgeId(hash12: string): string {
+  return `edge_${extractHexPrefix(hash12, 12, "hash12")}`
+}
+
 export function isCanonicalId(value: string): boolean {
   return CANONICAL_ID_PATTERN.test(value.trim())
 }
 
+export function isE4ProgrammaticId(value: string): boolean {
+  return E4_ID_PATTERN.test(value.trim())
+}
+
 export function isProgrammaticId(value: string): boolean {
   const trimmed = value.trim()
-  return CANONICAL_ID_PATTERN.test(trimmed) || INTERNAL_KEY_PATTERN.test(trimmed)
+  return CANONICAL_ID_PATTERN.test(trimmed) || INTERNAL_KEY_PATTERN.test(trimmed) || E4_ID_PATTERN.test(trimmed)
 }

@@ -4,6 +4,8 @@ export type CliCommandName =
   | "init"
   | "rebuild"
   | "ingest-map"
+  | "ignore"
+  | "doctor"
   | "orient"
   | "traverse"
   | "impact"
@@ -31,6 +33,12 @@ export interface ParsedCliArgs {
   readonly harnesses: readonly string[]
   readonly includeOpencode: boolean
   readonly foreground: boolean
+  readonly ecosystem: boolean
+  readonly strict: boolean
+  readonly stage?: "layer1" | "layer2" | "full" | "schema_only"
+  readonly gc: boolean
+  readonly unignore: boolean
+  readonly list: boolean
   readonly port?: number
   readonly host?: string
   readonly runId?: string
@@ -61,6 +69,8 @@ const KNOWN_COMMANDS = new Set<string>([
   "init",
   "rebuild",
   "ingest-map",
+  "ignore",
+  "doctor",
   "orient",
   "traverse",
   "impact",
@@ -103,6 +113,7 @@ const VALUE_FLAGS = new Set<string>([
   "--outcome",
   "--output",
   "--covered",
+  "--stage",
 ])
 
 const BOOLEAN_FLAGS = new Set<string>([
@@ -114,6 +125,11 @@ const BOOLEAN_FLAGS = new Set<string>([
   "--only-repo",
   "--include-opencode",
   "--foreground",
+  "--ecosystem",
+  "--strict",
+  "--gc",
+  "--unignore",
+  "--list",
   "--help",
   "-h",
   "--version",
@@ -146,6 +162,11 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       harnesses: [],
       includeOpencode: false,
       foreground: false,
+      ecosystem: false,
+      strict: false,
+      gc: false,
+      unignore: false,
+      list: false,
       paths: [],
       depth: 1,
       kinds: [],
@@ -240,6 +261,11 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       harnesses: [],
       includeOpencode: false,
       foreground: false,
+      ecosystem: false,
+      strict: false,
+      gc: false,
+      unignore: false,
+      list: false,
       paths: [],
       depth: 1,
       kinds: [],
@@ -298,6 +324,19 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     port = parsed
   }
 
+  const stageRaw = getLast("--stage")?.trim().toLowerCase()
+  let stage: "layer1" | "layer2" | "full" | "schema_only" | undefined
+  if (stageRaw !== undefined) {
+    if (stageRaw === "layer1" || stageRaw === "layer2" || stageRaw === "full" || stageRaw === "schema_only") {
+      stage = stageRaw
+    } else {
+      throw new ValidationError(
+        `Invalid --stage "${stageRaw}" (must be layer1, layer2, full, or schema_only)`,
+        "--stage",
+      )
+    }
+  }
+
   const runCommand =
     command === "run"
       ? (passthrough.length > 0 ? passthrough : positionals)
@@ -317,6 +356,12 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     harnesses: getAllCsv("--harnesses"),
     includeOpencode: bools.has("--include-opencode"),
     foreground: bools.has("--foreground"),
+    ecosystem: bools.has("--ecosystem"),
+    strict: bools.has("--strict"),
+    stage,
+    gc: bools.has("--gc"),
+    unignore: bools.has("--unignore"),
+    list: bools.has("--list"),
     port,
     host: getLast("--host"),
     runId: getLast("--run-id"),
@@ -377,7 +422,18 @@ const SUBCOMMAND_HELP: Readonly<Record<string, string>> = {
   impact: [
     "Usage: hivemind impact [--repo <path>] --paths <p1,p2> [--max-tokens <n>] [--json]",
     "",
-    "Inspect polyglot co-change neighbors, affected modules/test commands, receipts, and pitfalls (<= 600 tok).",
+    "Inspect Engine A owning ModuleBoundary contracts, nested AGENTS/GLOSSARY constraints, cross-module callers,",
+    "filtered co-change neighbors, covering test commands, patterns, and CONTRADICTS_CODE warnings (<= 800 tok).",
+  ].join("\n"),
+  ignore: [
+    "Usage: hivemind ignore [<path> | --repo <path>] [--unignore] [--list] [--home <dir>] [--json]",
+    "",
+    "Mute or unmute repository paths in ~/.hivemind/ignored-repos.json so auto-registration and re-indexing skip them.",
+  ].join("\n"),
+  doctor: [
+    "Usage: hivemind doctor [--ecosystem] [--strict] [--stage <layer1|layer2|full|schema_only>] [--gc] [--home <dir>] [--json]",
+    "",
+    "Run staged EQL-1..5 connectivity, FK check, EXPLAIN QUERY PLAN scan audit, and live table verification.",
   ].join("\n"),
   record: [
     "Usage: hivemind record [--repo <path>] --kind <checkpoint|decision|pattern|receipt|retro|work_unit> [--payload <json> | --stdin] [--json]",
@@ -444,6 +500,8 @@ export function renderHelpText(topic?: string): string {
     "  hivemind init [--repo <path>] [--portable] [--home <dir>] [--json]",
     "  hivemind rebuild [--repo <path>] [--only-repo] [--home <dir>] [--json]",
     "  hivemind ingest-map [--repo <path>] (--stdin | --payload <json>) [--portable] [--home <dir>] [--json]",
+    "  hivemind ignore [<path>] [--unignore] [--list] [--home <dir>] [--json]",
+    "  hivemind doctor [--ecosystem] [--strict] [--stage <layer1|layer2|full>] [--gc] [--home <dir>] [--json]",
     "  hivemind orient [--repo <path>] [--run-id <id>] [--paths <p1,p2>] [--max-tokens <n>] [--home <dir>] [--json]",
     "  hivemind traverse [--repo <path>] [--node-id <id> | --query <q>] [--depth <1|2>] [--kinds <k1,k2>] [--max-tokens <n>] [--json]",
     "  hivemind impact [--repo <path>] --paths <p1,p2> [--max-tokens <n>] [--json]",

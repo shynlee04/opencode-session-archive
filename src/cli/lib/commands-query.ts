@@ -20,9 +20,14 @@ import {
   closeReadOnlyControlPlane,
   evaluateProjectRunsStaleness,
   openReadOnlyControlPlane,
+  queryBlobParseCacheBatch,
+  queryEcosystemEdges,
   queryGraphInspect,
   queryImpactData,
+  queryLivingArtifacts,
+  queryModuleHierarchy,
   queryOrientData,
+  queryWorktreeFileEntries,
 } from "../../store/readonly.ts"
 import { callMcpTool, discoverDaemon } from "../../daemon/client.ts"
 import { refreshProjectViews } from "./commands-init.ts"
@@ -392,6 +397,124 @@ export async function runTraverseCommand(args: ParsedCliArgs, homeDirInput?: str
   return { exitCode: 0, stdout: rendered.text, stderr: "" }
 }
 
+function collectEngineAImpactDetails(
+  dbPath: string,
+  projectId: string,
+  targetPaths: readonly string[],
+  affectedModuleIds: ReadonlySet<string>,
+  affectedRootPaths: readonly string[],
+) {
+  const roDb = openReadOnlyControlPlane(dbPath)
+  if (!roDb) {
+    return {
+      contractsByModuleId: new Map<string, { contracts: string[]; entrypoints: string[]; testTargets: string[] }>(),
+      constraints: [] as Array<{ rel_path: string; family: string; verdict: string; summary: string }>,
+      crossModuleCallers: [] as Array<{ from_module: string; to_module: string; edge_kind: string }>,
+      contradictionWarnings: [] as Array<{ rel_path: string; verdict: string; summary: string }>,
+    }
+  }
+  try {
+    const modules = queryModuleHierarchy(roDb, projectId)
+    const moduleById = new Map(modules.map((m) => [m.module_id, m]))
+    const fileEntries = queryWorktreeFileEntries(roDb, { projectId, limit: 400 })
+    const relevantEntries = fileEntries.filter(
+      (e) =>
+        (e.module_id && affectedModuleIds.has(e.module_id)) ||
+        targetPaths.includes(e.rel_path),
+    )
+    const blobCache =
+      relevantEntries.length > 0
+        ? queryBlobParseCacheBatch(
+            roDb,
+            relevantEntries.map((e) => ({ blob_sha: e.blob_sha, extractor_version: e.extractor_version })),
+          )
+        : new Map()
+
+    const tokensByMod = new Map<string, Set<string>>()
+    const testTargetsByMod = new Map<string, Set<string>>()
+    for (const entry of relevantEntries) {
+      if (!entry.module_id) continue
+      const parsed = blobCache.get(`${entry.blob_sha}:${entry.extractor_version}`)
+      if (!parsed) continue
+      const cSet = tokensByMod.get(entry.module_id) ?? new Set<string>()
+      for (const tok of safeParseArray(parsed.contract_tokens_json).slice(0, 6)) cSet.add(tok)
+      for (const exp of safeParseArray(parsed.exports_json).slice(0, 4)) cSet.add(exp)
+      tokensByMod.set(entry.module_id, cSet)
+
+      const tSet = testTargetsByMod.get(entry.module_id) ?? new Set<string>()
+      for (const tt of safeParseArray(parsed.test_targets_json).slice(0, 4)) tSet.add(tt)
+      testTargetsByMod.set(entry.module_id, tSet)
+    }
+
+    const contractsByModuleId = new Map<string, { contracts: string[]; entrypoints: string[]; testTargets: string[] }>()
+    for (const m of modules) {
+      const entrypoints = safeParseArray(m.entrypoints_json).slice(0, 4)
+      const contracts = [...(tokensByMod.get(m.module_id) ?? new Set<string>())].slice(0, 6)
+      const testTargets = [...(testTargetsByMod.get(m.module_id) ?? new Set<string>())].slice(0, 4)
+      contractsByModuleId.set(m.module_id, { contracts, entrypoints, testTargets })
+    }
+
+    const artifacts = queryLivingArtifacts(roDb, { projectId })
+    const isScopedOrRootDoc = (relPath: string, owningModuleId: string | null): boolean => {
+      if (owningModuleId && affectedModuleIds.has(owningModuleId)) return true
+      const dir = path.posix.dirname(relPath.replaceAll("\\", "/"))
+      if (dir === "." || dir === "docs/agents") return true
+      return (
+        targetPaths.some((tp) => tp.startsWith(`${dir}/`)) ||
+        affectedRootPaths.some((rp) => rp !== "." && (rp.startsWith(dir) || dir.startsWith(rp)))
+      )
+    }
+
+    const constraints = artifacts
+      .filter(
+        (a) =>
+          (a.artifact_family === "constitution" || a.artifact_family === "domain_vocabulary") &&
+          a.lifecycle_status !== "archived" &&
+          isScopedOrRootDoc(a.rel_path, a.owning_module_id),
+      )
+      .slice(0, 6)
+      .map((a) => ({
+        rel_path: a.rel_path,
+        family: a.artifact_family,
+        verdict: a.fact_verdict,
+        summary: sanitizeHumanText(a.title || a.rel_path).slice(0, 90),
+      }))
+
+    const contradictionWarnings = artifacts
+      .filter((a) => a.fact_verdict === "CONTRADICTS_CODE")
+      .sort((a, b) => {
+        const aOwned = a.owning_module_id && affectedModuleIds.has(a.owning_module_id) ? 1 : 0
+        const bOwned = b.owning_module_id && affectedModuleIds.has(b.owning_module_id) ? 1 : 0
+        return bOwned - aOwned
+      })
+      .slice(0, 5)
+      .map((a) => ({
+        rel_path: a.rel_path,
+        verdict: a.fact_verdict,
+        summary: sanitizeHumanText(a.title || a.artifact_subtype).slice(0, 80),
+      }))
+
+    const edges = queryEcosystemEdges(roDb, { projectId })
+    const seenEdges = new Set<string>()
+    const crossModuleCallers: Array<{ from_module: string; to_module: string; edge_kind: string }> = []
+    for (const e of edges) {
+      if (e.edge_kind !== "imports" && e.edge_kind !== "contract_ref") continue
+      if (!affectedModuleIds.has(e.src_id) && !affectedModuleIds.has(e.dst_id)) continue
+      const fromMod = moduleById.get(e.src_id)?.root_path ?? e.src_id
+      const toMod = moduleById.get(e.dst_id)?.root_path ?? e.dst_id
+      const key = `${fromMod}->${toMod}:${e.edge_kind}`
+      if (seenEdges.has(key)) continue
+      seenEdges.add(key)
+      crossModuleCallers.push({ from_module: fromMod, to_module: toMod, edge_kind: e.edge_kind })
+      if (crossModuleCallers.length >= 8) break
+    }
+
+    return { contractsByModuleId, constraints, crossModuleCallers, contradictionWarnings }
+  } finally {
+    closeReadOnlyControlPlane(roDb)
+  }
+}
+
 export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: string): Promise<CliCommandOutcome> {
   const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
   const targetPaths = args.paths.length > 0 ? args.paths : args.positionals
@@ -400,6 +523,7 @@ export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: strin
   }
   const identity = inspectRepositoryGitIdentity(args.repo)
   const maxTokens = clampTokenBudget(args.maxTokens, IMPACT_TOKEN_CEILING)
+  const dbPath = path.join(homeDir, "control-plane.sqlite")
 
   const liveDaemon = await discoverDaemon({ homeDir })
   if (liveDaemon) {
@@ -409,7 +533,7 @@ export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: strin
       project_id: string
       target_paths?: string[]
       cochange_neighbors?: Array<{ source: string; neighbor: string; co_commits: number; probability: number }>
-      affected_modules?: Array<{ name: string; root_path: string; test_commands: string[] }>
+      affected_modules?: Array<{ module_id?: string; name: string; root_path: string; test_commands: string[] }>
       receipts?: Array<{ receipt_id: string; command: string; outcome: string; is_stale: number }>
       matching_patterns?: Array<{ pattern_id: string; category: string; fix_rule: string }>
       linked_docs?: Array<{ rel_path: string; kind: string; freshness: string }>
@@ -422,40 +546,85 @@ export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: strin
       },
       { homeDir },
     )
+    const daemonModules = res.affected_modules ?? []
+    const daemonModIds = new Set(daemonModules.map((m) => m.module_id).filter((id): id is string => Boolean(id)))
+    const engineA = collectEngineAImpactDetails(
+      dbPath,
+      identity.projectId,
+      res.target_paths ?? targetPaths,
+      daemonModIds,
+      daemonModules.map((m) => m.root_path),
+    )
+    const enrichedModules = daemonModules.map((m) => {
+      const extra = m.module_id ? engineA.contractsByModuleId.get(m.module_id) : undefined
+      return extra && extra.contracts.length > 0 ? { ...m, contracts: extra.contracts } : m
+    })
+    const filteredCochange = (res.cochange_neighbors ?? []).filter((c) => c.co_commits >= 2)
+    const enrichedRes: Record<string, unknown> = {
+      ...res,
+      affected_modules: enrichedModules,
+      cochange_neighbors: filteredCochange,
+      ...(engineA.constraints.length > 0 ? { constraints: engineA.constraints } : {}),
+      ...(engineA.crossModuleCallers.length > 0 ? { cross_module_callers: engineA.crossModuleCallers } : {}),
+      ...(engineA.contradictionWarnings.length > 0 ? { contradiction_warnings: engineA.contradictionWarnings } : {}),
+    }
     if (args.json) {
-      return { exitCode: 0, stdout: `${JSON.stringify(res)}\n`, stderr: "" }
+      const { json } = serializeBudgetedJson(enrichedRes, maxTokens, [
+        () => (engineA.constraints.length > 1 ? (engineA.constraints.pop(), true) : false),
+        () => (engineA.crossModuleCallers.length > 2 ? (engineA.crossModuleCallers.pop(), true) : false),
+        () => (filteredCochange.length > 2 ? (filteredCochange.pop(), true) : false),
+        () => (engineA.contradictionWarnings.length > 1 ? (engineA.contradictionWarnings.pop(), true) : false),
+      ])
+      return { exitCode: 0, stdout: json, stderr: "" }
     }
     const lines = [
       `Impact (${res.project_id ?? identity.projectId}): targets=${(res.target_paths ?? targetPaths).join(", ")}`,
-      ...(res.affected_modules ?? []).map((m) => `Module ${m.name} (${m.root_path}) tests=${m.test_commands.join("; ") || "none"}`),
-      ...(res.cochange_neighbors ?? []).map((c) => `Co-change: ${c.source} <-> ${c.neighbor} (${c.co_commits} commits, p=${c.probability})`),
+      ...enrichedModules.map((m) => `Module ${m.name} (${m.root_path}) tests=${m.test_commands.join("; ") || "none"}${"contracts" in m && Array.isArray(m.contracts) && m.contracts.length ? ` contracts=${m.contracts.join(", ")}` : ""}`),
+      ...engineA.constraints.map((c) => `Constraint ${c.rel_path} [${c.verdict}]: ${c.summary}`),
+      ...engineA.crossModuleCallers.map((e) => `Caller [${e.edge_kind}]: ${e.from_module} -> ${e.to_module}`),
+      ...filteredCochange.map((c) => `Co-change: ${c.source} <-> ${c.neighbor} (${c.co_commits} commits, p=${c.probability})`),
       ...(res.receipts ?? []).map((r) => `Receipt ${r.receipt_id}: ${r.command} [${r.is_stale === 1 ? "Outdated" : r.outcome}]`),
       ...(res.matching_patterns ?? []).map((p) => `Pattern ${p.pattern_id} (${p.category}): ${p.fix_rule}`),
+      ...engineA.contradictionWarnings.map((w) => `WARN ${w.verdict}: ${w.rel_path} (${w.summary})`),
       ...(res.linked_docs ?? []).map((d) => `Doc ${d.rel_path} [${d.kind}/${d.freshness}]`),
     ]
     const rendered = renderBudgetedText(lines, maxTokens)
     return { exitCode: 0, stdout: rendered.text, stderr: "" }
   }
 
-  const dbPath = path.join(homeDir, "control-plane.sqlite")
   const impact = queryImpactData(dbPath, {
     projectId: identity.projectId,
     canonicalRoot: identity.canonicalRoot,
     paths: targetPaths,
   })
+  const affectedModIds = new Set(impact.affectedModules.map((m) => m.module_id))
+  const engineA = collectEngineAImpactDetails(
+    dbPath,
+    identity.projectId,
+    impact.targetPaths,
+    affectedModIds,
+    impact.affectedModules.map((m) => m.root_path),
+  )
 
-  const cochangeNeighbors = impact.cochangeNeighbors.slice(0, 10).map((c) => ({
-    source: c.sourcePath,
-    neighbor: c.neighborPath,
-    co_commits: c.coCommits,
-    probability: Math.round(c.probability * 1000) / 1000,
-  }))
-  const affectedModules = impact.affectedModules.slice(0, 8).map((m) => ({
-    module_id: m.module_id,
-    name: m.name,
-    root_path: m.root_path,
-    test_commands: safeParseArray(m.test_commands_json),
-  }))
+  const cochangeNeighbors = impact.cochangeNeighbors
+    .filter((c) => c.coCommits >= 2)
+    .slice(0, 10)
+    .map((c) => ({
+      source: c.sourcePath,
+      neighbor: c.neighborPath,
+      co_commits: c.coCommits,
+      probability: Math.round(c.probability * 1000) / 1000,
+    }))
+  const affectedModules = impact.affectedModules.slice(0, 8).map((m) => {
+    const extra = engineA.contractsByModuleId.get(m.module_id)
+    return {
+      module_id: m.module_id,
+      name: m.name,
+      root_path: m.root_path,
+      test_commands: safeParseArray(m.test_commands_json),
+      ...(extra && extra.contracts.length > 0 ? { contracts: extra.contracts } : {}),
+    }
+  })
   const slicedReceipts = impact.receipts.slice(0, 6)
   let liveHead = identity.headSha
   let liveDirtyDigest: string | null = null
@@ -513,12 +682,18 @@ export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: strin
     receipts,
     matching_patterns: matchingPatterns,
     linked_docs: linkedDocs,
+    ...(engineA.constraints.length > 0 ? { constraints: engineA.constraints } : {}),
+    ...(engineA.crossModuleCallers.length > 0 ? { cross_module_callers: engineA.crossModuleCallers } : {}),
+    ...(engineA.contradictionWarnings.length > 0 ? { contradiction_warnings: engineA.contradictionWarnings } : {}),
   }
 
   if (args.json) {
     const { json } = serializeBudgetedJson(payload, maxTokens, [
       () => (linkedDocs.length > 1 ? (linkedDocs.pop(), true) : false),
+      () => (engineA.crossModuleCallers.length > 2 ? (engineA.crossModuleCallers.pop(), true) : false),
+      () => (engineA.constraints.length > 2 ? (engineA.constraints.pop(), true) : false),
       () => (cochangeNeighbors.length > 3 ? (cochangeNeighbors.pop(), true) : false),
+      () => (engineA.contradictionWarnings.length > 1 ? (engineA.contradictionWarnings.pop(), true) : false),
       () => (matchingPatterns.length > 2 ? (matchingPatterns.pop(), true) : false),
       () => (receipts.length > 2 ? (receipts.pop(), true) : false),
       () => (affectedModules.length > 2 ? (affectedModules.pop(), true) : false),
@@ -530,10 +705,13 @@ export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: strin
 
   const lines = [
     `Impact (${identity.projectId}): targets=${impact.targetPaths.join(", ")}`,
-    ...affectedModules.map((m) => `Module ${m.name} (${m.root_path}) tests=${m.test_commands.join("; ") || "none"}`),
+    ...affectedModules.map((m) => `Module ${m.name} (${m.root_path}) tests=${m.test_commands.join("; ") || "none"}${"contracts" in m && Array.isArray(m.contracts) && m.contracts.length ? ` contracts=${m.contracts.join(", ")}` : ""}`),
+    ...engineA.constraints.map((c) => `Constraint ${c.rel_path} [${c.verdict}]: ${c.summary}`),
+    ...engineA.crossModuleCallers.map((e) => `Caller [${e.edge_kind}]: ${e.from_module} -> ${e.to_module}`),
     ...cochangeNeighbors.map((c) => `Co-change: ${c.source} <-> ${c.neighbor} (${c.co_commits} commits, p=${c.probability})`),
     ...receipts.map((r) => `Receipt ${r.receipt_id}: ${r.command} [${r.is_stale === 1 ? "Outdated" : r.outcome}]`),
     ...matchingPatterns.map((p) => `Pattern ${p.pattern_id} (${p.category}): ${p.fix_rule}`),
+    ...engineA.contradictionWarnings.map((w) => `WARN ${w.verdict}: ${w.rel_path} (${w.summary})`),
     ...linkedDocs.map((d) => `Doc ${d.rel_path} [${d.kind}/${d.freshness}]`),
   ]
   const rendered = renderBudgetedText(lines, maxTokens)
