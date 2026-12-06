@@ -15,7 +15,7 @@ says **where** it lives and **what** it is called. For harness discovery,
 | Authoritative UI spec | `.planning/UI-SPEC.md` | `UI-SPEC-E3-01` |
 | Ticket graph | `.planning/phases/<slug>/TICKET-INDEX.md` | — |
 | Ticket | `.planning/phases/<slug>/tickets/<ID>.md` | `<PREFIX>-<NN>`, prefix per phase (`E31`, `E32`, `E33`) |
-| Gap / bug / refactor plan | `.planning/phases/<slug>/plans/<NN>-<slug>.md` | `<PREFIX>-P<NN>` |
+| Gap / bug / refactor plan | `.planning/phases/<slug>/PLAN.md` (or `plans/<NN>-<slug>.md`) | `PLAN-E33-STAB-01` (`desktop-control-center-autosplit-and-cutover/PLAN.md`), `<PREFIX>-P<NN>` |
 | UAT record | `.planning/phases/<slug>/UAT.md` | — |
 | Reviews / evidence | `.planning/reviews/`, `.planning/phases/<slug>/reviews/`, `.audit/` | `SPEC-REVIEW-E3.md`, etc. |
 | Research & prototypes | `.planning/research/INDEX.md` & `prototype/` | `RF-SUB-01..10` |
@@ -27,9 +27,9 @@ says **where** it lives and **what** it is called. For harness discovery,
 | Phase / Epic | Slug | Prefix | Status |
 |---|---|---|---|
 | `E3.0` | `wave-0-kv-cache-valve-protection` | — | `done` (`9995c7d`) |
-| `E3.1` | `repo-git-first-core-and-zero-yaml-intel` | `E31` | `planned` (Wave 1, `VS-1`) |
-| `E3.2` | `cross-harness-observers-mcp-and-receipts` | `E32` | `planned` (Wave 2, `VS-2`/`VS-3`) |
-| `E3.3` | `desktop-control-center-autosplit-and-cutover` | `E33` | `planned` (Wave 3, `VS-4`) |
+| `E3.1` | `repo-git-first-core-and-zero-yaml-intel` | `E31` | `engineering_verified` / `uat_pending` (Wave 1, `VS-1`) |
+| `E3.2` | `cross-harness-observers-mcp-and-receipts` | `E32` | `engineering_verified` / `uat_pending` (Wave 2, `VS-2`/`VS-3`) |
+| `E3.3` | `desktop-control-center-autosplit-and-cutover` | `E33` | `engineering_verified` / `uat_pending` (Wave 3, `VS-4`; stabilized via `PLAN-E33-STAB-01`) |
 | `E2.0..E2.5` | `core-stabilization-and-steward-coexistence` .. `hybrid-daemon-rrf-recall-and-tier2-harnesses` | `CTL0`–`CTL5` | `superseded` (`17/17` `engineering_verified`, `archive/e2-baseline` `e00d212`) |
 | `E1.1..E1.3` | `trajectory-working-memory`, `codebase-structural-graph`, `viewport-synthesis-compaction` | `TWM`, `CSG`, `VSC` | `superseded` (`DEC-06`) |
 

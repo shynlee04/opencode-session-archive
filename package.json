@@ -1,7 +1,7 @@
 {
   "name": "hivemind-substrate",
   "version": "0.2.0-beta.1",
-  "description": "Cross-agent-harness, four-layer context-management and trajectory orchestration control plane (OpenCode V2 plugin, Human Coordination Cockpit, and hybrid local daemon).",
+  "description": "Repo/Git-first, multi-project Trajectory Control Plane and OpenCode Desktop Control Center (`hivemind` CLI, loopback MCP daemon, and OpenCode V2 plugin).",
   "license": "MIT",
   "author": "shynlee04",
   "type": "module",
@@ -35,7 +35,6 @@
     "local-build": "node scripts/local-build.mjs",
     "test": "bun test test/",
     "test:prototypes": "bun test prototype/human-cockpit/ prototype/agent-intel-daemon/verify.test.ts",
-    "test:external": "SUBSTRATE_EXTERNAL=1 bun test test/",
     "test:all": "bun test test/ prototype/human-cockpit/ prototype/agent-intel-daemon/verify.test.ts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.gui.json --noEmit",
     "lint:boundaries": "node ./node_modules/.bin/depcruise --config .dependency-cruiser.cjs src packages index.ts test",
@@ -48,26 +47,31 @@
   "keywords": [
     "opencode",
     "opencode-plugin",
-    "context-substrate",
-    "session-archive",
-    "context-prune",
-    "compaction-continuity",
-    "repomap"
+    "mcp",
+    "control-plane",
+    "git-intel",
+    "acp",
+    "trajectories",
+    "hivemind"
   ],
   "dependencies": {
     "jsonc-parser": "^3.3.1"
   },
   "peerDependencies": {
     "@opencode/plugin": ">=2.4.0 <3",
-    "@opencode/theme": ">=2.4.0 <3",
+    "effect": ">=4.0.0 <5",
     "solid-js": ">=1.9.0"
+  },
+  "peerDependenciesMeta": {
+    "effect": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@babel/core": "7.29.7",
     "@babel/preset-typescript": "7.27.1",
     "@opencode/client": "2.4.4",
     "@opencode/plugin": "2.4.4",
-    "@opencode/theme": "2.4.4",
     "babel-preset-solid": "1.9.16",
     "bun-types": "1.4.5",
     "dependency-cruiser": "18.9.0",
