@@ -349,18 +349,25 @@ export async function executeOrientTool(
   }
 
   const bounded = serializeBoundedPayload(payload, maxTokens, [
-    () => (tunnels.length > 0 ? (tunnels.pop(), true) : false),
+    () => {
+      if (tunnels.length > 0) {
+        tunnels.pop()
+        if (tunnels.length === 0) delete payload.tunnels
+        return true
+      }
+      return false
+    },
     () => (relevantSessions.length > 0 ? (relevantSessions.pop(), true) : false),
     () => (rejectedClaims.length > 0 ? (rejectedClaims.pop(), true) : false),
     () => (recentCommits.length > 0 ? (recentCommits.pop(), true) : false),
-    () => (overlappingDeliverables.length > 1 ? (overlappingDeliverables.pop(), true) : false),
-    () => (matchedArtifacts.length > 1 ? (matchedArtifacts.pop(), true) : false),
-    () => (pitfalls.length > 1 ? (pitfalls.pop(), true) : false),
-    () => (contracts.length > 1 ? (contracts.pop(), true) : false),
-    () => (overlappingDeliverables.length > 0 ? (overlappingDeliverables.pop(), true) : false),
-    () => (matchedArtifacts.length > 0 ? (matchedArtifacts.pop(), true) : false),
-    () => (pitfalls.length > 0 ? (pitfalls.pop(), true) : false),
-    () => (contracts.length > 0 ? (contracts.pop(), true) : false),
+    () => (mode === "subagent" && overlappingDeliverables.length > 1 ? (overlappingDeliverables.pop(), true) : false),
+    () => (mode === "subagent" && matchedArtifacts.length > 1 ? (matchedArtifacts.pop(), true) : false),
+    () => (mode === "subagent" && pitfalls.length > 1 ? (pitfalls.pop(), true) : false),
+    () => (mode === "subagent" && contracts.length > 1 ? (contracts.pop(), true) : false),
+    () => (mode === "subagent" && overlappingDeliverables.length > 0 ? (overlappingDeliverables.pop(), true) : false),
+    () => (mode === "subagent" && matchedArtifacts.length > 0 ? (matchedArtifacts.pop(), true) : false),
+    () => (mode === "subagent" && pitfalls.length > 0 ? (pitfalls.pop(), true) : false),
+    () => (mode === "subagent" && contracts.length > 0 ? (contracts.pop(), true) : false),
     () => (activeWorkUnits.length > 1 ? (activeWorkUnits.pop(), true) : false),
     () => (recentRuns.length > 3 ? (recentRuns.pop(), true) : false),
     () => {

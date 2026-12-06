@@ -3327,6 +3327,164 @@ describe("E44-02 Local Embedder, Dual Tunnels, Dual-Mode Warm-Up & 4-Tool MCP", 
       checkpointAndClose(pollerDb)
     }
   })
+
+  test("4. regression: main-mode hivemind_orient with >= 3 modules and > 500-token pre-shrink payload shrinks cleanly without 29-token emergency collapse", async () => {
+    const homeDir = makeTempDir("hm-e44-orient-main-reg-")
+    const { repoDir, headSha } = createTempGitRepo("hm-reg-main-repo-")
+    for (const modName of ["core", "store", "daemon", "cli"]) {
+      mkdirSync(path.join(repoDir, "src", modName), { recursive: true })
+      writeFileSync(path.join(repoDir, "src", modName, "index.ts"), `export const ${modName}Mod = "${modName}"\n`, "utf8")
+    }
+    runGit(repoDir, ["add", "."])
+    runGit(repoDir, ["commit", "-m", "feat: add four modules for main-mode orient shrink regression test"])
+
+    const daemon = await startControlPlaneDaemon({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      installSignalHandlers: false,
+      pollIntervalMs: 60_000,
+      opencodeDbPath: path.join(homeDir, "missing-oc.db"),
+      geminiDirs: [],
+      stewardAccountsDir: path.join(homeDir, "missing-steward"),
+      t3DbPath: path.join(homeDir, "missing-t3.sqlite"),
+    })
+    activeDaemons.push(daemon)
+
+    const init = await callMcpTool<{ ok: boolean; project_id: string }>(
+      "hivemind_orient",
+      { repo: repoDir, mode: "main" },
+      { homeDir },
+    )
+    expect(init.ok).toBe(true)
+
+    const cpDb = openControlPlaneStore(path.join(homeDir, "control-plane.sqlite"))
+    try {
+      const now = Date.now()
+      const moduleIds: string[] = []
+      for (const modName of ["core", "store", "daemon", "cli"]) {
+        const existingMod = cpDb
+          .query("SELECT module_id FROM module_node WHERE project_id = ? AND root_path = ? LIMIT 1")
+          .get(init.project_id, `src/${modName}`) as { module_id: string } | null
+        const moduleId = existingMod?.module_id ?? `mod_reg_${modName}`
+        moduleIds.push(moduleId)
+        upsertModuleNode(cpDb, {
+          module_id: moduleId,
+          project_id: init.project_id,
+          name: modName,
+          root_path: `src/${modName}`,
+          kind: "domain",
+          language_primary: "typescript",
+          manifest_path: null,
+          entrypoints_json: JSON.stringify([`src/${modName}/index.ts`]),
+          test_commands_json: JSON.stringify([`bun test test/${modName}.test.ts`]),
+          owner_hint: null,
+          loc_approx: 200,
+          source: "deterministic",
+          updated_commit_sha: headSha,
+          updated_at: now,
+        })
+      }
+      upsertWorkstream(cpDb, {
+        workstream_id: "ws_reg_main",
+        project_id: init.project_id,
+        parent_workstream_id: null,
+        slug: "reg-main-shrink",
+        title: "Main Mode Orient Shrink Regression Workstream With Detailed Summary Context",
+        kind: "feature",
+        external_ref: null,
+        current_stage: "implement",
+        status: "active",
+        assignment_state: "confirmed",
+        candidate_workstream_ids_json: "[]",
+        branch: "main",
+        base_commit_sha: headSha,
+        latest_commit_sha: headSha,
+        target_modules_json: JSON.stringify(moduleIds.slice(0, 3)),
+        staleness_verdict: "VALID",
+        conflict_state: "NONE",
+        started_at: now - 10_000,
+        ended_at: null,
+        duration_ms: 0,
+        last_active_at: now,
+        updated_at: now,
+      })
+      for (let i = 1; i <= 3; i += 1) {
+        upsertExecutionRun(cpDb, {
+          run_id: `run_reg_main_${i}`,
+          project_id: init.project_id,
+          work_unit_id: "ws_reg_main",
+          root_run_id: `run_reg_main_${i}`,
+          parent_run_id: null,
+          supersedes_run_id: null,
+          depth: 0,
+          harness: "opencode",
+          driver: "opencode_db",
+          mode: "interactive",
+          role: "orchestrator",
+          model_ref: null,
+          worktree_id: null,
+          title: `Regression Main Orient Run ${i} Checking Payload Budget`,
+          status: i === 1 ? "running" : "completed",
+          native_uri: `opencode://session/ses_reg_${i}`,
+          start_head_sha: headSha,
+          last_head_sha: headSha,
+          step_count: 4,
+          tok_in: 1000,
+          tok_cache_read: 500,
+          tok_out: 300,
+          started_at: now - i * 2_000,
+          last_active_at: now - i * 100,
+        })
+      }
+      upsertTurnAnchor(cpDb, {
+        turn_id: "turn_reg_main_1",
+        run_id: "run_reg_main_1",
+        project_id: init.project_id,
+        workflow_loop_id: null,
+        turn_seq: 1,
+        pivot_kind: "reject",
+        intent_class: "slice_implementation",
+        intent_summary: "Verify main mode orient does not mutate unattached subagent contracts",
+        rejected_claims_json: JSON.stringify([
+          "Rejected approach 1: unguarded subagent array pop inside main mode serializeBoundedPayload",
+          "Rejected approach 2: emergency 29-token collapse dropping summary_markdown and recent_runs",
+          "Rejected approach 3: duplicating redundant arrays when summary_markdown already renders them",
+        ]),
+        attachment_refs_json: "[]",
+        assistant_outcome_summary: "Guarded subagent shrink steps",
+        started_at: now - 500,
+        ended_at: now,
+        duration_ms: 500,
+      })
+    } finally {
+      checkpointAndClose(cpDb)
+    }
+
+    const orientMain = await callMcpTool<{
+      ok: boolean
+      mode: string
+      project_id: string
+      summary_markdown?: string
+      recent_runs?: Array<{ run_id: string }>
+      active_work_units?: Array<{ id: string }>
+      contracts?: unknown
+      truncated: boolean
+      token_estimate: number
+    }>("hivemind_orient", { repo: repoDir, mode: "main" }, { homeDir })
+
+    expect(orientMain.ok).toBe(true)
+    expect(orientMain.mode).toBe("main")
+    expect(orientMain.contracts).toBeUndefined()
+    expect(typeof orientMain.summary_markdown).toBe("string")
+    expect(orientMain.summary_markdown!.length).toBeGreaterThan(20)
+    expect(Array.isArray(orientMain.recent_runs)).toBe(true)
+    expect(orientMain.recent_runs!.length).toBeGreaterThanOrEqual(1)
+    expect(Array.isArray(orientMain.active_work_units)).toBe(true)
+    expect(orientMain.active_work_units!.some((wu) => wu.id === "ws_reg_main")).toBe(true)
+    expect(orientMain.token_estimate).toBeGreaterThan(60)
+    expect(orientMain.token_estimate).toBeLessThanOrEqual(500)
+  })
 })
 
 describe("Daemon scale & /health responsiveness under 10-project / 3,000+ run backfill", () => {
