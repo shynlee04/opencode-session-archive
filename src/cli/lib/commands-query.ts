@@ -1,10 +1,12 @@
 import { existsSync } from "node:fs"
 import path from "node:path"
 import {
+  NotAGitRepoError,
   ValidationError,
   formatFreshnessPillHuman,
   formatReceiptBadgeHuman,
   sanitizeHumanText,
+  type PalaceHall,
 } from "../../core/index.ts"
 import {
   computeDirtyTreeDigest,
@@ -14,14 +16,13 @@ import {
 import {
   checkpointAndClose,
   openControlPlaneStore,
-  propagateEcosystemStaleness,
   resolveHivemindHome,
-  runImmediate,
 } from "../../store/index.ts"
 import {
   closeReadOnlyControlPlane,
   evaluateProjectRunsStaleness,
   openReadOnlyControlPlane,
+  openReadOnlyVectorPalace,
   queryBlobParseCacheBatch,
   queryEcosystemEdges,
   queryGraphInspect,
@@ -31,18 +32,38 @@ import {
   queryOrientData,
   queryWorktreeFileEntries,
 } from "../../store/readonly.ts"
-import { callMcpTool, discoverDaemon, fetchDaemonApi } from "../../daemon/client.ts"
+import { callMcpTool, discoverDaemon } from "../../daemon/client.ts"
+import {
+  craftSessionWarmupAsync,
+  createLocalEmbedder,
+  runHybridPalaceSearch,
+} from "../../daemon/index.ts"
 import { refreshProjectViews } from "./commands-init.ts"
 import type { ParsedCliArgs } from "./parse.ts"
 import {
   IMPACT_TOKEN_CEILING,
   ORIENT_TOKEN_CEILING,
+  SEARCH_TOKEN_CEILING,
   TRAVERSE_TOKEN_CEILING,
+  WARMUP_MAIN_TOKEN_CEILING,
+  WARMUP_SUBAGENT_TOKEN_CEILING,
   clampTokenBudget,
+  formatImpactOutputLines,
   renderBudgetedText,
   serializeBudgetedJson,
   type CliCommandOutcome,
 } from "./render.ts"
+
+const VALID_PALACE_HALLS: ReadonlySet<string> = new Set<PalaceHall>([
+  "code_contracts",
+  "living_artifacts",
+  "glossary_terms",
+  "loops_gates",
+  "turns_intents",
+  "deliverables",
+  "commits_trailers",
+  "decisions_patterns",
+])
 
 function safeParseArray(raw: string): string[] {
   try {
@@ -115,6 +136,9 @@ export async function runOrientCommand(args: ParsedCliArgs, homeDirInput?: strin
       "hivemind_orient",
       {
         repo: identity.canonicalRoot,
+        ...(args.mode ? { mode: args.mode } : {}),
+        ...(args.role ? { role: args.role } : {}),
+        ...(args.hint ? { prompt_hint: args.hint } : {}),
         ...(args.runId ? { run_id: args.runId } : {}),
         ...(args.paths.length > 0 ? { paths: args.paths } : {}),
         max_tokens: maxTokens,
@@ -124,9 +148,14 @@ export async function runOrientCommand(args: ParsedCliArgs, homeDirInput?: strin
     if (args.json) {
       return { exitCode: 0, stdout: `${JSON.stringify(res)}\n`, stderr: "" }
     }
+    const summaryMd = (res as { summary_markdown?: string }).summary_markdown
+    if (summaryMd) {
+      const rendered = renderBudgetedText([summaryMd], maxTokens)
+      return { exitCode: 0, stdout: rendered.text, stderr: "" }
+    }
     const lines = [
       `Orient: ${res.repo ?? identity.name} (${res.project_id ?? identity.projectId}) | branch=${res.branch ?? identity.defaultBranch} | HEAD=${res.head_sha ?? "unborn"} | bootstrapped=${Boolean(res.bootstrapped)}`,
-      `Verification: ${res.receipt ?? "No receipt"} | Modules: ${res.counts?.modules ?? 0} | Docs: ${res.counts?.docs ?? 0} | Deltas: ${res.counts?.deltas ?? 0}`,
+      `Verification: ${res.receipt ?? "No receipt"} | Modules: ${res.counts?.modules ?? 0} | Docs: ${(res.counts as { artifacts?: number; docs?: number } | undefined)?.artifacts ?? res.counts?.docs ?? 0} | Deltas: ${res.counts?.deltas ?? 0}`,
       ...(res.sibling_overlap_alert ? [`Alert: ${res.sibling_overlap_alert}`] : []),
       ...(res.active_work_units ?? []).map((wu) => `WU [${wu.status}] ${wu.id}: ${wu.title}`),
       ...(res.recent_commits ?? []).map((c) => `Commit ${c.sha} [${c.sector}/${c.harness}]: ${c.summary}`),
@@ -582,34 +611,31 @@ export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: strin
       affected_modules?: Array<{ module_id?: string; name: string; root_path: string; test_commands: string[] }>
       receipts?: Array<{ receipt_id: string; command: string; outcome: string; is_stale: number }>
       matching_patterns?: Array<{ pattern_id: string; category: string; fix_rule: string }>
+      linked_artifacts?: Array<{ rel_path: string; family?: string; fact_verdict?: string }>
       linked_docs?: Array<{ rel_path: string; kind: string; freshness: string }>
     }>(
-      "hivemind_impact",
-      {
-        repo: identity.canonicalRoot,
-        paths: targetPaths,
-        max_tokens: maxTokens,
-      },
+      "hivemind_traverse",
+      { repo: identity.canonicalRoot, mode: "impact", paths: targetPaths, max_tokens: maxTokens },
       { homeDir },
     )
     const daemonModules = res.affected_modules ?? []
     const daemonModIds = new Set(daemonModules.map((m) => m.module_id).filter((id): id is string => Boolean(id)))
-    const engineA = collectEngineAImpactDetails(
-      dbPath,
-      identity.projectId,
-      res.target_paths ?? targetPaths,
-      daemonModIds,
-      daemonModules.map((m) => m.root_path),
-    )
+    const engineA = collectEngineAImpactDetails(dbPath, identity.projectId, res.target_paths ?? targetPaths, daemonModIds, daemonModules.map((m) => m.root_path))
     const enrichedModules = daemonModules.map((m) => {
       const extra = m.module_id ? engineA.contractsByModuleId.get(m.module_id) : undefined
       return extra && extra.contracts.length > 0 ? { ...m, contracts: extra.contracts } : m
     })
     const filteredCochange = (res.cochange_neighbors ?? []).filter((c) => c.co_commits >= 2)
+    const linkedDocs = res.linked_docs ?? (res.linked_artifacts ?? []).map((a) => ({
+      rel_path: a.rel_path,
+      kind: a.family ?? "living_artifact",
+      freshness: a.fact_verdict ?? "GROUNDED",
+    }))
     const enrichedRes: Record<string, unknown> = {
       ...res,
       affected_modules: enrichedModules,
       cochange_neighbors: filteredCochange,
+      linked_docs: linkedDocs,
       ...(engineA.constraints.length > 0 ? { constraints: engineA.constraints } : {}),
       ...(engineA.crossModuleCallers.length > 0 ? { cross_module_callers: engineA.crossModuleCallers } : {}),
       ...(engineA.contradictionWarnings.length > 0 ? { contradiction_warnings: engineA.contradictionWarnings } : {}),
@@ -623,44 +649,29 @@ export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: strin
       ])
       return { exitCode: 0, stdout: json, stderr: "" }
     }
-    const lines = [
-      `Impact (${res.project_id ?? identity.projectId}): targets=${(res.target_paths ?? targetPaths).join(", ")}`,
-      ...enrichedModules.map((m) => `Module ${m.name} (${m.root_path}) tests=${m.test_commands.join("; ") || "none"}${"contracts" in m && Array.isArray(m.contracts) && m.contracts.length ? ` contracts=${m.contracts.join(", ")}` : ""}`),
-      ...engineA.constraints.map((c) => `Constraint ${c.rel_path} [${c.verdict}]: ${c.summary}`),
-      ...engineA.crossModuleCallers.map((e) => `Caller [${e.edge_kind}]: ${e.from_module} -> ${e.to_module}`),
-      ...filteredCochange.map((c) => `Co-change: ${c.source} <-> ${c.neighbor} (${c.co_commits} commits, p=${c.probability})`),
-      ...(res.receipts ?? []).map((r) => `Receipt ${r.receipt_id}: ${r.command} [${r.is_stale === 1 ? "Outdated" : r.outcome}]`),
-      ...(res.matching_patterns ?? []).map((p) => `Pattern ${p.pattern_id} (${p.category}): ${p.fix_rule}`),
-      ...engineA.contradictionWarnings.map((w) => `WARN ${w.verdict}: ${w.rel_path} (${w.summary})`),
-      ...(res.linked_docs ?? []).map((d) => `Doc ${d.rel_path} [${d.kind}/${d.freshness}]`),
-    ]
-    const rendered = renderBudgetedText(lines, maxTokens)
-    return { exitCode: 0, stdout: rendered.text, stderr: "" }
+    const lines = formatImpactOutputLines({
+      projectId: res.project_id ?? identity.projectId,
+      targetPaths: res.target_paths ?? targetPaths,
+      modules: enrichedModules,
+      constraints: engineA.constraints,
+      callers: engineA.crossModuleCallers,
+      cochange: filteredCochange,
+      receipts: res.receipts ?? [],
+      patterns: res.matching_patterns ?? [],
+      warnings: engineA.contradictionWarnings,
+      docs: linkedDocs,
+    })
+    return { exitCode: 0, stdout: renderBudgetedText(lines, maxTokens).text, stderr: "" }
   }
 
-  const impact = queryImpactData(dbPath, {
-    projectId: identity.projectId,
-    canonicalRoot: identity.canonicalRoot,
-    paths: targetPaths,
-  })
+  const impact = queryImpactData(dbPath, { projectId: identity.projectId, canonicalRoot: identity.canonicalRoot, paths: targetPaths })
   const affectedModIds = new Set(impact.affectedModules.map((m) => m.module_id))
-  const engineA = collectEngineAImpactDetails(
-    dbPath,
-    identity.projectId,
-    impact.targetPaths,
-    affectedModIds,
-    impact.affectedModules.map((m) => m.root_path),
-  )
+  const engineA = collectEngineAImpactDetails(dbPath, identity.projectId, impact.targetPaths, affectedModIds, impact.affectedModules.map((m) => m.root_path))
 
   const cochangeNeighbors = impact.cochangeNeighbors
     .filter((c) => c.coCommits >= 2)
     .slice(0, 10)
-    .map((c) => ({
-      source: c.sourcePath,
-      neighbor: c.neighborPath,
-      co_commits: c.coCommits,
-      probability: Math.round(c.probability * 1000) / 1000,
-    }))
+    .map((c) => ({ source: c.sourcePath, neighbor: c.neighborPath, co_commits: c.coCommits, probability: Math.round(c.probability * 1000) / 1000 }))
   const affectedModules = impact.affectedModules.slice(0, 8).map((m) => {
     const extra = engineA.contractsByModuleId.get(m.module_id)
     return {
@@ -675,11 +686,7 @@ export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: strin
   let liveHead = identity.headSha
   let liveDirtyDigest: string | null = null
   const needsLiveDigestCheck = slicedReceipts.some(
-    (r) =>
-      r.is_stale === 0 &&
-      r.exit_code === 0 &&
-      r.outcome === "pass" &&
-      (!liveHead || r.git_head_sha === liveHead),
+    (r) => r.is_stale === 0 && r.exit_code === 0 && r.outcome === "pass" && (!liveHead || r.git_head_sha === liveHead),
   )
   if (needsLiveDigestCheck && existsSync(identity.canonicalRoot)) {
     try {
@@ -692,31 +699,22 @@ export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: strin
   }
   const receipts = slicedReceipts.map((r) => {
     let effectiveStale: 0 | 1 = r.is_stale
-    if (effectiveStale === 0 && r.exit_code === 0 && r.outcome === "pass") {
-      if (
-        (liveHead && r.git_head_sha !== liveHead) ||
-        (liveDirtyDigest !== null && r.dirty_tree_digest !== liveDirtyDigest)
-      ) {
-        effectiveStale = 1
-      }
+    if (
+      effectiveStale === 0 &&
+      r.exit_code === 0 &&
+      r.outcome === "pass" &&
+      ((liveHead && r.git_head_sha !== liveHead) || (liveDirtyDigest !== null && r.dirty_tree_digest !== liveDirtyDigest))
+    ) {
+      effectiveStale = 1
     }
-    return {
-      receipt_id: r.receipt_id,
-      command: r.command,
-      outcome: r.outcome,
-      is_stale: effectiveStale,
-    }
+    return { receipt_id: r.receipt_id, command: r.command, outcome: r.outcome, is_stale: effectiveStale }
   })
   const matchingPatterns = impact.matchingPatterns.slice(0, 6).map((p) => ({
     pattern_id: p.pattern_id,
     category: p.category,
     fix_rule: sanitizeHumanText(p.fix_rule).slice(0, 90),
   }))
-  const linkedDocs = impact.linkedDocs.slice(0, 6).map((d) => ({
-    rel_path: d.rel_path,
-    kind: d.inferred_kind,
-    freshness: d.freshness_state,
-  }))
+  const linkedDocs = impact.linkedDocs.slice(0, 6).map((d) => ({ rel_path: d.rel_path, kind: d.inferred_kind, freshness: d.freshness_state }))
 
   const payload: Record<string, unknown> = {
     ok: true,
@@ -749,141 +747,233 @@ export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: strin
     return { exitCode: 0, stdout: json, stderr: "" }
   }
 
-  const lines = [
-    `Impact (${identity.projectId}): targets=${impact.targetPaths.join(", ")}`,
-    ...affectedModules.map((m) => `Module ${m.name} (${m.root_path}) tests=${m.test_commands.join("; ") || "none"}${"contracts" in m && Array.isArray(m.contracts) && m.contracts.length ? ` contracts=${m.contracts.join(", ")}` : ""}`),
-    ...engineA.constraints.map((c) => `Constraint ${c.rel_path} [${c.verdict}]: ${c.summary}`),
-    ...engineA.crossModuleCallers.map((e) => `Caller [${e.edge_kind}]: ${e.from_module} -> ${e.to_module}`),
-    ...cochangeNeighbors.map((c) => `Co-change: ${c.source} <-> ${c.neighbor} (${c.co_commits} commits, p=${c.probability})`),
-    ...receipts.map((r) => `Receipt ${r.receipt_id}: ${r.command} [${r.is_stale === 1 ? "Outdated" : r.outcome}]`),
-    ...matchingPatterns.map((p) => `Pattern ${p.pattern_id} (${p.category}): ${p.fix_rule}`),
-    ...engineA.contradictionWarnings.map((w) => `WARN ${w.verdict}: ${w.rel_path} (${w.summary})`),
-    ...linkedDocs.map((d) => `Doc ${d.rel_path} [${d.kind}/${d.freshness}]`),
-  ]
-  const rendered = renderBudgetedText(lines, maxTokens)
-  return { exitCode: 0, stdout: rendered.text, stderr: "" }
+  const lines = formatImpactOutputLines({
+    projectId: identity.projectId,
+    targetPaths: impact.targetPaths,
+    modules: affectedModules,
+    constraints: engineA.constraints,
+    callers: engineA.crossModuleCallers,
+    cochange: cochangeNeighbors,
+    receipts,
+    patterns: matchingPatterns,
+    warnings: engineA.contradictionWarnings,
+    docs: linkedDocs,
+  })
+  return { exitCode: 0, stdout: renderBudgetedText(lines, maxTokens).text, stderr: "" }
 }
 
-export async function runWorkstreamCommand(args: ParsedCliArgs, homeDirInput?: string): Promise<CliCommandOutcome> {
+export async function runSearchCommand(args: ParsedCliArgs, homeDirInput?: string): Promise<CliCommandOutcome> {
   const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
-  const subcommand = args.positionals[0]?.trim().toLowerCase() ?? ""
-  if (subcommand !== "reassign") {
-    throw new ValidationError(
-      `Unsupported workstream subcommand "${subcommand || "(none)"}". Expected: hivemind workstream reassign --run <id> --workstream <id>`,
-      "workstream",
-    )
+  const query = (args.query ?? args.positionals.join(" ")).trim()
+  if (!query) throw new ValidationError("search requires a non-empty query", "query")
+
+  const hallRaw = args.hall?.trim()
+  if (hallRaw && !VALID_PALACE_HALLS.has(hallRaw)) {
+    throw new ValidationError(`Invalid PalaceHall "${hallRaw}"`, "--hall")
   }
-  const runId = args.runId?.trim() ?? ""
-  const workstreamId = (args.workstreamId ?? args.workUnitId)?.trim() ?? ""
-  if (!runId || !workstreamId) {
-    throw new ValidationError("workstream reassign requires --run <id> and --workstream <id>", "workstream")
+  const hall = hallRaw as PalaceHall | undefined
+  const limit = Math.max(1, Math.min(50, args.limit ?? 10))
+  const maxTokens = clampTokenBudget(args.maxTokens, SEARCH_TOKEN_CEILING)
+  const explicitWing = args.wing?.trim() || undefined
+
+  let repoRoot: string | undefined
+  let activeWingId = explicitWing
+  if (!explicitWing) {
+    if (args.repoSpecified || args.repo !== ".") {
+      const id = inspectRepositoryGitIdentity(args.repo)
+      repoRoot = id.canonicalRoot
+      activeWingId = id.projectId
+    } else {
+      try {
+        const id = inspectRepositoryGitIdentity(".")
+        repoRoot = id.canonicalRoot
+        activeWingId = id.projectId
+      } catch (err) {
+        if (!(err instanceof NotAGitRepoError)) throw err
+      }
+    }
   }
-  const identity = inspectRepositoryGitIdentity(args.repo)
+
+  const formatSearchText = (res: { mode: string; total_hits: number; hits: ReadonlyArray<{ id: string; kind: string; title: string; snippet: string; score: number; badges?: readonly string[] }> }) =>
+    renderBudgetedText(
+      [
+        `Search (${res.mode}, hits=${res.total_hits}): ${query}`,
+        ...res.hits.map((h) => `- [${h.kind}] ${h.id} (score=${h.score}${h.badges?.length ? `, ${h.badges.join("|")}` : ""}): ${h.title} — ${h.snippet}`),
+      ],
+      maxTokens,
+    ).text
+
   const liveDaemon = await discoverDaemon({ homeDir })
   if (liveDaemon) {
-    const res = await fetchDaemonApi<{
+    const res = await callMcpTool<{
       ok: boolean
-      project_id: string
-      run_id: string
-      workstream_id: string
-      canonical_namespace: string
-      assignment_state: string
-      updated_loops: number
-      updated_commits: number
-      updated_receipts: number
-    }>("/api/workstreams/reassign", {
-      homeDir,
-      method: "POST",
-      body: {
-        repo: identity.canonicalRoot,
-        project_id: identity.projectId,
-        run_id: runId,
-        workstream_id: workstreamId,
+      mode: string
+      total_hits: number
+      hits: Array<{ id: string; kind: string; title: string; snippet: string; score: number; badges?: readonly string[] }>
+    }>(
+      "hivemind_search",
+      {
+        query,
+        ...(repoRoot ? { repo: repoRoot } : {}),
+        ...(explicitWing ? { wing_project_id: explicitWing } : {}),
+        ...(args.room ? { room_id: args.room } : {}),
+        ...(hall ? { hall } : {}),
+        ...(args.includeHistory ? { include_history: true } : {}),
+        limit,
+        max_tokens: maxTokens,
       },
-    })
-    if (args.json) return { exitCode: 0, stdout: `${JSON.stringify(res)}\n`, stderr: "" }
+      { homeDir },
+    )
     return {
       exitCode: 0,
-      stdout: `Reassigned ${res.run_id} -> ${res.workstream_id} (${res.canonical_namespace}) [loops=${res.updated_loops}, commits=${res.updated_commits}]\n`,
+      stdout: args.json ? `${JSON.stringify(res)}\n` : formatSearchText(res),
       stderr: "",
     }
   }
 
-  const db = openControlPlaneStore({ homeDir })
+  const roDb = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))
+  const roVecDb = openReadOnlyVectorPalace(path.join(homeDir, "vectors.sqlite"))
   try {
-    const runRow = db
-      .query("SELECT run_id, root_run_id FROM execution_run WHERE run_id = ? AND project_id = ?")
-      .get(runId, identity.projectId) as { run_id: string; root_run_id: string | null } | null
-    if (!runRow) throw new ValidationError(`Unknown run_id "${runId}" for project ${identity.projectId}`, "run_id")
-
-    const wsRow = db
-      .query("SELECT workstream_id, slug, current_stage FROM workstream WHERE workstream_id = ? AND project_id = ?")
-      .get(workstreamId, identity.projectId) as { workstream_id: string; slug: string; current_stage: string } | null
-    if (!wsRow) {
-      throw new ValidationError(`Unknown workstream_id "${workstreamId}" for project ${identity.projectId}`, "workstream_id")
+    if (!roDb) {
+      const empty = {
+        ok: true,
+        query,
+        mode: "tier2_offline_fallback",
+        embedder_id: "fallback:trigram-sparse",
+        embedder_available: false,
+        relevance_gated: true,
+        active_wing_project_id: activeWingId ?? null,
+        wing_project_id: activeWingId ?? null,
+        include_history: args.includeHistory,
+        total_hits: 0,
+        hits: [] as Array<Record<string, unknown>>,
+        results: [] as Array<Record<string, unknown>>,
+      }
+      return {
+        exitCode: 0,
+        stdout: args.json ? serializeBudgetedJson(empty, maxTokens, []).json : formatSearchText({ mode: empty.mode, total_hits: 0, hits: [] }),
+        stderr: "",
+      }
     }
-
-    const now = Date.now()
-    const projSlug = identity.name.trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "project"
-    const canonicalNs = `${projSlug}/${wsRow.slug}/${wsRow.current_stage}#01`
-    let updatedLoops = 0
-    let updatedCommits = 0
-    let updatedReceipts = 0
-
-    runImmediate(db, () => {
-      db.query(
-        "UPDATE execution_run SET workstream_id = ?, assignment_state = 'confirmed', candidate_workstream_ids_json = ?, canonical_namespace = ? WHERE run_id = ?",
-      ).run(wsRow.workstream_id, JSON.stringify([wsRow.workstream_id]), canonicalNs, runRow.run_id)
-      db.query(
-        "UPDATE execution_run SET workstream_id = ?, assignment_state = 'confirmed', candidate_workstream_ids_json = ? WHERE root_run_id = ? AND project_id = ?",
-      ).run(wsRow.workstream_id, JSON.stringify([wsRow.workstream_id]), runRow.root_run_id || runRow.run_id, identity.projectId)
-      updatedLoops = Number(
-        db
-          .query("UPDATE workflow_loop SET workstream_id = ?, updated_at = ? WHERE primary_run_id = ? AND project_id = ?")
-          .run(wsRow.workstream_id, now, runRow.run_id, identity.projectId).changes ?? 0,
-      )
-      updatedCommits = Number(
-        db
-          .query("UPDATE commit_batch SET workstream_id = ? WHERE attributed_run_id = ? AND project_id = ?")
-          .run(wsRow.workstream_id, runRow.run_id, identity.projectId).changes ?? 0,
-      )
-      updatedReceipts = Number(
-        db
-          .query("UPDATE verification_receipt SET workstream_id = ? WHERE run_id = ? AND project_id = ?")
-          .run(wsRow.workstream_id, runRow.run_id, identity.projectId).changes ?? 0,
-      )
-      db.query("UPDATE workstream SET last_active_at = ?, updated_at = ? WHERE workstream_id = ?").run(
-        now,
-        now,
-        wsRow.workstream_id,
-      )
-      propagateEcosystemStaleness(db, {
-        projectId: identity.projectId,
-        currentHeadSha: identity.headSha,
-        respectRejectPivots: true,
-        persist: true,
-      })
+    const embedder = await createLocalEmbedder({ homeDir })
+    const result = await runHybridPalaceSearch(roDb, roVecDb, embedder, {
+      query,
+      activeWingProjectId: activeWingId,
+      explicitWingProjectId: explicitWing,
+      roomId: args.room,
+      hall,
+      includeHistory: args.includeHistory,
+      limit,
     })
-    refreshProjectViews(db, homeDir, identity.projectId, identity.canonicalRoot, args.portable)
-
-    const out = {
-      ok: true,
-      project_id: identity.projectId,
-      run_id: runRow.run_id,
-      workstream_id: wsRow.workstream_id,
-      canonical_namespace: canonicalNs,
-      assignment_state: "confirmed",
-      updated_loops: updatedLoops,
-      updated_commits: updatedCommits,
-      updated_receipts: updatedReceipts,
+    const hits = [...result.hits]
+    if (args.json) {
+      const { json } = serializeBudgetedJson({ ok: true, ...result, results: hits, hits }, maxTokens, [
+        () => (hits.length > 3 ? (hits.pop(), true) : false),
+        () => (hits.length > 1 ? (hits.pop(), true) : false),
+        () => (hits.length > 0 ? (hits.pop(), true) : false),
+      ])
+      return { exitCode: 0, stdout: json, stderr: "" }
     }
-    if (args.json) return { exitCode: 0, stdout: `${JSON.stringify(out)}\n`, stderr: "" }
     return {
       exitCode: 0,
-      stdout: `Reassigned ${out.run_id} -> ${out.workstream_id} (${out.canonical_namespace}) [loops=${updatedLoops}, commits=${updatedCommits}]\n`,
+      stdout: formatSearchText(result as unknown as Parameters<typeof formatSearchText>[0]),
       stderr: "",
     }
   } finally {
-    checkpointAndClose(db)
+    closeReadOnlyControlPlane(roVecDb)
+    closeReadOnlyControlPlane(roDb)
+  }
+}
+
+export async function runWarmupCommand(args: ParsedCliArgs, homeDirInput?: string): Promise<CliCommandOutcome> {
+  const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
+  const identity = inspectRepositoryGitIdentity(args.repo)
+  const mode: "main" | "subagent" = args.mode ?? "main"
+  const ceiling = mode === "subagent" ? WARMUP_SUBAGENT_TOKEN_CEILING : WARMUP_MAIN_TOKEN_CEILING
+  const maxTokens = clampTokenBudget(args.maxTokens, ceiling)
+  const promptHint = args.hint ?? args.query ?? (args.positionals.length > 0 ? args.positionals.join(" ") : undefined)
+
+  const liveDaemon = await discoverDaemon({ homeDir })
+  if (liveDaemon) {
+    const res = await callMcpTool<Record<string, unknown>>(
+      "hivemind_orient",
+      {
+        repo: identity.canonicalRoot,
+        mode,
+        ...(args.role ? { role: args.role } : {}),
+        ...(promptHint ? { prompt_hint: promptHint } : {}),
+        ...(args.paths.length > 0 ? { scope_paths: args.paths } : {}),
+        ...(args.runId ? { run_id: args.runId } : {}),
+        max_tokens: maxTokens,
+      },
+      { homeDir },
+    )
+    if (args.json) return { exitCode: 0, stdout: `${JSON.stringify(res)}\n`, stderr: "" }
+    const md = typeof res.summary_markdown === "string" ? res.summary_markdown : JSON.stringify(res)
+    return { exitCode: 0, stdout: renderBudgetedText([md], maxTokens).text, stderr: "" }
+  }
+
+  ensureRepoBootstrappedIfCold(identity.canonicalRoot, identity.projectId, homeDir)
+  const roDb = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
+  const roVecDb = openReadOnlyVectorPalace(path.join(homeDir, "vectors.sqlite"))
+  try {
+    const embedder = promptHint ? await createLocalEmbedder({ homeDir }) : undefined
+    const packet = await craftSessionWarmupAsync(
+      roDb,
+      roVecDb,
+      {
+        repoPath: identity.canonicalRoot,
+        projectId: identity.projectId,
+        mode,
+        role: args.role,
+        promptHint,
+        scopePaths: args.paths,
+        runId: args.runId,
+        maxTokens,
+      },
+      { liveHeadSha: identity.headSha, embedder },
+    )
+    if (!args.json) {
+      return { exitCode: 0, stdout: renderBudgetedText([packet.summaryMarkdown], maxTokens).text, stderr: "" }
+    }
+    const recentCommits = [...packet.recentCommits]
+    const relevantSessions = [...packet.relevantSessions]
+    const rejectedClaims = [...packet.rejectedClaims]
+    const contracts = [...packet.contracts]
+    const matchedArtifacts = [...packet.matchedArtifacts]
+    const pitfalls = [...packet.pitfalls]
+    const overlappingDeliverables = [...packet.overlappingDeliverables]
+    const tunnels = [...packet.tunnels]
+    const payload: Record<string, unknown> = {
+      ok: true,
+      mode: packet.mode,
+      ...(packet.role ? { role: packet.role } : {}),
+      project_id: packet.projectId,
+      repo: packet.repoName,
+      branch: packet.branch,
+      head_sha: packet.headSha ? packet.headSha.slice(0, 12) : null,
+      ...(packet.activeLoopSummary ? { active_loop: packet.activeLoopSummary } : {}),
+      ...(packet.skeletonPath ? { skeleton_path: packet.skeletonPath } : {}),
+      summary_markdown: packet.summaryMarkdown,
+      recent_commits: recentCommits,
+      relevant_sessions: relevantSessions,
+      rejected_claims: rejectedClaims,
+      ...(mode === "subagent" ? { contracts, matched_artifacts: matchedArtifacts, pitfalls, overlapping_deliverables: overlappingDeliverables } : {}),
+      ...(tunnels.length > 0 ? { tunnels } : {}),
+    }
+    const { json } = serializeBudgetedJson(payload, maxTokens, [
+      () => (tunnels.length > 0 ? (tunnels.pop(), true) : false),
+      () => (overlappingDeliverables.length > 0 ? (overlappingDeliverables.pop(), true) : false),
+      () => (matchedArtifacts.length > 0 ? (matchedArtifacts.pop(), true) : false),
+      () => (pitfalls.length > 0 ? (pitfalls.pop(), true) : false),
+      () => (contracts.length > 0 ? (contracts.pop(), true) : false),
+      () => (recentCommits.length > 0 ? (recentCommits.pop(), true) : false),
+      () => (relevantSessions.length > 0 ? (relevantSessions.pop(), true) : false),
+      () => (rejectedClaims.length > 0 ? (rejectedClaims.pop(), true) : false),
+    ])
+    return { exitCode: 0, stdout: json, stderr: "" }
+  } finally {
+    closeReadOnlyControlPlane(roVecDb)
+    closeReadOnlyControlPlane(roDb)
   }
 }

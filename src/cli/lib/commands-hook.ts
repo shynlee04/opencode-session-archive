@@ -51,7 +51,7 @@ function formatAntigravityOrientBlock(brief: OrientBrief): string {
     ...brief.recentCommits.slice(0, 3).map((c) => `- Commit ${c.sha}: ${c.summary}`),
     ...brief.activePatterns.slice(0, 3).map((p) => `- Pitfall (${p.category}): ${p.fixRule}`),
     ...brief.activeDecisions.slice(0, 3).map((d) => `- Decision: ${d.summary}`),
-    "Use hivemind_orient, hivemind_traverse, hivemind_impact, and hivemind_record MCP tools for live repo context.",
+    "Use hivemind_orient, hivemind_search, hivemind_traverse, and hivemind_record MCP tools for live repo context.",
   ]
   const body = budgetPromptSection(lines.join("\n"), 420).text
   return `<hivemind_orient>\n${body}\n</hivemind_orient>`

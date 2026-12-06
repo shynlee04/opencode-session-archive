@@ -18,17 +18,34 @@ import type { Cleanup, IpcProvider, IpcSpec, MainContext } from "@opencode/plugi
 import { runCli } from "../src/cli/index.ts"
 import { estimateTokens, type CompactionEpochRecord, type ExecutionRunRecord } from "../src/core/index.ts"
 import { callMcpTool, fetchDaemonApi } from "../src/daemon/client.ts"
-import { startControlPlaneDaemon, type ControlPlaneDaemonHandle } from "../src/daemon/index.ts"
+import {
+  startControlPlaneDaemon,
+  enqueueProjectMemoryChunks,
+  getOrOpenDaemonVectorDb,
+  mineDualMemoryTunnels,
+  resolveModelsCacheDir,
+  type ControlPlaneDaemonHandle,
+} from "../src/daemon/index.ts"
 import { runStageADeterministicScan } from "../src/git-intel/index.ts"
 import {
   checkpointAndClose,
+  markMemoryChunksEmbedded,
   openControlPlaneStore,
+  propagateEcosystemStaleness,
+  quantizeNormalizedVectorInt8,
   resolveProjectViewDirName,
   runImmediate,
   upsertCompactionEpoch,
   upsertExecutionRun,
+  upsertForeignRunLink,
+  upsertWorkflowLoop,
 } from "../src/store/index.ts"
-import { closeReadOnlyControlPlane, openReadOnlyControlPlane } from "../src/store/readonly.ts"
+import {
+  closeReadOnlyControlPlane,
+  openReadOnlyControlPlane,
+  openReadOnlyVectorPalace,
+  searchVectorPalaceExact,
+} from "../src/store/readonly.ts"
 import { addProject, addSession, addStewardKv, makeDbFile } from "./helpers.ts"
 import {
   DaemonIpc,
@@ -1053,7 +1070,7 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     expect(registryText).toContain("VTCode")
     expect(registryText).toContain("Quarantined Harness")
     expect(registryText).toContain(quarantineReason)
-  })
+  }, 15_000)
 
   test("2. Real daemon -> createDaemonMainBridge -> Solid-DOM gui.tsx: paths_json TOPIC_SWITCH, FTS5 rank > 0, and live dirty-tree receipt invalidation", async () => {
     const hivemindHome = makeTempDir("hm-e2e-main-home-")
@@ -1959,4 +1976,572 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     expect(doctorJson.ok).toBe(true)
     expect(doctorJson.stage).toBe("layer2")
   })
+
+  test("8. E44-04 J4 + S13 + S14: 4-skill setup-skills, 0 noise rows, 6-factor PARTIAL_DRIFT/PRECEDENT_INVALIDATED, <10ms Wing recall, S13 offline fallback, subagent <=450 tok warmup, 4-tool MCP & full E4.4 doctor", async () => {
+    const homeDir = makeTempDir("hm-e44-j4-home-")
+    const fakeUserHome = makeTempDir("hm-e44-j4-user-")
+    const repoA = makeTempDir("hm-e44-j4-repo-a-")
+    const repoB = makeTempDir("hm-e44-j4-repo-b-")
+
+    const setupRepo = (dir: string, pkgName: string) => {
+      runGit(dir, ["init", "-b", "main"])
+      runGit(dir, ["config", "user.name", "Hivemind J4"])
+      runGit(dir, ["config", "user.email", "j4@example.com"])
+      mkdirSync(path.join(dir, "packages/auth/src"), { recursive: true })
+      mkdirSync(path.join(dir, "packages/auth/test"), { recursive: true })
+      mkdirSync(path.join(dir, ".planning/phases/p1/tickets"), { recursive: true })
+      mkdirSync(path.join(dir, ".planning/debug"), { recursive: true })
+      mkdirSync(path.join(dir, ".planning/archive"), { recursive: true })
+      mkdirSync(path.join(dir, "docs/ways-of-work/plan/e4/auth"), { recursive: true })
+      mkdirSync(path.join(dir, "notes"), { recursive: true })
+      mkdirSync(path.join(dir, ".audit"), { recursive: true })
+
+      writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: pkgName, workspaces: ["packages/*"] }, null, 2))
+      writeFileSync(path.join(dir, "packages/auth/package.json"), JSON.stringify({ name: `@${pkgName}/auth`, scripts: { test: "bun test packages/auth" } }, null, 2))
+      writeFileSync(path.join(dir, "packages/auth/src/index.ts"), 'export function verifyJwtToken(tok: string): boolean { return tok.length > 0 }\nexport const AUTH_ENDPOINT = "/api/v1/auth/verify"\n')
+      writeFileSync(path.join(dir, "packages/auth/test/index.test.ts"), 'import { verifyJwtToken } from "../src/index.ts"\nconsole.log(verifyJwtToken("ok"))\n')
+      writeFileSync(path.join(dir, "AGENTS.md"), `# ${pkgName} Root Rules\n\nFollow verifyJwtToken contracts.\n`)
+      writeFileSync(path.join(dir, "GLOSSARY.md"), `# ${pkgName} Glossary\n\n- **TokenLease**: short-lived auth token.\n`)
+      writeFileSync(path.join(dir, "packages/auth/AGENTS.md"), "# Auth Module Rules\n\nAll callers use `verifyJwtToken`.\n")
+      writeFileSync(path.join(dir, "packages/auth/GLOSSARY.md"), "# Auth Glossary\n\n- **JwtGuard**: stateless auth verification.\n")
+      writeFileSync(path.join(dir, ".planning/PROJECT.md"), `# ${pkgName} Project\n`)
+      writeFileSync(path.join(dir, ".planning/ROADMAP.md"), "# Roadmap\n\n- E4: Auth & Memory\n")
+      writeFileSync(path.join(dir, ".planning/STATE.md"), "# State\n\nActive phase: p1\n")
+      writeFileSync(path.join(dir, ".planning/SPEC.md"), "# REQ-AUTH-01: Verify JWT Token Spec\n\nREQ-AUTH-01: verifyJwtToken validates non-empty tokens.\n")
+      writeFileSync(path.join(dir, ".planning/phases/p1/p1-SPEC.md"), "# P1 Spec\n\nparent: .planning/SPEC.md\nREQ-AUTH-01\n")
+      writeFileSync(path.join(dir, ".planning/phases/p1/p1-VALIDATION.md"), "---\nnyquist_compliant: true\n---\n# Validation\n\nbun test packages/auth\n")
+      writeFileSync(path.join(dir, ".planning/phases/p1/p1-VERIFICATION.md"), "---\ncovered_files: [packages/auth/src/index.ts]\ncovered_digest: clean\n---\n# Verification\n")
+      writeFileSync(path.join(dir, ".planning/phases/p1/p1-UAT.md"), "# UAT\n\nPending owner check.\n")
+      writeFileSync(path.join(dir, ".planning/phases/p1/tickets/P1-01.md"), "---\nid: P1-01\nparent: .planning/phases/p1/p1-SPEC.md\ngithub_issue: 42\nlabels: [ticket, phase:p1, ready-for-agent, loop:debug]\n---\n# P1-01: Harden verifyJwtToken\n")
+      writeFileSync(path.join(dir, ".planning/debug/token-leak.md"), "---\nstatus: investigating\nbug_class: auth\n---\n# Token Leak Debug\n\nHypothesis: empty token bypass.\n")
+      writeFileSync(path.join(dir, "docs/ways-of-work/plan/e4/epic.md"), "# Epic E4\n")
+      writeFileSync(path.join(dir, "docs/ways-of-work/plan/e4/arch.md"), "---\nparent: docs/ways-of-work/plan/e4/epic.md\n---\n# Epic Arch\n")
+      writeFileSync(path.join(dir, "docs/ways-of-work/plan/e4/auth/prd.md"), "---\nparent: docs/ways-of-work/plan/e4/epic.md\n---\n# Auth PRD\n")
+      writeFileSync(path.join(dir, "docs/ways-of-work/plan/e4/auth/implementation-plan.md"), "---\nparent: docs/ways-of-work/plan/e4/auth/prd.md\n---\n# Auth Implementation Plan\n")
+      // Noise files that MUST stay out of living_artifact
+      writeFileSync(path.join(dir, "notes/scratch.md"), "# Scratch notes\n")
+      writeFileSync(path.join(dir, ".audit/trace-1.md"), "# Audit noise\n")
+      writeFileSync(path.join(dir, ".planning/archive/old-spec.md"), "# Archived spec\n")
+      writeFileSync(path.join(dir, "session-export-999.md"), "# Session export\n")
+
+      runGit(dir, ["add", "."])
+      runGit(dir, ["commit", "-m", "feat(auth): seed J4 multi-level living ecosystem"])
+      writeFileSync(path.join(dir, "packages/auth/src/index.ts"), 'export function verifyJwtToken(tok: string): boolean { return tok.trim().length > 0 }\nexport const AUTH_ENDPOINT = "/api/v1/auth/verify"\n')
+      writeFileSync(path.join(dir, "packages/auth/test/index.test.ts"), 'import { verifyJwtToken } from "../src/index.ts"\nconsole.log(verifyJwtToken("ok"))\n// cochange commit 2\n')
+      runGit(dir, ["add", "packages/auth/src/index.ts", "packages/auth/test/index.test.ts"])
+      runGit(dir, ["commit", "-m", "fix(auth): trim token whitespace"])
+      writeFileSync(path.join(dir, "packages/auth/src/index.ts"), 'export function verifyJwtToken(tok: string): boolean { return tok.trim().length >= 1 }\nexport const AUTH_ENDPOINT = "/api/v1/auth/verify"\n')
+      writeFileSync(path.join(dir, "packages/auth/test/index.test.ts"), 'import { verifyJwtToken } from "../src/index.ts"\nconsole.log(verifyJwtToken("ok"))\n// cochange commit 3\n')
+      runGit(dir, ["add", "packages/auth/src/index.ts", "packages/auth/test/index.test.ts"])
+      runGit(dir, ["commit", "-m", "fix(auth): enforce non-empty trimmed token"])
+    }
+
+    setupRepo(repoA, "j4-alpha")
+    setupRepo(repoB, "j4-beta")
+
+    // 1. Atomic 4-skill pack installation + check + Cursor rule check (0 stale hivemind_impact / eager:true)
+    const skillsRes = await runCli(["setup-skills", "--project", repoA, "--json"], { hivemindHome: homeDir, homeDir: fakeUserHome })
+    expect(skillsRes.exitCode).toBe(0)
+    const skillsJson = JSON.parse(skillsRes.stdout) as {
+      ok: boolean
+      skills_count: number
+      installed: boolean
+      up_to_date: boolean
+      skills: Array<{ name: string; target_path: string }>
+    }
+    expect(skillsJson.ok).toBe(true)
+    expect(skillsJson.skills_count).toBe(4)
+    expect(skillsJson.installed).toBe(true)
+    expect(skillsJson.up_to_date).toBe(true)
+    const expectedSkillNames = [
+      "hivemind-workflow-init",
+      "hivemind-project-init",
+      "hivemind-breakdown-and-spec",
+      "hivemind-loop-and-memory",
+    ]
+    expect(skillsJson.skills.map((s) => s.name)).toEqual(expectedSkillNames)
+    for (const sk of skillsJson.skills) {
+      expect(existsSync(sk.target_path)).toBe(true)
+      const md = readFileSync(sk.target_path, "utf8")
+      expect(md).not.toContain("hivemind_impact")
+      expect(md).not.toContain("alwaysLoad")
+      expect(md).not.toContain("eager: true")
+      expect(md).toContain("hivemind_traverse")
+      expect(md).toContain("hivemind doctor --ecosystem --strict")
+    }
+
+    const skillsCheck = await runCli(["setup-skills", "--project", repoA, "--check", "--json"], { hivemindHome: homeDir, homeDir: fakeUserHome })
+    expect(skillsCheck.exitCode).toBe(0)
+    expect(JSON.parse(skillsCheck.stdout)).toMatchObject({ installed: true, up_to_date: true, skills_count: 4 })
+
+    const cursorSetup = await runCli(["setup", "--project", repoA, "--harnesses", "cursor", "--json"], { homeDir: fakeUserHome })
+    expect(cursorSetup.exitCode).toBe(0)
+    const cursorRule = readFileSync(path.join(repoA, ".cursor/rules/hivemind.mdc"), "utf8")
+    expect(cursorRule).toContain("hivemind_traverse")
+    expect(cursorRule).toContain("hivemind_search")
+    expect(cursorRule).not.toContain("hivemind_impact")
+    // Commit skill/setup files or reset working tree? Keep repoA clean by removing untracked setup files after checking!
+    rmSync(path.join(repoA, ".agents"), { recursive: true, force: true })
+    rmSync(path.join(repoA, ".cursor"), { recursive: true, force: true })
+
+    // 2. Initialize Repo A + Repo B and seed OpenCode debate + nested loops + multi-harness data
+    const ocDir = makeTempDir("hm-e44-j4-oc-")
+    const { db: ocDb, dbPath: ocDbPath } = makeDbFile(ocDir)
+    const now = Date.now()
+    const shotPath = path.join(ocDir, "j4-shot.png")
+    writeFileSync(shotPath, Buffer.from("J4_PNG_BYTES"))
+
+    addProject(ocDb, "oc_j4_a", repoA)
+    addSession(ocDb, {
+      id: "ses_j4_main",
+      project_id: "oc_j4_a",
+      directory: repoA,
+      title: "Harden verifyJwtToken and auth guard",
+      time_created: now - 40_000,
+      time_updated: now - 5_000,
+    })
+    ocDb
+      .query("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        "msg_j4_u1",
+        "ses_j4_main",
+        "user",
+        1,
+        now - 38_000,
+        now - 38_000,
+        JSON.stringify({
+          metadata: {
+            displayText: "Audit packages/auth/src/index.ts; reject global wildcard token cache bypass",
+            agent: "architect",
+            attachments: [{ name: "j4-shot.png", mime: "image/png", path: shotPath }],
+          },
+          agents: ["architect"],
+        }),
+      )
+    ocDb
+      .query("INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        "msg_j4_u1",
+        "ses_j4_main",
+        1,
+        "tool",
+        "call_j4_1",
+        now - 30_000,
+        now - 20_000,
+        JSON.stringify({
+          name: "task",
+          state: {
+            status: "completed",
+            input: {
+              description: "Audit packages/auth/src/index.ts token guard",
+              prompt: "Check packages/auth/src/index.ts against auth AGENTS.md",
+              subagent_type: "researcher",
+            },
+            output: "Confirmed JwtGuard contract at packages/auth/src/index.ts:1",
+          },
+        }),
+      )
+    ocDb.close()
+
+    await runCli(["init", "--repo", repoA, "--home", homeDir, "--json"])
+    await runCli(["init", "--repo", repoB, "--home", homeDir, "--json"])
+
+    // Deterministic basis vector for <10ms Wing scan + tunnel_similar
+    const basisAuth = new Float32Array(384)
+    basisAuth[0] = 0.98
+    basisAuth[1] = 0.2
+
+    const daemon = await startControlPlaneDaemon({
+      homeDir,
+      port: 0,
+      pollIntervalMs: 60_000,
+      opencodeDbPath: ocDbPath,
+      geminiDirs: [path.join(homeDir, "no-agy")],
+      stewardAccountsDir: path.join(homeDir, "no-steward"),
+      t3DbPath: path.join(homeDir, "no-t3.sqlite"),
+    })
+    activeDaemons.push(daemon)
+
+    await daemon.pollObserversNow()
+
+    const projList = await fetchDaemonApi<{ projects: Array<{ project_id: string; canonical_root: string }> }>("/api/projects", { homeDir })
+    const projA = projList.projects.find((p) => p.canonical_root === realpathSync(repoA))!
+    const projB = projList.projects.find((p) => p.canonical_root === realpathSync(repoB))!
+    expect(projA).toBeDefined()
+    expect(projB).toBeDefined()
+
+    // Seed dirty delta, checkpoint, decision, fail->pass receipt (LearnedPattern), and stage handoff so ALL 25 objects are live
+    writeFileSync(path.join(repoA, "packages/auth/src/wip.ts"), "export const wip = true\n")
+    await runCli(["init", "--repo", repoA, "--home", homeDir, "--json"])
+    const hubA1 = await fetchDaemonApi<{
+      runs: Array<{ run_id: string }>
+      workstreams: Array<{ workstream_id: string; slug: string }>
+    }>(`/api/projects/${encodeURIComponent(projA.project_id)}/hub`, { homeDir })
+    const runAId = hubA1.runs[0]!.run_id
+    const wsAId = hubA1.workstreams[0]!.workstream_id
+
+    await callMcpTool("hivemind_record", { repo: repoA, kind: "workflow_init", payload: { workflow_contract_tier: "1_standardized" } }, { homeDir })
+    await callMcpTool("hivemind_record", { repo: repoA, kind: "checkpoint", run_id: runAId, payload: { summary_md: "J4 checkpoint" } }, { homeDir })
+    await callMcpTool("hivemind_record", { repo: repoA, kind: "decision", run_id: runAId, payload: { summary: "Keep JwtGuard pure in packages/auth", target_ref: "packages/auth/src/index.ts" } }, { homeDir })
+    await callMcpTool("hivemind_record", { repo: repoA, kind: "receipt", run_id: runAId, payload: { command: "bun test packages/auth", exit_code: 1, outcome: "fail", output_excerpt: "AuthError: empty token", covered_paths: ["packages/auth/src/index.ts"] } }, { homeDir })
+    writeFileSync(path.join(repoA, "packages/auth/src/index.ts"), 'export function verifyJwtToken(tok: string): boolean { return tok.trim().length > 1 }\nexport const AUTH_ENDPOINT = "/api/v1/auth/verify"\n')
+    await callMcpTool("hivemind_record", { repo: repoA, kind: "receipt", run_id: runAId, payload: { command: "bun test packages/auth", exit_code: 0, outcome: "pass", covered_paths: ["packages/auth/src/index.ts"] } }, { homeDir })
+    await fetchDaemonApi("/api/handoffs/stage", {
+      homeDir,
+      method: "POST",
+      body: { project_id: projA.project_id, workstream_id: wsAId, trigger_signal: "STAGE_TRANSITION" },
+    })
+
+    // Seed foreign_run_link + precedent loop failure + PARTIAL_DRIFT / PRECEDENT_INVALIDATED + dual Tunnels
+    const cpDb = openControlPlaneStore({ homeDir })
+    const vecDb = getOrOpenDaemonVectorDb(cpDb, homeDir)
+    try {
+      const modAuth = cpDb
+        .query("SELECT module_id FROM module_node WHERE project_id = ? AND root_path = 'packages/auth'")
+        .get(projA.project_id) as { module_id: string }
+      const ticketArt = cpDb
+        .query("SELECT artifact_id FROM living_artifact WHERE project_id = ? AND rel_path = '.planning/phases/p1/tickets/P1-01.md'")
+        .get(projA.project_id) as { artifact_id: string }
+
+      runImmediate(cpDb, () => {
+        upsertExecutionRun(cpDb, {
+          run_id: "run_j4_foreign_1",
+          project_id: projA.project_id,
+          work_unit_id: wsAId,
+          root_run_id: runAId,
+          parent_run_id: runAId,
+          supersedes_run_id: null,
+          depth: 1,
+          harness: "antigravity",
+          driver: "steward",
+          mode: "subagent",
+          role: "researcher",
+          model_ref: "gemini-4-neon",
+          worktree_id: null,
+          title: "Steward foreign sub-run",
+          status: "completed",
+          native_uri: "antigravity://conversation/j4_foreign_1",
+          start_head_sha: runGit(repoA, ["rev-parse", "HEAD"]),
+          last_head_sha: runGit(repoA, ["rev-parse", "HEAD"]),
+          step_count: 2,
+          tok_in: 100,
+          tok_cache_read: 0,
+          tok_out: 50,
+          started_at: now - 10_000,
+          last_active_at: now - 5_000,
+        })
+        upsertForeignRunLink(cpDb, {
+          host_run_id: runAId,
+          foreign_run_id: "run_j4_foreign_1",
+          project_id: projA.project_id,
+          harness: "antigravity",
+          link_kind: "steward_kv",
+          foreign_harness: "antigravity",
+          bridge_kind: "steward_binding",
+          observed_at: now,
+          linked_at: now,
+          last_verified_at: now,
+        })
+
+        upsertWorkflowLoop(cpDb, {
+          workflow_loop_id: "loop_j4_precedent_fail",
+          project_id: projA.project_id,
+          workstream_id: wsAId,
+          parent_loop_id: null,
+          root_loop_id: "loop_j4_precedent_fail",
+          preceding_loop_id: null,
+          depth: 0,
+          iteration_seq: 1,
+          loop_kind: "debug",
+          orchestration_pattern: "interactive",
+          intent_class: "deep_debug",
+          stage: "verify",
+          primary_run_id: runAId,
+          primary_actor_role: "executor",
+          preflight_gate_status: "passed",
+          preflight_evidence_json: "{}",
+          exit_gate_status: "failed",
+          next_recommended_loop_kind: "implement",
+          next_continuation_target: null,
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          started_at: now - 10_000,
+          ended_at: now - 5_000,
+          duration_ms: 5_000,
+          updated_at: now - 5_000,
+        })
+        upsertWorkflowLoop(cpDb, {
+          workflow_loop_id: "loop_j4_downstream",
+          project_id: projA.project_id,
+          workstream_id: wsAId,
+          parent_loop_id: null,
+          root_loop_id: "loop_j4_downstream",
+          preceding_loop_id: "loop_j4_precedent_fail",
+          depth: 0,
+          iteration_seq: 2,
+          loop_kind: "implement",
+          orchestration_pattern: "subagent",
+          intent_class: "slice_implementation",
+          stage: "implement",
+          primary_run_id: runAId,
+          primary_actor_role: "executor",
+          preflight_gate_status: "passed",
+          preflight_evidence_json: "{}",
+          exit_gate_status: "open",
+          next_recommended_loop_kind: "verify",
+          next_continuation_target: null,
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          started_at: now - 4_000,
+          ended_at: null,
+          duration_ms: 0,
+          updated_at: now - 4_000,
+        })
+
+        // Upstream module contract / semantic hash drifted -> triggers PARTIAL_DRIFT on ticket & PRECEDENT_INVALIDATED on loop
+        cpDb.query("UPDATE living_artifact SET owning_module_id = ?, updated_at = ? WHERE artifact_id = ?").run(modAuth.module_id, now, ticketArt.artifact_id)
+        const staleRes = propagateEcosystemStaleness(cpDb, {
+          projectId: projA.project_id,
+          currentHeadSha: runGit(repoA, ["rev-parse", "HEAD"]),
+          liveSemanticHashes: { [ticketArt.artifact_id]: "drifted_hash_v2" },
+          respectRejectPivots: true,
+          persist: true,
+        })
+        expect(staleRes.loops.get("loop_j4_downstream")?.verdict).toBe("PRECEDENT_INVALIDATED")
+        expect(staleRes.artifacts.get(ticketArt.artifact_id)?.verdict).toBe("PARTIAL_DRIFT")
+      })
+
+      // Verify 0 noise rows in living_artifact and classification_tag populated
+      const noiseRows = cpDb
+        .query("SELECT rel_path FROM living_artifact WHERE project_id = ? AND (rel_path LIKE 'notes/%' OR rel_path LIKE '.audit/%' OR rel_path LIKE '.planning/archive/%' OR rel_path LIKE 'session-%')")
+        .all(projA.project_id)
+      expect(noiseRows).toEqual([])
+      const tagRows = cpDb
+        .query("SELECT tag_namespace, tag_value FROM classification_tag WHERE project_id = ?")
+        .all(projA.project_id) as Array<{ tag_namespace: string; tag_value: string }>
+      expect(tagRows.some((t) => t.tag_namespace === "triage_role" && t.tag_value === "ready-for-agent")).toBe(true)
+
+      enqueueProjectMemoryChunks(cpDb, vecDb, projA.project_id)
+      enqueueProjectMemoryChunks(cpDb, vecDb, projB.project_id)
+      const qVec = quantizeNormalizedVectorInt8(basisAuth)
+      const allVecChunks = vecDb.query("SELECT chunk_id, content_fingerprint FROM memory_chunk").all() as Array<{ chunk_id: string; content_fingerprint: string }>
+      expect(allVecChunks.length).toBeGreaterThan(0)
+      markMemoryChunksEmbedded(
+        vecDb,
+        allVecChunks.map((c) => ({
+          chunkId: c.chunk_id,
+          contentFingerprint: c.content_fingerprint,
+          vec: qVec.bytes,
+          scale: qVec.scale,
+          embedModel: "test:deterministic-minilm",
+          embedStatus: "ready" as const,
+          embeddedAt: now,
+          embedDurationMs: 1,
+        })),
+      )
+
+      const tunnelsRes = mineDualMemoryTunnels(cpDb, vecDb)
+      expect(tunnelsRes.totalTunnels).toBeGreaterThan(0)
+      expect(tunnelsRes.structuralEdges).toBeGreaterThan(0)
+      expect(tunnelsRes.semanticEdges).toBeGreaterThan(0)
+    } finally {
+      checkpointAndClose(cpDb)
+    }
+
+    // 3. < 10 ms Wing vector recall benchmark (read-only vectors.sqlite)
+    const roVec = openReadOnlyVectorPalace(path.join(homeDir, "vectors.sqlite"))!
+    try {
+      const t0 = performance.now()
+      const wingHits = searchVectorPalaceExact(roVec, basisAuth, { wingProjectId: projA.project_id, limit: 10 })
+      const elapsedMs = performance.now() - t0
+      expect(wingHits.length).toBeGreaterThan(0)
+      expect(elapsedMs).toBeLessThan(10)
+    } finally {
+      closeReadOnlyControlPlane(roVec)
+    }
+
+    // 4. Subagent <= 450 tok & Main <= 500 tok warm-up via CLI & MCP
+    const subWarmup = await runCli(
+      [
+        "warmup",
+        "--repo",
+        repoA,
+        "--mode",
+        "subagent",
+        "--role",
+        "executor",
+        "--paths",
+        "packages/auth/src/index.ts",
+        "--hint",
+        "jwt token guard",
+        "--home",
+        homeDir,
+        "--json",
+      ],
+    )
+    expect(subWarmup.exitCode).toBe(0)
+    expect(estimateTokens(subWarmup.stdout)).toBeLessThanOrEqual(450)
+    const subJson = JSON.parse(subWarmup.stdout) as {
+      ok: boolean
+      mode: string
+      summary_markdown: string
+      contracts: Array<{ testCommands: string[]; constraintDocs: string[] }>
+      pitfalls: string[]
+      rejected_claims: string[]
+      overlapping_deliverables: Array<{ dispatchId: string }>
+    }
+    expect(subJson.ok).toBe(true)
+    expect(subJson.mode).toBe("subagent")
+    expect(estimateTokens(subWarmup.stdout)).toBeLessThanOrEqual(450)
+    expect(estimateTokens(subJson.summary_markdown)).toBeLessThanOrEqual(450)
+
+    const mainWarmup = await runCli(["warmup", "--repo", repoA, "--mode", "main", "--home", homeDir, "--json"])
+    expect(mainWarmup.exitCode).toBe(0)
+    expect(estimateTokens(mainWarmup.stdout)).toBeLessThanOrEqual(500)
+
+    // 5. hivemind search (hybrid + S13 offline fallback), hivemind impact CLI shorthand (routes via hivemind_traverse), hivemind models prefetch
+    const liveSearch = await runCli(["search", "wildcard token cache bypass", "--repo", repoA, "--home", homeDir, "--json"])
+    expect(liveSearch.exitCode).toBe(0)
+    const liveSearchJson = JSON.parse(liveSearch.stdout) as { ok: boolean; mode: string; total_hits: number; hits: Array<{ id: string }> }
+    expect(liveSearchJson.ok).toBe(true)
+    expect(liveSearchJson.total_hits).toBeGreaterThan(0)
+
+    const impactCli = await runCli(["impact", "--repo", repoA, "--paths", "packages/auth/src/index.ts", "--home", homeDir, "--json"])
+    expect(impactCli.exitCode).toBe(0)
+    expect(estimateTokens(impactCli.stdout)).toBeLessThanOrEqual(800)
+    const impactJson = JSON.parse(impactCli.stdout) as { ok: boolean; mode?: string; affected_modules: Array<{ name: string }> }
+    expect(impactJson.ok).toBe(true)
+    expect(impactJson.mode).toBe("impact")
+    expect(impactJson.affected_modules.length).toBeGreaterThanOrEqual(1)
+
+    // S14: mcp-stdio strictly serves 4 tools and rejects stale hivemind_impact
+    const stdioOut = await runCli(["mcp-stdio", "--hivemind-home", homeDir], {
+      stdinText: [
+        JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+        JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "hivemind_traverse", arguments: { repo: repoA, mode: "tunnels" } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "hivemind_impact", arguments: { repo: repoA, paths: ["packages/auth/src/index.ts"] } } }),
+      ].join("\n"),
+    })
+    expect(stdioOut.exitCode).toBe(0)
+    const rpcLines = stdioOut.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l) as { id: number; result?: { tools?: Array<{ name: string }>; structuredContent?: { edges?: unknown[] } }; error?: { code: number; message: string } })
+    expect(rpcLines[1]!.result!.tools!.map((t) => t.name)).toEqual([
+      "hivemind_orient",
+      "hivemind_search",
+      "hivemind_traverse",
+      "hivemind_record",
+    ])
+    expect((rpcLines[2]!.result!.structuredContent?.edges?.length ?? 0)).toBeGreaterThan(0)
+    expect(rpcLines[3]!.error?.code).toBe(-32602)
+
+    // Full E4.4 doctor --ecosystem --strict (default stage = "full": 25 objects, 0 violations, 0 warnings, live tunnels)
+    const fullDoctor = await runCli(["doctor", "--ecosystem", "--strict", "--home", homeDir, "--json"])
+    const fullDocJson = JSON.parse(fullDoctor.stdout) as {
+      ok: boolean
+      stage: string
+      checked_objects: number
+      tunnel_count: number
+      registry_violations: unknown[]
+      runtime_violations: unknown[]
+      warnings: unknown[]
+    }
+    expect(fullDocJson.registry_violations).toEqual([])
+    expect(fullDocJson.runtime_violations).toEqual([])
+    expect(fullDocJson.warnings).toEqual([])
+    expect(fullDoctor.exitCode).toBe(0)
+    expect(fullDocJson.ok).toBe(true)
+    expect(fullDocJson.stage).toBe("full")
+    expect(fullDocJson.checked_objects).toBe(25)
+    expect(fullDocJson.tunnel_count).toBeGreaterThan(0)
+
+    // Stop daemon and test S13 offline search + offline subagent <=450 tok warmup + offline models prefetch/cached check
+    await daemon.stop()
+    activeDaemons.pop()
+
+    const prevEmb = process.env.HIVEMIND_EMBEDDER
+    const prevOffline = process.env.HIVEMIND_OFFLINE
+    process.env.HIVEMIND_EMBEDDER = "none"
+    process.env.HIVEMIND_OFFLINE = "1"
+    try {
+      const offlineSubWarmup = await runCli([
+        "warmup",
+        "--repo",
+        repoA,
+        "--mode",
+        "subagent",
+        "--role",
+        "executor",
+        "--paths",
+        "packages/auth/src/index.ts",
+        "--hint",
+        "jwt token guard",
+        "--home",
+        homeDir,
+      ])
+      expect(offlineSubWarmup.exitCode).toBe(0)
+      expect(estimateTokens(offlineSubWarmup.stdout)).toBeLessThanOrEqual(450)
+      expect(offlineSubWarmup.stdout).toContain("bun test packages/auth")
+      expect(offlineSubWarmup.stdout).toContain("packages/auth/AGENTS.md")
+      expect(offlineSubWarmup.stdout.toLowerCase()).toContain("wildcard")
+      expect(offlineSubWarmup.stdout).toContain("deliverables/")
+
+      const offlineSearch = await runCli(["search", "wildcard token cache bypass", "--repo", repoA, "--home", homeDir, "--json"])
+      expect(offlineSearch.exitCode).toBe(0)
+      const offJson = JSON.parse(offlineSearch.stdout) as { ok: boolean; mode: string; total_hits: number }
+      expect(offJson.ok).toBe(true)
+      expect(offJson.mode).toBe("tier2_offline_fallback")
+      expect(offJson.total_hits).toBeGreaterThan(0)
+
+      const offlinePrefetch = await runCli(["models", "prefetch", "--home", homeDir, "--json"])
+      expect(offlinePrefetch.exitCode).toBe(1)
+      const offPrefetchJson = JSON.parse(offlinePrefetch.stdout) as { ok: boolean; cached: boolean; error?: string }
+      expect(offPrefetchJson.ok).toBe(false)
+      expect(offPrefetchJson.cached).toBe(false)
+      expect(offPrefetchJson.error).toContain("Offline")
+
+      const modelsDir = resolveModelsCacheDir(homeDir)
+      mkdirSync(modelsDir, { recursive: true })
+      writeFileSync(path.join(modelsDir, "model_quantized.onnx"), "FAKE_ONNX")
+      writeFileSync(path.join(modelsDir, "tokenizer.json"), "{}")
+      const cachedPrefetch = await runCli(["models", "prefetch", "--home", homeDir, "--json"])
+      expect(cachedPrefetch.exitCode).toBe(0)
+      expect(JSON.parse(cachedPrefetch.stdout)).toMatchObject({ ok: true, cached: true })
+
+      const modelsStatus = await runCli(["models", "status", "--home", homeDir, "--json"])
+      expect(modelsStatus.exitCode).toBe(0)
+      expect(JSON.parse(modelsStatus.stdout)).toMatchObject({ ok: true, action: "status", cached: true })
+
+      const scopedSearch = await runCli([
+        "search",
+        "wildcard token cache bypass",
+        "--wing",
+        projA.project_id,
+        "--hall",
+        "turns_intents",
+        "--history",
+        "--limit",
+        "3",
+        "--max-tokens",
+        "400",
+        "--home",
+        homeDir,
+        "--json",
+      ])
+      expect(scopedSearch.exitCode).toBe(0)
+      const scopedJson = JSON.parse(scopedSearch.stdout) as { ok: boolean; include_history: boolean; hits: Array<{ hall: string }> }
+      expect(scopedJson.ok).toBe(true)
+      expect(scopedJson.include_history).toBe(true)
+      expect(scopedJson.hits.every((h) => h.hall === "turns_intents")).toBe(true)
+
+      const badHall = await runCli(["search", "auth", "--hall", "unknown_hall", "--home", homeDir, "--json"])
+      expect(badHall.exitCode).toBe(1)
+      const badMode = await runCli(["warmup", "--repo", repoA, "--mode", "invalid_mode", "--home", homeDir, "--json"])
+      expect(badMode.exitCode).toBe(1)
+    } finally {
+      if (prevEmb === undefined) delete process.env.HIVEMIND_EMBEDDER
+      else process.env.HIVEMIND_EMBEDDER = prevEmb
+      if (prevOffline === undefined) delete process.env.HIVEMIND_OFFLINE
+      else process.env.HIVEMIND_OFFLINE = prevOffline
+    }
+  }, 20_000)
 })

@@ -50,6 +50,7 @@ import {
   type RebuildProjectInput,
 } from "../../store/index.ts"
 import { discoverDaemon, fetchDaemonApi } from "../../daemon/client.ts"
+import { prefetchOnnxModel, resolveModelsCacheDir } from "../../daemon/index.ts"
 import {
   closeReadOnlyControlPlane,
   openReadOnlyControlPlane,
@@ -733,7 +734,7 @@ export function runIgnoreCommand(args: ParsedCliArgs, homeDirInput?: string): Cl
 
 export function runDoctorCommand(args: ParsedCliArgs, homeDirInput?: string): CliCommandOutcome {
   const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
-  const stage = args.stage ?? "layer1"
+  const stage = args.stage ?? "full"
   const dbPath = path.join(homeDir, "control-plane.sqlite")
   const vecPath = path.join(homeDir, "vectors.sqlite")
   const dbWasExisting = existsSync(dbPath)
@@ -752,6 +753,15 @@ export function runDoctorCommand(args: ParsedCliArgs, homeDirInput?: string): Cl
     const maintenance = args.gc ? runStoreMaintenance(db) : null
     const attachmentsGc = args.gc ? pruneStaleAttachments(homeDir, DEFAULT_ATTACHMENT_MAX_AGE_MS, { db }) : null
     const audit = runEcosystemConnectivityCheck(db, vecDb, stage)
+    let tunnelCount = 0
+    try {
+      const row = db
+        .query("SELECT COUNT(*) AS cnt FROM ecosystem_edge WHERE is_tunnel = 1 AND valid_to IS NULL")
+        .get() as { cnt?: number } | null
+      tunnelCount = Number(row?.cnt ?? 0)
+    } catch {
+      // intentional: schema-drift or partial DB without ecosystem_edge falls back to 0 tunnels
+    }
     const payload = {
       ok: audit.ok,
       strict: args.strict,
@@ -762,6 +772,7 @@ export function runDoctorCommand(args: ParsedCliArgs, homeDirInput?: string): Cl
       active_stage_objects: audit.activeStageObjects,
       missing_objects: audit.missingObjects,
       unexpected_objects: audit.unexpectedObjects,
+      tunnel_count: tunnelCount,
       registry_violations: audit.registryViolations,
       runtime_violations: audit.runtimeViolations,
       warnings: audit.warnings,
@@ -774,7 +785,7 @@ export function runDoctorCommand(args: ParsedCliArgs, homeDirInput?: string): Cl
       return { exitCode, stdout: `${JSON.stringify(payload)}\n`, stderr: "" }
     }
     const lines = [
-      `${audit.summary} [registry=${payload.registry_objects}, checked=${audit.checkedObjects}]`,
+      `${audit.summary} [registry=${payload.registry_objects}, checked=${audit.checkedObjects}, tunnels=${tunnelCount}]`,
       ...(attachmentsGc ? [`  [GC] attachments scanned=${attachmentsGc.scanned}, removed=${attachmentsGc.removed}, freed=${attachmentsGc.freedBytes}B`] : []),
       ...audit.registryViolations.map((v) => `  [${v.law}/${v.code}] ${v.message}`),
       ...audit.runtimeViolations.map((v) => `  [${v.law}/${v.code}] ${v.message}`),
@@ -791,4 +802,77 @@ export function runDoctorCommand(args: ParsedCliArgs, homeDirInput?: string): Cl
     if (dbReadOnly) closeReadOnlyControlPlane(db)
     else checkpointAndClose(db)
   }
+}
+
+export async function runModelsCommand(args: ParsedCliArgs, homeDirInput?: string): Promise<CliCommandOutcome> {
+  const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
+  const sub = args.positionals[0]?.trim().toLowerCase() ?? "status"
+
+  if (sub === "prefetch") {
+    const offlineFetch = Object.assign(
+      async () => {
+        throw new Error("Offline mode enabled (HIVEMIND_OFFLINE=1)")
+      },
+      { preconnect: fetch.preconnect },
+    )
+    const res = await prefetchOnnxModel(undefined, {
+      homeDir,
+      ...(process.env.HIVEMIND_OFFLINE === "1" ? { fetchImpl: offlineFetch } : {}),
+    })
+    const out = {
+      ok: res.ok,
+      action: "prefetch",
+      models_dir: res.modelsDir,
+      cached: res.cached,
+      files: res.files,
+      ...(res.error ? { error: res.error } : {}),
+    }
+    if (args.json) {
+      return { exitCode: res.ok ? 0 : 1, stdout: `${JSON.stringify(out)}\n`, stderr: "" }
+    }
+    if (!res.ok) {
+      return {
+        exitCode: 1,
+        stdout: "",
+        stderr: `Model prefetch failed (${res.modelsDir}): ${res.error ?? "unknown error"}\n`,
+      }
+    }
+    return {
+      exitCode: 0,
+      stdout: `${res.cached ? "Cached" : "Downloaded"} ONNX model artifacts (${res.files.length} files) at ${res.modelsDir}\n`,
+      stderr: "",
+    }
+  }
+
+  if (sub === "status") {
+    const modelsDir = resolveModelsCacheDir(homeDir)
+    const modelCandidates = [
+      path.join(modelsDir, "model_quantized.onnx"),
+      path.join(modelsDir, "onnx", "model_quantized.onnx"),
+    ]
+    const modelPath = modelCandidates.find((p) => existsSync(p))
+    const tokenizerPath = path.join(modelsDir, "tokenizer.json")
+    const files = [modelPath, existsSync(tokenizerPath) ? tokenizerPath : undefined].filter((p): p is string => Boolean(p))
+    const cached = Boolean(modelPath && existsSync(tokenizerPath))
+    const out = {
+      ok: true,
+      action: "status",
+      models_dir: modelsDir,
+      cached,
+      files,
+    }
+    if (args.json) {
+      return { exitCode: 0, stdout: `${JSON.stringify(out)}\n`, stderr: "" }
+    }
+    return {
+      exitCode: 0,
+      stdout: `Models (${modelsDir}): ${cached ? `cached (${files.length} files)` : "not cached (offline Tier-2 fallback active)"}\n`,
+      stderr: "",
+    }
+  }
+
+  throw new ValidationError(
+    `Unsupported models subcommand "${sub}". Expected: hivemind models <prefetch|status>`,
+    "models",
+  )
 }

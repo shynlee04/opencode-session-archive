@@ -7,6 +7,9 @@ export type CliCommandName =
   | "ignore"
   | "doctor"
   | "orient"
+  | "search"
+  | "warmup"
+  | "models"
   | "traverse"
   | "impact"
   | "record"
@@ -23,6 +26,7 @@ export type CliCommandName =
 export interface ParsedCliArgs {
   readonly command: CliCommandName
   readonly repo: string
+  readonly repoSpecified: boolean
   readonly hivemindHome?: string
   readonly json: boolean
   readonly portable: boolean
@@ -48,6 +52,14 @@ export interface ParsedCliArgs {
   readonly paths: readonly string[]
   readonly nodeId?: string
   readonly query?: string
+  readonly wing?: string
+  readonly room?: string
+  readonly hall?: string
+  readonly includeHistory: boolean
+  readonly limit?: number
+  readonly mode?: "main" | "subagent"
+  readonly role?: string
+  readonly hint?: string
   readonly depth: 1 | 2
   readonly kinds: readonly string[]
   readonly maxTokens?: number
@@ -74,6 +86,9 @@ const KNOWN_COMMANDS = new Set<string>([
   "ignore",
   "doctor",
   "orient",
+  "search",
+  "warmup",
+  "models",
   "traverse",
   "impact",
   "record",
@@ -120,6 +135,14 @@ const VALUE_FLAGS = new Set<string>([
   "--output",
   "--covered",
   "--stage",
+  "--wing",
+  "--room",
+  "--hall",
+  "--limit",
+  "--mode",
+  "--role",
+  "--hint",
+  "--prompt-hint",
 ])
 
 const BOOLEAN_FLAGS = new Set<string>([
@@ -136,6 +159,7 @@ const BOOLEAN_FLAGS = new Set<string>([
   "--gc",
   "--unignore",
   "--list",
+  "--history",
   "--help",
   "-h",
   "--version",
@@ -159,6 +183,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     return {
       command: "help",
       repo: ".",
+      repoSpecified: false,
       json: false,
       portable: false,
       stdin: false,
@@ -173,6 +198,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       gc: false,
       unignore: false,
       list: false,
+      includeHistory: false,
       paths: [],
       depth: 1,
       kinds: [],
@@ -258,6 +284,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     return {
       command: "help",
       repo: ".",
+      repoSpecified: false,
       json: bools.has("--json"),
       portable: false,
       stdin: false,
@@ -272,6 +299,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       gc: false,
       unignore: false,
       list: false,
+      includeHistory: false,
       paths: [],
       depth: 1,
       kinds: [],
@@ -343,6 +371,26 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     }
   }
 
+  const limitRaw = getLast("--limit")
+  let limit: number | undefined
+  if (limitRaw !== undefined) {
+    const parsed = Number.parseInt(limitRaw, 10)
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      throw new ValidationError(`Invalid --limit "${limitRaw}" (must be a positive integer)`, "--limit")
+    }
+    limit = parsed
+  }
+
+  const modeRaw = getLast("--mode")?.trim().toLowerCase()
+  let mode: "main" | "subagent" | undefined
+  if (modeRaw !== undefined) {
+    if (modeRaw === "main" || modeRaw === "subagent") {
+      mode = modeRaw
+    } else {
+      throw new ValidationError(`Invalid --mode "${modeRaw}" (must be main or subagent)`, "--mode")
+    }
+  }
+
   const runCommand =
     command === "run"
       ? (passthrough.length > 0 ? passthrough : positionals)
@@ -351,6 +399,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   return {
     command,
     repo: getLast("--repo") ?? ".",
+    repoSpecified: flags.has("--repo"),
     hivemindHome: getLast("--hivemind-home") ?? getLast("--home"),
     json: bools.has("--json"),
     portable: bools.has("--portable"),
@@ -376,6 +425,14 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     paths: getAllCsv("--paths"),
     nodeId: getLast("--node-id"),
     query: getLast("--query"),
+    wing: getLast("--wing"),
+    room: getLast("--room"),
+    hall: getLast("--hall"),
+    includeHistory: bools.has("--history"),
+    limit,
+    mode,
+    role: getLast("--role"),
+    hint: getLast("--hint") ?? getLast("--prompt-hint"),
     depth,
     kinds: getAllCsv("--kinds"),
     maxTokens,
@@ -417,9 +474,24 @@ const SUBCOMMAND_HELP: Readonly<Record<string, string>> = {
     "Routes via POST /api/projects/by-path/ingest-map without restarting the live daemon.",
   ].join("\n"),
   orient: [
-    "Usage: hivemind orient [--repo <path>] [--run-id <id>] [--paths <p1,p2>] [--max-tokens <n>] [--home <dir>] [--json]",
+    "Usage: hivemind orient [--repo <path>] [--mode <main|subagent>] [--role <role>] [--hint <text>] [--run-id <id>] [--paths <p1,p2>] [--max-tokens <n>] [--home <dir>] [--json]",
     "",
-    "Return <= 600 tok live Repo/Git orientation, WorkUnits, runs with StalenessVerdicts, receipts, and pitfalls.",
+    "Return <= 500 tok (main) / <= 450 tok (subagent) L0/L1 warm-up with Git pulse, active workstreams, sessions, commits, and pitfalls.",
+  ].join("\n"),
+  search: [
+    "Usage: hivemind search <query> [--repo <dir>] [--wing <id>] [--room <id>] [--hall <hall>] [--history] [--limit <n>] [--max-tokens <n>] [--home <dir>] [--json]",
+    "",
+    "Run relevance-gated 4-signal hybrid palace search (local vector + FTS5 BM25 + graph/tunnels + validity) across Wings, Rooms, and Halls (<= 800 tok).",
+  ].join("\n"),
+  warmup: [
+    "Usage: hivemind warmup [--repo <dir>] [--mode <main|subagent>] [--role <role>] [--hint <text>] [--paths <csv>] [--max-tokens <n>] [--home <dir>] [--json]",
+    "",
+    "Craft cache-safe L0/L1 session warm-up context for main sessions (<= 500 tok) or role-scoped subagents (<= 450 tok).",
+  ].join("\n"),
+  models: [
+    "Usage: hivemind models <prefetch|status> [--home <dir>] [--json]",
+    "",
+    "Prefetch or inspect cached local quantized ONNX embedding model artifacts (~/.hivemind/models/).",
   ].join("\n"),
   traverse: [
     "Usage: hivemind traverse [--repo <path>] [--node-id <id>] [--query <q>] [--depth <1|2>] [--kinds <k1,k2>] [--max-tokens <n>] [--json]",
@@ -438,12 +510,12 @@ const SUBCOMMAND_HELP: Readonly<Record<string, string>> = {
     "Mute or unmute repository paths in ~/.hivemind/ignored-repos.json so auto-registration and re-indexing skip them.",
   ].join("\n"),
   doctor: [
-    "Usage: hivemind doctor [--ecosystem] [--strict] [--stage <layer1|layer2|full|schema_only>] [--gc] [--home <dir>] [--json]",
+    "Usage: hivemind doctor [--ecosystem] [--strict] [--stage <full|layer2|layer1|schema_only>] [--gc] [--home <dir>] [--json]",
     "",
-    "Run staged EQL-1..5 connectivity, FK check, EXPLAIN QUERY PLAN scan audit, and live table verification.",
+    "Run staged EQL-1..5 connectivity, FK check, EXPLAIN QUERY PLAN scan audit, vectors.sqlite, and Tunnel verification (defaults to full E4.4).",
   ].join("\n"),
   record: [
-    "Usage: hivemind record [--repo <path>] --kind <checkpoint|decision|pattern|receipt|retro|work_unit> [--payload <json> | --stdin] [--json]",
+    "Usage: hivemind record [--repo <path>] --kind <checkpoint|decision|pattern|receipt|retro|work_unit|workstream|loop_gate|workstream_reassign|workflow_init> [--payload <json> | --stdin] [--json]",
     "",
     "Git-validated atomic record write (<= 300 tok ack).",
     "Convenience flags: --work-unit-id <wu_*> --run-id <run_*> --summary <text> --target <path>",
@@ -483,7 +555,7 @@ const SUBCOMMAND_HELP: Readonly<Record<string, string>> = {
   "setup-skills": [
     "Usage: hivemind setup-skills [--global | --project <dir>] [--check] [--json]",
     "",
-    "Install or verify the bundled hivemind-project-init SKILL.md.",
+    "Atomically install or verify all 4 bundled hivemind skills (hivemind-workflow-init, hivemind-project-init, hivemind-breakdown-and-spec, hivemind-loop-and-memory).",
   ].join("\n"),
   "mcp-stdio": [
     "Usage: hivemind mcp-stdio [--hivemind-home <dir> | --home <dir>]",
@@ -513,8 +585,11 @@ export function renderHelpText(topic?: string): string {
     "  hivemind rebuild [--repo <path>] [--only-repo] [--home <dir>] [--json]",
     "  hivemind ingest-map [--repo <path>] (--stdin | --payload <json>) [--portable] [--home <dir>] [--json]",
     "  hivemind ignore [<path>] [--unignore] [--list] [--home <dir>] [--json]",
-    "  hivemind doctor [--ecosystem] [--strict] [--stage <layer1|layer2|full>] [--gc] [--home <dir>] [--json]",
-    "  hivemind orient [--repo <path>] [--run-id <id>] [--paths <p1,p2>] [--max-tokens <n>] [--home <dir>] [--json]",
+    "  hivemind doctor [--ecosystem] [--strict] [--stage <full|layer2|layer1|schema_only>] [--gc] [--home <dir>] [--json]",
+    "  hivemind orient [--repo <path>] [--mode <main|subagent>] [--role <role>] [--hint <text>] [--paths <p1,p2>] [--max-tokens <n>] [--json]",
+    "  hivemind search <query> [--repo <dir>] [--wing <id>] [--room <id>] [--hall <hall>] [--history] [--limit <n>] [--max-tokens <n>] [--json]",
+    "  hivemind warmup [--repo <dir>] [--mode <main|subagent>] [--role <role>] [--hint <text>] [--paths <csv>] [--max-tokens <n>] [--json]",
+    "  hivemind models <prefetch|status> [--home <dir>] [--json]",
     "  hivemind traverse [--repo <path>] [--node-id <id> | --query <q>] [--depth <1|2>] [--kinds <k1,k2>] [--max-tokens <n>] [--json]",
     "  hivemind impact [--repo <path>] --paths <p1,p2> [--max-tokens <n>] [--json]",
     "  hivemind record [--repo <path>] --kind <checkpoint|decision|pattern|receipt|retro|work_unit|workstream|loop_gate|workstream_reassign|workflow_init> [--payload <json> | --stdin] [--json]",

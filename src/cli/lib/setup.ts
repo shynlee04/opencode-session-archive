@@ -11,7 +11,13 @@ import {
 import type { ParsedCliArgs } from "./parse.ts"
 import type { CliCommandOutcome } from "./render.ts"
 
-const BUNDLED_SKILL_REL = "../../../skills/hivemind-project-init/SKILL.md"
+export const BUNDLED_SKILL_NAMES = [
+  "hivemind-workflow-init",
+  "hivemind-project-init",
+  "hivemind-breakdown-and-spec",
+  "hivemind-loop-and-memory",
+] as const
+
 const STANDALONE_HARNESSES = ["gemini", "cursor", "claude", "codex", "devin"] as const
 type StandaloneHarness = (typeof STANDALONE_HARNESSES)[number]
 type SetupHarness = StandaloneHarness | "opencode"
@@ -27,19 +33,20 @@ export interface SetupTargetResult {
 }
 
 const CURSOR_RULE_MDC = `---
-description: Hivemind Substrate control-plane orientation, blast-radius analysis, and Git-anchored recording
+description: Hivemind Substrate control-plane warm-up, hybrid recall, graph impact traversal, and Git-anchored recording
 alwaysApply: true
 ---
 
 # Hivemind Substrate Control Plane
 
-- Call \`hivemind_orient\` at task start to inspect live Git HEAD, active WorkUnits, sibling runs, and pitfalls.
-- Call \`hivemind_impact\` before editing shared modules to check co-change neighbors and module test commands.
-- Call \`hivemind_record\` to persist verified checkpoints, architectural decisions, learned patterns, receipts, and work units.
+- Call \`hivemind_orient\` at session start (\`mode: "main"\` or \`"subagent"\`) for L0/L1 warm-up with live Git pulse, active workstreams, pitfalls, and rejections.
+- Call \`hivemind_search\` for relevance-gated 4-signal natural-language hybrid recall across Palace Wings, Rooms, and Halls.
+- Call \`hivemind_traverse\` (\`mode: "impact"\`) before editing shared modules to check owning contracts, nested AGENTS/GLOSSARY constraints, co-change neighbors, and module test commands.
+- Call \`hivemind_record\` to persist verified checkpoints, architectural decisions, learned patterns, receipts, loop gates, and workstreams.
 `
 
-function resolveBundledSkillPath(): string {
-  const candidate = path.resolve(import.meta.dir, BUNDLED_SKILL_REL)
+function resolveBundledSkillPath(skillName: string): string {
+  const candidate = path.resolve(import.meta.dir, "../../../skills", skillName, "SKILL.md")
   if (!existsSync(candidate)) {
     throw new ValidationError(`Bundled skill missing at ${candidate}`, "skill")
   }
@@ -68,63 +75,104 @@ export function runSetupSkillsCommand(args: ParsedCliArgs, homeDirOverride?: str
     throw new ValidationError("Specify either --global or --project <dir>, not both", "scope")
   }
 
-  const sourcePath = resolveBundledSkillPath()
-  const sourceContent = readFileSync(sourcePath, "utf8")
-
   const homeDir = homeDirOverride?.trim() || process.env.HOME?.trim() || os.homedir()
   const scope = args.global ? "global" : "project"
-  const targetPath = args.global
-    ? path.join(homeDir, ".agents", "skills", "hivemind-project-init", "SKILL.md")
-    : path.join(path.resolve(args.projectDir ?? "."), ".agents", "skills", "hivemind-project-init", "SKILL.md")
+  const baseSkillsDir = args.global
+    ? path.join(homeDir, ".agents", "skills")
+    : path.join(path.resolve(args.projectDir ?? "."), ".agents", "skills")
 
-  const alreadyExists = existsSync(targetPath)
-  const existingContent = alreadyExists ? readFileSync(targetPath, "utf8") : null
-  const upToDate = existingContent === sourceContent
+  // Phase 1: Validate and read all 4 bundled skills atomically before writing any target
+  const planned = BUNDLED_SKILL_NAMES.map((skillName) => {
+    const sourcePath = resolveBundledSkillPath(skillName)
+    const sourceContent = readFileSync(sourcePath, "utf8")
+    const targetPath = path.join(baseSkillsDir, skillName, "SKILL.md")
+    const alreadyExists = existsSync(targetPath)
+    const existingContent = alreadyExists ? readFileSync(targetPath, "utf8") : null
+    const upToDate = existingContent === sourceContent
+    return { skillName, sourcePath, sourceContent, targetPath, alreadyExists, upToDate }
+  })
+
+  const allInstalled = planned.every((item) => item.alreadyExists)
+  const allUpToDate = planned.every((item) => item.upToDate)
+  const primary = planned.find((p) => p.skillName === "hivemind-project-init") ?? planned[0]!
 
   if (args.check) {
+    const skills = planned.map((item) => ({
+      name: item.skillName,
+      action: "check" as const,
+      installed: item.alreadyExists,
+      up_to_date: item.upToDate,
+      target_path: item.targetPath,
+      source_path: item.sourcePath,
+    }))
     const out = {
       ok: true,
       action: "check",
       scope,
-      installed: alreadyExists,
-      up_to_date: upToDate,
-      target_path: targetPath,
-      source_path: sourcePath,
+      installed: allInstalled,
+      up_to_date: allUpToDate,
+      skills_count: skills.length,
+      skills,
+      target_path: primary.targetPath,
+      source_path: primary.sourcePath,
     }
     if (args.json) {
       return { exitCode: 0, stdout: `${JSON.stringify(out)}\n`, stderr: "" }
     }
-    const statusText = !alreadyExists
-      ? `not installed at ${targetPath}`
-      : upToDate
-        ? `installed and up to date at ${targetPath}`
-        : `installed but drifted at ${targetPath}`
-    return { exitCode: 0, stdout: `hivemind-project-init (${scope}): ${statusText}\n`, stderr: "" }
+    const lines = planned.map((item) => {
+      const statusText = !item.alreadyExists
+        ? `not installed at ${item.targetPath}`
+        : item.upToDate
+          ? `installed and up to date at ${item.targetPath}`
+          : `installed but drifted at ${item.targetPath}`
+      return `${item.skillName} (${scope}): ${statusText}`
+    })
+    return { exitCode: 0, stdout: `${lines.join("\n")}\n`, stderr: "" }
   }
 
-  let action: "unchanged" | "installed" | "updated"
-  if (upToDate) {
-    action = "unchanged"
-  } else {
-    writeFileAtomic(targetPath, sourceContent)
-    action = alreadyExists ? "updated" : "installed"
-  }
+  // Phase 2: Write all missing/drifted skills atomically
+  const skills = planned.map((item) => {
+    let itemAction: "unchanged" | "installed" | "updated"
+    if (item.upToDate) {
+      itemAction = "unchanged"
+    } else {
+      writeFileAtomic(item.targetPath, item.sourceContent)
+      itemAction = item.alreadyExists ? "updated" : "installed"
+    }
+    return {
+      name: item.skillName,
+      action: itemAction,
+      installed: true,
+      up_to_date: true,
+      target_path: item.targetPath,
+      source_path: item.sourcePath,
+    }
+  })
+
+  const overallAction: "unchanged" | "installed" | "updated" = skills.every((s) => s.action === "unchanged")
+    ? "unchanged"
+    : skills.every((s) => s.action === "installed")
+      ? "installed"
+      : "updated"
 
   const out = {
     ok: true,
-    action,
+    action: overallAction,
     scope,
     installed: true,
     up_to_date: true,
-    target_path: targetPath,
-    source_path: sourcePath,
+    skills_count: skills.length,
+    skills,
+    target_path: primary.targetPath,
+    source_path: primary.sourcePath,
   }
   if (args.json) {
     return { exitCode: 0, stdout: `${JSON.stringify(out)}\n`, stderr: "" }
   }
+  const lines = skills.map((s) => `${s.name} (${scope}): ${s.action} -> ${s.target_path}`)
   return {
     exitCode: 0,
-    stdout: `hivemind-project-init (${scope}): ${action} -> ${targetPath}\n`,
+    stdout: `${lines.join("\n")}\n`,
     stderr: "",
   }
 }

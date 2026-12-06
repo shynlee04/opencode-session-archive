@@ -7,6 +7,9 @@ export interface CliCommandOutcome {
 }
 
 export const ORIENT_TOKEN_CEILING = 600
+export const WARMUP_MAIN_TOKEN_CEILING = 500
+export const WARMUP_SUBAGENT_TOKEN_CEILING = 450
+export const SEARCH_TOKEN_CEILING = 800
 export const TRAVERSE_TOKEN_CEILING = 800
 export const IMPACT_TOKEN_CEILING = 800
 export const RECORD_TOKEN_CEILING = 300
@@ -113,4 +116,29 @@ export function renderCliError(error: unknown, asJson: boolean): {
     stdout: "",
     stderr: `Error [${code}]: ${message}\n`,
   }
+}
+
+export function formatImpactOutputLines(opts: {
+  readonly projectId: string
+  readonly targetPaths: readonly string[]
+  readonly modules: ReadonlyArray<{ name: string; root_path: string; test_commands: string[]; contracts?: string[] }>
+  readonly constraints: ReadonlyArray<{ rel_path: string; verdict: string; summary: string }>
+  readonly callers: ReadonlyArray<{ from_module: string; to_module: string; edge_kind: string }>
+  readonly cochange: ReadonlyArray<{ source: string; neighbor: string; co_commits: number; probability: number }>
+  readonly receipts: ReadonlyArray<{ receipt_id: string; command: string; outcome: string; is_stale: number }>
+  readonly patterns: ReadonlyArray<{ pattern_id: string; category: string; fix_rule: string }>
+  readonly warnings: ReadonlyArray<{ rel_path: string; verdict: string; summary: string }>
+  readonly docs: ReadonlyArray<{ rel_path: string; kind: string; freshness: string }>
+}): string[] {
+  return [
+    `Impact (${opts.projectId}): targets=${opts.targetPaths.join(", ")}`,
+    ...opts.modules.map((m) => `Module ${m.name} (${m.root_path}) tests=${m.test_commands.join("; ") || "none"}${m.contracts?.length ? ` contracts=${m.contracts.join(", ")}` : ""}`),
+    ...opts.constraints.map((c) => `Constraint ${c.rel_path} [${c.verdict}]: ${c.summary}`),
+    ...opts.callers.map((e) => `Caller [${e.edge_kind}]: ${e.from_module} -> ${e.to_module}`),
+    ...opts.cochange.map((c) => `Co-change: ${c.source} <-> ${c.neighbor} (${c.co_commits} commits, p=${c.probability})`),
+    ...opts.receipts.map((r) => `Receipt ${r.receipt_id}: ${r.command} [${r.is_stale === 1 ? "Outdated" : r.outcome}]`),
+    ...opts.patterns.map((p) => `Pattern ${p.pattern_id} (${p.category}): ${p.fix_rule}`),
+    ...opts.warnings.map((w) => `WARN ${w.verdict}: ${w.rel_path} (${w.summary})`),
+    ...opts.docs.map((d) => `Doc ${d.rel_path} [${d.kind}/${d.freshness}]`),
+  ]
 }

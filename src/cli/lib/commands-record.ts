@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs"
 import {
   ValidationError,
   mintDecisionId,
@@ -30,6 +31,7 @@ import {
   openControlPlaneStore,
   propagateEcosystemStaleness,
   resolveHivemindHome,
+  resolveVectorDbPath,
   runImmediate,
   upsertCompactionEpoch,
   upsertExecutionRun,
@@ -43,6 +45,9 @@ import { callMcpTool, discoverDaemon, fetchDaemonApi } from "../../daemon/client
 import {
   assertGitCommitValid,
   assertRepoPathValid,
+  closeDaemonVectorDb,
+  enqueueProjectMemoryChunks,
+  getOrOpenDaemonVectorDb,
   invalidateStaleReceiptsInTx,
   listTrackedSet,
   synthesizePatternFromChainInTx,
@@ -201,7 +206,7 @@ export async function runRecordCommand(
   const kind = args.kind?.trim()
   if (!kind || !VALID_RECORD_KINDS.has(kind)) {
     throw new ValidationError(
-      `record requires --kind <checkpoint|decision|pattern|receipt|retro|work_unit> (got "${kind ?? ""}")`,
+      `record requires --kind <checkpoint|decision|pattern|receipt|retro|work_unit|workstream|loop_gate|workstream_reassign|workflow_init> (got "${kind ?? ""}")`,
       "--kind",
     )
   }
@@ -659,6 +664,11 @@ export async function runRecordCommand(
     })
 
     const views = refreshProjectViews(db, homeDir, identity.projectId, identity.canonicalRoot, portable)
+    if (existsSync(resolveVectorDbPath(homeDir))) {
+      const vecDb = getOrOpenDaemonVectorDb(db, homeDir)
+      enqueueProjectMemoryChunks(db, vecDb, identity.projectId)
+      closeDaemonVectorDb(db)
+    }
 
     const ackPayload: Record<string, unknown> = {
       ok: true,

@@ -1,16 +1,17 @@
 ---
 name: hivemind-project-init
-description: Perform Stage B semantic enrichment for Hivemind Substrate on any Git repository by inspecting live manifests, code, and git history, then piping strictly verified JSON into hivemind ingest-map.
+description: Perform Stage A+B Code Atlas, living-artifact registration, and research baseline linking on any Git repository, piping verified JSON into hivemind ingest-map with zero hallucinated paths or SHAs.
 ---
 
-# Hivemind Project Init (Stage B Semantic Enrichment)
+# Hivemind Project Init (Stage A+B Code Atlas & Semantic Enrichment)
 
-Use this workflow after or alongside Stage A deterministic scanning to enrich a repository's `ModuleNode` boundaries, test commands, entrypoints, and grounded architectural `decision` records in `~/.hivemind/control-plane.sqlite` without guessing or hallucinating paths or commit SHAs.
+Use this workflow to inspect deterministic **Engine A** state (multi-level `ModuleBoundary` nodes, cross-cutting contracts, test ownership, filtered co-change, and `LivingArtifact` `DocFactVerdict`s), link living research baselines, and pipe verified Stage B enrichment into `hivemind ingest-map` without guessing paths or commit SHAs.
 
-## Prerequisites
+## Prerequisites & Policy
 
-- Ensure `hivemind` is available (or invoke `bun src/cli/index.ts` inside `hivemind-substrate`).
 - Operate inside a valid Git repository (`git rev-parse --show-toplevel` succeeds).
+- Use native disk tools (`read`, `glob`, `rg`, `git`) plus the 4 cross-platform MCP tools (`hivemind_orient`, `hivemind_search`, `hivemind_traverse`, `hivemind_record`).
+- **Explicit-Only GitHub Sync (`D-E4-6`):** Hivemind indexes `github_issue`, `labels`, and `Issue:` trailers passively; never mutate remote GitHub issues/labels without explicit operator authorization.
 
 ## Workflow
 
@@ -20,22 +21,20 @@ Use this workflow after or alongside Stage A deterministic scanning to enrich a 
    hivemind orient --repo <path> --json
    ```
 
-   - On a cold Git repository, `hivemind orient` transparently runs Stage A deterministic initialization (`bootstrapped: true`) with zero files written inside the repository.
-   - Check `project_id`, `head_sha`, `branch`, `counts.modules`, `counts.docs`, and `active_decisions`.
+   - Or invoke `hivemind_orient` (`mode: "main"`). Cold repos auto-bootstrap Stage A out-of-repo under `~/.hivemind/` with zero repo writes.
+   - Check `project_id`, `head_sha`, `branch`, `counts.modules`, `counts.artifacts`, and `active_workstreams`.
 
-2. **Check co-change coupling and impacted test commands**
+2. **Check blast radius, module contracts, and `CONTRADICTS_CODE` warnings**
 
    ```sh
    hivemind impact --repo <path> --paths <comma-separated-key-paths> --json
    ```
 
-   - Inspect `affected_modules`, `cochange_neighbors`, `matching_patterns`, and `linked_docs`.
+   - Or invoke `hivemind_traverse` with `mode: "impact"` and `paths: [...]` to inspect owning `ModuleBoundary` contracts, nested `AGENTS.md`/`GLOSSARY.md` constraints, cross-module callers, filtered co-change (`co_commits >= 2`), covering test commands, and `CONTRADICTS_CODE` warnings.
 
-3. **Verify real manifests, entrypoints, docs, and Git commits**
-
-   - Read actual repository manifests (`package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `Makefile`, `BUILD.bazel`, `CODEOWNERS`), architecture docs/ADRs, and entrypoint files directly with disk tools (`read`, `glob`, `rg`).
-   - Run `git log -n 10 --oneline` or `git rev-parse HEAD` to obtain real commit SHAs.
-   - **Strict Anti-Hallucination Rule:** Every `root_path`, `manifest_path`, `entrypoints[]` entry, `target_ref`, and `evidence_ref` (file path or 7–40 hex Git commit SHA) MUST exist in the live repository or Git object database. `hivemind ingest-map` rejects unknown paths or unknown commit SHAs loudly with zero partial writes.
+3. **Verify real manifests, entrypoints, research baselines, and Git commits**
+   - Inspect actual manifests (`package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `Makefile`, `CODEOWNERS`), research baselines (`.planning/research/{SUMMARY,STACK,PITFALLS,FEATURES,ARCHITECTURE}.md`, `.planning/codebase/{STACK,ARCHITECTURE}.md`), and `git log -n 10 --oneline`.
+   - **Strict Anti-Hallucination Rule:** Every `root_path`, `manifest_path`, `entrypoints[]`, `target_ref`, and `evidence_ref` MUST exist in live Git. `hivemind ingest-map` fails closed with zero partial writes on unknown paths or SHAs.
 
 4. **Pipe verified Stage B JSON into `hivemind ingest-map`**
 
@@ -68,11 +67,15 @@ Use this workflow after or alongside Stage A deterministic scanning to enrich a 
    JSON
    ```
 
-5. **Confirm enrichment and FTS recall**
+5. **Confirm enrichment, hybrid recall, and graph links**
+   - Query `hivemind_search` (natural-language 4-signal recall) or `hivemind traverse --repo <path> --query "<module-or-decision-term>" --depth 2 --json`.
 
-   ```sh
-   hivemind orient --repo <path> --json
-   hivemind traverse --repo <path> --query "<module-or-decision-term>" --depth 2 --json
-   ```
+## Mandatory `EQL-3` Exit Gate
 
-   - Confirm `init_stage` is updated (`B_enriched`), `git status` remains clean (unless `--portable` was explicitly requested), and enriched modules/decisions are recallable via `traverse`.
+Run these exit checks before completing project initialization:
+
+```sh
+hivemind orient --repo <path> --json
+hivemind traverse --repo <path> --query "<module-or-decision-term>" --depth 2 --json
+hivemind doctor --ecosystem --strict --json
+```
