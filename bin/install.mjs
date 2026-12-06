@@ -8,7 +8,8 @@
 //
 // Adds a { "package": "hivemind-substrate" } entry to the config's
 // "plugins" array, preserving JSONC comments. Idempotent. After the next
-// OpenCode reload, the `hivemind-substrate` tools and `/substrate` UI load.
+// OpenCode reload, the Desktop Control Center (`Ctrl/Cmd+Shift+H` / `/hivemind`),
+// cache-safe plugin hooks, and `hivemind` CLI / MCP tools are ready.
 //
 // Exit codes: 0 ok · 1 usage/io error
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
@@ -89,4 +90,6 @@ const after =
 mkdirSync(path.dirname(configPath), { recursive: true })
 writeFileSync(configPath, after)
 console.log(`${PKG}: added plugin entry to ${configPath}`)
-console.log(`Reload OpenCode (or restart it), then open /substrate or use the substrate tools.`)
+console.log(
+  `Reload OpenCode (or restart it), then open Hivemind Control Center (Ctrl/Cmd+Shift+H or /hivemind) or use the \`hivemind\` CLI & MCP tools.`,
+)

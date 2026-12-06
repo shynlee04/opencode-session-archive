@@ -3,7 +3,7 @@
 // Advance ACTIVE_WAVE from 1 -> 2 -> 3 as Waves 1..3 land.
 
 const PACKAGES_ROOT = "src";
-const ACTIVE_WAVE = 2; // 1 = E31 | 2 = E32 | 3 = E33 (global, zero legacy scope)
+const ACTIVE_WAVE = 3; // 1 = E31 | 2 = E32 | 3 = E33 (global, zero legacy scope)
 const R = PACKAGES_ROOT;
 const PACKAGE_INTERNALS = `^${R}/[^/]+/[^/]+/`;
 

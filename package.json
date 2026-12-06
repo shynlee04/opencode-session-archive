@@ -10,8 +10,7 @@
   "exports": {
     ".": "./index.ts",
     "./server": "./index.ts",
-    "./tui": "./tui.tsx",
-    "./rpc": "./src/rpc.ts",
+    "./gui-experimental": "./dist/gui-experimental.cjs",
     "./acp-contract": "./packages/acp-contract/index.ts",
     "./package.json": "./package.json"
   },
@@ -21,8 +20,8 @@
   },
   "files": [
     "index.ts",
-    "tui.tsx",
     "dist/session-archive.ts",
+    "dist/gui-experimental.cjs",
     "src",
     "packages",
     "skills",
@@ -41,7 +40,6 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.gui.json --noEmit",
     "lint:boundaries": "node ./node_modules/.bin/depcruise --config .dependency-cruiser.cjs src packages index.ts test",
     "build": "bun scripts/build.ts",
-    "substrate": "bun src/cli/index.ts",
     "prepublishOnly": "bun run typecheck && bun run lint:boundaries && bun run build && bun run test"
   },
   "publishConfig": {
@@ -54,8 +52,7 @@
     "session-archive",
     "context-prune",
     "compaction-continuity",
-    "repomap",
-    "tui"
+    "repomap"
   ],
   "dependencies": {
     "jsonc-parser": "^3.3.1"
@@ -63,8 +60,6 @@
   "peerDependencies": {
     "@opencode/plugin": ">=2.4.0 <3",
     "@opencode/theme": ">=2.4.0 <3",
-    "@opentui/core": ">=0.9.0",
-    "@opentui/solid": ">=0.9.0",
     "solid-js": ">=1.9.0"
   },
   "devDependencies": {
@@ -73,21 +68,11 @@
     "@opencode/client": "2.4.4",
     "@opencode/plugin": "2.4.4",
     "@opencode/theme": "2.4.4",
-    "@opentui/core": "0.9.12",
-    "@opentui/solid": "0.9.12",
     "babel-preset-solid": "1.9.16",
     "bun-types": "1.4.5",
     "dependency-cruiser": "18.9.0",
     "effect": "4.1.0",
     "solid-js": "1.9.17",
     "typescript": "5.9.3"
-  },
-  "overrides": {
-    "@opencode/theme": {
-      "@opentui/core": "0.9.12"
-    },
-    "@opentui/solid": {
-      "solid-js": "1.9.17"
-    }
   }
 }
