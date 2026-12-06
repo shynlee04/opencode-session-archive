@@ -4,17 +4,18 @@ kind: research-index
 uri: hm://coding-projects/hivemind-substrate/research/INDEX
 title: "Hivemind Substrate Research & Evidential Prototype Index"
 status: current
-updated: 2026-12-06
+updated: 2026-12-07
 ---
 
 # Research & Prototype Evidence Index (`hivemind-substrate`)
 
-Master index separating **active `E4` redesign forensics** and **as-built `E3` reference dossiers** from **archived `E1`/`E2` historical research** under [`.planning/archive/`](../archive/README.md).
+Master index separating **active `E4` redesign & post-`E4.5` forensic audits** and **as-built `E3` reference dossiers** from **archived `E1`/`E2` historical research** under [`.planning/archive/`](../archive/README.md).
 
 ## 1. Active & As-Built Research Dossiers (`E4` Redesign & `E3` Baseline)
 
 | ID | Date | Tier | Focus & Key Verified Findings | File |
 |---|---|---|---|---|
+| **`RF-SUB-13`** | `2026-12-07` | **`active_e4_rev2`** | Pure-code reverse map (`159` files / `~58.4k` LOC at `HEAD 057f190`), live `71.0 MB` `control-plane.sqlite` + `2.45 MB` `vectors.sqlite` audit across all `25` objects (`EQL-1..5`), screenshot forensics (`WORKSTREAMS (101)`, `837/837` unclosed active workstreams, `437/437` null `living_artifact.workstream_id` cloned ~10k DOM rows, `0/3,621` embedded vectors, `1,479 ms` `tunnels.ts` `COUNT(*)` stall, `686 MB RSS` daemon, `GATE_REGRESSION` historical latch, `0` `handoff_bundle`/`learned_pattern`, HTTP 500 on 0-workstream handoff, `Antigravity` `Commit undefined: undefined`, `STEWARD_OWNED_PROVIDERS` silent dead zone, `2.1/10` pure-NL agent score), and basis for `ADR-014` (`1:Trajectory`, `2:Map`, `3:Setup` + Click-to-`@ Mention` + 5-law repairs). | [`RF-SUB-13-pure-code-adversarial-and-live-stress-audit.md`](./RF-SUB-13-pure-code-adversarial-and-live-stress-audit.md) |
 | **`RF-SUB-12`** | `2026-12-06` | **`active_e4_redesign`** | Pre-`E4.4` Bun ONNX Local Embedder Spike (`D-E4-7` confirmed **`GO`**): `onnxruntime-node@1.30.0` (`device: "cpu"`) + `@huggingface/tokenizers` (`600 KB`, zero `511 MB` `@huggingface/transformers` hard bloat) on `bun@1.4.5` macOS `arm64`: `67.02 ms` cold load, `1.63 ms` p50 single-query, `5.18 ms/chunk` sequential (`device: "coreml"` rejected at `83.8 ms`), `numThreads: 1` WASM fallback caveat (`numThreads: 4` regresses 3.8x), `int8` `maxCosineAbsError = 0.001824`, `100%` top-5 overlap, `R@5 = 1.000`, `MRR = 1.000`, and `theta_vec = 0.25` relevance gate floor. | [`RF-SUB-12-bun-onnx-embedder-spike.md`](./RF-SUB-12-bun-onnx-embedder-spike.md) |
 | **`RF-SUB-11`** | `2026-12-06` | **`active_e4_redesign`** | Live UAT forensics across `session-1.json` (`quiet-engine`, 5 turns, 3 audits) & `session-2.json` (`cosmic-rocket`, 7 turns, 4 children), read-only `opencode.db` temporal trace (`2026-12-06`, `11` roots across both repos + parent workspace `kind-cabin`, `calm-comet` 39-child / `11`-commit loop, `0` live-busy vs `1,293` phantom `"running"`), Antigravity `/teamwork`/`/boost`/`brain/` vs `29` manual exports (`148.98 MiB`), backend audit of 4 screenshots (`Behind (clean)` bleed, `work_unit=0`, `0/680` attributed commits, `module_node=1`, `69.7 MB` FTS churn, `handoff.ts` + `composer-pill.tsx:360` bugs, `agy 1.5.25` eager MCP drop), and real `opencode@v2` `913k`-LOC Atlas benchmark (`286–838 ms` cold / `2.24 ms` inc / `2.66 MB` DB). | [`RF-SUB-11-live-session-forensics-and-e3-premise-failure.md`](./RF-SUB-11-live-session-forensics-and-e3-premise-failure.md) |
 | **`RF-SUB-10`** | `2026-12-06` | `e3_as_built` | Epic `E3` architecture remediation & structural gates: `dependency-cruiser@18.9.0` Rule 1 (`^src/[^/]+/`) + 5 Bun/ESM/TS fixes, OpenCode `v2.4.4` `oc://renderer` sandbox & `main(ctx)` `Ipc.define`, clean-room `t3code`/`hivemind-steward`/`opencode-v2` patterns, single `GLOSSARY.md` verdict, and 6 structural enforcement rules. | [`RF-SUB-10-e3-architecture-remediation-and-patterns.md`](./RF-SUB-10-e3-architecture-remediation-and-patterns.md) |

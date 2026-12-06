@@ -32,10 +32,11 @@ Per `/Users/MAC/.agents/rules/subagent-model-policy.md`, every custom agent, `in
 - **Authoring, architecture & hygiene:** `to-spec`, `spec-review`, `to-tickets`, `domain-modeling`, `codebase-design`, `setup-ts-deep-modules` (global `.dependency-cruiser.cjs` `ACTIVE_WAVE = 3` DAG enforced across all active modules and `test/`), `tdd`, `atomic-git-commit`, `agentmd-deep-init`.
 - **Verified stack bundles:** Repo-local `stack-opencode` (`2.4.4`), `stack-bun` (`1.4.5`), `stack-typescript` (`5.9.3`), plus HQ `stack-zod`, `acp-v1-protocol`, `acp-v2-protocol`, `acp-v2-steward-guidelines` (zero OpenTUI dependencies; browser `tsconfig.gui.json` excludes `bun-types`).
 - **Protected paths (never modify, stage, or delete):** `../hivemind-steward-oc-devin-dev`, `~/.local/share/opencode/**`, `~/.gemini/**`, `~/.t3/**`, `*-rollback-*`, `.hivemind-extracted/`, `.planning/notes-for-human-used-only/**`, `.planning/human-used-prompting/**`, untracked session exports (`session-*.{json,md}`), and local Git refs `archive/e2-baseline` (`e00d212`) and `archive/e2-gui-wip` (`1150534`). Permanently AST-banned private stores: `.claude/projects/*.jsonl`, `state.vscdb`, `.codex/*.sqlite`, `.codex/sessions/*.jsonl`, `userdata/{secrets,clerk}`, and Steward OAuth/credential/auth-state files.
-- **Verification commands (`Epic E3`):**
+- **Verification commands (`Epic E4` Rev 2 — `E4.1..E4.6`):**
   - Full release gate: `bun run prepublishOnly` (`typecheck` + `lint:boundaries` + `build` + `test`)
-  - Unit, integration & E2E suites: `bun run test` (all `test/` + historical `prototype/` spikes: `bun run test:all`)
+  - Unit, integration & E2E suites: `bun run test` (all `test/` + `test/boundaries.test.ts` `checkE4DocConsistency`; with `prototype/`: `bun run test:all`)
   - Typecheck (`typescript@5.9.3`): `bun run typecheck` (`tsc --noEmit && tsc -p tsconfig.gui.json --noEmit`)
   - Deep-module boundary lint: `bun run lint:boundaries` (global `.dependency-cruiser.cjs`, `ACTIVE_WAVE = 3`)
   - Bundle build & local snapshot: `bun run build` and `node scripts/local-build.mjs list`
   - Real-DB read-only opt-in smoke drive: `ARCHIVE_REAL_DB=1 bun test test/realdb.test.ts`
+  - Live ecosystem & wiring health check: `hivemind doctor --ecosystem --strict` (`25` canonical objects, `0` orphans, `with_vec > 0`)

@@ -3,7 +3,7 @@ id: STATE
 kind: state
 uri: hm://coding-projects/hivemind-substrate/state
 title: "State — hivemind-substrate"
-status: ENGINEERING_VERIFIED
+status: SPEC_APPROVED
 uat_status: UAT_PENDING
 updated: 2026-12-07
 ---
@@ -14,25 +14,27 @@ Updated: 2026-12-07. Rewritten in place (`<= 60` lines strict; only human accept
 
 ## Position
 
-- **Epic / phase:** **Epic `E4`** (`SPEC-E4-01` & `UI-SPEC-E4-01` `approved`; `ADR-009..013` `accepted`) — **`E4.1..E4.5` `engineering_verified` (`uat_pending`)**
-- **Status:** `ENGINEERING_VERIFIED` · **Owner acceptance:** `UAT_PENDING` (ready for Gate 1 + Gate 2 & human UAT)
-- **Git anchors:** `main` (`8f66b86` -> `5ca3a9c` [`E4.1`] -> `983554b` [`E4.2`] -> `8371f86` [`E4.3`] -> `7120a70..7f079a5` [`E4.4`] -> `ee218d5` [`E45-01`] -> `0fea700` [`E45-02`] -> `a1a07ec` [`E45-03`] -> `d1080af` -> `3090e39`); rollback refs `archive/e2-baseline` (`e00d212`) & `archive/e2-gui-wip` (`1150534`)
-- **Snapshot:** `.local-builds/67102b828505912bbad2059bb32f37fd60fbb13b69b7c42e7b1adcd74225dc62`
+- **Epic / phase:** **Epic `E4` Rev 2** — `E4.1..E4.5` landed (`HEAD 057f190`); **Phase `E4.6`** (`session-trajectory-canvas-and-ecosystem-truth`, prefix `E46`) is **`active`** with 5 disjoint tickets (`E46-01..E46-05`) ready for AFK TDD execution.
+- **Spec / ADR gate:** `SPEC-E4-01` Rev 2 (`REQ-E4-13`, `REQ-E4-14`, `J5`, `S15..S20`) & `UI-SPEC-E4-01` Rev 2 (`1:Trajectory`, `2:Map`, `3:Setup` + Click-to-`@ Mention`) are **`approved`**; `ADR-014` is **`accepted`** (`decisions.tsv` `#26`), cleared by independent `spec-review` Pass #2 **`PASS`** ([`SPEC-REVIEW-E4-REV2.md`](./reviews/SPEC-REVIEW-E4-REV2.md)).
+- **Git anchors:** `main` at `057f190` (`E4.1..E4.5`: `5ca3a9c..057f190`); rollback refs `archive/e2-baseline` (`e00d212`) & `archive/e2-gui-wip` (`1150534`).
+- **Ticket frontier (`E4.6`):** `E46-01` (Core/Git-Intel/Spellings) -> **`E46-02` (Store) || `E46-03` (Observers)** *(parallel disjoint leases)* -> `E46-04` (Daemon/CLI/OpenCode/Skills) -> `E46-05` (3-Tab Desktop GUI/`adr014` Boundaries/`J5`+`S15..S20` Gate).
 
 ## Landed & Verification Ledger
 
-- **Phases `E4.1..E4.5` (`engineering_verified`, `uat_pending`):**
-  - `E4.1` (`5ca3a9c`): 5-ts liveness, `auto_vacuum=INCREMENTAL` + fingerprinted FTS5, unified noise, passive multi-lane receipts, zero `eager: true`.
-  - `E4.2` (`983554b`): Engine A blob-SHA Code Atlas, Two-Tier `ModuleBoundary`, 9-family `LivingArtifact`, `25`-object `user_version=4` DDL, staged `doctor`.
-  - `E4.3` (`8371f86`): Engine B nested `WorkflowLoop`s, `TurnAnchor`/`TaskDispatch`, 6-factor staleness, `/atomic-git-commit` trailers, 6-signal Auto-Split, `HandoffBundle`.
-  - `E4.4` (`7120a70..7f079a5`): `vectors.sqlite` `Int8Array` scan, `LocalEmbedder` (CPU ONNX / Ollama / offline fallback), dual Tunnels, 4-signal RRF, Dual Warm-Up, 4-tool MCP (`ctx.mcp.transform`), 4 `.agents/skills/` pack.
-  - `E4.5` (`ee218d5`, `0fea700`, `a1a07ec`) + fixes (`d1080af`, `3090e39`): 2-tab Desktop GUI (`1:Workstreams`, `2:Setup & Harnesses`, tucked Diagnostics modal), `ComposerPill` `FileAttachment[]`, Node/Bun `bin/hivemind.mjs`, unified `bin/install.mjs`, Diátaxis docs.
-- **Verification & host wiring:** `bun run prepublishOnly` green (`typecheck`, `lint:boundaries`, `build`, `test` `235 pass, 0 fail`); `ARCHIVE_REAL_DB=1 bun test test/realdb.test.ts` clean (`0` `-shm`/`-wal` sidecars); local host wiring active (`hivemind -> bin/hivemind.mjs`, OpenCode snapshot `.local-builds/67102b828505912bbad2059bb32f37fd60fbb13b69b7c42e7b1adcd74225dc62` fresh, 4 global skills installed, zero `eager: true`).
+- **Phases `E4.1..E4.5` (`057f190`, `engineering_verified` on unit suites; `RF-SUB-13` live audit `BLOCK`):**
+  - `E4.1..E4.4` (`5ca3a9c..7f079a5`): 5-ts observers, Engine A Code Atlas, 25-object `user_version=4` DDL, nested loops, 6-factor staleness, Auto-Split, `vectors.sqlite`, 4-tool MCP, 4 skills.
+  - `E4.5` (`ee218d5..057f190`): Initial Desktop GUI bridge, `ComposerPill` `FileAttachment[]`, `bin/hivemind.mjs`, Diátaxis docs, `STRUCTURE.md` sync.
+- **Stage 1–3 Spec Review, ADR Acceptance & `E4.6` Slicing (`2026-12-07`, docs-only; `0` code/test edits):**
+  - Recorded [`SPEC-REVIEW-E4-REV2.md`](./reviews/SPEC-REVIEW-E4-REV2.md) (Pass #1 `FAIL` 5 blocking + 4 notes -> Pass #2 `PASS` `0` blocking / `0` major).
+  - Accepted `ADR-014` (fixed line-70 `3 obsolete IPC methods`), promoted `SPEC-E4-01` Rev 2, `UI-SPEC-E4-01` Rev 2, `CONTROL-PLANE-BLUEPRINT.md`, `PRODUCT-REDESIGN-E4.md`, `DOMAIN-MODEL-E4.md`, `CODEBASE-DESIGN-E4.md`, `ROADMAP.md`, `phases/INDEX.md`, `docs/agents/{artifacts,domain}.md`, and `decisions.tsv` `#26`.
+  - Authored `E4.6` [`TICKET-INDEX.md`](./phases/session-trajectory-canvas-and-ecosystem-truth/TICKET-INDEX.md) and `tickets/E46-01.md..E46-05.md` with all 20 canonical frontmatter keys, disjoint write leases, LOC headroom extraction plans, and Nyquist acceptance checks.
+- **Gate check:** `bun test test/boundaries.test.ts` **`27 pass, 0 fail`** (`0` `doc-consistency-violation`s, `0` `GLOSSARY.md` leaks, `0` volatile sibling citations); `0` files modified in `src/`, `packages/`, `bin/`, `scripts/`, `test/`.
 
 ## Blockers & Human Gates
 
-- **External / protected gates (untouched; require explicit owner authorization):** remote `git push`, npm publish, GitHub tracker mutations, and sibling `../hivemind-steward-oc-devin-dev` (`D5` passthrough).
+- **AFK implementation frontier:** Unblocked — ready for atomic planning commit and `E46-01 -> (E46-02 || E46-03) -> E46-04 -> E46-05` AFK TDD execution.
+- **External / protected gates (untouched; require explicit owner authorization):** remote `git push`, npm publish, GitHub tracker mutations, and sibling `../hivemind-steward-oc-devin-dev`.
 
 ## Next Action
 
-- Run final **Gate 1 + Gate 2** verification, then present Epic `E4` (`E4.4` & `E4.5` `UAT.md` + `J1..J4`) for human acceptance (`UAT_PENDING` -> `DONE`).
+- **Owner:** `orchestrator` -> `executor` — Commit Stage 1–3 planning artifacts atomically, then launch AFK TDD execution starting with **`E46-01`** (`src/core/**`, `src/git-intel/**`, `packages/acp-contract/spellings.ts`), followed by parallel **`E46-02` || `E46-03`**, then **`E46-04`**, and **`E46-05`** (`J5` / `S15..S20` + `bun run prepublishOnly`).
