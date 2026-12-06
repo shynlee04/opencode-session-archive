@@ -1043,7 +1043,7 @@ describe("E33-03 boundaries: live repository structural enforcement", () => {
     }
   })
 
-  test("E32-04 bundle isolation: dist/session-archive.ts excludes daemon server, bun:sqlite, store, observers, git-intel & native engines", () => {
+  test("E44-03 bundle isolation: dist/session-archive.ts excludes daemon server, bun:sqlite, store, observers, git-intel, ONNX/tokenizers & native engines", () => {
     const bundlePath = path.join(REPO_ROOT, "dist/session-archive.ts")
     expect(existsSync(bundlePath)).toBe(true)
     const bundleContent = readFileSync(bundlePath, "utf8")
@@ -1054,6 +1054,10 @@ describe("E33-03 boundaries: live repository structural enforcement", () => {
       "src/store/",
       "src/observers/",
       "src/git-intel/",
+      "onnxruntime-node",
+      "onnxruntime-web",
+      "@huggingface/tokenizers",
+      "@huggingface/transformers",
       "setCustomSQLite",
       "web-tree-sitter",
       "@ast-grep/napi",

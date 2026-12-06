@@ -3,15 +3,19 @@ import {
   buildHandoffPacket,
   sanitizeHumanText,
 } from "../../../core/index.ts"
+import type { DaemonConnectionInfo } from "../../../daemon/client.ts"
 import {
-  MAX_HOP0_TOKENS,
+  MAX_MAIN_WARMUP_TOKENS,
+  MAX_SUBAGENT_WARMUP_TOKENS,
   SUBSTRATE_ONBOARDING_ENTRY_KEY,
   buildHop0OrientationMarkdown,
-  createOnboardingPublisher,
+  createWarmupPublisher,
+  extractPromptHintText,
   extractPromptTaskHints,
   fetchDaemonOrientSafe,
   type InstructionsEntryPutFn,
   type PromptTaskHints,
+  type SessionSyntheticFn,
 } from "./orientation.ts"
 
 export const STEWARD_OWNED_PROVIDERS: ReadonlySet<string> = new Set([
@@ -31,6 +35,8 @@ export type SystemEntryLike = string | { type: "text"; text: string }
 
 export interface ProviderScopedEventLike {
   readonly providerID?: string
+  readonly parentID?: string
+  readonly agent?: string
   readonly model?: { readonly providerID?: string; readonly id?: string }
   readonly options?: Readonly<Record<string, unknown>>
   readonly metadata?: Readonly<Record<string, unknown>>
@@ -51,6 +57,20 @@ export interface CompactionYieldDecision {
 export interface OpenCodeHooksOptions {
   readonly projectRoot: string
   readonly homeDir?: string
+  readonly discoverDaemon?: (opts?: { readonly homeDir?: string; readonly timeoutMs?: number }) => Promise<DaemonConnectionInfo | null>
+  readonly onDaemonConnection?: (conn: DaemonConnectionInfo | null) => Promise<void> | void
+}
+
+interface SessionMetaEntry {
+  readonly providerID?: string
+  readonly parentID?: string
+  readonly agent?: string
+  readonly sessionLookedUp: boolean
+}
+
+interface SessionHintsEntry {
+  readonly focusPaths: readonly string[]
+  readonly promptHint?: string
 }
 
 const MAX_TRACKED_SESSIONS = 500
@@ -119,31 +139,91 @@ function resolveHostEntryPut(ctx: Plugin.Context): InstructionsEntryPutFn | unde
   return typeof entryPut === "function" ? (input) => entryPut(input) : undefined
 }
 
-async function resolveSessionProviderId(
+function resolveHostSynthetic(ctx: Plugin.Context): SessionSyntheticFn | undefined {
+  const synthetic = (
+    ctx.session as unknown as {
+      synthetic?: SessionSyntheticFn
+    }
+  )?.synthetic
+  return typeof synthetic === "function" ? (input) => synthetic(input) : undefined
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined
+}
+
+async function resolveSessionContext(
   ctx: Plugin.Context,
   sessionID: string,
-  cache: ReadonlyMap<string, string>,
+  cache: Map<string, SessionMetaEntry>,
   event?: ProviderScopedEventLike,
-): Promise<string | undefined> {
-  const fromEvent = event ? extractEventProviderID(event) : undefined
-  if (fromEvent) return fromEvent
+): Promise<{
+  readonly providerID?: string
+  readonly parentID?: string
+  readonly agent?: string
+  readonly mode: "main" | "subagent"
+  readonly stewardOwned: boolean
+}> {
   const cached = cache.get(sessionID)
-  if (cached) return cached
-  if (typeof ctx.session?.get === "function") {
+  let providerID = (event ? extractEventProviderID(event) : undefined) ?? cached?.providerID
+  let parentID = nonEmptyString(event?.parentID) ?? cached?.parentID
+  let agent = nonEmptyString(event?.agent) ?? cached?.agent
+  let sessionLookedUp = cached?.sessionLookedUp ?? false
+
+  if (isStewardOwnedProvider(providerID, event?.options) || (event && isStewardEvent(event))) {
+    setBoundedMap(cache, sessionID, { providerID, parentID, agent, sessionLookedUp })
+    return {
+      providerID,
+      parentID,
+      agent,
+      mode: parentID ? "subagent" : "main",
+      stewardOwned: true,
+    }
+  }
+
+  if (!sessionLookedUp && typeof ctx.session?.get === "function") {
+    sessionLookedUp = true
     try {
       const info = (await ctx.session.get({
         sessionID: sessionID as Parameters<Plugin.Context["session"]["get"]>[0]["sessionID"],
       })) as
-        | { model?: { providerID?: string }; providerID?: string }
+        | {
+            model?: { providerID?: string }
+            providerID?: string
+            parentID?: string
+            agent?: string
+          }
         | null
         | undefined
-      const pid = info?.model?.providerID ?? info?.providerID
-      if (typeof pid === "string" && pid.trim().length > 0) return pid
+      providerID = nonEmptyString(info?.model?.providerID) ?? nonEmptyString(info?.providerID) ?? providerID
+      parentID = nonEmptyString(info?.parentID) ?? parentID
+      agent = nonEmptyString(info?.agent) ?? agent
     } catch {
-      // intentional: missing or unsupported session.get degrades to non-Steward default
+      // intentional: missing or unsupported session.get degrades to main-session non-Steward default
     }
   }
-  return undefined
+
+  setBoundedMap(cache, sessionID, { providerID, parentID, agent, sessionLookedUp })
+  return {
+    providerID,
+    parentID,
+    agent,
+    mode: parentID ? "subagent" : "main",
+    stewardOwned: isStewardOwnedProvider(providerID, event?.options),
+  }
+}
+
+function resolveStageFromOrient(
+  orient: Awaited<ReturnType<typeof fetchDaemonOrientSafe>>,
+  stageOverride?: string,
+): string {
+  if (stageOverride && stageOverride.trim().length > 0) return stageOverride.trim()
+  const sessionStage = orient?.relevant_sessions?.[0]?.stage
+  if (typeof sessionStage === "string" && sessionStage.trim().length > 0) return sessionStage.trim()
+  if (typeof orient?.active_loop === "string" && orient.active_loop.trim().length > 0) {
+    return orient.active_loop.trim()
+  }
+  return "default"
 }
 
 export async function registerOpenCodeLifecycleHooks(
@@ -151,53 +231,76 @@ export async function registerOpenCodeLifecycleHooks(
   options: OpenCodeHooksOptions,
 ): Promise<() => void> {
   const entryPut = resolveHostEntryPut(ctx)
-  const publisher = entryPut ? createOnboardingPublisher(entryPut) : null
-  const sessionProviders = new Map<string, string>()
-  const sessionHints = new Map<string, PromptTaskHints>()
+  const syntheticFn = resolveHostSynthetic(ctx)
+  const publisher = entryPut || syntheticFn ? createWarmupPublisher({ entryPut, synthetic: syntheticFn }) : null
+  const sessionMeta = new Map<string, SessionMetaEntry>()
+  const sessionHints = new Map<string, SessionHintsEntry>()
 
-  const publishHop0ForSession = async (
+  const publishWarmupForSession = async (
     sessionID: string,
     event?: ProviderScopedEventLike,
-    hintsOverride?: PromptTaskHints,
+    hintsOverride?: SessionHintsEntry,
+    stageOverride?: string,
   ): Promise<void> => {
     if (!publisher || !sessionID) return
-    const providerID = await resolveSessionProviderId(ctx, sessionID, sessionProviders, event)
-    if (providerID) setBoundedMap(sessionProviders, sessionID, providerID)
-    if (isStewardOwnedProvider(providerID, event?.options) || (event && isStewardEvent(event))) {
-      return
-    }
+    const meta = await resolveSessionContext(ctx, sessionID, sessionMeta, event)
+    if (meta.stewardOwned) return
 
     const hints = hintsOverride ?? sessionHints.get(sessionID)
+    const promptTaskHints: PromptTaskHints | undefined = hints ? { focusPaths: hints.focusPaths } : undefined
+    const maxTokens = meta.mode === "subagent" ? MAX_SUBAGENT_WARMUP_TOKENS : MAX_MAIN_WARMUP_TOKENS
     const orient = await fetchDaemonOrientSafe({
       projectRoot: options.projectRoot,
       homeDir: options.homeDir,
+      mode: meta.mode,
+      role: meta.agent,
+      promptHint: hints?.promptHint,
       paths: hints?.focusPaths,
-      maxTokens: MAX_HOP0_TOKENS,
+      maxTokens,
+      discoverDaemon: options.discoverDaemon,
+      onConnection: options.onDaemonConnection,
     })
     const hop0 = buildHop0OrientationMarkdown({
       projectRoot: options.projectRoot,
       orient,
-      hints,
-      maxTokens: MAX_HOP0_TOKENS,
+      mode: meta.mode,
+      role: meta.agent,
+      hints: promptTaskHints,
+      maxTokens,
     })
+    const stage = resolveStageFromOrient(orient, stageOverride)
     await publisher.publish({
       sessionID,
+      stage,
+      mode: meta.mode,
+      role: meta.agent,
       key: SUBSTRATE_ONBOARDING_ENTRY_KEY,
       value: hop0.markdown,
-      maxTokens: MAX_HOP0_TOKENS,
+      maxTokens,
     })
   }
 
   if (typeof ctx.session?.hook === "function") {
-    // 1. Read-only provider observer (ZERO event.messages / event.system[0] mutations; preserves KV prefix cache)
+    // 1. Read-only provider & agent observer (ZERO event.messages / event.system[0] mutations; preserves KV prefix cache)
     await ctx.session.hook("context", (event) => {
       const hookEvent = event as unknown as ProviderScopedEventLike & { readonly sessionID?: string }
       const sessionID = typeof hookEvent.sessionID === "string" ? hookEvent.sessionID : ""
-      const pid = extractEventProviderID(hookEvent)
-      if (sessionID && pid) setBoundedMap(sessionProviders, sessionID, pid)
+      if (!sessionID) return
+      const prev = sessionMeta.get(sessionID)
+      const pid = extractEventProviderID(hookEvent) ?? prev?.providerID
+      const agent = nonEmptyString(hookEvent.agent) ?? prev?.agent
+      const parentID = nonEmptyString(hookEvent.parentID) ?? prev?.parentID
+      if (pid || agent || parentID) {
+        setBoundedMap(sessionMeta, sessionID, {
+          providerID: pid,
+          parentID,
+          agent,
+          sessionLookedUp: prev?.sessionLookedUp ?? false,
+        })
+      }
     })
 
-    // 2. Async Hop-0 onboarding on prompt/task transitions via instructions.entry.put
+    // 2. Async L0/L1 warm-up on session start/stage/hint changes via instructions.entry.put or synthetic fallback
     await ctx.session.hook("prompt", async (event) => {
       const promptEvt = event as unknown as ProviderScopedEventLike & {
         readonly sessionID?: string
@@ -206,15 +309,13 @@ export async function registerOpenCodeLifecycleHooks(
       const sessionID = typeof promptEvt.sessionID === "string" ? promptEvt.sessionID : ""
       if (!sessionID) return
       try {
-        const pid = extractEventProviderID(promptEvt)
-        if (pid) setBoundedMap(sessionProviders, sessionID, pid)
+        const prevHints = sessionHints.get(sessionID)
         const extracted = extractPromptTaskHints(promptEvt.prompt, options.projectRoot)
-        let activeHints = sessionHints.get(sessionID)
-        if (extracted.focusPaths.length > 0) {
-          activeHints = extracted
-          setBoundedMap(sessionHints, sessionID, extracted)
-        }
-        await publishHop0ForSession(sessionID, promptEvt, activeHints)
+        const promptHint = extractPromptHintText(promptEvt.prompt) ?? prevHints?.promptHint
+        const focusPaths = extracted.focusPaths.length > 0 ? extracted.focusPaths : (prevHints?.focusPaths ?? [])
+        const activeHints: SessionHintsEntry = { focusPaths, promptHint }
+        setBoundedMap(sessionHints, sessionID, activeHints)
+        await publishWarmupForSession(sessionID, promptEvt, activeHints)
       } catch {
         // intentional: async prompt orientation refresh must never block prompt delivery
       }
@@ -228,15 +329,16 @@ export async function registerOpenCodeLifecycleHooks(
 
       const sessionID = typeof compEvent.sessionID === "string" ? compEvent.sessionID : ""
       if (sessionID) {
-        const providerID = await resolveSessionProviderId(ctx, sessionID, sessionProviders, compEvent)
-        if (providerID) setBoundedMap(sessionProviders, sessionID, providerID)
-        if (isStewardOwnedProvider(providerID, compEvent.options)) return
+        const meta = await resolveSessionContext(ctx, sessionID, sessionMeta, compEvent)
+        if (meta.stewardOwned) return
       }
 
       const orient = await fetchDaemonOrientSafe({
         projectRoot: options.projectRoot,
         homeDir: options.homeDir,
-        maxTokens: 600,
+        maxTokens: 500,
+        discoverDaemon: options.discoverDaemon,
+        onConnection: options.onDaemonConnection,
       })
       const packet = buildHandoffPacket({
         targetHarnessId: "opencode",
@@ -247,7 +349,9 @@ export async function registerOpenCodeLifecycleHooks(
         goal: sanitizeHumanText(
           orient?.active_work_units?.[0]?.title ?? "Continue active repository task",
         ),
-        recentCommits: (orient?.recent_commits ?? []).map((c) => `${c.sha} ${c.summary}`),
+        recentCommits: (orient?.recent_commits ?? []).map((c) =>
+          typeof c === "string" ? c : `${c.sha} ${c.summary}`,
+        ),
         pitfalls: (orient?.active_patterns ?? []).map((p) => p.fix_rule),
         maxTokenBudget: 1200,
       })
@@ -256,18 +360,24 @@ export async function registerOpenCodeLifecycleHooks(
         // Preserve event.system[0] byte-identical when already populated
         compEvent.system.push({ type: "text", text: packet.markdown })
       }
+
+      if (sessionID) {
+        await publishWarmupForSession(sessionID, compEvent, undefined, "compaction")
+      }
     })
   }
 
-  // 4. Async Hop-0 refresh on session.idle / session.status(idle)
+  // 4. Async warm-up on session.created (session start) and session.idle / session.status(idle)
   const controller = new AbortController()
   let iterator: AsyncIterator<unknown> | null = null
   if (typeof ctx.event?.subscribe === "function") {
     try {
-      const subResult = await ctx.event.subscribe({
-        types: ["session.status", "session.idle"],
-        signal: controller.signal,
-      })
+      const subResult = await Promise.resolve(
+        ctx.event.subscribe({
+          types: ["session.created", "session.status", "session.idle"],
+          signal: controller.signal,
+        }),
+      )
       if (subResult && typeof (subResult as AsyncIterable<unknown>)[Symbol.asyncIterator] === "function") {
         iterator = (subResult as AsyncIterable<unknown>)[Symbol.asyncIterator]()
         void (async () => {
@@ -278,18 +388,57 @@ export async function registerOpenCodeLifecycleHooks(
               const evtAny = step.value as {
                 type?: string
                 sessionID?: string
+                parentID?: string
+                agent?: string
+                providerID?: string
+                model?: { providerID?: string }
                 status?: { type?: string }
-                properties?: { sessionID?: string; status?: { type?: string }; providerID?: string }
-                data?: { sessionID?: string; status?: { type?: string }; providerID?: string }
+                properties?: {
+                  sessionID?: string
+                  parentID?: string
+                  agent?: string
+                  status?: { type?: string }
+                  providerID?: string
+                  model?: { providerID?: string }
+                }
+                data?: {
+                  sessionID?: string
+                  parentID?: string
+                  agent?: string
+                  status?: { type?: string }
+                  providerID?: string
+                  model?: { providerID?: string }
+                }
               }
               const eventType = String(evtAny?.type ?? "")
+              if (eventType === "session.created") {
+                const payload = evtAny?.data ?? evtAny?.properties ?? evtAny
+                const sid = nonEmptyString(payload?.sessionID) ?? nonEmptyString(evtAny?.sessionID)
+                if (!sid) continue
+                const pid = nonEmptyString(payload?.model?.providerID) ?? nonEmptyString(payload?.providerID)
+                const parentID = nonEmptyString(payload?.parentID) ?? nonEmptyString(evtAny?.parentID)
+                const agent = nonEmptyString(payload?.agent) ?? nonEmptyString(evtAny?.agent)
+                const prev = sessionMeta.get(sid)
+                setBoundedMap(sessionMeta, sid, {
+                  providerID: pid ?? prev?.providerID,
+                  parentID: parentID ?? prev?.parentID,
+                  agent: agent ?? prev?.agent,
+                  sessionLookedUp: prev?.sessionLookedUp ?? false,
+                })
+                await publishWarmupForSession(
+                  sid,
+                  pid || parentID || agent ? { providerID: pid, parentID, agent } : undefined,
+                )
+                continue
+              }
+
               const statusType = evtAny?.properties?.status?.type ?? evtAny?.data?.status?.type ?? evtAny?.status?.type
               const isIdle = eventType === "session.idle" || (eventType === "session.status" && statusType === "idle")
               if (!isIdle) continue
               const sid = evtAny?.properties?.sessionID ?? evtAny?.data?.sessionID ?? evtAny?.sessionID
               const pid = evtAny?.properties?.providerID ?? evtAny?.data?.providerID
               if (sid) {
-                await publishHop0ForSession(sid, pid ? { providerID: pid } : undefined)
+                await publishWarmupForSession(sid, pid ? { providerID: pid } : undefined)
               }
             }
           } catch {

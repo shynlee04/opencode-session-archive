@@ -19,14 +19,20 @@ import { buildMcpStdioServerConfig, runCli } from "../src/cli/index.ts"
 import {
   discoverDaemon,
   subscribeDaemonEvents,
+  type DaemonConnectionInfo,
 } from "../src/daemon/client.ts"
 import { queryHubSnapshot } from "../src/store/readonly.ts"
 import plugin, {
+  HIVEMIND_WARMUP_SYNTHETIC_SOURCE,
   MAX_HOP0_TOKENS,
+  MAX_MAIN_WARMUP_TOKENS,
+  MAX_SUBAGENT_WARMUP_TOKENS,
   STEWARD_OWNED_PROVIDERS,
   SUBSTRATE_ONBOARDING_ENTRY_KEY,
+  buildHop0OrientationMarkdown,
   createOnboardingPublisher,
   createPlugin,
+  createWarmupPublisher,
   estimateTokens,
   extractPromptTaskHints,
   shouldYieldCompaction,
@@ -78,52 +84,118 @@ function createTempGitRepo(prefix = "hm-e32-repo-"): { repoDir: string; headSha:
 function createMockOpenCodeContext(options: {
   readonly projectRoot: string
   readonly hivemindHome?: string
+  readonly autoStart?: boolean
+  readonly enableInstructions?: boolean
+  readonly initialMcpServers?: Readonly<Record<string, Record<string, unknown>>>
   readonly sessionProviders?: Readonly<Record<string, string>>
+  readonly sessionInfos?: Readonly<
+    Record<string, { readonly providerID?: string; readonly parentID?: string; readonly agent?: string }>
+  >
   readonly customSessionGet?: (input: unknown) => Promise<unknown>
 }) {
   const sessionHooks = new Map<string, (event: any) => Promise<void> | void>()
   const instructionPuts: Array<{ sessionID: string; key: string; value: string }> = []
+  const syntheticCalls: Array<{
+    sessionID: string
+    text: string
+    description?: string | null
+    metadata?: Record<string, unknown>
+    resume?: boolean | null
+  }> = []
   const bufferedEvents: any[] = []
   const pendingResolvers: Array<(res: IteratorResult<any>) => void> = []
+  const idleWaiters: Array<() => void> = []
   const sessionGetCalls: unknown[] = []
-  const registeredTools = new Map<
-    string,
-    {
-      name: string
-      description: string
-      input: Record<string, unknown>
-      options?: Record<string, unknown>
-      execute: (input: unknown, context: { signal: AbortSignal }) => Promise<{ content?: unknown; metadata?: unknown }>
+  const mcpServers = new Map<string, Record<string, unknown>>()
+  const mcpTransforms: Array<(editor: any) => void> = []
+  let mcpReloadCount = 0
+  let mcpTransformDisposed = false
+  let toolTransformCalls = 0
+
+  const rebuildMcpServers = () => {
+    mcpServers.clear()
+    if (options.initialMcpServers) {
+      for (const [name, cfg] of Object.entries(options.initialMcpServers)) {
+        mcpServers.set(name, structuredClone(cfg))
+      }
     }
-  >()
-  let toolTransformDisposed = false
+    const editor = {
+      list: () => [...mcpServers.entries()],
+      get: (name: string) => mcpServers.get(name),
+      set: (name: string, config: Record<string, unknown>) => {
+        mcpServers.set(name, structuredClone(config))
+      },
+      update: (name: string, updater: (cfg: Record<string, unknown>) => void) => {
+        const cur = mcpServers.get(name)
+        if (cur) updater(cur)
+      },
+      remove: (name: string) => {
+        mcpServers.delete(name)
+      },
+    }
+    for (const fn of mcpTransforms) {
+      fn(editor)
+    }
+  }
 
   const emitEvent = async (event: any) => {
+    const waitUntilIdle = () =>
+      new Promise<void>((resolve) => {
+        if (pendingResolvers.length > 0 && bufferedEvents.length === 0) {
+          resolve()
+          return
+        }
+        const onIdle = () => {
+          clearTimeout(timer)
+          resolve()
+        }
+        const timer = setTimeout(() => {
+          const idx = idleWaiters.indexOf(onIdle)
+          if (idx >= 0) idleWaiters.splice(idx, 1)
+          resolve()
+        }, 5000)
+        idleWaiters.push(onIdle)
+      })
+
     const resolver = pendingResolvers.shift()
     if (resolver) {
       resolver({ value: event, done: false })
     } else {
       bufferedEvents.push(event)
     }
-    await Bun.sleep(40)
+    await waitUntilIdle()
   }
 
+  const ctxOptions: Record<string, unknown> = {}
+  if (options.hivemindHome) ctxOptions.hivemindHome = options.hivemindHome
+  if (options.autoStart !== undefined) ctxOptions.autoStart = options.autoStart
+
   const ctx = {
-    options: options.hivemindHome ? { hivemindHome: options.hivemindHome } : {},
+    options: ctxOptions,
     location: { project: { canonical: options.projectRoot }, worktree: options.projectRoot },
-    tool: {
-      transform: async (fn: (editor: { add: (tool: any) => void }) => void) => {
-        fn({
-          add(tool: any) {
-            registeredTools.set(tool.name, tool)
-          },
-        })
+    mcp: {
+      list: async () => Object.fromEntries(mcpServers.entries()),
+      transform: async (fn: (editor: any) => void) => {
+        mcpTransforms.push(fn)
+        rebuildMcpServers()
         return {
           dispose: async () => {
-            toolTransformDisposed = true
-            registeredTools.clear()
+            mcpTransformDisposed = true
+            const idx = mcpTransforms.indexOf(fn)
+            if (idx >= 0) mcpTransforms.splice(idx, 1)
+            rebuildMcpServers()
           },
         }
+      },
+      reload: async () => {
+        mcpReloadCount += 1
+        rebuildMcpServers()
+      },
+    },
+    tool: {
+      transform: async () => {
+        toolTransformCalls += 1
+        return { dispose: async () => {} }
       },
     },
     session: {
@@ -140,20 +212,36 @@ function createMockOpenCodeContext(options: {
           throw new TypeError(`session.get requires { sessionID: string }, received ${typeof input}`)
         }
         const sessionID = (input as { sessionID: string }).sessionID
+        const meta = options.sessionInfos?.[sessionID]
+        const providerID = meta?.providerID ?? options.sessionProviders?.[sessionID]
         return {
           id: sessionID,
-          ...(options.sessionProviders?.[sessionID]
-            ? { model: { providerID: options.sessionProviders[sessionID] } }
-            : {}),
+          ...(meta?.parentID ? { parentID: meta.parentID } : {}),
+          ...(meta?.agent ? { agent: meta.agent } : {}),
+          ...(providerID ? { model: { providerID } } : {}),
         }
       },
-      instructions: {
-        entry: {
-          put: async (entry: { sessionID: string; key: string; value: string }) => {
-            instructionPuts.push(entry)
-          },
-        },
+      synthetic: async (input: {
+        sessionID: string
+        text: string
+        description?: string | null
+        metadata?: Record<string, unknown>
+        resume?: boolean | null
+      }) => {
+        syntheticCalls.push(input)
+        return { id: `syn_${syntheticCalls.length}` }
       },
+      ...(options.enableInstructions !== false
+        ? {
+            instructions: {
+              entry: {
+                put: async (entry: { sessionID: string; key: string; value: string }) => {
+                  instructionPuts.push(entry)
+                },
+              },
+            },
+          }
+        : {}),
     },
     event: {
       subscribe: async (opts?: { types?: readonly string[]; signal?: AbortSignal }) => ({
@@ -171,6 +259,9 @@ function createMockOpenCodeContext(options: {
                   opts?.signal?.removeEventListener("abort", onAbort)
                   resolve(res)
                 })
+                while (idleWaiters.length > 0) {
+                  idleWaiters.shift()!()
+                }
               })
             },
             return(): Promise<IteratorResult<any>> {
@@ -186,10 +277,13 @@ function createMockOpenCodeContext(options: {
     ctx: ctx as unknown as Plugin.Context,
     sessionHooks,
     instructionPuts,
+    syntheticCalls,
     emitEvent,
     sessionGetCalls,
-    registeredTools,
-    isToolTransformDisposed: () => toolTransformDisposed,
+    mcpServers,
+    getMcpReloadCount: () => mcpReloadCount,
+    isMcpTransformDisposed: () => mcpTransformDisposed,
+    getToolTransformCalls: () => toolTransformCalls,
   }
 }
 
@@ -224,6 +318,8 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       expect(content).not.toContain("daemon/index")
       expect(content).not.toContain("lib/gui")
       expect(content).not.toContain("gui.tsx")
+      expect(content).not.toContain("tool.transform")
+      expect(content).not.toContain("hivemind_impact")
       expect(content.split(/\r?\n/).length).toBeLessThan(700)
       const sf = ts.createSourceFile(rel, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
       sf.forEachChild((node) => {
@@ -285,7 +381,12 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
     expect(polyglotHints.focusPaths).toContain("internal/auth/token.rs")
     expect(polyglotHints.focusPaths.some((p) => p.includes("example.com"))).toBe(false)
 
-    // Stopped daemon degrades gracefully without throwing
+    // Stopped daemon degrades gracefully without throwing (even when auto-start fails offline)
+    const offlinePlugin = createPlugin({
+      ensureDaemonRunning: async () => {
+        throw new Error("daemon offline in test")
+      },
+    })
     const offlineMock = createMockOpenCodeContext({
       projectRoot: repoDir,
       hivemindHome,
@@ -295,38 +396,21 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
         "ses_steward_antigravity-native": "antigravity-native",
       },
     })
-    const stopOffline = await plugin.setup(offlineMock.ctx)
+    const stopOffline = await offlinePlugin.setup(offlineMock.ctx)
     try {
       const contextHook = offlineMock.sessionHooks.get("context")!
       const promptHook = offlineMock.sessionHooks.get("prompt")!
       const compactionHook = offlineMock.sessionHooks.get("compaction")!
 
-      // All 4 hivemind_* tools registered via ctx.tool.transform with codemode: false
-      expect([...offlineMock.registeredTools.keys()]).toEqual([
+      // Zero ctx.tool.transform divergence; offline mcp.transform fails soft cleanly
+      expect(offlineMock.getToolTransformCalls()).toBe(0)
+      expect(offlineMock.mcpServers.has("hivemind")).toBe(false)
+      expect(MCP_TOOL_DEFINITIONS.map((t) => t.name)).toEqual([
         "hivemind_orient",
+        "hivemind_search",
         "hivemind_traverse",
-        "hivemind_impact",
         "hivemind_record",
       ])
-      for (const tool of offlineMock.registeredTools.values()) {
-        expect(tool.options?.codemode).toBe(false)
-        expect(tool.input.type).toBe("object")
-        const props = tool.input.properties as Record<string, unknown> | undefined
-        expect(props?.repo).toBeDefined()
-        const req = tool.input.required as readonly string[] | undefined
-        if (tool.name === "hivemind_orient" || tool.name === "hivemind_traverse") {
-          expect(req).toBeUndefined()
-          expect("required" in tool.input).toBe(false)
-        } else if (tool.name === "hivemind_impact") {
-          expect(req).toEqual(["paths"])
-        } else if (tool.name === "hivemind_record") {
-          expect(req).toEqual(["kind", "payload"])
-        }
-      }
-      // Original MCP_TOOL_DEFINITIONS MUST remain unmutated (daemon /mcp still requires "repo")
-      for (const def of MCP_TOOL_DEFINITIONS) {
-        expect(def.inputSchema.required).toContain("repo")
-      }
 
       const baseMessages = [
         { id: "m1", type: "user", content: [{ type: "text", text: "Hello" }] },
@@ -343,15 +427,18 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       expect(JSON.stringify(ctxEvent.messages)).toBe(beforeMsgs)
       expect(ctxEvent.system).toEqual(["IMMUTABLE_PREFIX"])
 
-      // Prompt triggers offline Hop-0 <= 300 tok without regex-synthesized Ticket= lines
+      // Prompt triggers offline Hop-0 <= MAX_MAIN_WARMUP_TOKENS without regex-synthesized Ticket= lines
       await promptHook({ sessionID: "ses_native", prompt: "Implement E32-03 with SHA-256 and ACP-V2-01 in src/calc.ts" })
       expect(offlineMock.instructionPuts.length).toBe(1)
       expect(offlineMock.instructionPuts[0]!.key).toBe(SUBSTRATE_ONBOARDING_ENTRY_KEY)
-      expect(estimateTokens(offlineMock.instructionPuts[0]!.value)).toBeLessThanOrEqual(MAX_HOP0_TOKENS)
+      expect(estimateTokens(offlineMock.instructionPuts[0]!.value)).toBeLessThanOrEqual(MAX_MAIN_WARMUP_TOKENS)
       expect(offlineMock.instructionPuts[0]!.value).not.toContain("Ticket=")
       expect(offlineMock.instructionPuts[0]!.value).not.toContain("E32-03")
       expect(offlineMock.instructionPuts[0]!.value).not.toContain("SHA-256")
       expect(offlineMock.instructionPuts[0]!.value).not.toContain("ACP-V2-01")
+      expect(offlineMock.instructionPuts[0]!.value).not.toContain("hivemind_impact")
+      expect(offlineMock.instructionPuts[0]!.value).toContain("hivemind_search")
+      expect(offlineMock.instructionPuts[0]!.value).toContain("hivemind_traverse")
 
       // Duplicate idle transition is deduplicated (no extra put)
       await offlineMock.emitEvent({ type: "session.idle", properties: { sessionID: "ses_native" } })
@@ -413,7 +500,7 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
     } finally {
       await stopOffline?.()
     }
-    expect(offlineMock.isToolTransformDisposed()).toBe(true)
+    expect(offlineMock.isMcpTransformDisposed()).toBe(true)
 
     // Real @opencode/client@2.4.4 EndpointSessionGet compatibility test
     const requestedSessionUrls: string[] = []
@@ -440,6 +527,7 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
     const realClientMock = createMockOpenCodeContext({
       projectRoot: repoDir,
       hivemindHome,
+      autoStart: false,
       customSessionGet: (arg) => realClient.session.get(arg as Parameters<typeof realClient.session.get>[0]),
     })
     const stopRealClient = await plugin.setup(realClientMock.ctx)
@@ -452,7 +540,7 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       await stopRealClient?.()
     }
 
-    // Now start live daemon + record a decision & pitfall -> live Hop-0 pulls daemon orient data & registered tools execute against daemon
+    // Now start live daemon + record a workstream & decision -> live Hop-0 pulls daemon warmup & ctx.mcp.transform wires loopback HTTP MCP
     const started = await runCli(["daemon", "start", "--json"], { hivemindHome })
     expect(started.exitCode).toBe(0)
     await runCli(["init", "--repo", repoDir, "--json"], { hivemindHome })
@@ -462,9 +550,9 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
         "--repo",
         repoDir,
         "--kind",
-        "decision",
+        "workstream",
         "--payload",
-        JSON.stringify({ summary: "Keep calculator pure and deterministic", target_ref: "src/calc.ts" }),
+        JSON.stringify({ title: "Keep calculator pure and deterministic" }),
         "--json",
       ],
       { hivemindHome },
@@ -484,22 +572,54 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       })
       expect(liveMock.instructionPuts.length).toBe(1)
       const hop0 = liveMock.instructionPuts[0]!.value
-      expect(estimateTokens(hop0)).toBeLessThanOrEqual(MAX_HOP0_TOKENS)
+      expect(estimateTokens(hop0)).toBeLessThanOrEqual(MAX_MAIN_WARMUP_TOKENS)
       expect(hop0).toContain(path.basename(repoDir))
-      expect(hop0).toContain("Keep calculator pure")
+      expect(hop0).toContain("hivemind_search")
+      expect(hop0).not.toContain("hivemind_impact")
 
-      // Execute registered hivemind_orient tool through ctx.tool.transform (with explicit repo AND omitted repo fallback)
-      const orientTool = liveMock.registeredTools.get("hivemind_orient")!
-      const toolResult = await orientTool.execute({ repo: repoDir }, { signal: new AbortController().signal })
-      const parsedToolOut = JSON.parse(String(toolResult.content)) as { ok: boolean; repo: string }
-      expect(parsedToolOut.ok).toBe(true)
-      expect(parsedToolOut.repo).toBe(path.basename(repoDir))
+      // ctx.mcp.transform registered loopback HTTP MCP server with exact 4 tools (zero ctx.tool.transform)
+      expect(liveMock.getToolTransformCalls()).toBe(0)
+      const mcpEntry = liveMock.mcpServers.get("hivemind") as
+        | { type: string; url: string; headers: Record<string, string>; oauth: boolean; codemode: boolean }
+        | undefined
+      expect(mcpEntry).toBeDefined()
+      expect(mcpEntry!.type).toBe("remote")
+      expect(mcpEntry!.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
+      expect(mcpEntry!.headers.Authorization).toMatch(/^Bearer .+/)
+      expect(mcpEntry!.oauth).toBe(false)
+      expect(mcpEntry!.codemode).toBe(false)
 
-      const defaultRepoResult = await orientTool.execute({}, { signal: new AbortController().signal })
-      const parsedDefaultOut = JSON.parse(String(defaultRepoResult.content)) as { ok: boolean; repo: string }
-      expect(parsedDefaultOut.ok).toBe(true)
-      expect(parsedDefaultOut.repo).toBe(path.basename(repoDir))
-      expect((defaultRepoResult.metadata as { repo?: string } | undefined)?.repo).toBe(repoDir)
+      const listRes = await fetch(mcpEntry!.url, {
+        method: "POST",
+        headers: { ...mcpEntry!.headers, "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      })
+      expect(listRes.status).toBe(200)
+      const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } }
+      expect(listJson.result.tools.map((t) => t.name)).toEqual([
+        "hivemind_orient",
+        "hivemind_search",
+        "hivemind_traverse",
+        "hivemind_record",
+      ])
+
+      const callRes = await fetch(mcpEntry!.url, {
+        method: "POST",
+        headers: { ...mcpEntry!.headers, "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "hivemind_orient", arguments: { repo: repoDir } },
+        }),
+      })
+      expect(callRes.status).toBe(200)
+      const callJson = (await callRes.json()) as {
+        result: { structuredContent: { ok: boolean; repo: string; summary_markdown: string } }
+      }
+      expect(callJson.result.structuredContent.ok).toBe(true)
+      expect(callJson.result.structuredContent.repo).toBe(path.basename(repoDir))
+      expect(callJson.result.structuredContent.summary_markdown).toContain("Session Warm-Up")
 
       // Native compaction appends to tail of system without mutating system[0] or messages
       const nativeComp = {
@@ -610,8 +730,8 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
     }
     expect(listResp.result.tools.map((t) => t.name)).toEqual([
       "hivemind_orient",
+      "hivemind_search",
       "hivemind_traverse",
-      "hivemind_impact",
       "hivemind_record",
     ])
     expect(listResp.result.tools[0]!._meta?.["antigravity/alwaysLoad"]).toBeUndefined()
@@ -1054,5 +1174,268 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
     })
     expect(mlRepeat.exitCode).toBe(0)
     expect(JSON.parse(mlRepeat.stdout).targets[0].action).toBe("unchanged")
+  })
+
+  test("6. E44-03: non-blocking ctx.mcp.transform + reload on ready/rotation, user hivemind config preserved, dual main/subagent warmup & ctx.session.synthetic fallback with dedup", async () => {
+    const { repoDir } = createTempGitRepo("hm-e44-03-")
+
+    // 1. Non-blocking daemon start -> ctx.mcp.reload() -> port/token rotation
+    let currentConn: DaemonConnectionInfo | null = null
+    let resolveEnsure!: (conn: DaemonConnectionInfo) => void
+    const ensurePromise = new Promise<DaemonConnectionInfo>((resolve) => {
+      resolveEnsure = resolve
+    })
+    const asyncPlugin = createPlugin({
+      discoverDaemon: async () => currentConn,
+      ensureDaemonRunning: async () => await ensurePromise,
+    })
+    const asyncHome = makeTempDir("hm-e44-03-async-")
+    const asyncMock = createMockOpenCodeContext({
+      projectRoot: repoDir,
+      hivemindHome: asyncHome,
+      sessionProviders: { ses_rot: "anthropic" },
+    })
+
+    const t0 = Date.now()
+    const stopAsync = await asyncPlugin.setup(asyncMock.ctx)
+    try {
+      expect(Date.now() - t0).toBeLessThan(250)
+      expect(asyncMock.mcpServers.has("hivemind")).toBe(false)
+      expect(asyncMock.getMcpReloadCount()).toBe(0)
+
+      // Daemon finishes starting asynchronously -> triggers ctx.mcp.reload()
+      currentConn = {
+        pid: 1001,
+        host: "127.0.0.1",
+        port: 41001,
+        tokenFile: "/tmp/token",
+        token: "tok_v1",
+        baseUrl: "http://127.0.0.1:41001",
+        version: "0.4.0",
+        startedAt: Date.now(),
+      }
+      resolveEnsure(currentConn)
+      const deadline = Date.now() + 2000
+      while (asyncMock.getMcpReloadCount() < 1 && Date.now() < deadline) {
+        await Bun.sleep(10)
+      }
+      expect(asyncMock.getMcpReloadCount()).toBe(1)
+      expect(asyncMock.mcpServers.get("hivemind")).toEqual({
+        type: "remote",
+        url: "http://127.0.0.1:41001/mcp",
+        headers: { Authorization: "Bearer tok_v1" },
+        oauth: false,
+        codemode: false,
+      })
+
+      // Port + token rotate -> lifecycle hook discovers rotated connection and triggers ctx.mcp.reload()
+      currentConn = {
+        ...currentConn,
+        pid: 1002,
+        port: 42002,
+        token: "tok_v2",
+        baseUrl: "http://127.0.0.1:42002",
+      }
+      await asyncMock.sessionHooks.get("prompt")!({
+        sessionID: "ses_rot",
+        providerID: "anthropic",
+        prompt: "Check src/calc.ts",
+      })
+      expect(asyncMock.getMcpReloadCount()).toBe(2)
+      expect(asyncMock.mcpServers.get("hivemind")).toEqual({
+        type: "remote",
+        url: "http://127.0.0.1:42002/mcp",
+        headers: { Authorization: "Bearer tok_v2" },
+        oauth: false,
+        codemode: false,
+      })
+    } finally {
+      await stopAsync?.()
+    }
+
+    // 2. Respect existing user editor.get("hivemind") configuration
+    const userOverridePlugin = createPlugin({
+      discoverDaemon: async () => ({
+        pid: 2001,
+        host: "127.0.0.1",
+        port: 43003,
+        tokenFile: "/tmp/token",
+        token: "tok_override",
+        baseUrl: "http://127.0.0.1:43003",
+        version: "0.4.0",
+        startedAt: Date.now(),
+      }),
+    })
+    const userCustomConfig = {
+      type: "remote",
+      url: "http://127.0.0.1:59999/mcp",
+      headers: { Authorization: "Bearer user-custom-token" },
+      oauth: false,
+      codemode: true,
+    }
+    const overrideMock = createMockOpenCodeContext({
+      projectRoot: repoDir,
+      initialMcpServers: { hivemind: userCustomConfig },
+    })
+    const stopOverride = await userOverridePlugin.setup(overrideMock.ctx)
+    try {
+      expect(overrideMock.mcpServers.get("hivemind")).toEqual(userCustomConfig)
+      await overrideMock.ctx.mcp.reload()
+      expect(overrideMock.mcpServers.get("hivemind")).toEqual(userCustomConfig)
+    } finally {
+      await stopOverride?.()
+    }
+
+    // 3. Dual Main vs Subagent Warm-Up + ctx.session.synthetic({ resume: false, metadata: { source: "hivemind_warmup" } }) + dedup
+    const hivemindHome = makeTempDir("hm-e44-03-home-")
+    trackedDaemonHomes.push(hivemindHome)
+    const started = await runCli(["daemon", "start", "--json"], { hivemindHome })
+    expect(started.exitCode).toBe(0)
+    await runCli(["init", "--repo", repoDir, "--json"], { hivemindHome })
+    await runCli(
+      [
+        "ingest-map",
+        "--repo",
+        repoDir,
+        "--stdin",
+        "--json",
+      ],
+      {
+        hivemindHome,
+        stdinText: JSON.stringify({
+          modules: [
+            {
+              root_path: "src",
+              name: "calc-core",
+              kind: "domain",
+              language_primary: "typescript",
+              entrypoints: ["src/calc.ts"],
+              test_commands: ["bun test test/calc.test.ts"],
+            },
+          ],
+        }),
+      },
+    )
+    await runCli(
+      [
+        "record",
+        "--repo",
+        repoDir,
+        "--kind",
+        "pattern",
+        "--payload",
+        JSON.stringify({
+          symptom: "sum overflows",
+          root_cause: "missing clamp",
+          fix_rule: "Validate calc inputs in src/calc.ts before summing",
+          category: "contract",
+        }),
+        "--json",
+      ],
+      { hivemindHome },
+    )
+
+    const v2HeadMock = createMockOpenCodeContext({
+      projectRoot: repoDir,
+      hivemindHome,
+      enableInstructions: false,
+      sessionInfos: {
+        ses_main_1: { providerID: "anthropic" },
+        ses_sub_1: { providerID: "anthropic", parentID: "ses_main_1", agent: "executor" },
+        ses_steward_1: { providerID: "claude-acp", parentID: "ses_main_1", agent: "executor" },
+      },
+    })
+    const stopV2 = await plugin.setup(v2HeadMock.ctx)
+    try {
+      // Main session start via session.created -> synthetic fallback
+      await v2HeadMock.emitEvent({
+        type: "session.created",
+        data: { sessionID: "ses_main_1", model: { providerID: "anthropic" } },
+      })
+      expect(v2HeadMock.instructionPuts.length).toBe(0)
+      expect(v2HeadMock.syntheticCalls.length).toBe(1)
+      const mainCall = v2HeadMock.syntheticCalls[0]!
+      expect(mainCall.sessionID).toBe("ses_main_1")
+      expect(mainCall.resume).toBe(false)
+      expect(mainCall.metadata?.source).toBe(HIVEMIND_WARMUP_SYNTHETIC_SOURCE)
+      expect(mainCall.metadata?.mode).toBe("main")
+      expect(estimateTokens(mainCall.text)).toBeLessThanOrEqual(MAX_MAIN_WARMUP_TOKENS)
+      expect(mainCall.text).toContain("# Session Warm-Up:")
+      expect(mainCall.text).not.toContain("hivemind_impact")
+      expect(mainCall.text).toContain("hivemind_search")
+
+      // Duplicate prompt + idle on ses_main_1 with unchanged (sessionID, stage, warmUpFingerprint) -> deduplicated
+      await v2HeadMock.sessionHooks.get("prompt")!({ sessionID: "ses_main_1", prompt: "Inspect repository" })
+      await v2HeadMock.emitEvent({ type: "session.idle", properties: { sessionID: "ses_main_1" } })
+      expect(v2HeadMock.syntheticCalls.length).toBe(1)
+
+      // Compaction transition -> stage="compaction" refreshes warm-up once
+      const compEvt = { sessionID: "ses_main_1", system: ["SYS0"] }
+      await v2HeadMock.sessionHooks.get("compaction")!(compEvt)
+      expect(v2HeadMock.syntheticCalls.length).toBe(2)
+      expect(v2HeadMock.syntheticCalls[1]!.resume).toBe(false)
+      expect(v2HeadMock.syntheticCalls[1]!.metadata?.source).toBe(HIVEMIND_WARMUP_SYNTHETIC_SOURCE)
+      expect(v2HeadMock.syntheticCalls[1]!.metadata?.stage).toBe("compaction")
+
+      // Subagent session detected via parentID + agent -> subagent warm-up <= 450 tok
+      await v2HeadMock.emitEvent({
+        type: "session.created",
+        data: { sessionID: "ses_sub_1", parentID: "ses_main_1", agent: "executor" },
+      })
+      expect(v2HeadMock.syntheticCalls.length).toBe(3)
+      const subCall = v2HeadMock.syntheticCalls[2]!
+      expect(subCall.sessionID).toBe("ses_sub_1")
+      expect(subCall.resume).toBe(false)
+      expect(subCall.metadata?.source).toBe(HIVEMIND_WARMUP_SYNTHETIC_SOURCE)
+      expect(subCall.metadata?.mode).toBe("subagent")
+      expect(subCall.metadata?.role).toBe("executor")
+      expect(estimateTokens(subCall.text)).toBeLessThanOrEqual(MAX_SUBAGENT_WARMUP_TOKENS)
+      expect(subCall.text).toContain("# Subagent Warm-Up (executor)")
+      expect(subCall.text).toContain("Validate calc inputs")
+      expect(subCall.text).not.toContain("hivemind_impact")
+
+      // Steward subagent is still skipped completely
+      await v2HeadMock.emitEvent({
+        type: "session.created",
+        data: { sessionID: "ses_steward_1", parentID: "ses_main_1", agent: "executor" },
+      })
+      expect(v2HeadMock.syntheticCalls.length).toBe(3)
+    } finally {
+      await stopV2?.()
+    }
+
+    // 4. Unit check for createWarmupPublisher dedup across (sessionID, stage, warmUpFingerprint) & buildHop0OrientationMarkdown 4-tool line
+    const synths: Array<{ sessionID: string; resume?: boolean | null; metadata?: Record<string, unknown> }> = []
+    const warmupPub = createWarmupPublisher({
+      synthetic: async (input) => {
+        synths.push(input)
+      },
+    })
+    const r1 = await warmupPub.publish({ sessionID: "s1", stage: "research", value: "Warmup A" })
+    const r2 = await warmupPub.publish({ sessionID: "s1", stage: "research", value: "Warmup A" })
+    const r3 = await warmupPub.publish({ sessionID: "s1", stage: "implement", value: "Warmup A" })
+    const r4 = await warmupPub.publish({ sessionID: "s1", stage: "implement", value: "Warmup B" })
+    expect(r1.published).toBe(true)
+    expect(r1.channel).toBe("synthetic")
+    expect(r2.published).toBe(false)
+    expect(r2.reason).toBe("deduplicated")
+    expect(r3.published).toBe(true)
+    expect(r4.published).toBe(true)
+    expect(synths.length).toBe(3)
+    expect(synths.every((s) => s.resume === false && s.metadata?.source === HIVEMIND_WARMUP_SYNTHETIC_SOURCE)).toBe(true)
+
+    const offlineSub = buildHop0OrientationMarkdown({
+      projectRoot: repoDir,
+      orient: null,
+      mode: "subagent",
+      role: "reviewer",
+      hints: { focusPaths: ["src/calc.ts"] },
+    })
+    expect(offlineSub.markdown).toContain("Subagent Warm-Up (reviewer)")
+    expect(offlineSub.markdown).toContain("hivemind_orient")
+    expect(offlineSub.markdown).toContain("hivemind_search")
+    expect(offlineSub.markdown).toContain("hivemind_traverse")
+    expect(offlineSub.markdown).toContain("hivemind_record")
+    expect(offlineSub.markdown).not.toContain("hivemind_impact")
   })
 })

@@ -2,8 +2,15 @@
 // Imports ONLY src/core/index.ts, src/daemon/client.ts, and statement-level `import type` from `@opencode/*`.
 
 import type { Plugin } from "@opencode/plugin"
-import { MCP_TOOL_DEFINITIONS, ValidationError, estimateTokens } from "../core/index.ts"
-import { callMcpTool } from "../daemon/client.ts"
+import type { Mcp } from "@opencode/schema/mcp"
+import { ValidationError, estimateTokens } from "../core/index.ts"
+import {
+  discoverDaemon,
+  ensureDaemonRunning,
+  type DaemonConnectionInfo,
+  type DaemonDiscoveryOptions,
+  type EnsureDaemonOptions,
+} from "../daemon/client.ts"
 import {
   STEWARD_OWNED_PROVIDERS,
   applyCompactionYieldGuard,
@@ -18,15 +25,21 @@ import {
   type SystemEntryLike,
 } from "./lib/opencode/hooks.ts"
 import {
+  HIVEMIND_WARMUP_SYNTHETIC_SOURCE,
   MAX_HOP0_TOKENS,
   MAX_INSTRUCTION_ENTRY_BYTES,
+  MAX_MAIN_WARMUP_TOKENS,
+  MAX_SUBAGENT_WARMUP_TOKENS,
   SUBSTRATE_ONBOARDING_ENTRY_KEY,
   VALID_INSTRUCTION_ENTRY_KEY_RE,
   boundOnboardingValue,
   buildHop0OrientationMarkdown,
   createOnboardingPublisher,
+  createWarmupPublisher,
+  extractPromptHintText,
   extractPromptTaskHints,
   fetchDaemonOrientSafe,
+  fingerprintWarmupText,
   publishOnboardingEntry,
   type DaemonOrientSummary,
   type InstructionsEntryPutFn,
@@ -34,11 +47,19 @@ import {
   type PromptTaskHints,
   type PublishOnboardingEntryParams,
   type PublishOnboardingEntryResult,
+  type PublishWarmupParams,
+  type PublishWarmupResult,
+  type SessionSyntheticFn,
+  type SessionSyntheticInputLike,
+  type WarmupPublisherTargets,
 } from "./lib/opencode/orientation.ts"
 
 export {
+  HIVEMIND_WARMUP_SYNTHETIC_SOURCE,
   MAX_HOP0_TOKENS,
   MAX_INSTRUCTION_ENTRY_BYTES,
+  MAX_MAIN_WARMUP_TOKENS,
+  MAX_SUBAGENT_WARMUP_TOKENS,
   STEWARD_OWNED_PROVIDERS,
   SUBSTRATE_ONBOARDING_ENTRY_KEY,
   VALID_INSTRUCTION_ENTRY_KEY_RE,
@@ -47,10 +68,13 @@ export {
   boundOnboardingValue,
   buildHop0OrientationMarkdown,
   createOnboardingPublisher,
+  createWarmupPublisher,
   estimateTokens,
   extractEventProviderID,
+  extractPromptHintText,
   extractPromptTaskHints,
   fetchDaemonOrientSafe,
+  fingerprintWarmupText,
   isStewardOwnedProvider,
   publishOnboardingEntry,
   registerOpenCodeLifecycleHooks,
@@ -68,7 +92,26 @@ export type {
   ProviderScopedEventLike,
   PublishOnboardingEntryParams,
   PublishOnboardingEntryResult,
+  PublishWarmupParams,
+  PublishWarmupResult,
+  SessionSyntheticFn,
+  SessionSyntheticInputLike,
   SystemEntryLike,
+  WarmupPublisherTargets,
+}
+
+export interface HivemindMcpRemoteConfig {
+  readonly type: "remote"
+  readonly url: string
+  readonly headers: Record<string, string>
+  readonly oauth: false
+  readonly codemode: false
+}
+
+export interface OpenCodePluginDeps {
+  readonly autoStart?: boolean
+  readonly discoverDaemon?: (options?: DaemonDiscoveryOptions) => Promise<DaemonConnectionInfo | null>
+  readonly ensureDaemonRunning?: (options?: EnsureDaemonOptions) => Promise<DaemonConnectionInfo>
 }
 
 function resolveProjectRootFromContext(ctx: Plugin.Context): string {
@@ -80,69 +123,101 @@ function resolveProjectRootFromContext(ctx: Plugin.Context): string {
   return loc.worktree || loc.directory || loc.project?.canonical || process.cwd()
 }
 
-function cloneSchemaWithOptionalRepo(schema: Record<string, unknown>): Record<string, unknown> {
-  const cloned: Record<string, unknown> = { ...schema }
-  if (Array.isArray(schema.required)) {
-    const remaining = schema.required.filter((field): field is string => typeof field === "string" && field !== "repo")
-    if (remaining.length > 0) {
-      cloned.required = remaining
-    } else {
-      delete cloned.required
-    }
-  }
-  return cloned
+function connectionKey(conn: DaemonConnectionInfo | null): string | null {
+  return conn ? `${conn.baseUrl}\0${conn.token}` : null
 }
 
-export function createPlugin(): Plugin.Plugin {
+function toMcpRemoteConfig(conn: DaemonConnectionInfo): Mcp.ServerConfig {
+  const config: HivemindMcpRemoteConfig = {
+    type: "remote",
+    url: `${conn.baseUrl}/mcp`,
+    headers: { Authorization: `Bearer ${conn.token}` },
+    oauth: false,
+    codemode: false,
+  }
+  return config as unknown as Mcp.ServerConfig
+}
+
+export function createPlugin(deps: OpenCodePluginDeps = {}): Plugin.Plugin {
   return {
     id: "hivemind-substrate",
     async setup(ctx: Plugin.Context) {
       const projectRoot = resolveProjectRootFromContext(ctx)
-      const homeDir =
-        typeof (ctx.options as Record<string, unknown> | undefined)?.hivemindHome === "string"
-          ? ((ctx.options as Record<string, unknown>).hivemindHome as string)
-          : undefined
+      const ctxOptions = ctx.options as Record<string, unknown> | undefined
+      const homeDir = typeof ctxOptions?.hivemindHome === "string" ? ctxOptions.hivemindHome : undefined
+      const shouldAutoStart = ctxOptions?.autoStart !== false && deps.autoStart !== false
+      const discoverFn = deps.discoverDaemon ?? discoverDaemon
+      const ensureFn = deps.ensureDaemonRunning ?? ensureDaemonRunning
+
+      let disposed = false
+      let activeConnection: DaemonConnectionInfo | null = null
+      let inFlightStart: Promise<void> | null = null
+
+      const syncMcpConnection = async (nextConn: DaemonConnectionInfo | null): Promise<void> => {
+        if (disposed) return
+        if (connectionKey(activeConnection) === connectionKey(nextConn)) return
+        activeConnection = nextConn
+        if (typeof ctx.mcp?.reload === "function") {
+          try {
+            await ctx.mcp.reload()
+          } catch {
+            // intentional: MCP reload failure degrades cleanly when host is offline or tearing down
+          }
+        }
+      }
+
+      const startDaemonInBackground = (): void => {
+        if (disposed || !shouldAutoStart || inFlightStart) return
+        inFlightStart = (async () => {
+          try {
+            const started = await ensureFn({ homeDir, startTimeoutMs: 5000 })
+            if (!disposed) {
+              await syncMcpConnection(started)
+            }
+          } catch {
+            // intentional: offline or unstartable daemon fails soft cleanly
+          } finally {
+            inFlightStart = null
+          }
+        })()
+      }
+
+      try {
+        activeConnection = await discoverFn({ homeDir, timeoutMs: 250 })
+      } catch {
+        // intentional: stopped or unreachable daemon fails soft during initial plugin setup
+        activeConnection = null
+      }
+
+      let mcpRegistration: { readonly dispose: () => Promise<void> } | undefined
+      if (typeof ctx.mcp?.transform === "function") {
+        mcpRegistration = await ctx.mcp.transform((editor) => {
+          if (editor.get("hivemind")) return
+          if (!activeConnection) return
+          editor.set("hivemind", toMcpRemoteConfig(activeConnection))
+        })
+      }
+
+      if (!activeConnection && shouldAutoStart) {
+        startDaemonInBackground()
+      }
 
       const stopLifecycle = await registerOpenCodeLifecycleHooks(ctx, {
         projectRoot,
         homeDir,
+        discoverDaemon: discoverFn,
+        onDaemonConnection: async (conn) => {
+          await syncMcpConnection(conn)
+          if (!conn && shouldAutoStart) {
+            startDaemonInBackground()
+          }
+        },
       })
 
-      let toolRegistration: { readonly dispose: () => Promise<void> } | undefined
-      if (typeof ctx.tool?.transform === "function") {
-        toolRegistration = await ctx.tool.transform((editor) => {
-          for (const def of MCP_TOOL_DEFINITIONS) {
-            editor.add({
-              name: def.name,
-              description: def.description,
-              input: cloneSchemaWithOptionalRepo(def.inputSchema) as Parameters<typeof editor.add>[0]["input"],
-              options: { codemode: false },
-              execute: async (input, toolCtx) => {
-                const rawArgs =
-                  input && typeof input === "object" && !Array.isArray(input)
-                    ? { ...(input as Record<string, unknown>) }
-                    : {}
-                if (typeof rawArgs.repo !== "string" || rawArgs.repo.trim().length === 0) {
-                  rawArgs.repo = projectRoot
-                }
-                const result = await callMcpTool<Record<string, unknown>>(def.name, rawArgs, {
-                  homeDir,
-                  autoStart: true,
-                  signal: toolCtx?.signal,
-                })
-                return {
-                  content: JSON.stringify(result),
-                  metadata: { tool: def.name, repo: String(rawArgs.repo) },
-                }
-              },
-            })
-          }
-        })
-      }
-
       return async () => {
+        disposed = true
         stopLifecycle()
-        await toolRegistration?.dispose()
+        await mcpRegistration?.dispose()
       }
     },
   }
