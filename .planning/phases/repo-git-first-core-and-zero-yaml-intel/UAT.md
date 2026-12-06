@@ -9,8 +9,10 @@ uat_status: UAT_PENDING
 engineering: ENGINEERING_VERIFIED
 acceptance: UAT_PENDING   # UAT_PENDING | PARTIAL | DONE (owner only)
 candidate: 2bd4c24ba33a7b5961cc819efadbcda9184b86ac
+superseded_by_candidate: e92d042725a9e015a1cde1bd7456b9082f7b9a4c
+superseded_by_snapshot: .local-builds/42ad5d6d9db9e90855c8c56e27489ced89eb6f52a5bcdd5a10abb0a77f5f2f39
 snapshot: dist/session-archive.ts (941807 bytes via bun run build)
-updated: 2026-12-05T23:58:37Z
+updated: 2026-12-06T04:01:00Z
 ---
 
 # UAT: Wave 1 (`E3.1` / `VS-1`) — `repo-git-first-core-and-zero-yaml-intel`

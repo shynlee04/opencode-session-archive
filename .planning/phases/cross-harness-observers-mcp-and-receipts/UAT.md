@@ -9,8 +9,10 @@ uat_status: UAT_PENDING
 engineering: ENGINEERING_VERIFIED
 acceptance: UAT_PENDING   # UAT_PENDING | PARTIAL | DONE (owner only)
 candidate: 30f1c7e4bd46f6e2ec1386088598fccbfa4f2ea3
+superseded_by_candidate: e92d042725a9e015a1cde1bd7456b9082f7b9a4c
+superseded_by_snapshot: .local-builds/42ad5d6d9db9e90855c8c56e27489ced89eb6f52a5bcdd5a10abb0a77f5f2f39
 snapshot: dist/session-archive.ts (38026 bytes via bun run build)
-updated: 2026-12-06T00:51:28Z
+updated: 2026-12-06T04:01:00Z
 ---
 
 # UAT: Wave 2 (`E3.2` / `VS-2`, `VS-3`) — `cross-harness-observers-mcp-and-receipts`

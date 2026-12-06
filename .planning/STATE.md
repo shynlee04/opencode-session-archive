@@ -14,23 +14,23 @@ Updated: 2026-12-06. Rewritten in place (`<= 60` lines strict).
 
 ## Position
 
-- **Epic / phase:** `E3` (`E3.0` `done`; `E3.1`, `E3.2`, `E3.3` `engineering_verified` / `UAT_PENDING`)
+- **Epic / phase:** `E3` (`E3.0` `done`; `E3.1`–`E3.3` + `PLAN-E33-STAB-01` `engineering_verified` / `UAT_PENDING`)
 - **Status:** `ENGINEERING_VERIFIED` · **Owner acceptance:** `UAT_PENDING`
-- **Git anchors:** `main` (`f20a150`) · rollback refs `archive/e2-baseline` (`e00d212`) & `archive/e2-gui-wip` (`1150534`)
-- **Snapshot:** `.local-builds/64bca69110b93f0c05cb19b4727308e29c93a3259057feb91599e1bded2ee41a`
+- **Git anchors:** `main` (`e92d042` code/docs + closeout) · rollback refs `archive/e2-baseline` (`e00d212`) & `archive/e2-gui-wip` (`1150534`)
+- **Snapshot:** `.local-builds/42ad5d6d9db9e90855c8c56e27489ced89eb6f52a5bcdd5a10abb0a77f5f2f39`
 
 ## Last Landed & Verification Snapshot
 
-- **Wave 1 (`E31-01..05`) & Wave 2 (`E32-01..04`):** Pure `core`, `16`-table + `hivemind_fts` SQLite `store`, polyglot `git-intel`, read-only `observers`, loopback HTTP/MCP/SSE `daemon`, `hivemind` CLI + `mcp-stdio`, cache-safe `src/surfaces/opencode.ts` (`12` legacy backend dirs/files + `25` tests deleted).
-- **Wave 3 (`E33-01..03`) & `R5` Wiring:** `Ipc.define("hivemind-substrate.daemon")` + `main(ctx)` bridge, Solid-DOM Desktop Control Center (`1:Hub`, `2:Graph & DB`, `3:Setup & Harnesses`, `Dialog`, `ComposerPill`), `dist/session-archive.ts` + `dist/gui-experimental.cjs`, `17` legacy UI files deleted, `.dependency-cruiser.cjs` `ACTIVE_WAVE = 3`, global `hivemind` PATH bin + `setup-skills --global` + `setup --global` (`6` standalone configs `up_to_date`, `opencode_untouched: true`).
-- **Final Gate 1:** `bun run prepublishOnly` -> `123 pass, 1 skip, 0 fail` (`2005` expects, `0` boundary/type/sandbox errors); `ARCHIVE_REAL_DB=1` -> `1 pass, 0 fail` (`3072` expects, `97.85%` Steward FK join, `0` `-shm`/`-wal` sidecars across `1551` DBs); `agentmd` `verify.sh` -> `0 FAIL`.
-- **Post-cutover codebase:** `81` active TS/TSX files (`25,292` LOC) across `packages/acp-contract/` + 7 acyclic depth-2 modules (`0` cycles, `0` files `>= 1,000` LOC).
+- **Stabilization (`PLAN-E33-STAB-01`, `e7ae05e`..`e92d042`):** Fixed all P0.1–P0.4 & P1 audit defects + 2-axis independent review findings: strict `-shm` retry guard, fail-closed Base64/JSON/64-hex scrubber, atomic `DELETE`+`renameSync` FK-safe rebuild, incremental `sinceMs`/`json_extract`/mtime-cached daemon polling, compiled-Bun host + launchd PATH safety, `ctx.session.get({ sessionID })`, 10-provider `STEWARD_OWNED_PROVIDERS`, `ctx.tool.transform` 4-tool OpenCode registration, `~/.hivemind/quarantine.json` override, live dirty-tree receipt & `StalenessVerdict` anchoring, Desktop GUI wire parity (`tsconfig.gui.json` zero `bun-types`), Antigravity/Claude/Cursor JSON hooks, and E3 README/metadata/prototype fixes.
+- **Automated Gates:** `bun run prepublishOnly` -> `169 pass, 1 skip, 0 fail` (`2,922` expects, `0` TS/depcruise/sandbox errors across `132` modules / `598` deps); `bun run test:all` -> `185 pass, 1 skip, 0 fail` (`4,039` expects); `ARCHIVE_REAL_DB=1` -> `1 pass, 0 fail` (`3,156` expects, `0` `-shm`/`-wal` sidecars).
+- **Live Runtime & Host Wiring:** Live daemon `PID 58068` (`127.0.0.1:62464`) 45s soak -> `80/80` `/health` (`0.18–0.23 ms` p50, `0.60–0.66 ms` p95), `0.1%–0.3%` idle CPU, `268.3 MB` plateau RSS (down from `2,010 MB` / `39.3%` CPU), `96/96` live runs anchored with HEAD SHA. `~/.config/opencode/opencode.json` upgraded to E3 snapshot `42ad5d6d...`; all `8/8` global standalone configs (`gemini`, `cursor`, `claude`, `codex`, `devin`) `up_to_date: true` with launchd-safe absolute paths (`SessionStart` verified exit `0` under minimal `PATH`).
+- **Post-stabilization codebase:** `91` active TS/TSX files (`30,605` LOC) across `packages/acp-contract/` + 7 acyclic depth-2 modules (`0` cycles, `0` files `>= 1,000` LOC).
 
 ## Blockers & Human Gates
 
 - **Technical blockers:** `0` · **Open design decisions:** `0`
-- **External / protected gates still requiring explicit authorization:** remote `git push`, GitHub tracker writes, global `opencode.json` promotion, sibling `../hivemind-steward-oc-devin-dev` `D5` passthrough (post-Plan 05 UAT), and owner UAT (`UAT_PENDING` -> `DONE`).
+- **External / protected gates still requiring explicit authorization:** remote `git push`, GitHub tracker writes, sibling `../hivemind-steward-oc-devin-dev` `D5` passthrough, stale worktree `hivemind-substrate-prototype-change-trace` disposition (contains 2 untracked Oct 20 files), and owner UAT (`UAT_PENDING` -> `DONE`).
 
 ## Next Action
 
-- Walk through `.planning/phases/desktop-control-center-autosplit-and-cutover/UAT.md` in OpenCode Desktop against snapshot `.local-builds/64bca69110b93f0c05cb19b4727308e29c93a3259057feb91599e1bded2ee41a`, then authorize `DONE` + optional global `opencode.json` promotion / `git commit` / `git push`.
+- Reload OpenCode Desktop (now wired to snapshot `42ad5d6d...` in `~/.config/opencode/opencode.json`) and walk through `.planning/phases/desktop-control-center-autosplit-and-cutover/UAT.md`, then authorize `DONE` and optional `git push`.

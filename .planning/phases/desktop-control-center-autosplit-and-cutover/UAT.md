@@ -8,9 +8,9 @@ status: ENGINEERING_VERIFIED
 uat_status: UAT_PENDING
 engineering: ENGINEERING_VERIFIED
 acceptance: UAT_PENDING   # UAT_PENDING | PARTIAL | DONE (owner only)
-candidate: f20a1508a8f56ec61460247db55583fd425d5469
-snapshot: .local-builds/64bca69110b93f0c05cb19b4727308e29c93a3259057feb91599e1bded2ee41a
-updated: 2026-12-06T01:33:00Z
+candidate: e92d042725a9e015a1cde1bd7456b9082f7b9a4c
+snapshot: .local-builds/42ad5d6d9db9e90855c8c56e27489ced89eb6f52a5bcdd5a10abb0a77f5f2f39
+updated: 2026-12-06T04:01:00Z
 ---
 
 # UAT: Wave 3 (`E3.3` / `VS-4`) — `desktop-control-center-autosplit-and-cutover`
@@ -18,27 +18,26 @@ updated: 2026-12-06T01:33:00Z
 - **Engineering Status:** `ENGINEERING_VERIFIED`
 - **Owner Acceptance:** `UAT_PENDING` (only human acceptance marks `DONE`)
 - **Spec Coverage:** `REQ-E3-08`, `REQ-E3-09`, `REQ-E3-10`, `REQ-E3-11`, `REQ-E3-12` (+ `R5` global-user wiring)
-- **Tickets:** `E33-01`, `E33-02`, `E33-03`
-- **Snapshot:** `.local-builds/64bca69110b93f0c05cb19b4727308e29c93a3259057feb91599e1bded2ee41a` (`dist/session-archive.ts` `38,026` B + `dist/gui-experimental.cjs` `198,309` B)
+- **Tickets:** `E33-01`, `E33-02`, `E33-03`, `PLAN-E33-STAB-01`
+- **Snapshot:** `.local-builds/42ad5d6d9db9e90855c8c56e27489ced89eb6f52a5bcdd5a10abb0a77f5f2f39` (`dist/session-archive.ts` `53,551` B + `dist/gui-experimental.cjs` `217,457` B)
 
 ## Engineering evidence
 
 | Check | Command | Result |
 |---|---|---|
-| Full canonical gate | `bun run prepublishOnly` | Exit `0` (`typecheck` incl. `tsconfig.gui.json`: `0` errors; `lint:boundaries` `ACTIVE_WAVE=3`: `0` violations across `117` modules / `508` deps; `build`: `dist/session-archive.ts` `38026` B + `dist/gui-experimental.cjs` `198309` B; `test`: **`123 pass, 1 skip, 0 fail`**, `2005` expects across `13` files in `20.91s`) |
-| Live host DB read-only drive | `ARCHIVE_REAL_DB=1 bun test test/realdb.test.ts` | Exit `0` (`1 pass, 0 fail`, `3072` expects in `2.73s`; live observation: `200` OpenCode runs, `455/465` (**`97.85%`** >= `95%`) Steward FK join, `1573` Antigravity runs, `324` `step_type=23` checkpoints, `0` warnings, **`0` `-shm`/`-wal` sidecars** created across `1551` cleanly-closed host DB files) |
-| Wave 3 GUI & structural suites | `test/gui-ipc.test.ts`, `test/gui-plugin.test.ts`, `test/boundaries.test.ts` | `gui-ipc`: `5` pass (+ `24` boundary checks); `gui-plugin`: `7` pass (+ `24` boundary checks); `boundaries`: `24` pass (`142` expects, strict window-sandbox `new Function` eval, Tarjan SCC `0` cycles, `0` bare empty `catch {}`, `17` legacy UI files deleted) |
-| Local build snapshot & manifest | `node scripts/local-build.mjs list` | Exit `0`; `.local-builds/64bca69110b93f0c05cb19b4727308e29c93a3259057feb91599e1bded2ee41a/MANIFEST.json` verified (`12` owned local builds) |
-| AGENTS.md parity check | `sh .../agentmd-deep-init/scripts/verify.sh \| grep -v '/\.local-builds/'` | Exit `0`: `PASS` on all 4 repo `AGENTS.md` files (`0 FAIL`) |
-| `R5` global CLI, skills & MCP wiring | `which hivemind`, `hivemind daemon status --json`, `hivemind setup-skills --global --check`, `hivemind setup --global --check --json` | `/Users/MAC/.bun/bin/hivemind` live; daemon running (`127.0.0.1:61633`, `v0.2.0-beta.1`); `~/.agents/skills/hivemind-project-init/SKILL.md` up to date; all `6` standalone configs (`~/.gemini/config/{mcp_config,hooks}.json`, `~/.cursor/mcp.json`, `~/.claude.json`, `~/.claude/settings.json`, `~/.codex/config.toml`) `up_to_date: true` with `opencode_untouched: true`, zero `~/.gemini/antigravity/mcp_config.json`, untouched `/Users/MAC/Documents/coding-projects/opencode.json` & `~/.config/opencode/opencode.json`, and untouched `../hivemind-steward-oc-devin-dev` |
+| Full canonical gate | `bun run prepublishOnly` | Exit `0` (`typecheck` incl. `tsconfig.gui.json` with `"types": []`: `0` errors; `lint:boundaries` `ACTIVE_WAVE=3`: `0` violations across `132` modules / `598` deps; `build`: `dist/session-archive.ts` `53,553` B + `dist/gui-experimental.cjs` `217,495` B; `test`: **`169 pass, 1 skip, 0 fail`**, `2,922` expects across `14` files including unmocked `test/e2e-control-plane.test.ts`) |
+| Full test + prototypes | `bun run test:all` | Exit `0` (`185 pass, 1 skip, 0 fail`, `4,039` expects across `16` files; `prototype/` `16 pass, 0 fail`) |
+| Live host DB read-only drive | `ARCHIVE_REAL_DB=1 bun test test/realdb.test.ts` | Exit `0` (`1 pass, 0 fail`, `3,156` expects in `2.53s`; **`0` `-shm`/`-wal` sidecars** created across live host DBs; `97.87%` Steward FK join) |
+| Live daemon 45s soak (`PID 58068`) | `127.0.0.1:62464` across 3x15s poll cycles | `80/80` `/health` (`0.18–0.23 ms` p50, `0.60–0.66 ms` p95, `0` flaps), `0.1%–0.3%` idle CPU, `268.3 MB` plateau RSS (down from `2,010 MB` / `39.3%` CPU), `96/96` live hub runs anchored with HEAD SHA, `11` Steward foreign links |
+| Live launchd `SessionStart` hook probe | `env -i HOME="$HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" /bin/sh -c "<hook>"` | Exit `0` from non-Git `~/.gemini/config`: returns valid `{"injectSteps":[{"systemMessage":{"systemMessage":"<hivemind_orient>..."}}]}` for Git repo and `{}` for non-Git workspace |
+| `R5` global CLI, skills & host wiring | `hivemind setup-skills --global --json`, `hivemind setup --global --check --json`, live `/api/setup` | `/Users/MAC/.bun/bin/hivemind` live; `~/.agents/skills/hivemind-project-init/SKILL.md` up to date; `8/8` standalone configs (`gemini`, `cursor`, `claude`, `codex`, `devin`) `up_to_date: true` with launchd-safe absolute paths; `~/.config/opencode/opencode.json` upgraded from stale E2 `4fb8974c...` to E3 `42ad5d6d...` (`.bak` saved); all `6/6` harnesses report `wired: true` on live `/api/setup` |
 
 ## How to start
 
 1. Confirm the local daemon and CLI are healthy:
    `which hivemind && hivemind daemon status --json`
-2. To test the Wave 3 OpenCode Desktop Control Center (`./gui-experimental` + `./server`) in OpenCode Desktop **without** prematurely promoting global config before UAT, point a disposable or local OpenCode Desktop test workspace at the verified snapshot path:
-   `/Users/MAC/Documents/coding-projects/hivemind-substrate/.local-builds/64bca69110b93f0c05cb19b4727308e29c93a3259057feb91599e1bded2ee41a`
-   (or copy its `package` path after reviewing `~/.config/opencode/opencode.json` — the agent never promotes global `opencode.json` or restarts your host automatically).
+2. `~/.config/opencode/opencode.json` is now pointed at the verified E3 snapshot (`.bak` preserved):
+   `/Users/MAC/Documents/coding-projects/hivemind-substrate/.local-builds/42ad5d6d9db9e90855c8c56e27489ced89eb6f52a5bcdd5a10abb0a77f5f2f39`
 3. Reload OpenCode Desktop to exercise the Home, Draft, stale past session, and Active Session walkthrough below.
 
 ## Tests
