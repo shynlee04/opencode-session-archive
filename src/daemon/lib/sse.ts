@@ -1,6 +1,7 @@
 export interface SseBrokerOptions {
   readonly heartbeatMs?: number
   readonly maxQueueSize?: number
+  readonly highWaterMark?: number
 }
 
 interface SubscriberState {
@@ -16,18 +17,21 @@ interface SubscriberState {
 
 const DEFAULT_HEARTBEAT_MS = 20_000
 const DEFAULT_MAX_QUEUE = 64
+const DEFAULT_HIGH_WATER_MARK = 4
 
 export class SseBroker {
   private readonly encoder = new TextEncoder()
   private readonly subscribers = new Set<SubscriberState>()
   private readonly heartbeatMs: number
   private readonly maxQueueSize: number
+  private readonly highWaterMark: number
   private nextSubscriberId = 1
   private nextEventId = 1
 
   constructor(options: SseBrokerOptions = {}) {
     this.heartbeatMs = Math.max(20, Math.trunc(options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS))
     this.maxQueueSize = Math.max(2, Math.trunc(options.maxQueueSize ?? DEFAULT_MAX_QUEUE))
+    this.highWaterMark = Math.max(1, Math.trunc(options.highWaterMark ?? DEFAULT_HIGH_WATER_MARK))
   }
 
   subscriberCount(): number {
@@ -36,6 +40,7 @@ export class SseBroker {
 
   subscribe(signal?: AbortSignal): Response {
     const subId = this.nextSubscriberId++
+    const onAbort = () => sub.cleanup()
     const sub: SubscriberState = {
       id: subId,
       queue: [],
@@ -47,6 +52,7 @@ export class SseBroker {
       cleanup: () => {
         if (sub.closed) return
         sub.closed = true
+        signal?.removeEventListener("abort", onAbort)
         if (sub.heartbeatTimer) {
           clearInterval(sub.heartbeatTimer)
           sub.heartbeatTimer = null
@@ -63,39 +69,47 @@ export class SseBroker {
       },
     }
 
-    const stream = new ReadableStream<Uint8Array>({
-      start: (controller) => {
-        sub.controller = controller
-        this.subscribers.add(sub)
-        try {
-          controller.enqueue(this.encoder.encode(": connected\n\n"))
-        } catch {
-          // intentional: subscriber disconnected during initial handshake
-          sub.cleanup()
-          return
-        }
-        sub.heartbeatTimer = setInterval(() => {
-          if (sub.closed || !sub.controller) return
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        start: (controller) => {
+          sub.controller = controller
+          this.subscribers.add(sub)
           try {
-            sub.controller.enqueue(this.encoder.encode(": ping\n\n"))
+            controller.enqueue(this.encoder.encode(": connected\n\n"))
           } catch {
-            // intentional: stream write failure indicates client closed connection
+            // intentional: subscriber disconnected during initial handshake
             sub.cleanup()
+            return
           }
-        }, this.heartbeatMs)
+          sub.heartbeatTimer = setInterval(() => {
+            if (sub.closed || !sub.controller) return
+            if ((sub.controller.desiredSize ?? 0) <= 0 || sub.queue.length > 0) return
+            try {
+              sub.controller.enqueue(this.encoder.encode(": ping\n\n"))
+            } catch {
+              // intentional: stream write failure indicates client closed connection
+              sub.cleanup()
+            }
+          }, this.heartbeatMs)
+          sub.heartbeatTimer.unref?.()
 
-        if (signal) {
-          if (signal.aborted) {
-            sub.cleanup()
-          } else {
-            signal.addEventListener("abort", () => sub.cleanup(), { once: true })
+          if (signal) {
+            if (signal.aborted) {
+              sub.cleanup()
+            } else {
+              signal.addEventListener("abort", onAbort, { once: true })
+            }
           }
-        }
+        },
+        pull: () => {
+          this.drainSubscriber(sub)
+        },
+        cancel: () => {
+          sub.cleanup()
+        },
       },
-      cancel: () => {
-        sub.cleanup()
-      },
-    })
+      new CountQueuingStrategy({ highWaterMark: this.highWaterMark }),
+    )
 
     return new Response(stream, {
       status: 200,
@@ -139,12 +153,13 @@ export class SseBroker {
     if (sub.closed || !sub.controller) return
     try {
       if (sub.needsResync) {
+        if ((sub.controller.desiredSize ?? 0) <= 0) return
         const resyncFrame = `event: resync\ndata: ${JSON.stringify({ reason: "queue_overflow", dropped: sub.droppedCount })}\n\n`
         sub.controller.enqueue(this.encoder.encode(resyncFrame))
         sub.needsResync = false
         sub.droppedCount = 0
       }
-      while (sub.queue.length > 0 && !sub.closed) {
+      while (sub.queue.length > 0 && !sub.closed && (sub.controller.desiredSize ?? 0) > 0) {
         const nextFrame = sub.queue.shift()!
         sub.controller.enqueue(this.encoder.encode(nextFrame))
       }

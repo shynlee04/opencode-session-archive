@@ -156,6 +156,7 @@ function createBatchBuilder(
 
 function batchToObservedBundle(batch: CanonicalTrajectoryBatch, options: AdapterNormalizeOptions): ObservedRunBundle {
   const projectId = options.projectId ?? deriveProjectIdForRoot(options.projectRoot)
+  const headSha = options.headSha ?? null
   const runIdBySession = new Map<string, string>()
   for (const s of batch.sessions) {
     runIdBySession.set(s.sessionId, deriveRunId(s.harness, `${s.harness}:${s.sessionId}`))
@@ -187,8 +188,8 @@ function batchToObservedBundle(batch: CanonicalTrajectoryBatch, options: Adapter
       title: `${s.harness}:${s.sessionId}`,
       status: toRunStatus(s.status),
       native_uri: s.sessionUri,
-      start_head_sha: null,
-      last_head_sha: null,
+      start_head_sha: headSha,
+      last_head_sha: headSha,
       step_count: itemCountBySession.get(s.sessionId) ?? 0,
       tok_in: s.tokIn ?? 0,
       tok_cache_read: s.tokCacheRead ?? 0,
@@ -204,7 +205,7 @@ function batchToObservedBundle(batch: CanonicalTrajectoryBatch, options: Adapter
       deltas.push({
         worktree_id: options.worktreeId,
         rel_path: attr.relPath,
-        base_head_sha: null,
+        base_head_sha: headSha,
         op: attr.op === "add" ? "A" : attr.op === "delete" ? "D" : attr.op === "rename" ? "R" : "M",
         sector: attr.relPath.startsWith("test/") || attr.relPath.includes(".test.") ? "test" : "code",
         module_id: null,
@@ -812,6 +813,7 @@ export function normalizeAcpFramesToObservedBundle(
   const frames = Array.isArray(rawFrames) ? rawFrames : [rawFrames]
   const baseNow = options.nowMs ?? Date.now()
   const projectId = options.projectId ?? deriveProjectIdForRoot(options.projectRoot)
+  const headSha = options.headSha ?? null
   const runsBySession = new Map<string, ExecutionRunRecord>()
   const deltas: WorkingTreeDeltaRecord[] = []
 
@@ -848,8 +850,8 @@ export function normalizeAcpFramesToObservedBundle(
         title: prev?.title ?? `${harnessId}:${ev.sessionId}`,
         status,
         native_uri: `acp://${harnessId}/${ev.sessionId}`,
-        start_head_sha: null,
-        last_head_sha: null,
+        start_head_sha: headSha,
+        last_head_sha: headSha,
         step_count: (prev?.step_count ?? 0) + 1,
         tok_in: Math.max(prev?.tok_in ?? 0, ev.kind === "turn_complete" ? (ev.inputTokens ?? 0) : 0),
         tok_cache_read: Math.max(prev?.tok_cache_read ?? 0, ev.kind === "turn_complete" ? (ev.cachedReadTokens ?? 0) : 0),
@@ -862,7 +864,7 @@ export function normalizeAcpFramesToObservedBundle(
         deltas.push({
           worktree_id: options.worktreeId,
           rel_path: relPath,
-          base_head_sha: null,
+          base_head_sha: headSha,
           op: ev.oldText.length === 0 ? "A" : "M",
           sector: "code",
           module_id: null,

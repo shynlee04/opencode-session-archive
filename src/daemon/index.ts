@@ -8,6 +8,7 @@ export {
 export {
   acquireDaemonLock,
   ensureDaemonHomeDir,
+  isHivemindDaemonProcess,
   isPidAlive,
   probeDaemonHealth,
   readDaemonDescriptor,
@@ -25,7 +26,18 @@ export {
 } from "./lib/auth.ts"
 export { SseBroker, type SseBrokerOptions } from "./lib/sse.ts"
 export { MCP_TOOL_DEFINITIONS, type McpToolContext, type McpToolDefinition } from "./lib/mcp-server.ts"
-export { createDaemonPoller, type DaemonPoller, type DaemonPollerOptions } from "./lib/poller.ts"
+export {
+  createDaemonPoller,
+  invalidateStaleReceiptsInTx,
+  type DaemonPoller,
+  type DaemonPollerOptions,
+} from "./lib/poller.ts"
+export {
+  assertGitCommitValid,
+  assertRepoPathValid,
+  listTrackedSet,
+  synthesizePatternFromChainInTx,
+} from "./lib/record-ops.ts"
 
 function parseDaemonCliFlags(argv: readonly string[]): { homeDir?: string; port?: number } {
   let homeDir: string | undefined

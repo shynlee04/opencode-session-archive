@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 import { NotAGitRepoError, ValidationError } from "../core/index.ts"
@@ -27,13 +27,13 @@ export interface EnsureDaemonOptions extends DaemonDiscoveryOptions {
 
 export interface DaemonCallOptions extends DaemonDiscoveryOptions {
   readonly autoStart?: boolean
+  readonly signal?: AbortSignal
 }
 
 export interface DaemonFetchOptions extends DaemonCallOptions {
   readonly method?: "GET" | "POST" | "PUT" | "DELETE"
   readonly body?: unknown
   readonly headers?: Record<string, string>
-  readonly signal?: AbortSignal
 }
 
 export interface McpToolDescriptor {
@@ -118,7 +118,7 @@ export async function discoverDaemon(
     const res = await fetch(`${baseUrl}/health`, {
       method: "GET",
       headers: { Host: `${host}:${port}` },
-      signal: AbortSignal.timeout(Math.max(20, options.timeoutMs ?? 100)),
+      signal: AbortSignal.timeout(Math.max(20, options.timeoutMs ?? DEFAULT_DISCOVER_TIMEOUT_MS)),
     })
     if (!res.ok) return null
     const health = (await res.json()) as { ok?: boolean; pid?: number }
@@ -144,6 +144,159 @@ export async function discoverDaemon(
 
 const connectionCache = new Map<string, { info: DaemonConnectionInfo; cachedAt: number }>()
 const CONNECTION_CACHE_TTL_MS = 2_000
+const DEFAULT_DISCOVER_TIMEOUT_MS = 1_000
+const DEFAULT_RPC_TIMEOUT_MS = 30_000
+const DEFAULT_FETCH_TIMEOUT_MS = 60_000
+
+function trustedBinaryDirs(): string[] {
+  const home = process.env.HOME?.trim() || homedir()
+  return [
+    path.join(home, ".bun", "bin"),
+    path.join(home, ".local", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    path.join(home, ".volta", "bin"),
+    path.join(home, ".npm-global", "bin"),
+  ]
+}
+
+const BUN_BINARY_NAME_RE = /^bun(?:\.exe)?$/i
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile()
+  } catch {
+    // intentional: missing or inaccessible candidate is not a runnable file
+    return false
+  }
+}
+
+export function isBunBinaryPath(execPath: string): boolean {
+  if (!execPath || !isRegularFile(execPath)) return false
+  if (!BUN_BINARY_NAME_RE.test(path.basename(execPath))) return false
+  try {
+    return BUN_BINARY_NAME_RE.test(path.basename(realpathSync(execPath)))
+  } catch {
+    // intentional: unresolvable realpath fails closed so compiled host binaries are never treated as bun
+    return false
+  }
+}
+
+function buildLaunchdSafePath(existingPath: string | undefined): string {
+  const seen = new Set<string>()
+  const dirs: string[] = []
+  const addDir = (dir: string): void => {
+    const trimmed = dir.trim()
+    if (!trimmed || !path.isAbsolute(trimmed) || seen.has(trimmed)) return
+    seen.add(trimmed)
+    dirs.push(trimmed)
+  }
+  for (const part of (existingPath ?? "").split(path.delimiter)) addDir(part)
+  for (const dir of trustedBinaryDirs()) addDir(dir)
+  addDir("/usr/bin")
+  addDir("/bin")
+  return dirs.join(path.delimiter)
+}
+
+function findExecutableInDirs(
+  binName: string,
+  extraPath: string | undefined,
+  includeTrustedDirs = true,
+): string | null {
+  const searchDirs = includeTrustedDirs ? [...trustedBinaryDirs()] : []
+  for (const part of (extraPath ?? "").split(path.delimiter)) {
+    const trimmed = part.trim()
+    if (!trimmed || !path.isAbsolute(trimmed)) continue
+    if (!searchDirs.includes(trimmed)) searchDirs.push(trimmed)
+  }
+  for (const dir of searchDirs) {
+    const candidate = path.join(dir, binName)
+    if (isRegularFile(candidate)) return candidate
+  }
+  return null
+}
+
+function isOwnSourceDaemonDir(dir: string): boolean {
+  if (typeof process.versions.bun !== "string") return false
+  if (path.basename(dir) !== "daemon") return false
+  if (path.basename(path.dirname(dir)) !== "src") return false
+  if (!isRegularFile(path.resolve(dir, "lib", "lifecycle.ts"))) return false
+  const pkgPath = path.resolve(dir, "..", "..", "package.json")
+  if (!isRegularFile(pkgPath)) return false
+  try {
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: unknown }
+    return parsed.name === "hivemind-substrate"
+  } catch {
+    // intentional: unreadable package.json means caller is not the source daemon directory
+    return false
+  }
+}
+
+export function resolveAutoStartCommand(
+  homeDir: string,
+  overrides: {
+    readonly execPath?: string
+    readonly rawPath?: string
+    readonly metaDir?: string
+    readonly hivemindBinEnv?: string
+    readonly includeTrustedDirs?: boolean
+  } = {},
+): { readonly cmd: string; readonly args: string[]; readonly envPath: string } {
+  const rawPath = overrides.rawPath !== undefined ? overrides.rawPath : process.env.PATH
+  const execPath = overrides.execPath ?? process.execPath
+  const includeTrustedDirs = overrides.includeTrustedDirs !== false
+  const envPath = buildLaunchdSafePath(rawPath)
+  const bunBin =
+    (typeof process.versions.bun === "string" && isBunBinaryPath(execPath) ? execPath : null) ??
+    findExecutableInDirs("bun", rawPath, includeTrustedDirs)
+
+  const metaDir = overrides.metaDir !== undefined ? overrides.metaDir : (typeof import.meta.dir === "string" ? import.meta.dir : "")
+  if (metaDir && isOwnSourceDaemonDir(metaDir) && bunBin) {
+    const daemonEntry = path.resolve(metaDir, "index" + ".ts")
+    if (isRegularFile(daemonEntry)) {
+      return { cmd: bunBin, args: ["run", daemonEntry, "--home", homeDir], envPath }
+    }
+  }
+
+  const envBin = (overrides.hivemindBinEnv !== undefined ? overrides.hivemindBinEnv : process.env.HIVEMIND_BIN)?.trim()
+  const hivemindBin =
+    (envBin && path.isAbsolute(envBin) && isRegularFile(envBin) ? envBin : null) ??
+    findExecutableInDirs("hivemind", rawPath, includeTrustedDirs)
+
+  if (hivemindBin) {
+    let realBin = hivemindBin
+    try {
+      realBin = realpathSync(hivemindBin)
+    } catch {
+      // intentional: unresolvable symlink falls back to logical path
+    }
+    if (bunBin && /\.(?:[cm]?[jt]s)$/i.test(realBin)) {
+      return { cmd: bunBin, args: ["run", realBin, "daemon", "start", "--home", homeDir], envPath }
+    }
+    return { cmd: realBin, args: ["daemon", "start", "--home", homeDir], envPath }
+  }
+
+  return { cmd: "hivemind", args: ["daemon", "start", "--home", homeDir], envPath }
+}
+
+function buildRequestSignal(options: DaemonCallOptions, defaultTimeoutMs: number): AbortSignal {
+  const effectiveTimeoutMs = Math.max(
+    20,
+    Math.trunc(
+      options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+        ? options.timeoutMs
+        : defaultTimeoutMs,
+    ),
+  )
+  const timeoutSignal = AbortSignal.timeout(effectiveTimeoutMs)
+  if (!options.signal) return timeoutSignal
+  return AbortSignal.any([options.signal, timeoutSignal])
+}
+
+function isAbortOrTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false
+  return err.name === "AbortError" || err.name === "TimeoutError"
+}
 
 export async function ensureDaemonRunning(
   options: EnsureDaemonOptions = {},
@@ -154,35 +307,47 @@ export async function ensureDaemonRunning(
   const homeDir = resolveDaemonHomeDir(options.homeDir)
   let cmd: string
   let args: string[]
+  let envPath = buildLaunchdSafePath(process.env.PATH)
 
   if (options.spawnCommand && options.spawnCommand.length > 0) {
     cmd = options.spawnCommand[0]!
     args = [...options.spawnCommand.slice(1)]
   } else {
-    const daemonEntry = path.resolve(import.meta.dir, "index" + ".ts")
-    if (existsSync(daemonEntry)) {
-      cmd = process.execPath
-      args = ["run", daemonEntry, "--home", homeDir]
-    } else {
-      cmd = "hivemind"
-      args = ["daemon", "start", "--home", homeDir]
-    }
+    const resolved = resolveAutoStartCommand(homeDir)
+    cmd = resolved.cmd
+    args = resolved.args
+    envPath = resolved.envPath
   }
 
   const child = spawn(cmd, args, {
     detached: true,
     stdio: "ignore",
-    env: { ...process.env, HIVEMIND_HOME: homeDir },
+    env: { ...process.env, PATH: envPath, HIVEMIND_HOME: homeDir },
+  })
+  let spawnFailure: Error | null = null
+  child.on("error", (err) => {
+    spawnFailure = err instanceof Error ? err : new Error(String(err))
+  })
+  child.on("exit", (code, signal) => {
+    if (code !== 0) {
+      spawnFailure = new Error(
+        `Hivemind daemon failed to start (exit=${code ?? "null"}, signal=${signal ?? "null"}, cmd=${cmd})`,
+      )
+    }
   })
   child.unref()
 
   const deadline = Date.now() + Math.max(500, options.startTimeoutMs ?? 5000)
   while (Date.now() < deadline) {
-    const info = await discoverDaemon({ homeDir, timeoutMs: options.timeoutMs ?? 100 })
+    const info = await discoverDaemon({ homeDir, timeoutMs: options.timeoutMs ?? DEFAULT_DISCOVER_TIMEOUT_MS })
     if (info) return info
+    if (spawnFailure) {
+      throw spawnFailure
+    }
     await new Promise((resolve) => setTimeout(resolve, 40))
   }
 
+  if (spawnFailure) throw spawnFailure
   throw new Error(`Timed out waiting for Hivemind daemon in ${homeDir}`)
 }
 
@@ -221,6 +386,7 @@ async function postMcpRpc(
   conn: DaemonConnectionInfo,
   method: string,
   params?: Record<string, unknown>,
+  signal?: AbortSignal,
 ): Promise<Response> {
   return await fetch(`${conn.baseUrl}/mcp`, {
     method: "POST",
@@ -235,27 +401,32 @@ async function postMcpRpc(
       method,
       ...(params ? { params } : {}),
     }),
+    signal,
   })
 }
 
 export async function listMcpTools(options: DaemonCallOptions = {}): Promise<McpToolDescriptor[]> {
+  if (options.signal?.aborted) {
+    throw options.signal.reason ?? new DOMException("The operation was aborted.", "AbortError")
+  }
   let conn = await resolveConnection(options)
   let res: Response
   try {
-    res = await postMcpRpc(conn, "tools/list")
+    res = await postMcpRpc(conn, "tools/list", undefined, buildRequestSignal(options, DEFAULT_RPC_TIMEOUT_MS))
   } catch (err) {
+    if (options.signal?.aborted || isAbortOrTimeoutError(err)) throw err
     invalidateConnectionCache(options.homeDir)
     const refreshed = await discoverDaemon(options)
     if (!refreshed) throw err
     conn = refreshed
-    res = await postMcpRpc(conn, "tools/list")
+    res = await postMcpRpc(conn, "tools/list", undefined, buildRequestSignal(options, DEFAULT_RPC_TIMEOUT_MS))
   }
-  if (res.status === 401) {
+  if (res.status === 401 && !options.signal?.aborted) {
     invalidateConnectionCache(options.homeDir)
     const refreshed = await discoverDaemon(options)
     if (refreshed) {
       conn = refreshed
-      res = await postMcpRpc(conn, "tools/list")
+      res = await postMcpRpc(conn, "tools/list", undefined, buildRequestSignal(options, DEFAULT_RPC_TIMEOUT_MS))
     }
   }
   if (!res.ok) {
@@ -274,23 +445,42 @@ export async function callMcpTool<T = Record<string, unknown>>(
   args: Record<string, unknown>,
   options: DaemonCallOptions = {},
 ): Promise<T> {
+  if (options.signal?.aborted) {
+    throw options.signal.reason ?? new DOMException("The operation was aborted.", "AbortError")
+  }
   let conn = await resolveConnection(options)
   let res: Response
   try {
-    res = await postMcpRpc(conn, "tools/call", { name: toolName, arguments: args })
+    res = await postMcpRpc(
+      conn,
+      "tools/call",
+      { name: toolName, arguments: args },
+      buildRequestSignal(options, DEFAULT_RPC_TIMEOUT_MS),
+    )
   } catch (err) {
+    if (options.signal?.aborted || isAbortOrTimeoutError(err)) throw err
     invalidateConnectionCache(options.homeDir)
     const refreshed = await discoverDaemon(options)
     if (!refreshed) throw err
     conn = refreshed
-    res = await postMcpRpc(conn, "tools/call", { name: toolName, arguments: args })
+    res = await postMcpRpc(
+      conn,
+      "tools/call",
+      { name: toolName, arguments: args },
+      buildRequestSignal(options, DEFAULT_RPC_TIMEOUT_MS),
+    )
   }
-  if (res.status === 401) {
+  if (res.status === 401 && !options.signal?.aborted) {
     invalidateConnectionCache(options.homeDir)
     const refreshed = await discoverDaemon(options)
     if (refreshed) {
       conn = refreshed
-      res = await postMcpRpc(conn, "tools/call", { name: toolName, arguments: args })
+      res = await postMcpRpc(
+        conn,
+        "tools/call",
+        { name: toolName, arguments: args },
+        buildRequestSignal(options, DEFAULT_RPC_TIMEOUT_MS),
+      )
     }
   }
   if (!res.ok) {
@@ -315,6 +505,9 @@ export async function fetchDaemonApi<T = unknown>(
   pathname: string,
   options: DaemonFetchOptions = {},
 ): Promise<T> {
+  if (options.signal?.aborted) {
+    throw options.signal.reason ?? new DOMException("The operation was aborted.", "AbortError")
+  }
   const cleanPath = pathname.startsWith("/") ? pathname : `/${pathname}`
   const method = options.method ?? "GET"
   const send = async (conn: DaemonConnectionInfo): Promise<Response> => {
@@ -328,7 +521,7 @@ export async function fetchDaemonApi<T = unknown>(
         ...(options.headers ?? {}),
       },
       ...(hasBody ? { body: typeof options.body === "string" ? options.body : JSON.stringify(options.body) } : {}),
-      signal: options.signal,
+      signal: buildRequestSignal(options, DEFAULT_FETCH_TIMEOUT_MS),
     })
   }
 
@@ -337,6 +530,7 @@ export async function fetchDaemonApi<T = unknown>(
   try {
     res = await send(conn)
   } catch (err) {
+    if (options.signal?.aborted || isAbortOrTimeoutError(err)) throw err
     invalidateConnectionCache(options.homeDir)
     const refreshed = await discoverDaemon(options)
     if (!refreshed) throw err
@@ -344,7 +538,7 @@ export async function fetchDaemonApi<T = unknown>(
     res = await send(conn)
   }
 
-  if (res.status === 401) {
+  if (res.status === 401 && !options.signal?.aborted) {
     invalidateConnectionCache(options.homeDir)
     const refreshed = await discoverDaemon(options)
     if (refreshed) {
@@ -373,7 +567,34 @@ export function subscribeDaemonEvents(
 ): DaemonEventSubscription {
   let closed = false
   let activeAbort: AbortController | null = null
+  let sleepTimer: ReturnType<typeof setTimeout> | null = null
+  let sleepResolve: (() => void) | null = null
   const baseDelay = Math.max(50, Math.trunc(options.reconnectDelayMs ?? 250))
+
+  const cancelSleep = (): void => {
+    if (sleepTimer !== null) {
+      clearTimeout(sleepTimer)
+      sleepTimer = null
+    }
+    if (sleepResolve) {
+      const resolve = sleepResolve
+      sleepResolve = null
+      resolve()
+    }
+  }
+
+  const sleepInterruptible = (ms: number): Promise<void> => {
+    if (closed) return Promise.resolve()
+    return new Promise((resolve) => {
+      sleepResolve = resolve
+      sleepTimer = setTimeout(() => {
+        sleepTimer = null
+        sleepResolve = null
+        resolve()
+      }, ms)
+      sleepTimer.unref?.()
+    })
+  }
 
   const parseAndDispatch = (block: string): void => {
     const lines = block.split(/\r?\n/)
@@ -408,10 +629,11 @@ export function subscribeDaemonEvents(
   const runLoop = async (): Promise<void> => {
     let attempt = 0
     while (!closed) {
-      const conn = await discoverDaemon({ homeDir: options.homeDir, timeoutMs: 150 })
+      const conn = await discoverDaemon({ homeDir: options.homeDir, timeoutMs: DEFAULT_DISCOVER_TIMEOUT_MS })
+      if (closed) break
       if (!conn) {
         options.onStatusChange?.("reconnecting")
-        await new Promise((r) => setTimeout(r, Math.min(5000, baseDelay * Math.pow(2, Math.min(attempt, 4)))))
+        await sleepInterruptible(Math.min(5000, baseDelay * Math.pow(2, Math.min(attempt, 4))))
         attempt += 1
         continue
       }
@@ -428,10 +650,11 @@ export function subscribeDaemonEvents(
           },
           signal: abort.signal,
         })
+        if (closed) break
         if (res.status === 401 || !res.ok || !res.body) {
           attempt += 1
           options.onStatusChange?.("reconnecting")
-          await new Promise((r) => setTimeout(r, Math.min(2000, baseDelay * attempt)))
+          await sleepInterruptible(Math.min(2000, baseDelay * attempt))
           continue
         }
 
@@ -467,7 +690,7 @@ export function subscribeDaemonEvents(
       if (!closed) {
         options.onStatusChange?.("reconnecting")
         attempt += 1
-        await new Promise((r) => setTimeout(r, Math.min(5000, baseDelay * Math.pow(2, Math.min(attempt, 4)))))
+        await sleepInterruptible(Math.min(5000, baseDelay * Math.pow(2, Math.min(attempt, 4))))
       }
     }
     options.onStatusChange?.("closed")
@@ -479,6 +702,7 @@ export function subscribeDaemonEvents(
     close(): void {
       if (closed) return
       closed = true
+      cancelSleep()
       activeAbort?.abort()
     },
     isClosed(): boolean {

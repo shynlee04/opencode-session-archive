@@ -17,9 +17,12 @@ import {
   deriveRunId,
   excerptText,
   isPlainRecord,
+  isSameFileStatStamp,
   mapEditOp,
   normalizeObserverPath,
   parseTimestampMs,
+  readSqliteFileStatStamp,
+  safeRealpath,
   stableShortHash,
   type AdapterNormalizeOptions,
   type CanonicalEditAttribution,
@@ -27,6 +30,7 @@ import {
   type CanonicalTrajectoryItem,
   type CanonicalTrajectorySession,
   type CanonicalTrajectoryTurn,
+  type FileStatStamp,
   type ObservedRunBundle,
   type TrajectoryItemKind,
   type TrajectorySessionStatus,
@@ -38,11 +42,17 @@ export interface ObserveT3CodeDbOptions {
   readonly projectId?: string
   readonly projectIdsByRoot?: ReadonlyMap<string, string>
   readonly nowMs?: number
+  readonly headSha?: string | null
+  readonly headShaByProjectId?: ReadonlyMap<string, string | null>
+  readonly includeBatch?: boolean
+  readonly previousStat?: FileStatStamp
 }
 
 export interface T3CodeObservationResult extends ObservedRunBundle {
   readonly dbPath: string
   readonly exists: boolean
+  readonly fileStat?: FileStatStamp
+  readonly skippedUnchanged?: boolean
   readonly batch: CanonicalTrajectoryBatch
   readonly tablesRead: readonly string[]
 }
@@ -114,9 +124,22 @@ function parseJsonSafe(raw: unknown): unknown {
 
 function projectT3Snapshot(
   snapshot: T3ProjectionInput,
-  options: AdapterNormalizeOptions & { readonly projectIdsByRoot?: ReadonlyMap<string, string> },
+  options: AdapterNormalizeOptions & {
+    readonly projectIdsByRoot?: ReadonlyMap<string, string>
+    readonly headShaByProjectId?: ReadonlyMap<string, string | null>
+    readonly includeBatch?: boolean
+  },
 ): { readonly batch: CanonicalTrajectoryBatch; readonly bundle: ObservedRunBundle } {
   const baseNow = options.nowMs ?? Date.now()
+  const includeBatch = options.includeBatch !== false
+  let realProjectIdsByRoot: Map<string, string> | null = null
+  if (options.projectIdsByRoot && options.projectIdsByRoot.size > 0) {
+    realProjectIdsByRoot = new Map<string, string>()
+    for (const [root, pid] of options.projectIdsByRoot.entries()) {
+      realProjectIdsByRoot.set(safeRealpath(root), pid)
+    }
+  }
+
   const projectById = new Map<string, Record<string, unknown>>()
   for (const p of snapshot.projects) {
     const id = asNonEmptyString(p.project_id)
@@ -134,6 +157,7 @@ function projectT3Snapshot(
   const worktreeByThread = new Map<string, string>()
   const runIdByThread = new Map<string, string>()
   const projectIdByThread = new Map<string, string>()
+  const headShaByThread = new Map<string, string | null>()
   const threadIdSet = new Set<string>()
 
   for (const th of snapshot.threads) {
@@ -143,9 +167,10 @@ function projectT3Snapshot(
     threadIdSet.add(threadId)
 
     const proj = projectById.get(asNonEmptyString(th.project_id) ?? "")
-    const projRoot = asNonEmptyString(proj?.workspace_root) ?? options.projectRoot
-    const cleanRoot = projRoot.replace(/\/+$/, "") || "/"
-    const worktreeRoot = asNonEmptyString(th.worktree_path) ?? projRoot
+    const rawProjRoot = asNonEmptyString(proj?.workspace_root) ?? options.projectRoot
+    const cleanRoot = rawProjRoot === "/" ? "/" : safeRealpath(rawProjRoot)
+    const rawWorktreeRoot = asNonEmptyString(th.worktree_path) ?? rawProjRoot
+    const worktreeRoot = rawWorktreeRoot === "/" ? "/" : safeRealpath(rawWorktreeRoot)
     worktreeByThread.set(threadId, worktreeRoot)
 
     const runtime = sessionStateByThread.get(threadId)
@@ -156,31 +181,36 @@ function projectT3Snapshot(
     const nativeUri = `t3code://thread/${threadId}`
     const runId = deriveRunId("t3code", nativeUri)
     const projectId =
+      realProjectIdsByRoot?.get(cleanRoot) ??
       options.projectIdsByRoot?.get(cleanRoot) ??
       options.projectId ??
       deriveProjectIdForRoot(cleanRoot)
+    const runHeadSha = options.headShaByProjectId?.get(projectId) ?? options.headSha ?? null
 
     runIdByThread.set(threadId, runId)
     projectIdByThread.set(threadId, projectId)
+    headShaByThread.set(threadId, runHeadSha)
 
-    sessions.push({
-      sessionUri: `hm://trajectory/t3code/${threadId}`,
-      sessionId: threadId,
-      rootSessionId: threadId,
-      parentSessionId: null,
-      depth: 0,
-      harness: "t3code",
-      driver: "t3_statev2",
-      nativeSessionRef: asNonEmptyString(runtime?.provider_session_id) ?? threadId,
-      nativeParentRef: null,
-      projectRoot: projRoot,
-      worktreeRoot,
-      branch: asNonEmptyString(th.branch),
-      modelRef,
-      status: sessionStatus,
-      createdAt,
-      updatedAt,
-    })
+    if (includeBatch) {
+      sessions.push({
+        sessionUri: `hm://trajectory/t3code/${threadId}`,
+        sessionId: threadId,
+        rootSessionId: threadId,
+        parentSessionId: null,
+        depth: 0,
+        harness: "t3code",
+        driver: "t3_statev2",
+        nativeSessionRef: asNonEmptyString(runtime?.provider_session_id) ?? threadId,
+        nativeParentRef: null,
+        projectRoot: cleanRoot,
+        worktreeRoot,
+        branch: asNonEmptyString(th.branch),
+        modelRef,
+        status: sessionStatus,
+        createdAt,
+        updatedAt,
+      })
+    }
 
     runs.push({
       run_id: runId,
@@ -199,8 +229,8 @@ function projectT3Snapshot(
       title: asNonEmptyString(th.title) ?? threadId,
       status: mapT3RunStatus(sessionStatus),
       native_uri: nativeUri,
-      start_head_sha: null,
-      last_head_sha: null,
+      start_head_sha: runHeadSha,
+      last_head_sha: runHeadSha,
       step_count: 0,
       tok_in: 0,
       tok_cache_read: 0,
@@ -210,8 +240,16 @@ function projectT3Snapshot(
     })
   }
 
+  if (runs.length === 0) {
+    return {
+      batch: { sessions: [], turns: [], items: [], editAttributions: [] },
+      bundle: { runs: [], foreignRunLinks: [], compactionEpochs: [], graphEdges: [], deltas: [], warnings: [] },
+    }
+  }
+
   const turns: CanonicalTrajectoryTurn[] = []
   const turnUriByThreadAndId = new Map<string, { readonly turnUri: string; readonly turnIndex: number }>()
+  const nextTurnIndexByThread = new Map<string, number>()
   const turnCountByThread = new Map<string, number>()
   const ordByTurn = new Map<string, number>()
   const items: CanonicalTrajectoryItem[] = []
@@ -227,15 +265,17 @@ function projectT3Snapshot(
 
   for (const t of snapshot.turns) {
     const threadId = asNonEmptyString(t.thread_id)
-    if (!threadId || (threadIdSet.size > 0 && !threadIdSet.has(threadId))) continue
+    if (!threadId || !threadIdSet.has(threadId)) continue
+    turnCountByThread.set(threadId, (turnCountByThread.get(threadId) ?? 0) + 1)
+
     const nativeTurnId = asNonEmptyString(t.turn_id) ?? (t.row_id !== undefined ? `row_${String(t.row_id)}` : null)
-    const seqFallback = turnCountByThread.get(threadId) ?? 0
+    const seqFallback = nextTurnIndexByThread.get(threadId) ?? 0
     const rawCount =
       typeof t.checkpoint_turn_count === "number" && Number.isFinite(t.checkpoint_turn_count)
         ? Math.max(0, Math.floor(t.checkpoint_turn_count) - 1)
         : seqFallback
     const turnIndex = rawCount >= seqFallback ? rawCount : seqFallback
-    turnCountByThread.set(threadId, turnIndex + 1)
+    nextTurnIndexByThread.set(threadId, turnIndex + 1)
 
     const turnKey = nativeTurnId ?? `t${turnIndex}`
     const turnUri = `hm://trajectory/t3code/${threadId}/turn/${turnKey}`
@@ -243,20 +283,22 @@ function projectT3Snapshot(
     const endedAt = t.completed_at ? parseTimestampMs(t.completed_at, startedAt) : null
     const stopReason = asNonEmptyString(t.state)
 
-    turns.push({
-      turnUri,
-      sessionId: threadId,
-      turnIndex,
-      nativeTurnId,
-      stopReason,
-      startedAt,
-      endedAt,
-    })
-    if (nativeTurnId) turnUriByThreadAndId.set(`${threadId}\0${nativeTurnId}`, { turnUri, turnIndex })
+    if (includeBatch) {
+      turns.push({
+        turnUri,
+        sessionId: threadId,
+        turnIndex,
+        nativeTurnId,
+        stopReason,
+        startedAt,
+        endedAt,
+      })
+      if (nativeTurnId) turnUriByThreadAndId.set(`${threadId}\0${nativeTurnId}`, { turnUri, turnIndex })
+    }
 
     const worktreeRoot = worktreeByThread.get(threadId) ?? options.projectRoot
     const checkpointRef = asNonEmptyString(t.checkpoint_ref)
-    const parsedFiles = parseJsonSafe(t.checkpoint_files_json)
+    const parsedFiles = includeBatch || checkpointRef ? parseJsonSafe(t.checkpoint_files_json) : null
     const touchedPaths: string[] = []
     if (Array.isArray(parsedFiles)) {
       for (const f of parsedFiles) {
@@ -269,26 +311,28 @@ function projectT3Snapshot(
         const relPath = normalizeObserverPath(rawPath, worktreeRoot, options.projectRoot)
         if (!relPath) continue
         touchedPaths.push(relPath)
-        const op = isPlainRecord(f)
-          ? mapEditOp(asNonEmptyString(f.op) ?? asNonEmptyString(f.status) ?? asNonEmptyString(f.kind))
-          : "modify"
-        const sha = isPlainRecord(f) ? (asNonEmptyString(f.sha256) ?? asNonEmptyString(f.afterSha256)) : null
-        editAttributions.push({
-          attributionId: `attr:t3code:${stableShortHash(`${threadId}|${turnKey}|${relPath}|${op}|${checkpointRef ?? ""}`)}`,
-          sessionId: threadId,
-          turnUri,
-          turnIndex,
-          callId: nativeTurnId,
-          relPath,
-          op,
-          beforeSha256: null,
-          afterSha256: sha,
-          diskSha256: null,
-          attributionKind: "agent",
-          proofRule: checkpointRef ? "git_patch" : "ledger",
-          hiddenCheckpointRef: checkpointRef,
-          createdAt: endedAt ?? startedAt,
-        })
+        if (includeBatch) {
+          const op = isPlainRecord(f)
+            ? mapEditOp(asNonEmptyString(f.op) ?? asNonEmptyString(f.status) ?? asNonEmptyString(f.kind))
+            : "modify"
+          const sha = isPlainRecord(f) ? (asNonEmptyString(f.sha256) ?? asNonEmptyString(f.afterSha256)) : null
+          editAttributions.push({
+            attributionId: `attr:t3code:${stableShortHash(`${threadId}|${turnKey}|${relPath}|${op}|${checkpointRef ?? ""}`)}`,
+            sessionId: threadId,
+            turnUri,
+            turnIndex,
+            callId: nativeTurnId,
+            relPath,
+            op,
+            beforeSha256: null,
+            afterSha256: sha,
+            diskSha256: null,
+            attributionKind: "agent",
+            proofRule: checkpointRef ? "git_patch" : "ledger",
+            hiddenCheckpointRef: checkpointRef,
+            createdAt: endedAt ?? startedAt,
+          })
+        }
       }
     }
 
@@ -304,7 +348,7 @@ function projectT3Snapshot(
           project_id: projectId,
           seq,
           kind: "checkpoint",
-          git_head_sha: "",
+          git_head_sha: headShaByThread.get(threadId) ?? "",
           worktree_tree_sha: checkpointRef,
           summary_md: `T3 turn ${turnKey} checkpoint (${touchedPaths.length} file${touchedPaths.length === 1 ? "" : "s"})`,
           touched_paths_json: JSON.stringify(touchedPaths),
@@ -317,10 +361,29 @@ function projectT3Snapshot(
     }
   }
 
+  const enrichedRuns = runs.map((run) => {
+    const sid = run.native_uri.slice("t3code://thread/".length)
+    return { ...run, step_count: turnCountByThread.get(sid) ?? 0 }
+  })
+
+  if (!includeBatch) {
+    return {
+      batch: { sessions: [], turns: [], items: [], editAttributions: [] },
+      bundle: {
+        runs: enrichedRuns,
+        foreignRunLinks: [],
+        compactionEpochs,
+        graphEdges: [],
+        deltas: [],
+        warnings: [],
+      },
+    }
+  }
+
   for (const m of snapshot.messages) {
     const threadId = asNonEmptyString(m.thread_id)
     const messageId = asNonEmptyString(m.message_id)
-    if (!threadId || !messageId || (threadIdSet.size > 0 && !threadIdSet.has(threadId))) continue
+    if (!threadId || !messageId || !threadIdSet.has(threadId)) continue
     const nativeTurnId = asNonEmptyString(m.turn_id)
     const turnRef = nativeTurnId ? turnUriByThreadAndId.get(`${threadId}\0${nativeTurnId}`) : undefined
     const turnUri = turnRef?.turnUri ?? `hm://trajectory/t3code/${threadId}/turn/default`
@@ -350,7 +413,7 @@ function projectT3Snapshot(
   for (const act of snapshot.activities) {
     const threadId = asNonEmptyString(act.thread_id)
     const activityId = asNonEmptyString(act.activity_id)
-    if (!threadId || !activityId || (threadIdSet.size > 0 && !threadIdSet.has(threadId))) continue
+    if (!threadId || !activityId || !threadIdSet.has(threadId)) continue
     const nativeTurnId = asNonEmptyString(act.turn_id)
     const turnRef = nativeTurnId ? turnUriByThreadAndId.get(`${threadId}\0${nativeTurnId}`) : undefined
     const turnUri = turnRef?.turnUri ?? `hm://trajectory/t3code/${threadId}/turn/default`
@@ -407,7 +470,7 @@ function projectT3Snapshot(
   for (const oe of snapshot.orchestrationEvents) {
     const threadId = asNonEmptyString(oe.stream_id)
     const eventId = asNonEmptyString(oe.event_id)
-    if (!threadId || !eventId || (threadIdSet.size > 0 && !threadIdSet.has(threadId))) continue
+    if (!threadId || !eventId || !threadIdSet.has(threadId)) continue
     const payload = parseJsonSafe(oe.payload_json)
     const payloadRec = isPlainRecord(payload) ? payload : {}
     const nativeTurnId = asNonEmptyString(payloadRec.turnId)
@@ -436,12 +499,6 @@ function projectT3Snapshot(
     })
   }
 
-  const enrichedRuns = runs.map((run) => {
-    const sid = run.native_uri.slice("t3code://thread/".length)
-    const stepCount = turns.filter((t) => t.sessionId === sid).length
-    return { ...run, step_count: stepCount }
-  })
-
   return {
     batch: { sessions, turns, items, editAttributions },
     bundle: {
@@ -464,6 +521,7 @@ export function observeT3CodeDb(
     return {
       dbPath,
       exists: false,
+      skippedUnchanged: false,
       batch: { sessions: [], turns: [], items: [], editAttributions: [] },
       tablesRead: [],
       runs: [],
@@ -475,6 +533,25 @@ export function observeT3CodeDb(
     }
   }
 
+  const fileStat = readSqliteFileStatStamp(dbPath) ?? undefined
+  if (options.previousStat && fileStat && isSameFileStatStamp(options.previousStat, fileStat)) {
+    return {
+      dbPath,
+      exists: true,
+      fileStat,
+      skippedUnchanged: true,
+      batch: { sessions: [], turns: [], items: [], editAttributions: [] },
+      tablesRead: [],
+      runs: [],
+      foreignRunLinks: [],
+      compactionEpochs: [],
+      graphEdges: [],
+      deltas: [],
+      warnings: [],
+    }
+  }
+
+  const includeBatch = options.includeBatch !== false
   return queryExternalSqliteReadOnly(dbPath, (db) => {
     db.exec("PRAGMA query_only = ON;")
     const tables = listTables(db)
@@ -529,33 +606,44 @@ export function observeT3CodeDb(
         ],
         "row_id",
       ),
-      messages: readTable(
-        "projection_thread_messages",
-        ["message_id", "thread_id", "turn_id", "role", "text", "is_streaming", "created_at", "updated_at"],
-        "created_at",
-      ),
-      activities: readTable(
-        "projection_thread_activities",
-        ["activity_id", "thread_id", "turn_id", "tone", "kind", "summary", "payload_json", "created_at"],
-        "created_at",
-      ),
-      orchestrationEvents: readTable(
-        "orchestration_events",
-        ["sequence", "event_id", "aggregate_kind", "stream_id", "stream_version", "event_type", "occurred_at", "actor_kind", "payload_json"],
-        "sequence",
-      ),
+      messages: includeBatch
+        ? readTable(
+            "projection_thread_messages",
+            ["message_id", "thread_id", "turn_id", "role", "text", "is_streaming", "created_at", "updated_at"],
+            "created_at",
+          )
+        : [],
+      activities: includeBatch
+        ? readTable(
+            "projection_thread_activities",
+            ["activity_id", "thread_id", "turn_id", "tone", "kind", "summary", "payload_json", "created_at"],
+            "created_at",
+          )
+        : [],
+      orchestrationEvents: includeBatch
+        ? readTable(
+            "orchestration_events",
+            ["sequence", "event_id", "aggregate_kind", "stream_id", "stream_version", "event_type", "occurred_at", "actor_kind", "payload_json"],
+            "sequence",
+          )
+        : [],
     }
 
     const projected = projectT3Snapshot(snapshot, {
       projectRoot: options.projectRoot ?? process.cwd(),
       projectId: options.projectId,
       projectIdsByRoot: options.projectIdsByRoot,
+      headSha: options.headSha,
+      headShaByProjectId: options.headShaByProjectId,
+      includeBatch,
       nowMs: options.nowMs,
     })
 
     return {
       dbPath,
       exists: true,
+      fileStat,
+      skippedUnchanged: false,
       batch: projected.batch,
       tablesRead,
       ...projected.bundle,

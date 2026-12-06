@@ -10,17 +10,22 @@ import {
   mintReceiptId,
   mintRetroId,
   mintRunId,
+  mintWorkUnitId,
   normalizeErrorSignature,
   normalizeRepoPath,
+  scrubPortableText,
   validateLearnedPatternChain,
   type CompactionEpochKind,
   type LearnedPatternCategory,
   type ReceiptOutcome,
   type RetrospectiveNoteScope,
   type VerificationReceiptRecord,
+  type WorkUnitKind,
+  type WorkUnitStatus,
 } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
 import {
+  assertPathContainedInRepo,
   computeCoveredPathsSha256,
   computeDirtyTreeDigest,
   inspectRepositoryGitIdentity,
@@ -33,6 +38,7 @@ import {
   upsertLearnedPattern,
   upsertRetrospectiveNote,
   upsertVerificationReceipt,
+  upsertWorkUnit,
 } from "../../store/index.ts"
 import {
   invalidateStaleReceiptsInTx,
@@ -44,11 +50,21 @@ import type { SseBroker } from "./sse.ts"
 export const RECORD_TOKEN_CEILING = 300
 const UNBORN_SHA = "0".repeat(40)
 
-const VALID_RECORD_KINDS = new Set(["checkpoint", "decision", "pattern", "receipt", "retro"])
+const VALID_RECORD_KINDS = new Set(["checkpoint", "decision", "pattern", "receipt", "retro", "work_unit"])
 const VALID_EPOCH_KINDS = new Set<CompactionEpochKind>(["auto", "manual", "checkpoint", "handoff"])
 const VALID_SCOPES = new Set<RetrospectiveNoteScope>(["project", "module", "harness"])
 const VALID_PATTERN_CATS = new Set<LearnedPatternCategory>(["pitfall", "build", "test", "contract", "tool_quirk"])
 const VALID_OUTCOMES = new Set<ReceiptOutcome>(["pass", "fail", "timeout", "cancelled"])
+const VALID_WU_KINDS = new Set<WorkUnitKind>(["epic", "milestone", "pr", "ticket", "branch_goal", "adhoc"])
+const VALID_WU_STATUSES = new Set<WorkUnitStatus>([
+  "discovered",
+  "active",
+  "blocked",
+  "engineering_verified",
+  "uat_pending",
+  "done",
+  "superseded",
+])
 
 export interface McpToolContext {
   readonly db: Database
@@ -57,6 +73,8 @@ export interface McpToolContext {
   readonly sse: SseBroker
   readonly poller: DaemonPoller
   readonly runSerialWrite: <T>(fn: () => T | Promise<T>) => Promise<T>
+  readonly trackBackgroundTask?: (promise: Promise<unknown>) => void
+  readonly isStopping?: () => boolean
 }
 
 export function clampBudget(requested: unknown, ceiling: number, floor = 64): number {
@@ -131,10 +149,7 @@ export function assertRepoPathValid(
   rawPath: string,
   field: string,
 ): string {
-  const norm = normalizeRepoPath(rawPath, repoRoot)
-  if (!norm || norm.includes("..")) {
-    throw new ValidationError(`Invalid or escaping repository path "${rawPath}"`, field)
-  }
+  const norm = assertPathContainedInRepo(repoRoot, rawPath, field)
   if (norm === "." || trackedSet.has(norm) || existsSync(path.join(repoRoot, norm))) {
     return norm
   }
@@ -289,9 +304,7 @@ export async function executeRecordTool(
   const workUnitId = typeof args.work_unit_id === "string" && args.work_unit_id.trim() ? args.work_unit_id.trim() : undefined
   const runIdArg = typeof args.run_id === "string" && args.run_id.trim() ? args.run_id.trim() : undefined
   const payloadRunId =
-    kind === "checkpoint" && typeof payload.run_id === "string" && payload.run_id.trim()
-      ? payload.run_id.trim()
-      : undefined
+    typeof payload.run_id === "string" && payload.run_id.trim() ? payload.run_id.trim() : undefined
   const effectiveRunId = runIdArg ?? payloadRunId
   const explicitPortable = args.portable === true
 
@@ -301,20 +314,67 @@ export async function executeRecordTool(
   const now = Date.now()
   const digestForReceipt = kind === "receipt" ? await computeDirtyTreeDigest(identity.canonicalRoot) : null
 
+  const assertScopedModuleId = (rawModuleId: unknown): string | null => {
+    if (typeof rawModuleId !== "string" || !rawModuleId.trim()) return null
+    const modId = rawModuleId.trim()
+    const row = ctx.db
+      .query("SELECT module_id FROM module_node WHERE module_id = ? AND project_id = ?")
+      .get(modId, identity.projectId)
+    if (!row) {
+      throw new ValidationError(`Unknown module_id "${modId}" for project ${identity.projectId}`, "module_id")
+    }
+    return modId
+  }
+
+  const assertScopedReceiptId = (rawReceiptId: unknown, field: string): string | null => {
+    if (typeof rawReceiptId !== "string" || !rawReceiptId.trim()) return null
+    const rcptId = rawReceiptId.trim()
+    const row = ctx.db
+      .query("SELECT receipt_id FROM verification_receipt WHERE receipt_id = ? AND project_id = ?")
+      .get(rcptId, identity.projectId)
+    if (!row) {
+      throw new ValidationError(`Unknown ${field} "${rcptId}" for project ${identity.projectId}`, field)
+    }
+    return rcptId
+  }
+
   const result = await ctx.runSerialWrite(() => {
     const existingProj = ctx.db
       .query("SELECT project_id FROM project WHERE project_id = ?")
       .get(identity.projectId) as { project_id?: string } | null
     if (!existingProj?.project_id) {
-      runStageADeterministicScan({ repoRoot: identity.canonicalRoot, db: ctx.db, computeAsyncPatchIds: false })
+      const scan = runStageADeterministicScan({
+        repoRoot: identity.canonicalRoot,
+        db: ctx.db,
+        computeAsyncPatchIds: true,
+        scheduleAsyncWrite: (fn) =>
+          ctx.runSerialWrite(() => {
+            if (ctx.isStopping?.()) return
+            fn()
+          }),
+      })
+      if (scan.pendingPatchIdPromise) {
+        ctx.trackBackgroundTask?.(scan.pendingPatchIdPromise)
+      }
       ctx.poller.ensureWatched(identity.canonicalRoot)
     }
 
-    if (workUnitId && !ctx.db.query("SELECT work_unit_id FROM work_unit WHERE work_unit_id = ?").get(workUnitId)) {
-      throw new ValidationError(`Unknown work_unit_id "${workUnitId}"`, "work_unit_id")
+    if (
+      workUnitId &&
+      kind !== "work_unit" &&
+      !ctx.db
+        .query("SELECT work_unit_id FROM work_unit WHERE work_unit_id = ? AND project_id = ?")
+        .get(workUnitId, identity.projectId)
+    ) {
+      throw new ValidationError(`Unknown work_unit_id "${workUnitId}" for project ${identity.projectId}`, "work_unit_id")
     }
-    if (effectiveRunId && !ctx.db.query("SELECT run_id FROM execution_run WHERE run_id = ?").get(effectiveRunId)) {
-      throw new ValidationError(`Unknown run_id "${effectiveRunId}"`, "run_id")
+    if (
+      effectiveRunId &&
+      !ctx.db
+        .query("SELECT run_id FROM execution_run WHERE run_id = ? AND project_id = ?")
+        .get(effectiveRunId, identity.projectId)
+    ) {
+      throw new ValidationError(`Unknown run_id "${effectiveRunId}" for project ${identity.projectId}`, "run_id")
     }
 
     let mintedId = ""
@@ -436,21 +496,24 @@ export async function executeRecordTool(
           typeof payload.repair_commit_sha === "string" && payload.repair_commit_sha.trim()
             ? assertGitCommitValid(identity.canonicalRoot, payload.repair_commit_sha, "repair_commit_sha")
             : null
+        const moduleId = assertScopedModuleId(payload.module_id)
+        const failingReceiptId = assertScopedReceiptId(payload.failing_receipt_id, "failing_receipt_id")
+        const passingReceiptId = assertScopedReceiptId(payload.passing_receipt_id, "passing_receipt_id")
         const sig = String(payload.normalized_sig ?? normalizeErrorSignature(symptom).normalizedSignature)
         mintedId = mintPatternId(category, sha256Hex(`${identity.projectId}:${category}:${sig}:${fixRule}`).slice(0, 10))
         upsertLearnedPattern(ctx.db, {
           pattern_id: mintedId,
           project_id: identity.projectId,
-          module_id: typeof payload.module_id === "string" ? payload.module_id : null,
+          module_id: moduleId,
           category,
           trigger_glob: String(payload.trigger_glob ?? "**/*"),
           normalized_sig: sig,
           symptom,
           root_cause: rootCause,
-          failing_receipt_id: typeof payload.failing_receipt_id === "string" ? payload.failing_receipt_id : null,
+          failing_receipt_id: failingReceiptId,
           repair_diff_summary: String(payload.repair_diff_summary ?? ""),
           repair_commit_sha: repairSha,
-          passing_receipt_id: typeof payload.passing_receipt_id === "string" ? payload.passing_receipt_id : null,
+          passing_receipt_id: passingReceiptId,
           fix_rule: fixRule,
           occurrences: typeof payload.occurrences === "number" ? Math.max(1, Math.trunc(payload.occurrences)) : 1,
           last_seen_at: now,
@@ -469,16 +532,26 @@ export async function executeRecordTool(
         const validatedCovered = coveredRaw.map((p, idx) =>
           assertRepoPathValid(identity.canonicalRoot, trackedSet, p, `covered_paths[${idx}]`),
         )
+        const moduleId = assertScopedModuleId(payload.module_id)
         const coveredSha = computeCoveredPathsSha256(identity.canonicalRoot, validatedCovered)
         const dirtyDigest =
           typeof payload.dirty_tree_digest === "string" && payload.dirty_tree_digest.trim()
             ? payload.dirty_tree_digest.trim()
             : digestForReceipt!.dirtyTreeDigest
-        const outputExcerpt = String(payload.output_excerpt ?? "").slice(0, 800)
+        const rawOutputExcerpt = String(payload.output_excerpt ?? "")
+        const scrubbedFullOutput = scrubPortableText(rawOutputExcerpt, { allowSecretOnly: true })
+        const outputExcerpt = scrubbedFullOutput.slice(0, 800)
+        const scrubbedCommand = scrubPortableText(command, { allowSecretOnly: true })
+        const rawExplicitErrorSig =
+          typeof payload.error_sig_normalized === "string" && payload.error_sig_normalized.trim().length > 0
+            ? payload.error_sig_normalized.trim()
+            : null
         const errorSig =
           outcome === "pass"
             ? null
-            : String(payload.error_sig_normalized ?? normalizeErrorSignature(outputExcerpt || command).normalizedSignature)
+            : rawExplicitErrorSig !== null
+              ? scrubPortableText(rawExplicitErrorSig, { allowSecretOnly: true })
+              : normalizeErrorSignature(scrubbedFullOutput || scrubbedCommand).normalizedSignature
 
         const prevSameCmd = ctx.db
           .query("SELECT * FROM verification_receipt WHERE project_id = ? AND command = ? ORDER BY executed_at DESC LIMIT 1")
@@ -498,8 +571,8 @@ export async function executeRecordTool(
           receipt_id: mintedId,
           project_id: identity.projectId,
           work_unit_id: workUnitId ?? null,
-          run_id: runIdArg ?? null,
-          module_id: typeof payload.module_id === "string" ? payload.module_id : null,
+          run_id: effectiveRunId ?? null,
+          module_id: moduleId,
           command,
           exit_code: exitCode,
           outcome,
@@ -522,6 +595,85 @@ export async function executeRecordTool(
           prevSameCmd,
           newReceipt,
           dirtyFiles: digestForReceipt?.dirtyFiles ?? [],
+        })
+      } else if (kind === "work_unit") {
+        const title = String(payload.title ?? payload.goal_summary ?? "").trim()
+        if (!title) throw new ValidationError("work_unit record requires non-empty title or goal_summary", "title")
+        const rawSlug = String(payload.slug ?? "").trim() || title
+        const cleanSlug = rawSlug
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, "-")
+          .replace(/-{2,}/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 48)
+          .replace(/-+$/g, "")
+        if (!cleanSlug) throw new ValidationError("work_unit slug must contain alphanumeric characters", "slug")
+        const wuKind = String(payload.kind ?? "ticket") as WorkUnitKind
+        if (!VALID_WU_KINDS.has(wuKind)) throw new ValidationError(`Invalid work_unit kind "${wuKind}"`, "kind")
+        const wuStatus = String(payload.status ?? "active") as WorkUnitStatus
+        if (!VALID_WU_STATUSES.has(wuStatus)) {
+          throw new ValidationError(`Invalid work_unit status "${wuStatus}"`, "status")
+        }
+        const branchRaw = payload.branch ?? payload.branch_name
+        const branch =
+          typeof branchRaw === "string" && branchRaw.trim() ? branchRaw.trim() : identity.defaultBranch
+        const baseCommitSha =
+          typeof payload.base_commit_sha === "string" && payload.base_commit_sha.trim()
+            ? assertGitCommitValid(identity.canonicalRoot, payload.base_commit_sha, "base_commit_sha")
+            : null
+        const latestCommitSha =
+          typeof payload.latest_commit_sha === "string" && payload.latest_commit_sha.trim()
+            ? assertGitCommitValid(identity.canonicalRoot, payload.latest_commit_sha, "latest_commit_sha")
+            : identity.headSha
+        const targetModules = Array.isArray(payload.target_modules)
+          ? payload.target_modules.map((m) => String(m).trim()).filter(Boolean)
+          : []
+        const requestedId =
+          workUnitId ??
+          (typeof payload.work_unit_id === "string" && payload.work_unit_id.trim()
+            ? payload.work_unit_id.trim()
+            : undefined)
+        const existingBySlug = ctx.db
+          .query("SELECT work_unit_id FROM work_unit WHERE project_id = ? AND slug = ?")
+          .get(identity.projectId, cleanSlug) as { work_unit_id: string } | null
+        if (requestedId) {
+          if (!/^wu_[a-z0-9-]+_[0-9a-f]{8}$/.test(requestedId)) {
+            throw new ValidationError(`Invalid work_unit_id "${requestedId}"`, "work_unit_id")
+          }
+          const ownerRow = ctx.db
+            .query("SELECT project_id FROM work_unit WHERE work_unit_id = ?")
+            .get(requestedId) as { project_id: string } | null
+          if (ownerRow && ownerRow.project_id !== identity.projectId) {
+            throw new ValidationError(
+              `work_unit_id "${requestedId}" belongs to another project`,
+              "work_unit_id",
+            )
+          }
+          if (existingBySlug && existingBySlug.work_unit_id !== requestedId) {
+            throw new ValidationError(
+              `slug "${cleanSlug}" already exists with work_unit_id "${existingBySlug.work_unit_id}"`,
+              "slug",
+            )
+          }
+          mintedId = requestedId
+        } else {
+          mintedId =
+            existingBySlug?.work_unit_id ??
+            mintWorkUnitId(cleanSlug, sha256Hex(`${identity.projectId}:${cleanSlug}`).slice(0, 8))
+        }
+        upsertWorkUnit(ctx.db, {
+          work_unit_id: mintedId,
+          project_id: identity.projectId,
+          slug: cleanSlug,
+          title,
+          kind: wuKind,
+          external_ref: typeof payload.external_ref === "string" && payload.external_ref.trim() ? payload.external_ref.trim() : null,
+          status: wuStatus,
+          branch,
+          base_commit_sha: baseCommitSha,
+          latest_commit_sha: latestCommitSha,
+          target_modules_json: JSON.stringify(targetModules),
+          updated_at: now,
         })
       }
 

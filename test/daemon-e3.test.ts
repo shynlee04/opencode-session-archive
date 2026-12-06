@@ -7,6 +7,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -25,6 +26,8 @@ import {
 } from "../src/daemon/client.ts"
 import { startControlPlaneDaemon, type ControlPlaneDaemonHandle } from "../src/daemon/index.ts"
 import { computeCoveredPathsSha256, computeDirtyTreeDigest } from "../src/git-intel/index.ts"
+import { Database } from "bun:sqlite"
+import { addProject, addSession, addStewardKv, makeDbFile } from "./helpers.ts"
 import { openReadOnlyControlPlane, closeReadOnlyControlPlane } from "../src/store/readonly.ts"
 
 const tempDirs: string[] = []
@@ -946,6 +949,805 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
         // intentional: ignore if already exited
       }
       await Bun.sleep(100)
+    }
+  })
+
+  test("6. Wave 2A: malformed URL 400, POST /ingest-map, work_unit & cross-project FK validation, payload.run_id on receipt", async () => {
+    const homeDir = makeTempDir("hm-daemon-w2a-a-")
+    const { repoDir: repoA, headSha: headA } = createTempGitRepo("hm-w2a-repo-a-")
+    const { repoDir: repoB } = createTempGitRepo("hm-w2a-repo-b-")
+
+    const daemon = await startControlPlaneDaemon({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      installSignalHandlers: false,
+      pollIntervalMs: 60_000,
+    })
+    activeDaemons.push(daemon)
+
+    // Malformed percent-encoding in route params returns 400 VALIDATION_ERROR (never 500)
+    const badProjUrl = await fetch(`${daemon.baseUrl}/api/projects/%E0%A4%A/hub`, {
+      headers: { Authorization: `Bearer ${daemon.token}` },
+    })
+    expect(badProjUrl.status).toBe(400)
+    const badProjBody = (await badProjUrl.json()) as { ok: boolean; error?: { code?: string } }
+    expect(badProjBody.ok).toBe(false)
+    expect(badProjBody.error?.code).toBe("VALIDATION_ERROR")
+
+    const badHookUrl = await fetch(`${daemon.baseUrl}/hooks/%ZZ`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${daemon.token}`, "content-type": "application/json" },
+      body: "{}",
+    })
+    expect(badHookUrl.status).toBe(400)
+
+    // Init repo A & repo B
+    const initA = await fetchDaemonApi<{ ok: boolean; project_id: string }>("/api/projects/by-path/init", {
+      homeDir,
+      method: "POST",
+      body: { repo_path: repoA },
+    })
+    const initB = await fetchDaemonApi<{ ok: boolean; project_id: string }>("/api/projects/by-path/init", {
+      homeDir,
+      method: "POST",
+      body: { repo_path: repoB },
+    })
+    const pidA = initA.project_id
+    const pidB = initB.project_id
+
+    // POST /api/projects/:id/ingest-map enriches Stage B without restarting daemon
+    const ingestRes = await fetchDaemonApi<{
+      ok: boolean
+      project_id: string
+      init_stage: string
+      modules_updated: number
+    }>(`/api/projects/${encodeURIComponent(pidA)}/ingest-map`, {
+      homeDir,
+      method: "POST",
+      body: {
+        map: {
+          base_commit_sha: headA,
+          modules: [
+            {
+              root_path: "src",
+              name: "app-core",
+              kind: "domain",
+              language_primary: "typescript",
+              entrypoints: ["src/app.ts"],
+              test_commands: ["bun test"],
+            },
+          ],
+        },
+      },
+    })
+    expect(ingestRes.ok).toBe(true)
+    expect(ingestRes.project_id).toBe(pidA)
+    expect(ingestRes.init_stage).toBe("B_enriched")
+    expect(ingestRes.modules_updated).toBe(1)
+
+    // hivemind_record kind: "work_unit" creates wu_* and is idempotent on same slug
+    const wuA = await callMcpTool<{ ok: boolean; kind: string; id: string }>(
+      "hivemind_record",
+      {
+        repo: repoA,
+        kind: "work_unit",
+        payload: {
+          slug: "wave-2a-stab",
+          title: "Wave 2A Daemon Stabilization",
+          kind: "ticket",
+          status: "active",
+          branch: "main",
+        },
+      },
+      { homeDir },
+    )
+    expect(wuA.ok).toBe(true)
+    expect(wuA.id).toMatch(/^wu_wave-2a-stab_[0-9a-f]{8}$/)
+
+    const wuARepeat = await callMcpTool<{ ok: boolean; id: string }>(
+      "hivemind_record",
+      {
+        repo: repoA,
+        kind: "work_unit",
+        payload: {
+          slug: "wave-2a-stab",
+          title: "Wave 2A Daemon Stabilization Updated",
+          kind: "ticket",
+          status: "engineering_verified",
+          branch: "main",
+        },
+      },
+      { homeDir },
+    )
+    expect(wuARepeat.id).toBe(wuA.id)
+
+    // Cross-project FK in hivemind_record fails with ValidationError (-32602), never SQLite 500
+    await expect(
+      callMcpTool(
+        "hivemind_record",
+        {
+          repo: repoB,
+          kind: "decision",
+          work_unit_id: wuA.id,
+          payload: { summary: "Cross-project FK attempt", target_ref: "src/app.ts" },
+        },
+        { homeDir },
+      ),
+    ).rejects.toThrow()
+
+    // Hook ingestion populates start_head_sha & last_head_sha with live HEAD
+    await fetchDaemonApi("/hooks/claude", {
+      homeDir,
+      method: "POST",
+      body: {
+        hook_event_name: "PostToolUse",
+        session_id: "claude_head_check",
+        cwd: repoA,
+        tool_name: "Edit",
+        tool_input: { file_path: path.join(repoA, "src", "app.ts"), old_string: "1", new_string: "1" },
+      },
+    })
+    const hubA = await fetchDaemonApi<{
+      runs: Array<{ run_id: string; start_head_sha: string | null; last_head_sha: string | null }>
+    }>(`/api/projects/${pidA}/hub`, { homeDir })
+    const runA = hubA.runs[0]!
+    expect(runA.start_head_sha).toBe(headA)
+    expect(runA.last_head_sha).toBe(headA)
+
+    // hivemind_record kind: "receipt" preserves payload.run_id
+    const rcptRec = await callMcpTool<{ ok: boolean; id: string }>(
+      "hivemind_record",
+      {
+        repo: repoA,
+        kind: "receipt",
+        payload: {
+          command: "bun test",
+          exit_code: 0,
+          outcome: "pass",
+          run_id: runA.run_id,
+          covered_paths: ["src/app.ts"],
+        },
+      },
+      { homeDir },
+    )
+    expect(rcptRec.ok).toBe(true)
+    const roDb = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
+    try {
+      const row = roDb
+        .query("SELECT run_id FROM verification_receipt WHERE receipt_id = ?")
+        .get(rcptRec.id) as { run_id: string | null } | null
+      expect(row?.run_id).toBe(runA.run_id)
+    } finally {
+      closeReadOnlyControlPlane(roDb)
+    }
+
+    // Cross-project run_id on /api/projects/:pidB/run is rejected with 400
+    const crossRunRes = await fetch(`${daemon.baseUrl}/api/projects/${pidB}/run`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${daemon.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ command: "bun test", run_id: runA.run_id }),
+    })
+    expect(crossRunRes.status).toBe(400)
+  })
+
+  test("7. Wave 2A: truthful live receipt badge, real staleness verdicts, autosplit run_id, hardened /run & structural /api/setup", async () => {
+    const homeDir = makeTempDir("hm-daemon-w2a-b-")
+    const fakeUserHome = makeTempDir("hm-daemon-userhome-")
+    const { repoDir, headSha } = createTempGitRepo("hm-w2a-truth-")
+
+    // Seed fake HOME with hivemind-steward (NOT hivemind-substrate) in opencode.json, and hivemind in ~/.claude.json
+    mkdirSync(path.join(fakeUserHome, ".config", "opencode"), { recursive: true })
+    writeFileSync(
+      path.join(fakeUserHome, ".config", "opencode", "opencode.json"),
+      JSON.stringify({ plugins: [{ package: "hivemind-steward" }] }, null, 2),
+    )
+    writeFileSync(
+      path.join(fakeUserHome, ".claude.json"),
+      JSON.stringify({ mcpServers: { hivemind: { command: "bun", args: ["run", "/cli", "mcp-stdio"] } } }, null, 2),
+    )
+
+    const prevHome = process.env.HOME
+    process.env.HOME = fakeUserHome
+    try {
+      const daemon = await startControlPlaneDaemon({
+        homeDir,
+        host: "127.0.0.1",
+        port: 0,
+        installSignalHandlers: false,
+        pollIntervalMs: 60_000,
+      })
+      activeDaemons.push(daemon)
+
+      // Structural /api/setup does not false-positive hivemind-steward as hivemind-substrate, checks ~/.claude.json & devin
+      // Claude/Cursor require BOTH MCP and hooks wired for wired === true
+      const setup = await fetchDaemonApi<{
+        harnesses: Array<{ harness: string; wired: boolean; mcp_wired?: boolean; hooks_wired?: boolean }>
+      }>("/api/setup", { homeDir })
+      const ocHarness = setup.harnesses.find((h) => h.harness === "opencode")
+      const claudeHarness = setup.harnesses.find((h) => h.harness === "claude")
+      const devinHarness = setup.harnesses.find((h) => h.harness === "devin")
+      expect(ocHarness?.wired).toBe(false)
+      expect(claudeHarness?.mcp_wired).toBe(true)
+      expect(claudeHarness?.hooks_wired).toBe(false)
+      expect(claudeHarness?.wired).toBe(false)
+      expect(devinHarness).toBeDefined()
+
+      // Wiring Claude hook with `hook claude` (without the word "hivemind") flips hooks_wired & wired -> true
+      mkdirSync(path.join(fakeUserHome, ".claude"), { recursive: true })
+      writeFileSync(
+        path.join(fakeUserHome, ".claude", "settings.json"),
+        JSON.stringify({
+          hooks: { PostToolUse: [{ hooks: [{ type: "command", command: "bun run /opt/cli.ts hook claude" }] }] },
+        }),
+      )
+      const setupAfterHooks = await fetchDaemonApi<{
+        harnesses: Array<{ harness: string; wired: boolean; mcp_wired?: boolean; hooks_wired?: boolean }>
+      }>("/api/setup", { homeDir })
+      const claudeAfterHooks = setupAfterHooks.harnesses.find((h) => h.harness === "claude")
+      expect(claudeAfterHooks?.mcp_wired).toBe(true)
+      expect(claudeAfterHooks?.hooks_wired).toBe(true)
+      expect(claudeAfterHooks?.wired).toBe(true)
+
+      const init = await fetchDaemonApi<{ project_id: string }>("/api/projects/by-path/init", {
+        homeDir,
+        method: "POST",
+        body: { repo_path: repoDir },
+      })
+      const pid = init.project_id
+
+      // Hardened /run rejects dangerous shell metacharacters in custom command
+      const badCmd = await fetch(`${daemon.baseUrl}/api/projects/${pid}/run`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${daemon.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ command: "bun test; echo injected" }),
+      })
+      expect(badCmd.status).toBe(400)
+
+      // Hardened /run supports argv and scrubs secrets from output_excerpt
+      const secretVal = ["sk", "live", "supersecret9876543210"].join("-")
+      const scrubbedRun = await fetchDaemonApi<{
+        ok: boolean
+        receipt: { output_excerpt: string }
+      }>(`/api/projects/${pid}/run`, {
+        homeDir,
+        method: "POST",
+        body: {
+          argv: [process.execPath, "-e", `console.log("token=${secretVal} done")`],
+        },
+      })
+      expect(scrubbedRun.ok).toBe(true)
+      expect(scrubbedRun.receipt.output_excerpt).not.toContain(secretVal)
+      expect(scrubbedRun.receipt.output_excerpt).toContain("[REDACTED:")
+
+      // Live receipt badge is Verified right after clean passing run
+      const passRun = await fetchDaemonApi<{ ok: boolean }>(`/api/projects/${pid}/run`, {
+        homeDir,
+        method: "POST",
+        body: { command: "bun test", covered_paths: ["src/app.ts", "test/app.test.ts"] },
+      })
+      expect(passRun.ok).toBe(true)
+
+      // Dirty the repo with an unstaged edit -> /api/projects, /hub, and hivemind_orient MUST report "Outdated"
+      writeFileSync(path.join(repoDir, "src", "app.ts"), "export function add(a: number, b: number) { return a + b + 0 }\nexport const VERSION = 2\n")
+
+      const projectsAfterDirty = await fetchDaemonApi<{
+        projects: Array<{ project_id: string; receipt_badge: string; worst_staleness_verdict: string | null }>
+      }>("/api/projects", { homeDir })
+      const projSummary = projectsAfterDirty.projects.find((p) => p.project_id === pid)!
+      expect(projSummary.receipt_badge).toBe("Outdated")
+
+      const hubAfterDirty = await fetchDaemonApi<{
+        receipt_badge: string
+        latest_receipt: { is_stale: number } | null
+      }>(`/api/projects/${pid}/hub`, { homeDir })
+      expect(hubAfterDirty.receipt_badge).toBe("Outdated")
+      expect(hubAfterDirty.latest_receipt?.is_stale).toBe(1)
+
+      const orientAfterDirty = await callMcpTool<{ receipt: string }>(
+        "hivemind_orient",
+        { repo: repoDir },
+        { homeDir },
+      )
+      expect(orientAfterDirty.receipt).toBe("Outdated")
+
+      // Record a run & epoch at old headSha touching src/app.ts, then commit src/app.ts -> staleness verdict becomes SUPERSEDED/PARTIAL_DRIFT
+      await fetchDaemonApi("/hooks/claude", {
+        homeDir,
+        method: "POST",
+        body: {
+          hook_event_name: "PostToolUse",
+          session_id: "claude_stale_test",
+          cwd: repoDir,
+          tool_name: "Edit",
+          tool_input: { file_path: path.join(repoDir, "src", "app.ts"), old_string: "1", new_string: "2" },
+        },
+      })
+      const hubBeforeCommit = await fetchDaemonApi<{ runs: Array<{ run_id: string }> }>(`/api/projects/${pid}/hub`, { homeDir })
+      const staleRunId = hubBeforeCommit.runs[0]!.run_id
+      await callMcpTool(
+        "hivemind_record",
+        {
+          repo: repoDir,
+          kind: "checkpoint",
+          run_id: staleRunId,
+          payload: { summary_md: "Touched app.ts", touched_paths: ["src/app.ts"], git_head_sha: headSha },
+        },
+        { homeDir },
+      )
+
+      runGit(repoDir, ["add", "src/app.ts"])
+      runGit(repoDir, ["commit", "-m", "feat: bump VERSION to 2"])
+      await fetchDaemonApi("/api/projects/by-path/init", {
+        homeDir,
+        method: "POST",
+        body: { repo_path: repoDir },
+      })
+
+      const hubAfterCommit = await fetchDaemonApi<{
+        runs: Array<{ run_id: string; staleness_verdict: string; newer_commits: number; stale_reason: string }>
+      }>(`/api/projects/${pid}/hub`, { homeDir })
+      const driftedRun = hubAfterCommit.runs.find((r) => r.run_id === staleRunId)!
+      expect(driftedRun.newer_commits).toBeGreaterThanOrEqual(1)
+      expect(["PARTIAL_DRIFT", "SUPERSEDED"]).toContain(driftedRun.staleness_verdict)
+      expect(driftedRun.stale_reason.length).toBeGreaterThan(0)
+
+      const projectsAfterCommit = await fetchDaemonApi<{
+        projects: Array<{ project_id: string; worst_staleness_verdict: string | null }>
+      }>("/api/projects", { homeDir })
+      const projAfterCommit = projectsAfterCommit.projects.find((p) => p.project_id === pid)!
+      expect(["PARTIAL_DRIFT", "SUPERSEDED"]).toContain(projAfterCommit.worst_staleness_verdict!)
+
+      // AutoSplit with run_id automatically populates newerCommits & externalOverlapRatio from DB
+      const autoSplitRes = await fetchDaemonApi<{ activeSignals: string[]; verdict: string }>(
+        `/api/projects/${pid}/autosplit`,
+        {
+          homeDir,
+          method: "POST",
+          body: { run_id: staleRunId, goal: "Continue editing src/app.ts" },
+        },
+      )
+      expect(autoSplitRes.activeSignals).toContain("STALE_RESUMPTION")
+
+      // Symlink escape in covered_paths is rejected with 400
+      const outsideDir = makeTempDir("hm-outside-")
+      writeFileSync(path.join(outsideDir, "secret.txt"), "outside\n")
+      symlinkSync(path.join(outsideDir, "secret.txt"), path.join(repoDir, "escape-link.txt"))
+      const escapeRun = await fetch(`${daemon.baseUrl}/api/projects/${pid}/run`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${daemon.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ command: "bun test", covered_paths: ["escape-link.txt"] }),
+      })
+      expect(escapeRun.status).toBe(400)
+
+      // Timeout terminates spawned process tree and records outcome: "timeout"
+      const timeoutRun = await fetchDaemonApi<{
+        ok: boolean
+        receipt: { outcome: string; duration_ms: number }
+      }>(`/api/projects/${pid}/run`, {
+        homeDir,
+        method: "POST",
+        body: {
+          argv: [process.execPath, "-e", "setTimeout(() => {}, 10000)"],
+          timeout_ms: 1000,
+        },
+      })
+      expect(timeoutRun.ok).toBe(false)
+      expect(timeoutRun.receipt.outcome).toBe("timeout")
+      expect(timeoutRun.receipt.duration_ms).toBeLessThan(4000)
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
+    }
+  })
+
+  test("8. Wave 2A: Steward foreign run dedup in /api/projects & orient, active-only sibling overlap, and incremental poller diff-gating", async () => {
+    const homeDir = makeTempDir("hm-daemon-w2a-c-")
+    const { repoDir, headSha } = createTempGitRepo("hm-w2a-dedup-")
+    const { openControlPlaneStore, checkpointAndClose, upsertExecutionRun, upsertForeignRunLink } = await import(
+      "../src/store/index.ts"
+    )
+    const { runStageADeterministicScan } = await import("../src/git-intel/index.ts")
+    const { Database } = await import("bun:sqlite")
+
+    // Prepare minimal T3 statev2.sqlite for poller diff-gating test
+    const t3Dir = makeTempDir("hm-t3-poller-")
+    const t3DbPath = path.join(t3Dir, "statev2.sqlite")
+    const t3Db = new Database(t3DbPath)
+    t3Db.exec(`
+      CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT, default_model TEXT, scripts_json TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+      CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, model TEXT, runtime_mode TEXT, branch TEXT, worktree_path TEXT, latest_turn_id TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+      CREATE TABLE projection_thread_sessions (thread_id TEXT PRIMARY KEY, status TEXT, provider_name TEXT, runtime_mode TEXT, active_turn_id TEXT, last_error TEXT, updated_at TEXT);
+      CREATE TABLE projection_turns (turn_id TEXT PRIMARY KEY, thread_id TEXT, turn_index INTEGER, status TEXT, started_at TEXT, completed_at TEXT);
+      CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, turn_id TEXT, role TEXT, text TEXT, created_at TEXT, updated_at TEXT);
+      CREATE TABLE projection_thread_activities (activity_id TEXT PRIMARY KEY, thread_id TEXT, turn_id TEXT, tone TEXT, kind TEXT, summary TEXT, payload_json TEXT, sequence INTEGER, created_at TEXT);
+      CREATE TABLE orchestration_events (sequence INTEGER PRIMARY KEY, event_id TEXT, aggregate_kind TEXT, aggregate_id TEXT, type TEXT, occurred_at TEXT, command_id TEXT, causation_event_id TEXT, correlation_id TEXT, metadata_json TEXT, payload_json TEXT);
+    `)
+    const nowIso = new Date().toISOString()
+    t3Db.query("INSERT INTO projection_projects VALUES (?, ?, ?, ?, ?, ?, ?, NULL)").run(
+      "t3_p1", "sample-service", repoDir, "claude", "[]", nowIso, nowIso,
+    )
+    t3Db.query("INSERT INTO projection_threads VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)").run(
+      "t3_th1", "t3_p1", "T3 Thread", "claude", "interactive", "main", repoDir, nowIso, nowIso,
+    )
+    t3Db.query("INSERT INTO projection_thread_sessions VALUES (?, ?, ?, ?, NULL, NULL, ?)").run(
+      "t3_th1", "idle", "claude", "interactive", nowIso,
+    )
+    t3Db.close(false)
+
+    // Pre-seed control-plane store with a bridged Steward pair + an idle sibling run
+    const db = openControlPlaneStore({ homeDir })
+    let projectId = ""
+    try {
+      const scan = runStageADeterministicScan({ repoRoot: repoDir, db, computeAsyncPatchIds: false })
+      projectId = scan.project.project_id
+      const now = Date.now()
+      const baseRun = {
+        project_id: projectId,
+        work_unit_id: null,
+        parent_run_id: null,
+        supersedes_run_id: null,
+        depth: 0,
+        mode: "interactive" as const,
+        role: "lead",
+        model_ref: "test/model",
+        worktree_id: null,
+        start_head_sha: headSha,
+        last_head_sha: headSha,
+        step_count: 1,
+        tok_in: 100,
+        tok_cache_read: 0,
+        tok_out: 50,
+        started_at: now - 1000,
+        last_active_at: now,
+      }
+      upsertExecutionRun(db, {
+        ...baseRun,
+        run_id: "run_opencode_111111111111",
+        root_run_id: "run_opencode_111111111111",
+        harness: "opencode",
+        driver: "opencode_db",
+        title: "Host OpenCode run",
+        status: "running",
+        native_uri: "opencode://ses_1",
+      })
+      upsertExecutionRun(db, {
+        ...baseRun,
+        run_id: "run_antigravity_222222222222",
+        root_run_id: "run_antigravity_222222222222",
+        harness: "antigravity",
+        driver: "steward_acp_v1",
+        title: "Bridged Antigravity run",
+        status: "running",
+        native_uri: "antigravity://conv_1",
+      })
+      upsertForeignRunLink(db, {
+        host_run_id: "run_opencode_111111111111",
+        foreign_run_id: "run_antigravity_222222222222",
+        harness: "antigravity",
+        link_kind: "steward_binding",
+        observed_at: now,
+      })
+      upsertExecutionRun(db, {
+        ...baseRun,
+        run_id: "run_cursor_333333333333",
+        root_run_id: "run_cursor_333333333333",
+        harness: "cursor",
+        driver: "cursor_acp",
+        title: "Completed Cursor run",
+        status: "completed",
+        native_uri: "cursor://conv_2",
+        last_active_at: now - 500,
+      })
+    } finally {
+      checkpointAndClose(db)
+    }
+
+    const daemon = await startControlPlaneDaemon({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      installSignalHandlers: false,
+      pollIntervalMs: 60_000,
+      opencodeDbPath: path.join(t3Dir, "missing-oc.db"),
+      geminiDirs: [],
+      stewardAccountsDir: path.join(t3Dir, "missing-steward"),
+      t3DbPath,
+    })
+    activeDaemons.push(daemon)
+
+    // /api/projects excludes bridged foreign run from active_runs_count -> 1 (not 2!)
+    const projects = await fetchDaemonApi<{
+      projects: Array<{ project_id: string; active_runs_count: number }>
+    }>("/api/projects", { homeDir })
+    const p = projects.projects.find((x) => x.project_id === projectId)!
+    expect(p.active_runs_count).toBe(1)
+
+    // hivemind_orient deduplicates bridged foreign_run_id and does NOT fire sibling_overlap_alert for completed cursor run
+    const orient = await callMcpTool<{
+      recent_runs: Array<{ run_id: string }>
+      sibling_overlap_alert?: string
+    }>("hivemind_orient", { repo: repoDir }, { homeDir })
+    expect(orient.recent_runs.some((r) => r.run_id === "run_antigravity_222222222222")).toBe(false)
+    expect(orient.sibling_overlap_alert).toBeUndefined()
+
+    // First observer poll persists T3 run with real HEAD SHA; second poll on unchanged T3 DB skips re-persistence (runsPersisted === 0)
+    const firstPoll = await daemon.pollObserversNow()
+    expect(firstPoll.runsPersisted).toBe(1)
+    const secondPoll = await daemon.pollObserversNow()
+    expect(secondPoll.runsPersisted).toBe(0)
+
+    const roDb = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
+    try {
+      const t3Run = roDb
+        .query("SELECT start_head_sha, last_head_sha FROM execution_run WHERE harness = 't3code' AND project_id = ?")
+        .get(projectId) as { start_head_sha: string | null; last_head_sha: string | null } | null
+      expect(t3Run?.start_head_sha).toBe(headSha)
+      expect(t3Run?.last_head_sha).toBe(headSha)
+    } finally {
+      closeReadOnlyControlPlane(roDb)
+    }
+  })
+
+  test("9. Remediation A: poller backfill & binding merge + 00-INDEX dedup, /run & record scrubbing, symlink/NUL/a..b.ts safety, impact live staleness & local quarantine override", async () => {
+    const homeDir = makeTempDir("hm-daemon-rem-a-")
+    const fakeHome = makeTempDir("hm-daemon-rem-user-")
+    const outsideDir = makeTempDir("hm-daemon-outside-")
+    const outsideSecret = path.join(outsideDir, "secret.txt")
+    writeFileSync(outsideSecret, "OUTSIDE_SECRET\n", "utf8")
+
+    const { repoDir: repoA } = createTempGitRepo("hm-rem-repo-a-")
+    const { repoDir: repoB } = createTempGitRepo("hm-rem-repo-b-")
+
+    // Seed src/a..b.ts + escaping symlinks inside repoA
+    writeFileSync(path.join(repoA, "src/a..b.ts"), "export const validDotDot = 1\n", "utf8")
+    runGit(repoA, ["add", "src/a..b.ts"])
+    runGit(repoA, ["commit", "-m", "feat: add a..b.ts"])
+    symlinkSync(outsideSecret, path.join(repoA, "src/evil-link.ts"))
+    symlinkSync(path.join(outsideDir, "dangling.txt"), path.join(repoA, "src/evil-dangling.ts"))
+
+    // Seed fake registry + local ~/.hivemind/quarantine.json override
+    const regDir = path.join(fakeHome, ".local/share/opencode/repos/github.com/agentclientprotocol/registry@main")
+    mkdirSync(regDir, { recursive: true })
+    writeFileSync(
+      path.join(regDir, "registry.json"),
+      JSON.stringify({
+        agents: [
+          { id: "vtcode", name: "VTCode", version: "0.1.0", description: "VT", distribution: { npx: { package: "vt" } } },
+          { id: "devin", name: "Devin", version: "0.1.0", description: "Devin", distribution: { npx: { package: "dv" } } },
+        ],
+      }),
+    )
+    writeFileSync(path.join(homeDir, "quarantine.json"), JSON.stringify({ devin: "Local operator quarantine" }))
+
+    // Seed OpenCode DB with Repo A (bound session) + Repo B (existing session before Repo B is registered!)
+    const ocDir = makeTempDir("hm-rem-oc-")
+    const { db: ocDb, dbPath: ocDbPath } = makeDbFile(ocDir)
+    const tOld = Date.now() - 60_000
+    addProject(ocDb, "oc_a", repoA)
+    addProject(ocDb, "oc_b", repoB)
+    addSession(ocDb, {
+      id: "ses_a_bound",
+      project_id: "oc_a",
+      directory: repoA,
+      title: "Repo A Steward Run",
+      time_created: tOld,
+      time_updated: tOld,
+    })
+    addStewardKv(ocDb, {
+      logicalKey: "bindings/ses_a_bound",
+      time_created: tOld,
+      time_updated: tOld,
+      value: {
+        version: 1,
+        harness: "antigravity",
+        childSessionID: "ses_a_bound",
+        foreignSessionID: "conv_a_steward",
+        turn: 1,
+        phase: "acknowledged",
+        digest: "d1",
+        foreignAck: { turn: 1, stopReason: "end_turn" },
+        servingWitness: { model: "gemini-4-neon", observedAt: "2026-12-06T00:00:00Z" },
+      },
+    })
+    addSession(ocDb, {
+      id: "ses_b_hist",
+      project_id: "oc_b",
+      directory: repoB,
+      title: "Repo B Historical Session",
+      time_created: tOld,
+      time_updated: tOld,
+    })
+    ocDb.close()
+
+    // Prepare Antigravity conversation dir (empty during Poll 1 so conv_a_steward only arrives on Poll 2!)
+    const agyDir = path.join(fakeHome, ".gemini", "antigravity-acp")
+    const convDir = path.join(agyDir, "conversations")
+    mkdirSync(convDir, { recursive: true })
+
+    const prevHome = process.env.HOME
+    process.env.HOME = fakeHome
+    try {
+      const daemon = await startControlPlaneDaemon({
+        homeDir,
+        host: "127.0.0.1",
+        port: 0,
+        installSignalHandlers: false,
+        pollIntervalMs: 60_000,
+        opencodeDbPath: ocDbPath,
+        geminiDirs: [agyDir],
+        stewardAccountsDir: path.join(fakeHome, "no-steward"),
+        t3DbPath: path.join(fakeHome, "no-t3.sqlite"),
+      })
+      activeDaemons.push(daemon)
+
+      // 1. /api/setup reflects local ~/.hivemind/quarantine.json operator override
+      const setup = await fetchDaemonApi<{
+        acp_registry: { available: boolean; quarantined_count: number; entries: Array<{ id: string; isQuarantined: boolean }> }
+      }>("/api/setup", { homeDir })
+      expect(setup.acp_registry.available).toBe(true)
+      expect(setup.acp_registry.quarantined_count).toBe(1)
+      expect(setup.acp_registry.entries.find((e) => e.id === "devin")?.isQuarantined).toBe(true)
+
+      // 2. Register ONLY Repo A, poll -> Repo A Steward FK link joins; later registering Repo B triggers full backfill without changing opencode.db!
+      const initA = await fetchDaemonApi<{ project_id: string }>("/api/projects/by-path/init", {
+        homeDir,
+        method: "POST",
+        body: { repo_path: repoA },
+      })
+      const poll1 = await daemon.pollObserversNow()
+      expect(poll1.runsPersisted).toBeGreaterThanOrEqual(1)
+
+      // Poll 2: touch opencode.db with a new session (NOT updating bindings/ses_a_bound so oc.stewardBindings is []),
+      // AND materialize conv_a_steward.db now -> proves cachedStewardBindingsByKey kept Poll 1's binding across incremental polls!
+      const ocUpdate = new Database(ocDbPath)
+      addSession(ocUpdate, {
+        id: "ses_a_second",
+        project_id: "oc_a",
+        directory: repoA,
+        title: "Repo A Second Run",
+        time_created: Date.now(),
+        time_updated: Date.now() + 5_000,
+      })
+      ocUpdate.close()
+      writeFileSync(path.join(convDir, "conv_a_steward.meta"), JSON.stringify({ cwd: repoA }))
+      const convDb = new Database(path.join(convDir, "conv_a_steward.db"))
+      convDb.exec(
+        "CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER);" +
+          "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER DEFAULT 0, status INTEGER DEFAULT 0, has_subtrajectory NUMERIC DEFAULT 0, metadata BLOB, error_details BLOB, permissions BLOB, task_details BLOB, render_info BLOB, step_payload BLOB, step_format INTEGER DEFAULT 0);",
+      )
+      convDb.query("INSERT INTO trajectory_meta VALUES ('conv_a_steward', 'conv_a_steward', 1, 1)").run()
+      convDb.close()
+      await daemon.pollObserversNow()
+
+      // Register Repo B AFTER daemon startup (without modifying opencode.db) -> full backfill pulls ses_b_hist!
+      const initB = await fetchDaemonApi<{ project_id: string }>("/api/projects/by-path/init", {
+        homeDir,
+        method: "POST",
+        body: { repo_path: repoB },
+      })
+      const pollAfterB = await daemon.pollObserversNow()
+      expect(pollAfterB.runsPersisted).toBeGreaterThanOrEqual(1)
+
+      const roDb = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
+      try {
+        const bRuns = roDb
+          .query("SELECT native_uri FROM execution_run WHERE project_id = ?")
+          .all(initB.project_id) as Array<{ native_uri: string }>
+        expect(bRuns.some((r) => r.native_uri === "opencode://session/ses_b_hist")).toBe(true)
+
+        const linksA = roDb
+          .query(
+            "SELECT fl.* FROM foreign_run_link fl JOIN execution_run er ON er.run_id = fl.host_run_id WHERE er.project_id = ?",
+          )
+          .all(initA.project_id)
+        expect(linksA).toHaveLength(1)
+      } finally {
+        closeReadOnlyControlPlane(roDb)
+      }
+
+      // 3. /run rejects NUL bytes & symlink escapes, allows src/a..b.ts, and scrubs secrets from BOTH output_excerpt AND error_sig_normalized
+      const nulCmdRes = await fetch(`${daemon.baseUrl}/api/projects/${initA.project_id}/run`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${daemon.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ command: "echo hi\0evil" }),
+      })
+      expect(nulCmdRes.status).toBe(400)
+
+      const nulArgvRes = await fetch(`${daemon.baseUrl}/api/projects/${initA.project_id}/run`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${daemon.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ argv: ["echo", "bad\0arg"] }),
+      })
+      expect(nulArgvRes.status).toBe(400)
+
+      const symlinkEscapeRes = await fetch(`${daemon.baseUrl}/api/projects/${initA.project_id}/run`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${daemon.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ argv: ["true"], covered_paths: ["src/evil-dangling.ts"] }),
+      })
+      expect(symlinkEscapeRes.status).toBe(400)
+
+      const fakeSecret = ["sk-proj-", "SecretLeakTokenValue1234567890ab"].join("")
+      const failRun = await fetchDaemonApi<{
+        receipt: { receipt_id: string; output_excerpt: string; error_sig_normalized: string | null }
+      }>(`/api/projects/${initA.project_id}/run`, {
+        homeDir,
+        method: "POST",
+        body: {
+          argv: [process.execPath, "-e", `console.error("AuthError: failed with ${fakeSecret}"); process.exit(1)`],
+          covered_paths: ["src/a..b.ts"],
+        },
+      })
+      expect(failRun.receipt.output_excerpt).not.toContain(fakeSecret)
+      expect(failRun.receipt.error_sig_normalized ?? "").not.toContain(fakeSecret)
+
+      // 4. hivemind_record(kind='receipt') scrubs output_excerpt & explicit error_sig_normalized, rejects symlink escape, and writes deduplicated 00-INDEX.md
+      await expect(
+        callMcpTool(
+          "hivemind_record",
+          {
+            repo: repoA,
+            kind: "receipt",
+            payload: { command: "bun test", outcome: "pass", exit_code: 0, covered_paths: ["src/evil-link.ts"] },
+          },
+          { homeDir },
+        ),
+      ).rejects.toThrow()
+
+      const recRes = await callMcpTool<{ id: string }>(
+        "hivemind_record",
+        {
+          repo: repoA,
+          kind: "receipt",
+          payload: {
+            command: "bun test",
+            outcome: "fail",
+            exit_code: 1,
+            covered_paths: ["src/a..b.ts"],
+            output_excerpt: `Failure with key=${fakeSecret}`,
+            error_sig_normalized: `Err: token ${fakeSecret}`,
+          },
+        },
+        { homeDir },
+      )
+      const roAfterRec = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
+      try {
+        const stored = roAfterRec
+          .query("SELECT output_excerpt, error_sig_normalized FROM verification_receipt WHERE receipt_id = ?")
+          .get(recRes.id) as { output_excerpt: string; error_sig_normalized: string | null }
+        expect(stored.output_excerpt).not.toContain(fakeSecret)
+        expect(stored.error_sig_normalized ?? "").not.toContain(fakeSecret)
+      } finally {
+        closeReadOnlyControlPlane(roAfterRec)
+      }
+
+      // Check 00-INDEX.md written by refreshProjectViewsFromDb deduplicates bridged foreign_run_link (2 runs, NOT 3!)
+      const projDirName = initA.project_id.replace(/^prj_/, "").replace(/_([0-9a-f]{8})$/, "-$1")
+      const indexMd = readFileSync(path.join(homeDir, "projects", projDirName, "00-INDEX.md"), "utf8")
+      expect(indexMd).toContain("## Recent Runs (2)")
+
+      // 5. hivemind_impact checks live dirty digest and marks receipt is_stale: 1 when repo becomes dirty
+      await fetchDaemonApi(`/api/projects/${initA.project_id}/run`, {
+        homeDir,
+        method: "POST",
+        body: { argv: [process.execPath, "-e", "process.exit(0)"], covered_paths: ["src/app.ts"] },
+      })
+      const impactFresh = await callMcpTool<{
+        receipts: Array<{ command: string; is_stale: number }>
+      }>("hivemind_impact", { repo: repoA, paths: ["src/app.ts"] }, { homeDir })
+      expect(impactFresh.receipts.some((r) => r.is_stale === 0)).toBe(true)
+
+      // Dirty src/app.ts without waiting for watcher -> hivemind_impact MUST immediately report is_stale: 1!
+      writeFileSync(path.join(repoA, "src/app.ts"), "export const sum = (a: number, b: number) => a + b + 999\n", "utf8")
+      const impactDrifted = await callMcpTool<{
+        receipts: Array<{ command: string; is_stale: number }>
+      }>("hivemind_impact", { repo: repoA, paths: ["src/app.ts"] }, { homeDir })
+      expect(impactDrifted.receipts.length).toBeGreaterThan(0)
+      expect(impactDrifted.receipts.every((r) => r.is_stale === 1)).toBe(true)
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
     }
   })
 })

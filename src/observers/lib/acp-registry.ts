@@ -30,10 +30,14 @@ import {
 } from "../../../packages/acp-contract/index.ts"
 import { resolveWireDialect, selectDialectIdForHarness } from "./dialect-router.ts"
 
-export const DEFAULT_ACP_REGISTRY_DIR = path.join(
-  process.env.HOME || homedir(),
-  ".local/share/opencode/repos/github.com/agentclientprotocol/registry@main",
-)
+export function resolveDefaultAcpRegistryDir(): string {
+  return path.join(
+    process.env.HOME?.trim() || homedir(),
+    ".local/share/opencode/repos/github.com/agentclientprotocol/registry@main",
+  )
+}
+
+export const DEFAULT_ACP_REGISTRY_DIR = resolveDefaultAcpRegistryDir()
 
 export class QuarantinedHarnessError extends Error {
   constructor(readonly harnessId: RegistryHarnessId, readonly reason: string) {
@@ -82,6 +86,7 @@ export interface ResolveRegistryOptions {
 
 export interface LoadRegistryCatalogOptions extends ResolveRegistryOptions {
   readonly registryDir?: string
+  readonly localQuarantinePath?: string
 }
 
 export interface VerifyArtifactIntegrityOptions {
@@ -270,13 +275,22 @@ function parseManifestEntry(raw: unknown): RegistryManifestEntry | null {
   }
 }
 
+function extractQuarantineRecord(raw: unknown, label: string): Record<string, unknown> {
+  const rec = asRecord(raw)
+  if (!rec) {
+    throw new Error(`Invalid ${label} payload: expected JSON object keyed by RegistryHarnessId`)
+  }
+  const nested = asRecord(rec.quarantined)
+  if (nested && Object.keys(rec).every((k) => k === "quarantined" || k === "version" || k === "updated_at")) {
+    return nested
+  }
+  return rec
+}
+
 function parseQuarantineMap(raw: unknown): ReadonlyMap<RegistryHarnessId, QuarantineRecord> {
   const map = new Map<RegistryHarnessId, QuarantineRecord>()
   if (raw === null || raw === undefined) return map
-  const rec = asRecord(raw)
-  if (!rec) {
-    throw new Error("Invalid quarantine.json payload: expected JSON object keyed by RegistryHarnessId")
-  }
+  const rec = extractQuarantineRecord(raw, "quarantine.json")
   for (const [rawId, rawReason] of Object.entries(rec)) {
     if (rawReason === false || rawReason === null || rawReason === undefined) continue
     const harnessId = tryParseRegistryHarnessId(rawId)
@@ -491,7 +505,7 @@ export function resolveRegistryPayload(
 }
 
 export function loadRegistryCatalog(options: LoadRegistryCatalogOptions = {}): RegistryCatalogSnapshot {
-  const registryDir = options.registryDir ?? DEFAULT_ACP_REGISTRY_DIR
+  const registryDir = options.registryDir ?? resolveDefaultAcpRegistryDir()
   if (!existsSync(registryDir)) throw new Error(`ACP registry directory not found: ${registryDir}`)
 
   const registryJsonPath = path.join(registryDir, "registry.json")
@@ -514,13 +528,27 @@ export function loadRegistryCatalog(options: LoadRegistryCatalogOptions = {}): R
   }
 
   const quarantinePath = path.join(registryDir, "quarantine.json")
-  const quarantine = existsSync(quarantinePath) ? readJsonFile(quarantinePath) : null
+  const upstreamQuarantine = existsSync(quarantinePath) ? readJsonFile(quarantinePath) : null
+  const localQuarantine =
+    options.localQuarantinePath && existsSync(options.localQuarantinePath)
+      ? readJsonFile(options.localQuarantinePath)
+      : null
+  let mergedQuarantine: Record<string, unknown> | null = null
+  if (upstreamQuarantine !== null || localQuarantine !== null) {
+    mergedQuarantine = {}
+    if (upstreamQuarantine !== null) {
+      Object.assign(mergedQuarantine, extractQuarantineRecord(upstreamQuarantine, "quarantine.json"))
+    }
+    if (localQuarantine !== null) {
+      Object.assign(mergedQuarantine, extractQuarantineRecord(localQuarantine, "local quarantine.json"))
+    }
+  }
   const protocolMatrix = readJsonFile(path.join(registryDir, ".protocol-matrix", "latest.json"))
 
   return resolveRegistryPayload(
     {
       agents: rawAgents,
-      quarantine: quarantine as Readonly<Record<string, unknown>> | null,
+      quarantine: mergedQuarantine,
       protocolMatrix,
       source,
       registryPath: registryDir,

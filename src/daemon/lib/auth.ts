@@ -77,10 +77,21 @@ export function isAllowedLoopbackHostHeader(hostHeader: string | null): boolean 
   return true
 }
 
+export function parseRequestUrl(rawUrl: string): URL {
+  try {
+    return new URL(rawUrl)
+  } catch (err) {
+    throw new ValidationError(
+      `Invalid request URL: ${err instanceof Error ? err.message : String(err)}`,
+      "url",
+    )
+  }
+}
+
 export function authorizeDaemonRequest(
   req: Request,
   expectedToken: string,
-  options: { readonly requireBearer?: boolean } = {},
+  options: { readonly requireBearer?: boolean; readonly parsedUrl?: URL } = {},
 ): RequestAuthOutcome {
   const hostHeader = req.headers.get("host")
   if (!isAllowedLoopbackHostHeader(hostHeader)) {
@@ -92,7 +103,7 @@ export function authorizeDaemonRequest(
     }
   }
 
-  const url = new URL(req.url)
+  const url = options.parsedUrl ?? parseRequestUrl(req.url)
   if (url.searchParams.has("token")) {
     return {
       ok: false,

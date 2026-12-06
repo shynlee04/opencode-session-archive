@@ -17,10 +17,14 @@ import {
   type GitRepositoryWatcher,
 } from "../../git-intel/index.ts"
 import {
-  observeAntigravitySources,
+  observeAntigravitySourcesAsync,
   observeOpenCodeDb,
   observeT3CodeDb,
+  safeRealpath,
+  type AntigravityCachedEntry,
+  type FileStatStamp,
   type ObservedRunBundle,
+  type StewardBindingLink,
 } from "../../observers/index.ts"
 import {
   runImmediate,
@@ -38,6 +42,8 @@ export interface DaemonPollerOptions {
   readonly homeDir: string
   readonly sse: SseBroker
   readonly runSerialWrite: <T>(fn: () => T | Promise<T>) => Promise<T>
+  readonly trackBackgroundTask?: (promise: Promise<unknown>) => void
+  readonly isStopping?: () => boolean
   readonly debounceMs?: number
   readonly pollIntervalMs?: number
   readonly opencodeDbPath?: string
@@ -54,6 +60,18 @@ export interface DaemonPoller {
 }
 
 const DEFAULT_POLL_INTERVAL_MS = 15_000
+const MAX_STEWARD_BINDINGS_CACHE = 4_096
+const MAX_PERSISTED_RUN_DIGESTS = 8_192
+
+function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (map.has(key)) map.delete(key)
+  map.set(key, value)
+  while (map.size > maxSize) {
+    const oldestKey = map.keys().next().value
+    if (oldestKey === undefined) break
+    map.delete(oldestKey)
+  }
+}
 
 export function isPortableEnabledForRepo(canonicalRoot: string, explicitFlag = false): boolean {
   if (explicitFlag) return true
@@ -85,6 +103,7 @@ export function refreshProjectViewsFromDb(
     worktrees: hub.worktrees,
     workUnits: hub.workUnits,
     runs: hub.runs,
+    foreignRunLinks: hub.foreignRunLinks,
     epochs,
     patterns: hub.patterns,
     decisions,
@@ -129,7 +148,13 @@ export function invalidateStaleReceiptsInTx(
       return []
     }
   })
-  const liveCoveredMap = computeCoveredPathsSha256(canonicalRoot, allCoveredPaths)
+  let liveCoveredMap: Record<string, string> = {}
+  try {
+    liveCoveredMap = computeCoveredPathsSha256(canonicalRoot, allCoveredPaths)
+  } catch {
+    // intentional: escaping or unreadable stored covered path fails closed to stale
+    liveCoveredMap = {}
+  }
   const markStale = db.query("UPDATE verification_receipt SET is_stale = 1 WHERE receipt_id = ?")
 
   let invalidated = 0
@@ -178,9 +203,25 @@ function orderRunsTopologically(runs: readonly ExecutionRunRecord[]): ExecutionR
   return ordered
 }
 
+function computeRunFingerprint(run: ExecutionRunRecord): string {
+  return [
+    run.status,
+    run.step_count,
+    run.tok_in,
+    run.tok_out,
+    run.last_active_at,
+    run.title,
+    run.model_ref ?? "",
+    run.last_head_sha ?? "",
+    run.parent_run_id ?? "",
+    run.supersedes_run_id ?? "",
+  ].join("|")
+}
+
 export function persistObservedBundles(
   db: Database,
   bundles: readonly ObservedRunBundle[],
+  persistedRunDigestById?: Map<string, string>,
 ): number {
   const registeredProjects = new Set(
     (db.query("SELECT project_id FROM project").all() as Array<{ project_id: string }>).map((r) => r.project_id),
@@ -201,7 +242,9 @@ export function persistObservedBundles(
     }
     allEdges.push(...bundle.graphEdges)
   }
-  if (allRuns.length === 0) return 0
+  if (allRuns.length === 0 && allLinks.length === 0 && allEpochs.length === 0 && allEdges.length === 0) {
+    return 0
+  }
 
   let persisted = 0
   runImmediate(db, () => {
@@ -213,12 +256,16 @@ export function persistObservedBundles(
     )
 
     for (const rawRun of orderRunsTopologically(allRuns)) {
-      const parentRunId = rawRun.parent_run_id && (knownRunIds.has(rawRun.parent_run_id) || allRuns.some((r) => r.run_id === rawRun.parent_run_id))
-        ? rawRun.parent_run_id
-        : null
-      const supersedesRunId = rawRun.supersedes_run_id && (knownRunIds.has(rawRun.supersedes_run_id) || allRuns.some((r) => r.run_id === rawRun.supersedes_run_id))
-        ? rawRun.supersedes_run_id
-        : null
+      const parentRunId =
+        rawRun.parent_run_id && rawRun.parent_run_id !== rawRun.run_id && knownRunIds.has(rawRun.parent_run_id)
+          ? rawRun.parent_run_id
+          : null
+      const supersedesRunId =
+        rawRun.supersedes_run_id &&
+        rawRun.supersedes_run_id !== rawRun.run_id &&
+        knownRunIds.has(rawRun.supersedes_run_id)
+          ? rawRun.supersedes_run_id
+          : null
       const worktreeId = rawRun.worktree_id && knownWorktreeIds.has(rawRun.worktree_id) ? rawRun.worktree_id : null
       const run: ExecutionRunRecord = {
         ...rawRun,
@@ -226,8 +273,15 @@ export function persistObservedBundles(
         supersedes_run_id: supersedesRunId,
         worktree_id: worktreeId,
       }
+      const fp = computeRunFingerprint(run)
+      if (knownRunIds.has(run.run_id) && persistedRunDigestById?.get(run.run_id) === fp) {
+        continue
+      }
       upsertExecutionRun(db, run)
       knownRunIds.add(run.run_id)
+      if (persistedRunDigestById) {
+        setBoundedMapEntry(persistedRunDigestById, run.run_id, fp, MAX_PERSISTED_RUN_DIGESTS)
+      }
       persisted += 1
     }
 
@@ -241,8 +295,15 @@ export function persistObservedBundles(
         upsertCompactionEpoch(db, ep)
       }
     }
+    const isRegisteredEdgeEndpoint = (id: string): boolean => {
+      if (id.startsWith("run_")) return knownRunIds.has(id)
+      if (id.startsWith("prj_")) return registeredProjects.has(id)
+      return knownRunIds.has(id) || registeredProjects.has(id)
+    }
     for (const edge of allEdges) {
-      upsertGraphEdge(db, edge)
+      if (isRegisteredEdgeEndpoint(edge.src_id) && isRegisteredEdgeEndpoint(edge.dst_id)) {
+        upsertGraphEdge(db, edge)
+      }
     }
   })
   return persisted
@@ -254,17 +315,35 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
   let observerTimer: ReturnType<typeof setInterval> | null = null
   let observerInFlight = false
 
+  let openCodeStat: FileStatStamp | undefined
+  let openCodeSinceMs: number | undefined
+  let lastRegisteredProjectsKey = ""
+  const cachedStewardBindingsByKey = new Map<string, StewardBindingLink>()
+  let t3Stat: FileStatStamp | undefined
+  const antigravityFileCache = new Map<string, AntigravityCachedEntry>()
+  const persistedRunDigestById = new Map<string, string>()
+
+  const isClosed = (): boolean => stopped || options.isStopping?.() === true
+
   const handleGitChange = async (canonicalRoot: string): Promise<void> => {
-    if (stopped || !existsSync(canonicalRoot)) return
+    if (isClosed() || !existsSync(canonicalRoot)) return
     await options.runSerialWrite(async () => {
-      if (stopped) return
+      if (isClosed()) return
       try {
         const digest = await computeDirtyTreeDigest(canonicalRoot)
         const scan = runStageADeterministicScan({
           repoRoot: canonicalRoot,
           db: options.db,
-          computeAsyncPatchIds: false,
+          computeAsyncPatchIds: true,
+          scheduleAsyncWrite: (fn) =>
+            options.runSerialWrite(() => {
+              if (isClosed()) return
+              fn()
+            }),
         })
+        if (scan.pendingPatchIdPromise) {
+          options.trackBackgroundTask?.(scan.pendingPatchIdPromise)
+        }
         const liveHead = digest.headSha ?? scan.project.last_head_sha ?? "0".repeat(40)
         runImmediate(options.db, () => {
           invalidateStaleReceiptsInTx(options.db, canonicalRoot, scan.project.project_id, liveHead, digest.dirtyTreeDigest)
@@ -282,7 +361,7 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
   }
 
   const ensureWatched = (canonicalRoot: string): void => {
-    if (stopped || watchers.has(canonicalRoot) || !existsSync(canonicalRoot)) return
+    if (isClosed() || watchers.has(canonicalRoot) || !existsSync(canonicalRoot)) return
     try {
       const watcher = watchGitRepository(canonicalRoot, {
         debounceMs: options.debounceMs ?? 500,
@@ -300,7 +379,7 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
   }
 
   const syncWatchedProjects = (): void => {
-    if (stopped) return
+    if (isClosed()) return
     const rows = options.db.query("SELECT canonical_root FROM project").all() as Array<{ canonical_root: string }>
     for (const row of rows) {
       ensureWatched(row.canonical_root)
@@ -308,36 +387,73 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
   }
 
   const pollObserversNow = async (): Promise<{ readonly updated: boolean; readonly runsPersisted: number }> => {
-    if (stopped || observerInFlight) return { updated: false, runsPersisted: 0 }
+    if (isClosed() || observerInFlight) return { updated: false, runsPersisted: 0 }
     observerInFlight = true
     try {
       const projects = options.db
-        .query("SELECT project_id, canonical_root FROM project")
-        .all() as Array<{ project_id: string; canonical_root: string }>
+        .query("SELECT project_id, canonical_root, last_head_sha FROM project")
+        .all() as Array<{ project_id: string; canonical_root: string; last_head_sha: string | null }>
       if (projects.length === 0) return { updated: false, runsPersisted: 0 }
 
+      const currentProjectsKey = projects
+        .map((p) => p.project_id)
+        .sort()
+        .join(",")
+      if (lastRegisteredProjectsKey && currentProjectsKey !== lastRegisteredProjectsKey) {
+        openCodeStat = undefined
+        openCodeSinceMs = undefined
+        t3Stat = undefined
+      }
+      lastRegisteredProjectsKey = currentProjectsKey
+
       const projectIdsByRoot = new Map<string, string>()
+      const headShaByProjectId = new Map<string, string | null>()
       for (const p of projects) {
         projectIdsByRoot.set(p.canonical_root, p.project_id)
+        const real = safeRealpath(p.canonical_root)
+        if (real && real !== p.canonical_root) {
+          projectIdsByRoot.set(real, p.project_id)
+        }
+        headShaByProjectId.set(p.project_id, p.last_head_sha ?? null)
       }
 
       const bundles: ObservedRunBundle[] = []
-      let stewardBindings: ReturnType<typeof observeOpenCodeDb>["stewardBindings"] = []
 
       try {
-        const oc = observeOpenCodeDb(options.opencodeDbPath, { projectIdsByRoot })
-        if (oc.exists) {
+        const oc = observeOpenCodeDb(options.opencodeDbPath, {
+          projectIdsByRoot,
+          headShaByProjectId,
+          includeRawKv: false,
+          previousStat: openCodeStat,
+          sinceMs: openCodeSinceMs !== undefined ? Math.max(0, openCodeSinceMs - 2000) : undefined,
+        })
+        if (oc.fileStat) openCodeStat = oc.fileStat
+        if (oc.exists && !oc.skippedUnchanged) {
+          openCodeSinceMs = Date.now()
+          for (const binding of oc.stewardBindings) {
+            setBoundedMapEntry(
+              cachedStewardBindingsByKey,
+              `${binding.hostRunId}\0${binding.foreignSessionId}`,
+              binding,
+              MAX_STEWARD_BINDINGS_CACHE,
+            )
+          }
           bundles.push(oc)
-          stewardBindings = oc.stewardBindings
         }
       } catch (err) {
         console.warn(`[hivemind-daemon] OpenCode observer warning: ${err instanceof Error ? err.message : String(err)}`)
       }
 
+      await Bun.sleep(0)
+      if (isClosed()) return { updated: false, runsPersisted: 0 }
+
       try {
-        const agy = observeAntigravitySources({
+        const agy = await observeAntigravitySourcesAsync({
           projectIdsByRoot,
-          stewardBindings,
+          headShaByProjectId,
+          stewardBindings: [...cachedStewardBindingsByKey.values()],
+          fileCache: antigravityFileCache,
+          yieldEvery: 10,
           ...(options.geminiDirs ? { geminiDirs: options.geminiDirs } : {}),
           ...(options.stewardAccountsDir ? { stewardAccountsDir: options.stewardAccountsDir } : {}),
         })
@@ -348,20 +464,29 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
         console.warn(`[hivemind-daemon] Antigravity observer warning: ${err instanceof Error ? err.message : String(err)}`)
       }
 
+      await Bun.sleep(0)
+      if (isClosed()) return { updated: false, runsPersisted: 0 }
+
       try {
-        const t3 = observeT3CodeDb(options.t3DbPath, { projectIdsByRoot })
-        if (t3.exists && t3.runs.length > 0) {
+        const t3 = observeT3CodeDb(options.t3DbPath, {
+          projectIdsByRoot,
+          headShaByProjectId,
+          includeBatch: false,
+          previousStat: t3Stat,
+        })
+        if (t3.fileStat) t3Stat = t3.fileStat
+        if (t3.exists && !t3.skippedUnchanged && t3.runs.length > 0) {
           bundles.push(t3)
         }
       } catch (err) {
         console.warn(`[hivemind-daemon] T3 observer warning: ${err instanceof Error ? err.message : String(err)}`)
       }
 
-      if (bundles.length === 0) return { updated: false, runsPersisted: 0 }
+      if (bundles.length === 0 || isClosed()) return { updated: false, runsPersisted: 0 }
 
       const runsPersisted = await options.runSerialWrite(() => {
-        if (stopped) return 0
-        return persistObservedBundles(options.db, bundles)
+        if (isClosed()) return 0
+        return persistObservedBundles(options.db, bundles, persistedRunDigestById)
       })
       if (runsPersisted > 0) {
         options.sse.publish("hubUpdated", { kind: "observer_poll", runsPersisted })

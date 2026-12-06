@@ -842,4 +842,120 @@ describe("E32-04 Edge Cases & Security Regressions", () => {
     const errBody = (await forbiddenHookResp.json()) as { error?: { code?: string } }
     expect(errBody.error?.code).toBe(UNKNOWN_UNVERIFIED_STORE_FORBIDDEN)
   })
+
+  test("10. observeT3CodeDb supports stat-gating, includeBatch:false, safeRealpath + headShaByProjectId, empty-threads guard; Tier-2 hooks populate start_head_sha/last_head_sha/base_head_sha", () => {
+    const tmpDir = makeTempDir("hm-t2-t3-stab-")
+    const realRepo = path.join(tmpDir, "real-repo")
+    const linkRepo = path.join(tmpDir, "link-repo")
+    mkdirSync(realRepo, { recursive: true })
+    symlinkSync(realRepo, linkRepo)
+
+    const t3DbPath = path.join(tmpDir, "statev2.sqlite")
+    const seed = new Database(t3DbPath)
+    seed.exec(`
+      CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT, default_model TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+      CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, model TEXT, branch TEXT, worktree_path TEXT, latest_turn_id TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+      CREATE TABLE projection_turns (row_id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT, turn_id TEXT, state TEXT, requested_at TEXT, started_at TEXT, completed_at TEXT, checkpoint_turn_count INTEGER, checkpoint_ref TEXT, checkpoint_files_json TEXT);
+      CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, turn_id TEXT, role TEXT, text TEXT, is_streaming INTEGER, created_at TEXT, updated_at TEXT);
+    `)
+    seed.query("INSERT INTO projection_projects VALUES ('p1', 'App', ?, 'sonnet', '2026-12-06T00:00:00Z', '2026-12-06T00:01:00Z', NULL)").run(linkRepo)
+    seed.query("INSERT INTO projection_threads VALUES ('t1', 'p1', 'Thread 1', 'sonnet', 'main', ?, 'turn1', '2026-12-06T00:00:00Z', '2026-12-06T00:01:00Z', NULL)").run(linkRepo)
+    seed.query("INSERT INTO projection_turns (thread_id, turn_id, state, requested_at, started_at, completed_at, checkpoint_turn_count, checkpoint_ref, checkpoint_files_json) VALUES ('t1', 'turn1', 'completed', '2026-12-06T00:00:00Z', '2026-12-06T00:00:01Z', '2026-12-06T00:01:00Z', 1, 'refs/t3/cp1', '[\"src/a.ts\"]')").run()
+    seed.query("INSERT INTO projection_turns (thread_id, turn_id, state, requested_at, started_at, completed_at, checkpoint_turn_count, checkpoint_ref, checkpoint_files_json) VALUES ('t1', 'turn2', 'completed', '2026-12-06T00:02:00Z', '2026-12-06T00:02:01Z', '2026-12-06T00:03:00Z', 2, NULL, '[]')").run()
+    seed.query("INSERT INTO projection_thread_messages VALUES ('m1', 't1', 'turn1', 'user', 'hello', 0, '2026-12-06T00:00:00Z', '2026-12-06T00:00:00Z')").run()
+    seed.close()
+
+    const projectId = "prj_t3_symlink_01"
+    const headSha = "9988776655443322110099887766554433221100"
+    const projectIdsByRoot = new Map([[realpathSync(realRepo), projectId]])
+    const headShaByProjectId = new Map([[projectId, headSha]])
+
+    const slim = observeT3CodeDb(t3DbPath, {
+      projectRoot: realRepo,
+      projectIdsByRoot,
+      headShaByProjectId,
+      includeBatch: false,
+    })
+    expect(slim.skippedUnchanged).toBe(false)
+    expect(slim.fileStat).toBeDefined()
+    expect(slim.runs).toHaveLength(1)
+    expect(slim.runs[0]?.project_id).toBe(projectId)
+    expect(slim.runs[0]?.step_count).toBe(2)
+    expect(slim.runs[0]?.start_head_sha).toBe(headSha)
+    expect(slim.runs[0]?.last_head_sha).toBe(headSha)
+    expect(slim.compactionEpochs).toHaveLength(1)
+    expect(slim.compactionEpochs[0]?.git_head_sha).toBe(headSha)
+    expect(slim.batch.items).toHaveLength(0)
+    expect(slim.tablesRead).not.toContain("projection_thread_messages")
+
+    // Stat-gate skips unchanged DB
+    const skipped = observeT3CodeDb(t3DbPath, {
+      projectRoot: realRepo,
+      projectIdsByRoot,
+      headShaByProjectId,
+      includeBatch: false,
+      previousStat: slim.fileStat,
+    })
+    expect(skipped.skippedUnchanged).toBe(true)
+    expect(skipped.runs).toHaveLength(0)
+
+    // Empty/deleted threads DB MUST NOT emit orphaned turns/messages
+    const emptyThreadsPath = path.join(tmpDir, "empty-threads.sqlite")
+    const emptySeed = new Database(emptyThreadsPath)
+    emptySeed.exec(`
+      CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, model TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+      CREATE TABLE projection_turns (row_id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT, turn_id TEXT, state TEXT, requested_at TEXT, checkpoint_files_json TEXT);
+      CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, turn_id TEXT, role TEXT, text TEXT, is_streaming INTEGER, created_at TEXT, updated_at TEXT);
+    `)
+    emptySeed.query("INSERT INTO projection_threads VALUES ('t_del', 'p1', 'Deleted', 'sonnet', '2026-12-06T00:00:00Z', '2026-12-06T00:01:00Z', '2026-12-06T00:02:00Z')").run()
+    emptySeed.query("INSERT INTO projection_turns (thread_id, turn_id, state, requested_at, checkpoint_files_json) VALUES ('t_del', 'turn_orphan', 'completed', '2026-12-06T00:00:00Z', '[]')").run()
+    emptySeed.query("INSERT INTO projection_thread_messages VALUES ('m_orphan', 't_del', 'turn_orphan', 'assistant', 'orphan', 0, '2026-12-06T00:00:00Z', '2026-12-06T00:00:00Z')").run()
+    emptySeed.close()
+
+    const emptyObs = observeT3CodeDb(emptyThreadsPath, { projectRoot: realRepo })
+    expect(emptyObs.runs).toHaveLength(0)
+    expect(emptyObs.batch.turns).toHaveLength(0)
+    expect(emptyObs.batch.items).toHaveLength(0)
+
+    // Tier-2 hooks & ACP frames populate start_head_sha, last_head_sha, and base_head_sha from headSha
+    const claudeNorm = normalizeTier2HookPayload(
+      "claude",
+      {
+        hook_event_name: "PostToolUse",
+        session_id: "ses_head_test",
+        cwd: linkRepo,
+        tool_name: "Edit",
+        tool_use_id: "toolu_head_1",
+        tool_input: { file_path: path.join(linkRepo, "src/auth.ts"), old_string: "a", new_string: "b" },
+      },
+      { projectRoot: realRepo, worktreeId: "wt_head_01", headSha },
+    )
+    expect(claudeNorm.bundle.runs[0]?.start_head_sha).toBe(headSha)
+    expect(claudeNorm.bundle.runs[0]?.last_head_sha).toBe(headSha)
+    expect(claudeNorm.bundle.deltas[0]?.rel_path).toBe("src/auth.ts")
+    expect(claudeNorm.bundle.deltas[0]?.base_head_sha).toBe(headSha)
+
+    const acpNorm = normalizeAcpFramesToObservedBundle(
+      [
+        { frameKind: "session_start", sessionId: "acp_head_1", protocolVersion: "v2", cwd: linkRepo },
+        {
+          frameKind: "session_update",
+          sessionId: "acp_head_1",
+          protocolVersion: "v2",
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_head_1",
+            title: "edit",
+            status: "completed",
+            content: [{ type: "diff", path: path.join(linkRepo, "src/acp.ts"), oldText: "1", newText: "2" }],
+          },
+        },
+      ],
+      { projectRoot: realRepo, worktreeId: "wt_head_01", headSha, clientResolvedHarnessId: parseRegistryHarnessId("goose") },
+    )
+    expect(acpNorm.runs[0]?.start_head_sha).toBe(headSha)
+    expect(acpNorm.runs[0]?.last_head_sha).toBe(headSha)
+    expect(acpNorm.deltas[0]?.rel_path).toBe("src/acp.ts")
+    expect(acpNorm.deltas[0]?.base_head_sha).toBe(headSha)
+  })
 })

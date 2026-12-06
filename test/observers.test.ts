@@ -8,15 +8,28 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { parseRegistryHarnessId, type AcpWireFrame } from "../packages/acp-contract/index.ts"
-import { SchemaDriftError, ValidationError, mintProjectId } from "../src/core/index.ts"
+import { SchemaDriftError, StoreLockError, ValidationError, mintProjectId } from "../src/core/index.ts"
 import { sha256Hex } from "../src/core/crypto.ts"
+import {
+  callMcpTool,
+  ensureDaemonRunning,
+  fetchDaemonApi,
+  isBunBinaryPath,
+  listMcpTools,
+  resolveAutoStartCommand,
+  subscribeDaemonEvents,
+} from "../src/daemon/client.ts"
+import { SseBroker, acquireDaemonLock } from "../src/daemon/index.ts"
 import {
   checkpointAndClose,
   openControlPlaneStore,
@@ -42,16 +55,20 @@ import {
   loadRegistryCatalog,
   normalizeAcpFrame,
   normalizeAcpFramesToObservedBundle,
+  normalizeObserverPath,
   normalizeTier2HookPayload,
   observeAntigravitySources,
+  observeAntigravitySourcesAsync,
   observeOpenCodeDb,
   observeT3CodeDb,
   openExternalSqliteReadOnly,
   prepareHarnessLaunch,
   queryExternalSqliteReadOnly,
   resolveRegistryPayload,
+  safeRealpath,
   selectDialectIdForHarness,
   verifyArtifactIntegrity,
+  type AntigravityCachedEntry,
 } from "../src/observers/index.ts"
 import { addKv, addMessage, addProject, addSession, addSessionPart, addStewardKv, makeDbFile } from "./helpers.ts"
 
@@ -238,6 +255,8 @@ describe("E32-01 Cycle 1: Adaptive Read-Only Opener (readonly-sqlite)", () => {
 
       const rows = queryExternalSqliteReadOnly(dbPath, (db, meta) => {
         expect(meta.mode).toBe("immutable-ro")
+        const cacheRow = db.query("PRAGMA cache_size").get() as { cache_size: number }
+        expect(cacheRow.cache_size).toBe(-2000)
         expect(() => db.exec("INSERT INTO items (id, label) VALUES (2, 'write-fail')")).toThrow()
         return db.query("SELECT id, label FROM items ORDER BY id").all() as Array<{ id: number; label: string }>
       })
@@ -286,33 +305,141 @@ describe("E32-01 Cycle 1: Adaptive Read-Only Opener (readonly-sqlite)", () => {
       expect(trialResults).toHaveLength(50)
       expect(trialResults[49]).toBe(51)
 
-      // Transient SQLITE_CORRUPT/SQLITE_ERROR on immutable-ro triggers single direct-ro retry
+      // Transient SQLITE_CORRUPT on immutable-ro triggers single direct-ro retry ONLY when a live WAL writer materialized -shm
       writer.close()
       const cleanDbPath = path.join(tmpDir, "transient.db")
       const cleanWriter = new Database(cleanDbPath)
-      cleanWriter.exec("CREATE TABLE t (v INTEGER PRIMARY KEY); INSERT INTO t VALUES (42);")
+      cleanWriter.exec("PRAGMA journal_mode = WAL; CREATE TABLE t (v INTEGER PRIMARY KEY); INSERT INTO t VALUES (42);")
+      cleanWriter.exec("PRAGMA wal_checkpoint(TRUNCATE);")
       cleanWriter.close()
+      rmSync(`${cleanDbPath}-shm`, { force: true })
+      rmSync(`${cleanDbPath}-wal`, { force: true })
 
       let attempt = 0
-      const retried = queryExternalSqliteReadOnly(cleanDbPath, (db, meta) => {
-        attempt += 1
-        if (attempt === 1) {
-          const err = new Error("database disk image is malformed") as Error & { code: string }
-          err.code = "SQLITE_CORRUPT"
-          throw err
-        }
-        expect(meta.mode).toBe("direct-ro")
-        expect(meta.retried).toBe(true)
-        return (db.query("SELECT v FROM t").get() as { v: number }).v
-      })
-      expect(retried).toBe(42)
-      expect(attempt).toBe(2)
+      const lateWriters: Database[] = []
+      try {
+        const retried = queryExternalSqliteReadOnly(cleanDbPath, (db, meta) => {
+          attempt += 1
+          if (attempt === 1) {
+            expect(meta.mode).toBe("immutable-ro")
+            // Simulate a live WAL writer starting concurrently and materializing -shm mid-query
+            const lw = new Database(cleanDbPath)
+            lateWriters.push(lw)
+            lw.exec("INSERT OR REPLACE INTO t VALUES (42);")
+            expect(existsSync(`${cleanDbPath}-shm`)).toBe(true)
+            const err = new Error("database disk image is malformed") as Error & { code: string }
+            err.code = "SQLITE_CORRUPT"
+            throw err
+          }
+          expect(meta.mode).toBe("direct-ro")
+          expect(meta.retried).toBe(true)
+          const cacheRow = db.query("PRAGMA cache_size").get() as { cache_size: number }
+          expect(cacheRow.cache_size).toBe(-2000)
+          return (db.query("SELECT v FROM t").get() as { v: number }).v
+        })
+        expect(retried).toBe(42)
+        expect(attempt).toBe(2)
+      } finally {
+        for (const lw of lateWriters) lw.close()
+      }
     } finally {
       try {
         writer.close()
       } catch {
         // intentional: writer may already be closed
       }
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("never retries or creates -shm on cleanly-closed DB when SQLITE_ERROR, no such table, or SQLITE_CORRUPT occurs without existing -shm", () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e3201-noshm-"))
+    try {
+      const cleanDbPath = path.join(tmpDir, "clean-wal.db")
+      const w = new Database(cleanDbPath)
+      w.exec("PRAGMA journal_mode = WAL; CREATE TABLE t (v INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+      w.exec("PRAGMA wal_checkpoint(TRUNCATE);")
+      w.close()
+      rmSync(`${cleanDbPath}-shm`, { force: true })
+      rmSync(`${cleanDbPath}-wal`, { force: true })
+
+      const cases: Array<{ label: string; makeErr: () => Error }> = [
+        {
+          label: "SQLITE_ERROR",
+          makeErr: () => {
+            const e = new Error("no such column: bogus") as Error & { code: string }
+            e.code = "SQLITE_ERROR"
+            return e
+          },
+        },
+        {
+          label: "no such table",
+          makeErr: () => {
+            const e = new Error("no such table: ghost") as Error & { code: string }
+            e.code = "SQLITE_ERROR"
+            return e
+          },
+        },
+        {
+          label: "SQLITE_CORRUPT",
+          makeErr: () => {
+            const e = new Error("database disk image is malformed") as Error & { code: string }
+            e.code = "SQLITE_CORRUPT"
+            return e
+          },
+        },
+      ]
+
+      for (const c of cases) {
+        let attempts = 0
+        expect(() =>
+          queryExternalSqliteReadOnly(cleanDbPath, () => {
+            attempts += 1
+            throw c.makeErr()
+          }),
+        ).toThrow()
+        expect(attempts).toBe(1)
+        expect(existsSync(`${cleanDbPath}-shm`)).toBe(false)
+        expect(existsSync(`${cleanDbPath}-wal`)).toBe(false)
+      }
+
+      // Also verify permanent SQLITE_ERROR (no such column) does NOT retry even when -shm exists!
+      const liveWriter = new Database(cleanDbPath)
+      try {
+        liveWriter.exec("INSERT OR REPLACE INTO t VALUES (2);")
+        expect(existsSync(`${cleanDbPath}-shm`)).toBe(true)
+        // Open without -shm check? When -shm exists, openExternalSqliteReadOnly opens direct-ro directly;
+        // test permanent schema error thrown on immutable-ro when -shm appears mid-query:
+        liveWriter.close()
+        rmSync(`${cleanDbPath}-shm`, { force: true })
+        rmSync(`${cleanDbPath}-wal`, { force: true })
+
+        let permAttempts = 0
+        const permWriters: Database[] = []
+        try {
+          expect(() =>
+            queryExternalSqliteReadOnly(cleanDbPath, () => {
+              permAttempts += 1
+              const pw = new Database(cleanDbPath)
+              permWriters.push(pw)
+              pw.exec("INSERT OR REPLACE INTO t VALUES (3);")
+              const e = new Error("no such column: missing_col") as Error & { code: string }
+              e.code = "SQLITE_ERROR"
+              throw e
+            }),
+          ).toThrow(/no such column/)
+          expect(permAttempts).toBe(1)
+        } finally {
+          for (const pw of permWriters) pw.close()
+        }
+      } finally {
+        try {
+          liveWriter.close()
+        } catch {
+          // intentional: already closed above
+        }
+      }
+    } finally {
       rmSync(tmpDir, { recursive: true, force: true })
     }
   })
@@ -497,6 +624,160 @@ describe("E32-01 Cycle 3: OpenCode v2.4.4, Antigravity + Steward >=95% FK Join, 
         expect((err as SessionPartSchemaDriftError).table).toBe("session_part")
         expect((err as SessionPartSchemaDriftError).column).toBe("data")
       }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("observeOpenCodeDb classifies github-copilot vs github-copilot-acp + Steward aliases, supports includeRawKv:false scalar projection, stat-gating, safeRealpath, and headShaByProjectId", () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e3201-oc-stab-"))
+    try {
+      const realRepo = path.join(tmpDir, "real-repo")
+      const linkRepo = path.join(tmpDir, "link-repo")
+      mkdirSync(path.join(realRepo, "src"), { recursive: true })
+      writeFileSync(path.join(realRepo, "src", "main.ts"), "export const x = 1\n")
+      symlinkSync(realRepo, linkRepo)
+
+      // safeRealpath & normalizeObserverPath across symlinked worktree root
+      expect(safeRealpath(`${linkRepo}/`)).toBe(realpathSync(realRepo))
+      expect(normalizeObserverPath(path.join(linkRepo, "src", "main.ts"), realRepo)).toBe("src/main.ts")
+      expect(normalizeObserverPath(path.join(realRepo, "src", "main.ts"), linkRepo)).toBe("src/main.ts")
+
+      const { db, dbPath } = makeDbFile(tmpDir)
+      const projectId = "prj_symlink_01"
+      addProject(db, "oc_proj_link", linkRepo)
+      addSession(db, {
+        id: "ses_firstparty_copilot",
+        project_id: "oc_proj_link",
+        directory: linkRepo,
+        model: { id: "gpt-5", providerID: "github-copilot" },
+        time_created: 1000,
+        time_updated: 2000,
+      })
+      addSession(db, {
+        id: "ses_acp_copilot",
+        project_id: "oc_proj_link",
+        directory: linkRepo,
+        model: { id: "copilot-agent", providerID: "github-copilot-acp" },
+        time_created: 1100,
+        time_updated: 2100,
+      })
+      addSession(db, {
+        id: "ses_claude_native",
+        project_id: "oc_proj_link",
+        directory: linkRepo,
+        model: { id: "claude-sonnet", providerID: "claude-native" },
+        time_created: 1200,
+        time_updated: 2200,
+      })
+      addSession(db, {
+        id: "ses_cursor_native",
+        project_id: "oc_proj_link",
+        directory: linkRepo,
+        model: { id: "cursor-fast", providerID: "cursor-native" },
+        time_created: 1300,
+        time_updated: 2300,
+      })
+      addSession(db, {
+        id: "ses_steward_copilot",
+        project_id: "oc_proj_link",
+        directory: linkRepo,
+        model: { id: "gpt-5", providerID: "github-copilot" },
+        time_created: 1400,
+        time_updated: 2400,
+      })
+      addMessage(db, {
+        id: "msg_1",
+        session_id: "ses_firstparty_copilot",
+        type: "user",
+        seq: 1,
+        data: { text: "hi" },
+        time_created: 1010,
+      })
+      addMessage(db, {
+        id: "msg_cmp",
+        session_id: "ses_firstparty_copilot",
+        type: "compaction",
+        seq: 2,
+        data: { reason: "auto", summary: "Compacted session" },
+        time_created: 1500,
+      })
+      // Non-plugin KV row should be ignored
+      addKv(db, { key: "ui:theme", value: { theme: "dark" } })
+      // Large sentText binding should be extracted without sentText when includeRawKv: false
+      const hugeSentText = "x".repeat(4096)
+      addStewardKv(db, {
+        logicalKey: "bindings/ses_steward_copilot",
+        value: {
+          version: 1,
+          harness: "github-copilot",
+          childSessionID: "ses_steward_copilot",
+          foreignSessionID: "cop_foreign_99",
+          turn: 3,
+          phase: "acknowledged",
+          digest: "dig_cop",
+          foreignAck: { turn: 3, stopReason: "end_turn" },
+          sentText: hugeSentText,
+          servingWitness: { model: "copilot-4o", observedAt: "2026-12-06T00:00:00Z" },
+          foreignExecuted: true,
+        },
+        time_updated: 2400,
+      })
+      addStewardKv(db, {
+        logicalKey: "auth-state/antigravity",
+        value: { v: 1, harness: "antigravity", state: "signed-in", recordedAt: "2026-12-06T00:00:00Z", authEpoch: 1 },
+        time_updated: 2400,
+      })
+      db.close()
+
+      const projectIdsByRoot = new Map([[realpathSync(realRepo), projectId]])
+      const headSha = "abcdef0123456789abcdef0123456789abcdef01"
+      const headShaByProjectId = new Map([[projectId, headSha]])
+
+      const obsScalar = observeOpenCodeDb(dbPath, {
+        projectIdsByRoot,
+        headShaByProjectId,
+        includeRawKv: false,
+      })
+      expect(obsScalar.skippedUnchanged).toBe(false)
+      expect(obsScalar.fileStat).toBeDefined()
+      expect(obsScalar.runs).toHaveLength(5)
+
+      const byUri = new Map(obsScalar.runs.map((r) => [r.native_uri, r]))
+      expect(byUri.get("opencode://session/ses_firstparty_copilot")?.harness).toBe("opencode")
+      expect(byUri.get("opencode://session/ses_firstparty_copilot")?.step_count).toBe(2)
+      expect(byUri.get("opencode://session/ses_firstparty_copilot")?.start_head_sha).toBe(headSha)
+      expect(byUri.get("opencode://session/ses_firstparty_copilot")?.last_head_sha).toBe(headSha)
+      expect(byUri.get("opencode://session/ses_firstparty_copilot")?.project_id).toBe(projectId)
+      expect(byUri.get("opencode://session/ses_acp_copilot")?.harness).toBe("copilot")
+      expect(byUri.get("opencode://session/ses_claude_native")?.harness).toBe("claude_code")
+      expect(byUri.get("opencode://session/ses_cursor_native")?.harness).toBe("cursor")
+      expect(byUri.get("opencode://session/ses_steward_copilot")?.harness).toBe("copilot")
+      expect(obsScalar.compactionEpochs[0]?.git_head_sha).toBe(headSha)
+
+      expect(obsScalar.stewardBindings).toHaveLength(1)
+      expect(obsScalar.stewardBindings[0]).toMatchObject({
+        hostSessionId: "ses_steward_copilot",
+        foreignSessionId: "cop_foreign_99",
+        harness: "github-copilot",
+        model: "copilot-4o",
+        phase: "acknowledged",
+      })
+      const scalarBindingRec = obsScalar.stewardKvRecords.find((r) => r.kind === "binding")
+      expect(scalarBindingRec).toBeDefined()
+      expect(scalarBindingRec && scalarBindingRec.kind === "binding" ? scalarBindingRec.sentText : "unexpected").toBeUndefined()
+      expect(obsScalar.authStates).toHaveLength(1)
+
+      // Stat-gating: unchanged DB returns skippedUnchanged: true without reopening SQLite
+      const skipped = observeOpenCodeDb(dbPath, {
+        projectIdsByRoot,
+        headShaByProjectId,
+        includeRawKv: false,
+        previousStat: obsScalar.fileStat,
+      })
+      expect(skipped.skippedUnchanged).toBe(true)
+      expect(skipped.exists).toBe(true)
+      expect(skipped.runs).toHaveLength(0)
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })
     }
@@ -695,6 +976,106 @@ describe("E32-01 Cycle 3: OpenCode v2.4.4, Antigravity + Steward >=95% FK Join, 
       rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  test("observeAntigravitySources sorts newest mtimeMs before limit, uses file stat timestamps (never Date.now()), caches via fileCache, detects scratch/teamwork & transcript.jsonl, anchors headShaByProjectId, and supports async cooperative yielding", async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e3201-agy-stab-"))
+    try {
+      const realRepo = path.join(tmpDir, "real-ws")
+      const linkRepo = path.join(tmpDir, "link-ws")
+      mkdirSync(realRepo, { recursive: true })
+      symlinkSync(realRepo, linkRepo)
+
+      const geminiAcpRoot = path.join(tmpDir, "home", ".gemini", "antigravity-acp")
+      const convDir = path.join(geminiAcpRoot, "conversations")
+
+      // Create 5 conversations without conversation_summaries.db and stamp distinct historical mtimes
+      const baseEpochSec = Math.floor(Date.parse("2025-06-15T12:00:00Z") / 1000)
+      const ids = ["conv_old_1", "conv_old_2", "conv_mid_3", "conv_new_4", "conv_newest_5"]
+      for (let i = 0; i < ids.length; i += 1) {
+        const cid = ids[i]!
+        seedAntigravityConversationDb(convDir, cid, { cwd: linkRepo })
+        const ts = baseEpochSec + i * 3600
+        utimesSync(path.join(convDir, `${cid}.db`), ts, ts)
+        utimesSync(path.join(convDir, `${cid}.meta`), ts, ts)
+      }
+
+      // Add scratch/teamwork artifact for conv_newest_5
+      const twDir = path.join(geminiAcpRoot, "scratch", "teamwork", "conv_newest_5", ".agents", "teamwork")
+      mkdirSync(twDir, { recursive: true })
+      writeFileSync(
+        path.join(twDir, "ORIGINAL_REQUEST.md"),
+        "# Stabilize observer caching and backpressure\n\nDetails follow.\n",
+      )
+
+      // Add allowlisted transcript.jsonl enriching conv_new_4
+      writeFileSync(
+        path.join(geminiAcpRoot, "transcript.jsonl"),
+        `${JSON.stringify({
+          conversation_id: "conv_new_4",
+          title: "Transcript Enriched Session",
+          cwd: linkRepo,
+          timestamp: "2025-06-15T15:00:00Z",
+        })}\n`,
+      )
+
+      const projectId = "prj_agy_symlink_01"
+      const headSha = "1122334455667788990011223344556677889900"
+      const projectIdsByRoot = new Map([[realpathSync(realRepo), projectId]])
+      const headShaByProjectId = new Map([[projectId, headSha]])
+      const fileCache = new Map<string, AntigravityCachedEntry>()
+
+      // Limit = 2 MUST select the 2 newest (conv_newest_5 & conv_new_4), never arbitrary old ones!
+      const obs = observeAntigravitySources({
+        geminiDirs: [geminiAcpRoot],
+        stewardAccountsDir: path.join(tmpDir, "no-steward"),
+        canonicalRoot: realRepo,
+        projectIdsByRoot,
+        headShaByProjectId,
+        limit: 2,
+        fileCache,
+      })
+
+      expect(obs.runs).toHaveLength(2)
+      const byUri = new Map(obs.runs.map((r) => [r.native_uri, r]))
+      const newest = byUri.get("antigravity://conversation/conv_newest_5")
+      const secondNewest = byUri.get("antigravity://conversation/conv_new_4")
+      expect(newest).toBeDefined()
+      expect(secondNewest).toBeDefined()
+
+      // Teamwork detection + title enrichment
+      expect(newest?.mode).toBe("teamwork")
+      expect(newest?.title).toBe("Stabilize observer caching and backpressure")
+      expect(newest?.project_id).toBe(projectId)
+      expect(newest?.start_head_sha).toBe(headSha)
+      expect(newest?.last_head_sha).toBe(headSha)
+
+      // Timestamp MUST come from file mtime/birthtime, NEVER Date.now()
+      const expectedNewestMs = Math.floor(statSync(path.join(convDir, "conv_newest_5.db")).mtimeMs)
+      expect(newest?.last_active_at).toBe(expectedNewestMs)
+      expect(newest!.started_at).toBeLessThanOrEqual(expectedNewestMs)
+      expect(newest!.last_active_at).toBeLessThan(Date.now() - 86_400_000)
+
+      // Transcript enrichment
+      expect(secondNewest?.title).toBe("Transcript Enriched Session")
+      expect(secondNewest?.start_head_sha).toBe(headSha)
+
+      // Cache populated & async cooperative yield matches sync output
+      expect(fileCache.size).toBeGreaterThan(0)
+      const obsAsync = await observeAntigravitySourcesAsync({
+        geminiDirs: [geminiAcpRoot],
+        stewardAccountsDir: path.join(tmpDir, "no-steward"),
+        canonicalRoot: realRepo,
+        projectIdsByRoot,
+        headShaByProjectId,
+        limit: 2,
+        fileCache,
+        yieldEvery: 1,
+      })
+      expect(obsAsync.runs).toEqual(obs.runs)
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe("E32-01 Cycle 4: T3 Code Read-Only Observer, Tier-2 Hook Normalizers & Hybrid ACP Registry (ADR-005)", () => {
@@ -878,6 +1259,481 @@ describe("E32-01 Cycle 4: T3 Code Read-Only Observer, Tier-2 Hook Normalizers & 
       const emptyRes = resolveRegistryPayload({ agents: [] }, { probeLocalClis: false })
       expect(emptyRes.entries).toEqual([])
     } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("remediation: observeOpenCodeDb incremental sinceMs preserves Steward binding harness, chases parent/fork ancestors, and skips failed compactions", () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e33-oc-inc-"))
+    try {
+      const repoDir = path.join(tmpDir, "repo")
+      mkdirSync(repoDir, { recursive: true })
+      const { db, dbPath } = makeDbFile(tmpDir)
+      addProject(db, "oc_proj_inc", repoDir)
+      addSession(db, {
+        id: "ses_root_old",
+        project_id: "oc_proj_inc",
+        directory: repoDir,
+        title: "Root Session",
+        time_created: 1_000,
+        time_updated: 1_000,
+      })
+      addSession(db, {
+        id: "ses_fork_src",
+        project_id: "oc_proj_inc",
+        directory: repoDir,
+        title: "Forked Predecessor",
+        time_created: 1_200,
+        time_updated: 1_200,
+      })
+      addSession(db, {
+        id: "ses_child_active",
+        project_id: "oc_proj_inc",
+        parent_id: "ses_root_old",
+        fork_session_id: "ses_fork_src",
+        directory: repoDir,
+        title: "Steward Child Active",
+        model: null,
+        time_created: 2_000,
+        time_updated: 5_000,
+      })
+      // Steward binding row predates sinceMs (time_updated = 2_000 < 4_000)!
+      addStewardKv(db, {
+        logicalKey: "bindings/ses_child_active",
+        time_created: 2_000,
+        time_updated: 2_000,
+        value: {
+          version: 1,
+          harness: "antigravity",
+          childSessionID: "ses_child_active",
+          foreignSessionID: "conv_inc_foreign",
+          turn: 1,
+          phase: "acknowledged",
+          digest: "d_inc",
+          foreignAck: { turn: 1, stopReason: "end_turn" },
+          servingWitness: { model: "gemini-4-neon", observedAt: "2026-12-06T00:00:00Z" },
+        },
+      })
+      addMessage(db, {
+        id: "msg_comp_ok",
+        session_id: "ses_child_active",
+        type: "compaction",
+        seq: 1,
+        time_created: 4_100,
+        data: { status: "completed", summary: "Good compaction" },
+      })
+      addMessage(db, {
+        id: "msg_comp_failed",
+        session_id: "ses_child_active",
+        type: "compaction",
+        seq: 2,
+        time_created: 4_200,
+        data: { status: "failed", summary: "Failed compaction must be skipped" },
+      })
+      addMessage(db, {
+        id: "msg_comp_errored",
+        session_id: "ses_child_active",
+        type: "compaction",
+        seq: 3,
+        time_created: 4_300,
+        data: { error: "context_limit_exceeded", summary: "Errored compaction must be skipped" },
+      })
+      db.close()
+
+      const full = observeOpenCodeDb(dbPath, { canonicalRoot: repoDir, includeRawKv: false })
+      const fullRootId = full.sessionIdToRunId.get("ses_root_old")!
+      const fullForkId = full.sessionIdToRunId.get("ses_fork_src")!
+      const fullChild = full.runs.find((r) => r.native_uri === "opencode://session/ses_child_active")!
+      expect(fullChild.harness).toBe("antigravity")
+      expect(fullChild.run_id.startsWith("run_antigravity_")).toBe(true)
+
+      for (const includeRawKv of [false, true]) {
+        const inc = observeOpenCodeDb(dbPath, {
+          canonicalRoot: repoDir,
+          includeRawKv,
+          sinceMs: 4_000,
+        })
+        const incChild = inc.runs.find((r) => r.native_uri === "opencode://session/ses_child_active")!
+        expect(incChild).toBeDefined()
+        // Same deterministic Steward run_id (never mints duplicate run_opencode_*)
+        expect(incChild.run_id).toBe(fullChild.run_id)
+        expect(incChild.harness).toBe("antigravity")
+        // Ancestor/fork lineage intact
+        expect(incChild.parent_run_id).toBe(fullRootId)
+        expect(incChild.root_run_id).toBe(fullRootId)
+        expect(incChild.supersedes_run_id).toBe(fullForkId)
+        expect(incChild.depth).toBe(1)
+        // Steward binding surfaced even though kv.time_updated < sinceMs
+        expect(inc.stewardBindings.some((b) => b.hostRunId === fullChild.run_id && b.foreignSessionId === "conv_inc_foreign")).toBe(true)
+        // Failed & errored compactions skipped; only the successful compaction creates an epoch
+        expect(inc.compactionEpochs).toHaveLength(1)
+        expect(inc.compactionEpochs[0]?.summary_md).toBe("Good compaction")
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("remediation: loadRegistryCatalog merges local operator quarantine.json over upstream and resolves default registry dir dynamically from HOME", () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e33-reg-local-"))
+    const origHome = process.env.HOME
+    try {
+      const regDir = path.join(tmpDir, ".local/share/opencode/repos/github.com/agentclientprotocol/registry@main")
+      mkdirSync(regDir, { recursive: true })
+      writeFileSync(
+        path.join(regDir, "registry.json"),
+        JSON.stringify({
+          agents: [
+            { id: "vtcode", name: "VTCode", version: "0.1.0", description: "VT", distribution: { npx: { package: "vt" } } },
+            { id: "claude-acp", name: "Claude", version: "0.1.0", description: "Claude", distribution: { npx: { package: "cl" } } },
+            { id: "antigravity-acp", name: "Agy", version: "1.0.0", description: "Agy", distribution: { npx: { package: "ag" } } },
+          ],
+        }),
+      )
+      writeFileSync(
+        path.join(regDir, "quarantine.json"),
+        JSON.stringify({ vtcode: "Upstream broken", "claude-acp": "Upstream pause" }),
+      )
+      const localQuarantinePath = path.join(tmpDir, ".hivemind", "quarantine.json")
+      mkdirSync(path.dirname(localQuarantinePath), { recursive: true })
+      writeFileSync(
+        localQuarantinePath,
+        JSON.stringify({
+          vtcode: "Local operator override",
+          "claude-acp": false,
+          "antigravity-acp": "Operator local quarantine",
+        }),
+      )
+
+      // Dynamically resolves default registryDir from live process.env.HOME without explicit registryDir
+      process.env.HOME = tmpDir
+      const catalog = loadRegistryCatalog({
+        localQuarantinePath,
+        platformTarget: "darwin-aarch64",
+        probeLocalClis: false,
+      })
+      expect(catalog.registryPath).toBe(regDir)
+      expect(catalog.quarantinedCount).toBe(2)
+      expect(catalog.entries.find((e) => e.id === "vtcode")?.quarantine?.reason).toBe("Local operator override")
+      expect(catalog.entries.find((e) => e.id === "claude-acp")?.isQuarantined).toBe(false)
+      expect(catalog.entries.find((e) => e.id === "antigravity-acp")?.quarantine?.reason).toBe("Operator local quarantine")
+    } finally {
+      if (origHome === undefined) delete process.env.HOME
+      else process.env.HOME = origHome
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("PLAN-E33-STAB-01 Unit 1B: Daemon Lock, SSE Backpressure & Hardened Client", () => {
+  test("acquireDaemonLock writes structured pid+ts+nonce, protects fresh startup locks and live unresponsive daemons, and reclaims recycled PIDs safely", async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e33-lock-"))
+    const childProcs: Array<ReturnType<typeof Bun.spawn>> = []
+    try {
+      // 1. Structured lock content: "<pid> <ts> <nonce>\n"
+      const h1 = await acquireDaemonLock(tmpDir)
+      const raw = readFileSync(h1.lockPath, "utf8").trim()
+      const parts = raw.split(/\s+/)
+      expect(parts).toHaveLength(3)
+      expect(Number(parts[0])).toBe(process.pid)
+      expect(Number(parts[1])).toBeGreaterThan(1_700_000_000_000)
+      expect(parts[2]!.length).toBeGreaterThanOrEqual(8)
+      h1.release()
+      expect(existsSync(h1.lockPath)).toBe(false)
+
+      // 2. Fresh startup lock (< 5s, no daemon.json) held by live PID MUST NOT be unlinked
+      const freshProc = Bun.spawn(["sleep", "10"], { stdout: "ignore", stderr: "ignore" })
+      childProcs.push(freshProc)
+      const lockPath = path.join(tmpDir, "daemon.lock")
+      const freshLockContent = `${freshProc.pid} ${Date.now()} noncefresh1\n`
+      writeFileSync(lockPath, freshLockContent, { mode: 0o600 })
+      await expect(acquireDaemonLock(tmpDir)).rejects.toThrow(StoreLockError)
+      expect(existsSync(lockPath)).toBe(true)
+      expect(readFileSync(lockPath, "utf8")).toBe(freshLockContent)
+
+      // 3. Stale lock (> 5s) whose PID belongs to an unrelated process (recycled PID) IS reclaimed
+      const staleRecycled = `${freshProc.pid} ${Date.now() - 20_000} noncerecycled\n`
+      writeFileSync(lockPath, staleRecycled, { mode: 0o600 })
+      const h2 = await acquireDaemonLock(tmpDir)
+      expect(readFileSync(lockPath, "utf8").startsWith(`${process.pid} `)).toBe(true)
+      h2.release()
+
+      // 4. Live unresponsive Hivemind daemon process MUST NOT have its lock unlinked
+      const fakeDaemonProc = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 10_000)", "hivemind", "daemon"], {
+        stdout: "ignore",
+        stderr: "ignore",
+      })
+      childProcs.push(fakeDaemonProc)
+      const liveDaemonLock = `${fakeDaemonProc.pid} ${Date.now() - 20_000} noncedaemon\n`
+      writeFileSync(lockPath, liveDaemonLock, { mode: 0o600 })
+      writeFileSync(
+        path.join(tmpDir, "daemon.json"),
+        JSON.stringify({
+          pid: fakeDaemonProc.pid,
+          host: "127.0.0.1",
+          port: 1,
+          token_file: path.join(tmpDir, "token"),
+          version: "0.2.0",
+          started_at: Date.now() - 20_000,
+        }),
+        { mode: 0o600 },
+      )
+      await expect(acquireDaemonLock(tmpDir)).rejects.toThrow(/unresponsive/i)
+      expect(existsSync(lockPath)).toBe(true)
+      expect(readFileSync(lockPath, "utf8")).toBe(liveDaemonLock)
+    } finally {
+      for (const p of childProcs) {
+        try {
+          p.kill("SIGKILL")
+        } catch {
+          // intentional: best-effort cleanup of test sleep process
+        }
+      }
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("SseBroker enforces ReadableStream desiredSize backpressure via CountQueuingStrategy + pull() and emits reachable event: resync on overflow", async () => {
+    const broker = new SseBroker({ maxQueueSize: 3, heartbeatMs: 60_000 })
+    try {
+      const response = broker.subscribe()
+      expect(broker.subscriberCount()).toBe(1)
+
+      // Publish 12 events BEFORE consumer reads: fills highWaterMark (4), then overflows maxQueueSize (3)
+      for (let i = 1; i <= 12; i += 1) {
+        broker.publish("hubUpdated", { seq: i })
+      }
+
+      const reader = response.body!.getReader()
+      const decoder = new TextDecoder()
+      let received = ""
+      while (!received.includes('"seq":12')) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value) received += decoder.decode(value, { stream: true })
+      }
+      await reader.cancel()
+
+      expect(received).toContain("event: resync")
+      expect(received).toContain('"reason":"queue_overflow"')
+      expect(received).toContain('"seq":10')
+      expect(received).toContain('"seq":11')
+      expect(received).toContain('"seq":12')
+    } finally {
+      broker.closeAll()
+    }
+  })
+
+  test("daemon client fast-fails auto-start on spawn error/non-zero exit and enforces timeoutMs + AbortSignal in postMcpRpc and fetchDaemonApi", async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e33-client-"))
+    let slowServer: ReturnType<typeof Bun.serve> | null = null
+    try {
+      // 1. Fast-fail on spawn ENOENT (< 800ms instead of 5000ms timeout)
+      const t0 = performance.now()
+      await expect(
+        ensureDaemonRunning({
+          homeDir: tmpDir,
+          spawnCommand: ["/nonexistent/hivemind-missing-bin-xyz"],
+          startTimeoutMs: 4_000,
+        }),
+      ).rejects.toThrow()
+      expect(performance.now() - t0).toBeLessThan(1_500)
+
+      // 2. Fast-fail on immediate non-zero exit (< 800ms instead of 5000ms timeout)
+      const t1 = performance.now()
+      await expect(
+        ensureDaemonRunning({
+          homeDir: tmpDir,
+          spawnCommand: [process.execPath, "-e", "process.exit(3)"],
+          startTimeoutMs: 4_000,
+        }),
+      ).rejects.toThrow(/exit=3|failed to start/i)
+      expect(performance.now() - t1).toBeLessThan(1_500)
+
+      // 3. Enforce timeoutMs & external AbortSignal on postMcpRpc (listMcpTools/callMcpTool) and fetchDaemonApi
+      let mcpHitCount = 0
+      slowServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(req) {
+          const url = new URL(req.url)
+          if (url.pathname === "/health") {
+            return Response.json({ ok: true, pid: process.pid, version: "0.2.0", projects: 0, uptime_ms: 1 })
+          }
+          if (url.pathname === "/mcp" || url.pathname === "/api/slow") {
+            mcpHitCount += 1
+            await Bun.sleep(1_500)
+            return Response.json({ ok: true })
+          }
+          return new Response("not found", { status: 404 })
+        },
+      })
+
+      const tokenPath = path.join(tmpDir, "token")
+      writeFileSync(tokenPath, "test-token-123\n", { mode: 0o600 })
+      writeFileSync(
+        path.join(tmpDir, "daemon.json"),
+        JSON.stringify({
+          pid: process.pid,
+          host: "127.0.0.1",
+          port: slowServer.port,
+          token_file: tokenPath,
+          version: "0.2.0",
+          started_at: Date.now(),
+        }),
+        { mode: 0o600 },
+      )
+
+      const tMcp = performance.now()
+      await expect(callMcpTool("hivemind_orient", { repo: tmpDir }, { homeDir: tmpDir, timeoutMs: 80 })).rejects.toThrow()
+      expect(performance.now() - tMcp).toBeLessThan(800)
+
+      const tApi = performance.now()
+      await expect(fetchDaemonApi("/api/slow", { homeDir: tmpDir, timeoutMs: 80 })).rejects.toThrow()
+      expect(performance.now() - tApi).toBeLessThan(800)
+
+      // Pre-aborted external AbortSignal rejects immediately without retrying
+      const beforeAbortHits = mcpHitCount
+      const abortCtrl = new AbortController()
+      abortCtrl.abort(new Error("caller-cancelled"))
+      await expect(listMcpTools({ homeDir: tmpDir, signal: abortCtrl.signal })).rejects.toThrow()
+      expect(mcpHitCount - beforeAbortHits).toBeLessThanOrEqual(1)
+    } finally {
+      slowServer?.stop(true)
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("remediation: acquireDaemonLock prevents split-brain when lock is missing, protects fresh empty lock, subscribeDaemonEvents cancels reconnect sleep immediately, and SseBroker detaches abort listeners", async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e33-lock-rem-"))
+    let liveHealthServer: ReturnType<typeof Bun.serve> | null = null
+    try {
+      // 1. Split-brain check: live healthy daemon.json exists even though daemon.lock is missing -> must throw StoreLockError
+      liveHealthServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req) {
+          if (new URL(req.url).pathname === "/health") {
+            return Response.json({ ok: true, pid: process.pid, version: "0.2.0", projects: 0, uptime_ms: 10 })
+          }
+          return new Response("not found", { status: 404 })
+        },
+      })
+      writeFileSync(
+        path.join(tmpDir, "daemon.json"),
+        JSON.stringify({
+          pid: process.pid,
+          host: "127.0.0.1",
+          port: liveHealthServer.port,
+          token_file: path.join(tmpDir, "token"),
+          version: "0.2.0",
+          started_at: Date.now(),
+        }),
+        { mode: 0o600 },
+      )
+      await expect(acquireDaemonLock(tmpDir)).rejects.toThrow(StoreLockError)
+      expect(existsSync(path.join(tmpDir, "daemon.lock"))).toBe(false)
+
+      // 2. Fresh empty/corrupt daemon.lock (< STARTUP_LOCK_GRACE_MS) must NOT be unlinked
+      rmSync(path.join(tmpDir, "daemon.json"), { force: true })
+      const lockPath = path.join(tmpDir, "daemon.lock")
+      writeFileSync(lockPath, "", { mode: 0o600 })
+      await expect(acquireDaemonLock(tmpDir)).rejects.toThrow(StoreLockError)
+      expect(existsSync(lockPath)).toBe(true)
+
+      // 3. Old empty/corrupt daemon.lock (>= STARTUP_LOCK_GRACE_MS) IS reclaimed cleanly with 0 leftover tmp files
+      const oldSec = Math.floor((Date.now() - 20_000) / 1000)
+      utimesSync(lockPath, oldSec, oldSec)
+      const h = await acquireDaemonLock(tmpDir)
+      expect(readdirSync(tmpDir).some((f) => f.includes(".daemon.lock.tmp-"))).toBe(false)
+      h.release()
+
+      // 4. subscribeDaemonEvents close() interrupts reconnect sleep immediately (< 300ms instead of 5000ms)
+      const statuses: string[] = []
+      let closedAt = 0
+      const emptyHome = path.join(tmpDir, "no-daemon-home")
+      mkdirSync(emptyHome, { recursive: true })
+      const closedPromise = new Promise<void>((resolve) => {
+        const sub = subscribeDaemonEvents({
+          homeDir: emptyHome,
+          reconnectDelayMs: 5_000,
+          onStatusChange(status) {
+            statuses.push(status)
+            if (status === "reconnecting") {
+              setTimeout(() => {
+                closedAt = performance.now()
+                sub.close()
+              }, 30)
+            } else if (status === "closed") {
+              resolve()
+            }
+          },
+        })
+      })
+      await Promise.race([
+        closedPromise,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("subscribeDaemonEvents.close() hung during reconnect sleep")), 1_000),
+        ),
+      ])
+      expect(statuses).toContain("closed")
+      expect(performance.now() - closedAt).toBeLessThan(500)
+
+      // 5. SseBroker removes abort event listener on stream cancel
+      const broker = new SseBroker({ heartbeatMs: 60_000 })
+      let removedCount = 0
+      const ac = new AbortController()
+      const origRemove = ac.signal.removeEventListener.bind(ac.signal)
+      ac.signal.removeEventListener = ((...args: Parameters<AbortSignal["removeEventListener"]>) => {
+        if (args[0] === "abort") removedCount += 1
+        return origRemove(...args)
+      }) as AbortSignal["removeEventListener"]
+      const res = broker.subscribe(ac.signal)
+      await res.body!.cancel()
+      expect(removedCount).toBe(1)
+      broker.closeAll()
+
+      // 6. Compiled-Bun opencode process.execPath never spawns `opencode run ...`; relative PATH & dir candidates rejected
+      const fakeHostDir = path.join(tmpDir, "fake-host")
+      mkdirSync(path.join(fakeHostDir, "dir-collision", "hivemind"), { recursive: true })
+      mkdirSync(path.join(fakeHostDir, "dir-collision", "bun"), { recursive: true })
+      const fakeOpencodeBin = path.join(fakeHostDir, "opencode")
+      writeFileSync(fakeOpencodeBin, "#!/bin/sh\n", { mode: 0o755 })
+      const spoofedBunLink = path.join(fakeHostDir, "bun")
+      symlinkSync(fakeOpencodeBin, spoofedBunLink)
+
+      expect(isBunBinaryPath(process.execPath)).toBe(true)
+      expect(isBunBinaryPath(fakeOpencodeBin)).toBe(false)
+      expect(isBunBinaryPath(spoofedBunLink)).toBe(false)
+      expect(isBunBinaryPath(path.join(fakeHostDir, "dir-collision", "bun"))).toBe(false)
+
+      const realBinDir = path.join(fakeHostDir, "real-bin")
+      mkdirSync(realBinDir, { recursive: true })
+      const fakeHivemindTs = path.join(realBinDir, "hivemind.ts")
+      writeFileSync(fakeHivemindTs, "#!/usr/bin/env bun\n", { mode: 0o755 })
+      const fakeHivemindLink = path.join(realBinDir, "hivemind")
+      symlinkSync(fakeHivemindTs, fakeHivemindLink)
+
+      const resolvedWithCompiledHost = resolveAutoStartCommand(tmpDir, {
+        execPath: fakeOpencodeBin,
+        metaDir: "/nonexistent/bundled-dist",
+        hivemindBinEnv: "",
+        rawPath: [
+          ".",
+          "relative/bin",
+          path.join(fakeHostDir, "dir-collision"),
+          realBinDir,
+        ].join(path.delimiter),
+        includeTrustedDirs: false,
+      })
+      // Must NOT spawn fakeOpencodeBin or dir-collision/hivemind!
+      expect(resolvedWithCompiledHost.cmd).not.toBe(fakeOpencodeBin)
+      expect(resolvedWithCompiledHost.cmd).toBe(realpathSync(fakeHivemindTs))
+      expect(resolvedWithCompiledHost.args).toEqual(["daemon", "start", "--home", tmpDir])
+      expect(resolvedWithCompiledHost.envPath.split(path.delimiter)).not.toContain(".")
+      expect(resolvedWithCompiledHost.envPath.split(path.delimiter)).not.toContain("relative/bin")
+    } finally {
+      liveHealthServer?.stop(true)
       rmSync(tmpDir, { recursive: true, force: true })
     }
   })

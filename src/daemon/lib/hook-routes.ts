@@ -1,11 +1,36 @@
 import { existsSync } from "node:fs"
 import path from "node:path"
 import { inspectRepositoryGitIdentity, runStageADeterministicScan } from "../../git-intel/index.ts"
-import { normalizeTier2HookPayload, type Tier2HookHarness } from "../../observers/index.ts"
+import {
+  OPAQUE_HOOK_METADATA_KEYS,
+  assertExternalPayloadAllowed,
+  isPlainRecord,
+  normalizeTier2HookPayload,
+  type Tier2HookHarness,
+} from "../../observers/index.ts"
 import { runImmediate, upsertWorkingTreeDelta } from "../../store/index.ts"
 import { jsonResponse } from "./auth.ts"
 import { persistObservedBundles } from "./poller.ts"
 import { readBoundedBodyText, type DaemonRouterContext } from "./project-routes.ts"
+
+function isPlausibleHookPayloadForAutoInit(harness: Tier2HookHarness, payload: unknown): boolean {
+  const rawList = Array.isArray(payload)
+    ? payload
+    : isPlainRecord(payload) && Array.isArray(payload.events)
+      ? payload.events
+      : isPlainRecord(payload) && Array.isArray(payload.frames)
+        ? payload.frames
+        : [payload]
+  if (rawList.length === 0 || !rawList.every(isPlainRecord)) return false
+  for (let i = 0; i < rawList.length; i += 1) {
+    const rec = rawList[i]!
+    assertExternalPayloadAllowed(rec, { opaqueKeys: OPAQUE_HOOK_METADATA_KEYS, keyPath: `${harness}.payload[${i}]` })
+    const hasEvent =
+      typeof rec.hook_event_name === "string" || typeof rec.method === "string" || typeof rec.frameKind === "string"
+    if (!hasEvent) return false
+  }
+  return true
+}
 
 export async function handlePostHook(
   ctx: DaemonRouterContext,
@@ -51,6 +76,7 @@ export async function handlePostHook(
 
   let projectRoot = candidateRoot ? path.resolve(candidateRoot) : ""
   let projectId: string | undefined
+  let headSha: string | null = null
   let worktreeId: string | null = null
 
   if (projectRoot && existsSync(projectRoot)) {
@@ -58,34 +84,41 @@ export async function handlePostHook(
       const identity = inspectRepositoryGitIdentity(projectRoot)
       projectRoot = identity.canonicalRoot
       projectId = identity.projectId
+      headSha = identity.headSha
     } catch {
       // intentional: non-git cwd may still normalize against fallback project
     }
   }
 
   if (!projectRoot) {
-    const firstProj = ctx.db.query("SELECT project_id, canonical_root FROM project ORDER BY updated_at DESC LIMIT 1").get() as {
-      project_id: string
-      canonical_root: string
-    } | null
+    const firstProj = ctx.db
+      .query("SELECT project_id, canonical_root, last_head_sha FROM project ORDER BY updated_at DESC LIMIT 1")
+      .get() as { project_id: string; canonical_root: string; last_head_sha: string | null } | null
     if (firstProj) {
       projectRoot = firstProj.canonical_root
       projectId = firstProj.project_id
+      headSha = firstProj.last_head_sha
     }
   }
 
-  const normalized = normalizeTier2HookPayload(harness, payload, {
-    projectRoot: projectRoot || "/",
-    projectId,
-    worktreeId,
-  })
-
   if (projectId && projectRoot && existsSync(projectRoot)) {
     const existingProj = ctx.db.query("SELECT project_id FROM project WHERE project_id = ?").get(projectId)
-    if (!existingProj) {
+    if (!existingProj && isPlausibleHookPayloadForAutoInit(harness, payload)) {
       try {
         await ctx.runSerialWrite(() => {
-          runStageADeterministicScan({ repoRoot: projectRoot, db: ctx.db, computeAsyncPatchIds: false })
+          const scan = runStageADeterministicScan({
+            repoRoot: projectRoot,
+            db: ctx.db,
+            computeAsyncPatchIds: true,
+            scheduleAsyncWrite: (fn) =>
+              ctx.runSerialWrite(() => {
+                if (ctx.isStopping?.()) return
+                fn()
+              }),
+          })
+          if (scan.pendingPatchIdPromise) {
+            ctx.trackBackgroundTask?.(scan.pendingPatchIdPromise)
+          }
           ctx.poller.ensureWatched(projectRoot)
         })
       } catch {
@@ -98,15 +131,19 @@ export async function handlePostHook(
     worktreeId = wtRow?.worktree_id ?? null
   }
 
-  const withWorktree = worktreeId
-    ? normalizeTier2HookPayload(harness, payload, { projectRoot, projectId, worktreeId }).bundle
-    : normalized.bundle
+  const normalized = normalizeTier2HookPayload(harness, payload, {
+    projectRoot: projectRoot || "/",
+    projectId,
+    worktreeId,
+    headSha,
+  })
+  const bundle = normalized.bundle
 
   const runsPersisted = await ctx.runSerialWrite(() => {
-    const count = persistObservedBundles(ctx.db, [withWorktree])
-    if (worktreeId && withWorktree.deltas.length > 0) {
+    const count = persistObservedBundles(ctx.db, [bundle])
+    if (worktreeId && bundle.deltas.length > 0) {
       runImmediate(ctx.db, () => {
-        for (const d of withWorktree.deltas) {
+        for (const d of bundle.deltas) {
           upsertWorkingTreeDelta(ctx.db, d)
         }
       })
@@ -119,7 +156,7 @@ export async function handlePostHook(
     kind: "hook",
     harness,
     runsUpdated: runsPersisted,
-    deltasUpdated: withWorktree.deltas.length,
+    deltasUpdated: bundle.deltas.length,
   })
 
   return jsonResponse(200, {
@@ -127,6 +164,6 @@ export async function handlePostHook(
     harness,
     project_id: projectId ?? null,
     runs_updated: runsPersisted,
-    deltas_updated: withWorktree.deltas.length,
+    deltas_updated: bundle.deltas.length,
   })
 }

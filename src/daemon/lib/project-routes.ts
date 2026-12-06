@@ -1,24 +1,18 @@
 import type { Database } from "bun:sqlite"
-import { existsSync, readFileSync } from "node:fs"
-import { homedir } from "node:os"
-import path from "node:path"
+import { existsSync } from "node:fs"
 import {
   ValidationError,
   buildHandoffPacket,
   evaluateAutoSplit,
-  evaluateStalenessVerdict,
   formatFreshnessPillHuman,
   formatReceiptBadgeHuman,
-  mintReceiptId,
   mintRunId,
-  normalizeErrorSignature,
-  normalizeRepoPath,
   verifyCloseoutReceipts,
   type AutoSplitInput,
   type CompactionEpochRecord,
   type ExecutionRunRecord,
   type ProjectRecord,
-  type ReceiptOutcome,
+  type StalenessVerdict,
   type VerificationReceiptRecord,
 } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
@@ -27,25 +21,33 @@ import {
   computeDirtyTreeDigest,
   inspectRepositoryGitIdentity,
   runStageADeterministicScan,
+  validateAndIngestStageBMap,
 } from "../../git-intel/index.ts"
-import {
-  loadRegistryCatalog,
-} from "../../observers/index.ts"
 import {
   runImmediate,
   upsertExecutionRun,
-  upsertVerificationReceipt,
 } from "../../store/index.ts"
-import { queryHubSnapshot } from "../../store/readonly.ts"
+import {
+  evaluateProjectRunsStaleness,
+  queryHubSnapshot,
+} from "../../store/readonly.ts"
 import { jsonResponse } from "./auth.ts"
 import {
   invalidateStaleReceiptsInTx,
   refreshProjectViewsFromDb,
 } from "./poller.ts"
-import { synthesizePatternFromChainInTx, type McpToolContext } from "./record-ops.ts"
+import type { McpToolContext } from "./record-ops.ts"
+import { inspectSetupReadiness } from "./setup-readiness.ts"
 
 const MAX_HTTP_BODY_BYTES = 1024 * 1024 // 1 MiB
 const UNBORN_SHA = "0".repeat(40)
+
+const STALENESS_RANK: Readonly<Record<StalenessVerdict, number>> = {
+  VALID: 1,
+  BEHIND_CLEAN: 2,
+  PARTIAL_DRIFT: 3,
+  SUPERSEDED: 4,
+}
 
 export interface DaemonRouterContext extends McpToolContext {
   readonly token: string
@@ -96,7 +98,7 @@ export async function readBoundedBodyText(req: Request): Promise<string> {
   return new TextDecoder().decode(combined)
 }
 
-async function readBoundedJsonObject(req: Request): Promise<Record<string, unknown>> {
+export async function readBoundedJsonObject(req: Request): Promise<Record<string, unknown>> {
   const raw = await readBoundedBodyText(req)
   if (!raw.trim()) return {}
   let parsed: unknown
@@ -111,7 +113,7 @@ async function readBoundedJsonObject(req: Request): Promise<Record<string, unkno
   return parsed as Record<string, unknown>
 }
 
-function safeParseStringArray(raw: string): string[] {
+export function safeParseStringArray(raw: string): string[] {
   try {
     const parsed = JSON.parse(raw)
     return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : []
@@ -129,81 +131,32 @@ export function resolveProjectByIdOrThrow(db: Database, projectId: string): Proj
   return row
 }
 
-export function inspectSetupReadiness(db: Database, ctx: DaemonRouterContext): Record<string, unknown> {
-  const userHome = process.env.HOME?.trim() || homedir()
-  const configChecks = [
-    { harness: "opencode", path: path.join(userHome, ".config", "opencode", "opencode.json") },
-    { harness: "antigravity", path: path.join(userHome, ".gemini", "config", "mcp_config.json") },
-    { harness: "cursor", path: path.join(userHome, ".cursor", "mcp.json") },
-    { harness: "claude", path: path.join(userHome, ".claude", "settings.json") },
-    { harness: "codex", path: path.join(userHome, ".codex", "config.toml") },
-  ].map((entry) => {
-    const exists = existsSync(entry.path)
-    let wired = false
-    if (exists) {
-      try {
-        wired = /hivemind/i.test(readFileSync(entry.path, "utf8"))
-      } catch {
-        // intentional: unreadable host config file reports wired=false cleanly
-      }
+function worstVerdictFromMap(verdicts: Iterable<{ readonly verdict: StalenessVerdict }>): StalenessVerdict | null {
+  let worst: StalenessVerdict | null = null
+  let worstRank = 0
+  for (const item of verdicts) {
+    const rank = STALENESS_RANK[item.verdict]
+    if (rank > worstRank) {
+      worstRank = rank
+      worst = item.verdict
     }
-    return { harness: entry.harness, config_path: entry.path, exists, wired }
-  })
-
-  let acpRegistry: {
-    available: boolean
-    entry_count: number
-    quarantined_count: number
-    v1_verified_count: number
-    entries: unknown[]
-  } = {
-    available: false,
-    entry_count: 0,
-    quarantined_count: 0,
-    v1_verified_count: 0,
-    entries: [],
   }
-  try {
-    const catalog = loadRegistryCatalog({ probeLocalClis: true })
-    acpRegistry = {
-      available: true,
-      entry_count: catalog.entries.length,
-      quarantined_count: catalog.quarantinedCount,
-      v1_verified_count: catalog.v1VerifiedCount,
-      entries: catalog.entries.slice(0, 30),
-    }
-  } catch {
-    // intentional: missing local ACP registry checkout reports unavailable without failing setup
-  }
-
-  const projectsCount = Number(
-    (db.query("SELECT COUNT(*) AS cnt FROM project").get() as { cnt?: number } | null)?.cnt ?? 0,
-  )
-
-  return {
-    ok: true,
-    daemon: {
-      ok: true,
-      pid: process.pid,
-      host: "127.0.0.1",
-      port: ctx.getPort(),
-      uptime_ms: Math.max(0, Date.now() - ctx.startedAt),
-      db_path: path.join(ctx.homeDir, "control-plane.sqlite"),
-    },
-    projects_count: projectsCount,
-    harnesses: configChecks,
-    acp_registry: acpRegistry,
-  }
+  return worst
 }
 
-export function buildProjectsSummary(db: Database): Array<Record<string, unknown>> {
+export async function buildProjectsSummary(db: Database): Promise<Array<Record<string, unknown>>> {
   const projects = db.query("SELECT * FROM project ORDER BY updated_at DESC").all() as ProjectRecord[]
-  return projects.map((proj) => {
+  const summaries: Array<Record<string, unknown>> = []
+
+  for (const proj of projects) {
     const activeRunsCount = Number(
       (
         db
           .query(
-            "SELECT COUNT(*) AS cnt FROM execution_run WHERE project_id = ? AND status IN ('running', 'waiting_human', 'compacting')",
+            `SELECT COUNT(*) AS cnt FROM execution_run
+             WHERE project_id = ?
+               AND status IN ('running', 'waiting_human', 'compacting')
+               AND NOT EXISTS (SELECT 1 FROM foreign_run_link fl WHERE fl.foreign_run_id = execution_run.run_id)`,
           )
           .get(proj.project_id) as { cnt?: number } | null
       )?.cnt ?? 0,
@@ -218,21 +171,69 @@ export function buildProjectsSummary(db: Database): Array<Record<string, unknown
       .query("SELECT * FROM verification_receipt WHERE project_id = ? ORDER BY executed_at DESC LIMIT 1")
       .get(proj.project_id) as VerificationReceiptRecord | null
 
-    return {
+    const visibleRuns = db
+      .query(
+        `SELECT * FROM execution_run
+         WHERE project_id = ?
+           AND NOT EXISTS (SELECT 1 FROM foreign_run_link fl WHERE fl.foreign_run_id = execution_run.run_id)
+         ORDER BY last_active_at DESC LIMIT 40`,
+      )
+      .all(proj.project_id) as ExecutionRunRecord[]
+
+    let liveHead = proj.last_head_sha
+    let effectiveReceipt: VerificationReceiptRecord | null = latestReceipt
+
+    if (
+      latestReceipt &&
+      latestReceipt.is_stale === 0 &&
+      latestReceipt.exit_code === 0 &&
+      latestReceipt.outcome === "pass"
+    ) {
+      let drifted = Boolean(liveHead && latestReceipt.git_head_sha !== liveHead)
+      if (!drifted && existsSync(proj.canonical_root)) {
+        try {
+          const liveDigest = await computeDirtyTreeDigest(proj.canonical_root, { includeUntracked: true })
+          if (liveDigest.headSha) liveHead = liveDigest.headSha
+          if (
+            (liveDigest.headSha && latestReceipt.git_head_sha !== liveDigest.headSha) ||
+            liveDigest.dirtyTreeDigest !== latestReceipt.dirty_tree_digest
+          ) {
+            drifted = true
+          }
+        } catch {
+          // intentional: unreadable repo checkout falls back to stored receipt state
+        }
+      }
+      if (drifted) {
+        effectiveReceipt = { ...latestReceipt, is_stale: 1 }
+      }
+    }
+
+    const stalenessByRun = evaluateProjectRunsStaleness(db, {
+      projectId: proj.project_id,
+      currentHeadSha: liveHead,
+      runs: visibleRuns,
+    })
+    const worstStalenessVerdict = worstVerdictFromMap(stalenessByRun.values())
+
+    summaries.push({
       project_id: proj.project_id,
       name: proj.name,
       canonical_root: proj.canonical_root,
       default_branch: proj.default_branch,
-      head_sha: proj.last_head_sha,
+      head_sha: liveHead,
       init_stage: proj.init_stage,
       active_runs_count: activeRunsCount,
       material_dirty_count: Number(deltaAgg?.material ?? 0),
       noise_dirty_count: Number(deltaAgg?.noise ?? 0),
-      latest_receipt: latestReceipt,
-      receipt_badge: formatReceiptBadgeHuman(latestReceipt),
+      latest_receipt: effectiveReceipt,
+      receipt_badge: formatReceiptBadgeHuman(effectiveReceipt),
+      worst_staleness_verdict: worstStalenessVerdict,
       updated_at: proj.updated_at,
-    }
-  })
+    })
+  }
+
+  return summaries
 }
 
 export async function handleGetHub(ctx: DaemonRouterContext, projectId: string): Promise<Response> {
@@ -254,38 +255,15 @@ export async function handleGetHub(ctx: DaemonRouterContext, projectId: string):
 
   const materialDeltas = snap.deltas.filter((d) => d.materiality === "material")
   const noiseDeltas = snap.deltas.filter((d) => d.materiality !== "material")
-  const externallyChanged = materialDeltas.map((d) => d.rel_path)
 
-  const deduplicatedRuns = snap.runs
-    .filter((r) => !linkedForeignIds.has(r.run_id))
-    .sort((a, b) => b.last_active_at - a.last_active_at)
-    .map((r) => {
-      const epoch = epochs.find((e) => e.run_id === r.run_id)
-      const touched = epoch ? safeParseStringArray(epoch.touched_paths_json) : []
-      const staleness = evaluateStalenessVerdict({
-        anchorHeadSha: r.last_head_sha,
-        currentHeadSha: project.last_head_sha,
-        touchedPaths: touched,
-        externallyChangedPaths: externallyChanged,
-        superseded: r.status === "stale_snapshot",
-      })
-      const links = (foreignByHost.get(r.run_id) ?? []).map((fl) => ({
-        ...fl,
-        foreign_run: runById.get(fl.foreign_run_id) ?? null,
-      }))
-      return {
-        ...r,
-        foreign_links: links,
-        staleness,
-        freshness_pill: formatFreshnessPillHuman(staleness.verdict),
-      }
-    })
-
-  const latestReceipt = snap.receipts[0] ?? null
+  let liveHead = project.last_head_sha
+  let liveDirtyDigest: string | undefined
   let closeoutGate: ReturnType<typeof verifyCloseoutReceipts> | null = null
   if (existsSync(project.canonical_root)) {
     try {
-      const liveDigest = await computeDirtyTreeDigest(project.canonical_root)
+      const liveDigest = await computeDirtyTreeDigest(project.canonical_root, { includeUntracked: true })
+      if (liveDigest.headSha) liveHead = liveDigest.headSha
+      liveDirtyDigest = liveDigest.dirtyTreeDigest
       const coveredKeys = snap.receipts.flatMap((r) => {
         try {
           return Object.keys(JSON.parse(r.covered_paths_sha256_json) as Record<string, string>)
@@ -297,12 +275,67 @@ export async function handleGetHub(ctx: DaemonRouterContext, projectId: string):
       const liveCovered = computeCoveredPathsSha256(project.canonical_root, coveredKeys)
       closeoutGate = verifyCloseoutReceipts({
         receipts: snap.receipts,
-        liveHeadSha: liveDigest.headSha ?? project.last_head_sha ?? UNBORN_SHA,
+        liveHeadSha: liveHead ?? UNBORN_SHA,
         liveDirtyDigest: liveDigest.dirtyTreeDigest,
         liveCoveredPathsSha256: liveCovered,
       })
     } catch {
       // intentional: unreachable repo checkout skips live closeout digest computation
+    }
+  }
+
+  const visibleRuns = snap.runs
+    .filter((r) => !linkedForeignIds.has(r.run_id))
+    .sort((a, b) => b.last_active_at - a.last_active_at)
+
+  const stalenessMap = evaluateProjectRunsStaleness(ctx.db, {
+    projectId: project.project_id,
+    currentHeadSha: liveHead,
+    runs: visibleRuns,
+    epochs,
+    deltas: snap.deltas,
+  })
+
+  const deduplicatedRuns = visibleRuns.map((r) => {
+    const staleness = stalenessMap.get(r.run_id)!
+    const links = (foreignByHost.get(r.run_id) ?? []).map((fl) => ({
+      ...fl,
+      foreign_run: runById.get(fl.foreign_run_id) ?? null,
+    }))
+    return {
+      ...r,
+      foreign_links: links,
+      staleness,
+      staleness_verdict: staleness.verdict,
+      newer_commits: staleness.newerCommits,
+      stale_reason: staleness.reason,
+      freshness_pill: formatFreshnessPillHuman(staleness.verdict),
+    }
+  })
+
+  const rawLatestReceipt = snap.receipts[0] ?? null
+  let effectiveLatestReceipt: VerificationReceiptRecord | null = rawLatestReceipt
+  if (closeoutGate && !closeoutGate.verified && rawLatestReceipt) {
+    effectiveLatestReceipt = { ...rawLatestReceipt, is_stale: 1 }
+    if (rawLatestReceipt.is_stale === 0 && liveHead) {
+      const targetHead = liveHead
+      const targetDigest = liveDirtyDigest
+      void ctx
+        .runSerialWrite(() => {
+          if (ctx.isStopping?.()) return
+          runImmediate(ctx.db, () => {
+            invalidateStaleReceiptsInTx(
+              ctx.db,
+              project.canonical_root,
+              project.project_id,
+              targetHead,
+              targetDigest,
+            )
+          })
+        })
+        .catch(() => {
+          // intentional: best-effort background invalidation of stale receipt
+        })
     }
   }
 
@@ -319,8 +352,8 @@ export async function handleGetHub(ctx: DaemonRouterContext, projectId: string):
     material_deltas: materialDeltas,
     noise_deltas: noiseDeltas,
     receipts: snap.receipts,
-    latest_receipt: latestReceipt,
-    receipt_badge: formatReceiptBadgeHuman(latestReceipt),
+    latest_receipt: effectiveLatestReceipt,
+    receipt_badge: formatReceiptBadgeHuman(effectiveLatestReceipt),
     closeout_gate: closeoutGate,
     patterns: snap.patterns,
     notes: snap.notes,
@@ -356,8 +389,16 @@ export async function handlePostInit(
     const res = runStageADeterministicScan({
       repoRoot: identity.canonicalRoot,
       db: ctx.db,
-      computeAsyncPatchIds: false,
+      computeAsyncPatchIds: true,
+      scheduleAsyncWrite: (fn) =>
+        ctx.runSerialWrite(() => {
+          if (ctx.isStopping?.()) return
+          fn()
+        }),
     })
+    if (res.pendingPatchIdPromise) {
+      ctx.trackBackgroundTask?.(res.pendingPatchIdPromise)
+    }
     refreshProjectViewsFromDb(ctx.db, ctx.homeDir, res.project.project_id, identity.canonicalRoot, portable)
     ctx.poller.ensureWatched(identity.canonicalRoot)
     return res
@@ -366,7 +407,7 @@ export async function handlePostInit(
   ctx.sse.publish("hubUpdated", {
     projectId: scan.project.project_id,
     kind: "init",
-    stage: "A_deterministic",
+    stage: scan.project.init_stage,
   })
 
   return jsonResponse(200, {
@@ -385,190 +426,54 @@ export async function handlePostInit(
   })
 }
 
-export async function handlePostRun(
+export async function handlePostIngestMap(
   ctx: DaemonRouterContext,
-  projectId: string,
+  projectIdParam: string,
   req: Request,
 ): Promise<Response> {
-  const project = resolveProjectByIdOrThrow(ctx.db, projectId)
   const body = await readBoundedJsonObject(req)
-  const actionKind = body.actionKind === "audit" ? "audit" : "test"
-
-  if (actionKind === "audit") {
-    return jsonResponse(200, {
-      ok: true,
-      actionKind: "audit",
-      project_id: project.project_id,
-      receipt: null,
+  const existing = ctx.db.query("SELECT * FROM project WHERE project_id = ?").get(projectIdParam) as ProjectRecord | null
+  const rawRepo =
+    (typeof body.canonical_root === "string" && body.canonical_root.trim()) ||
+    (typeof body.repo_path === "string" && body.repo_path.trim()) ||
+    (typeof body.repo === "string" && body.repo.trim()) ||
+    existing?.canonical_root ||
+    ""
+  if (!rawRepo) {
+    return jsonResponse(404, {
+      ok: false,
+      error: { code: "PROJECT_NOT_FOUND", message: `Unknown project "${projectIdParam}" and no repo supplied` },
     })
   }
 
-  let command = typeof body.command === "string" ? body.command.trim() : ""
-  if (!command) {
-    const mods = ctx.db
-      .query("SELECT test_commands_json FROM module_node WHERE project_id = ?")
-      .all(project.project_id) as Array<{ test_commands_json: string }>
-    for (const m of mods) {
-      const cmds = safeParseStringArray(m.test_commands_json)
-      if (cmds.length > 0) {
-        command = cmds[0]!
-        break
-      }
-    }
-  }
-  if (!command) {
-    throw new ValidationError("No test command provided or discovered on module_node", "command")
-  }
+  const identity = inspectRepositoryGitIdentity(rawRepo)
+  const mapPayload = body.map !== undefined ? body.map : body
+  const portable = body.portable === true
 
-  const workUnitId = typeof body.work_unit_id === "string" && body.work_unit_id.trim() ? body.work_unit_id.trim() : null
-  const runId = typeof body.run_id === "string" && body.run_id.trim() ? body.run_id.trim() : null
-  const coveredRaw = Array.isArray(body.covered_paths) ? body.covered_paths.map(String) : []
-  for (const p of coveredRaw) {
-    const norm = normalizeRepoPath(p, project.canonical_root)
-    if (!norm || norm.includes("..")) {
-      throw new ValidationError(`Invalid covered path "${p}"`, "covered_paths")
-    }
-  }
-  const timeoutMs =
-    typeof body.timeout_ms === "number" && Number.isFinite(body.timeout_ms) && body.timeout_ms > 0
-      ? Math.trunc(body.timeout_ms)
-      : 120_000
+  // Validate against live Git before acquiring serial DB write lock
+  validateAndIngestStageBMap(identity.canonicalRoot, mapPayload)
 
-  const t0 = performance.now()
-  const proc = Bun.spawn(["sh", "-c", command], {
-    cwd: project.canonical_root,
-    stdout: "pipe",
-    stderr: "pipe",
-  })
-
-  let timedOut = false
-  let cancelled = false
-  const timer = setTimeout(() => {
-    timedOut = true
-    try {
-      proc.kill("SIGTERM")
-    } catch {
-      // intentional: process may have already exited
-    }
-  }, timeoutMs)
-
-  const onAbort = () => {
-    cancelled = true
-    try {
-      proc.kill("SIGTERM")
-    } catch {
-      // intentional: process may have already exited
-    }
-  }
-  req.signal?.addEventListener("abort", onAbort, { once: true })
-
-  let stdoutText = ""
-  let stderrText = ""
-  let exitCode = 1
-  try {
-    ;[stdoutText, stderrText, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ])
-  } finally {
-    clearTimeout(timer)
-    req.signal?.removeEventListener("abort", onAbort)
-  }
-
-  const durationMs = Math.max(0, Math.round(performance.now() - t0))
-  const outcome: ReceiptOutcome = cancelled ? "cancelled" : timedOut ? "timeout" : exitCode === 0 ? "pass" : "fail"
-  const digest = await computeDirtyTreeDigest(project.canonical_root, {
-    includeUntracked: body.include_untracked !== false,
-  })
-  const gitHeadSha = digest.headSha ?? project.last_head_sha ?? UNBORN_SHA
-  const coveredSet = new Set<string>(coveredRaw.map((p) => normalizeRepoPath(p, project.canonical_root)).filter(Boolean))
-  for (const df of digest.dirtyFiles) {
-    if (df.kind === "file") coveredSet.add(df.relPath)
-  }
-  const coveredShaMap = computeCoveredPathsSha256(project.canonical_root, [...coveredSet])
-  const combinedOutput = `${stderrText}\n${stdoutText}`.trim()
-  const errorSig = outcome === "pass" ? null : normalizeErrorSignature(combinedOutput || command).normalizedSignature
-  const executedAt = Date.now()
-  const receiptId = mintReceiptId(
-    sha256Hex(`${project.project_id}:${command}:${gitHeadSha}:${digest.dirtyTreeDigest}:${executedAt}`).slice(0, 12),
-  )
-
-  const newReceipt: VerificationReceiptRecord = {
-    receipt_id: receiptId,
-    project_id: project.project_id,
-    work_unit_id: workUnitId,
-    run_id: runId,
-    module_id: null,
-    command,
-    exit_code: exitCode,
-    outcome,
-    git_head_sha: gitHeadSha,
-    dirty_tree_digest: digest.dirtyTreeDigest,
-    covered_paths_sha256_json: JSON.stringify(coveredShaMap),
-    duration_ms: durationMs,
-    error_sig_normalized: errorSig,
-    output_excerpt: combinedOutput.slice(0, 800),
-    origin: "cli",
-    executed_at: executedAt,
-    is_stale: 0,
-  }
-
-  const { staleInvalidated, synthesizedPatternId } = await ctx.runSerialWrite(() => {
-    let staleCount = 0
-    let patternId: string | null = null
-    const identity = inspectRepositoryGitIdentity(project.canonical_root)
-
-    runImmediate(ctx.db, () => {
-      const prevSameCmd = ctx.db
-        .query("SELECT * FROM verification_receipt WHERE project_id = ? AND command = ? ORDER BY executed_at DESC LIMIT 1")
-        .get(project.project_id, command) as VerificationReceiptRecord | null
-
-      staleCount = invalidateStaleReceiptsInTx(
-        ctx.db,
-        project.canonical_root,
-        project.project_id,
-        gitHeadSha,
-        digest.dirtyTreeDigest,
-        command,
-      )
-      upsertVerificationReceipt(ctx.db, newReceipt)
-      patternId = synthesizePatternFromChainInTx(ctx.db, {
-        canonicalRoot: project.canonical_root,
-        projectId: project.project_id,
-        branch: identity.defaultBranch,
-        command,
-        prevSameCmd,
-        newReceipt,
-        dirtyFiles: digest.dirtyFiles,
-      })
-    })
-
-    refreshProjectViewsFromDb(ctx.db, ctx.homeDir, project.project_id, project.canonical_root, false)
-    return { staleInvalidated: staleCount, synthesizedPatternId: patternId }
-  })
-
-  const closeoutGate = verifyCloseoutReceipts({
-    receipts: [newReceipt],
-    liveHeadSha: gitHeadSha,
-    liveDirtyDigest: digest.dirtyTreeDigest,
-    liveCoveredPathsSha256: coveredShaMap,
+  const result = await ctx.runSerialWrite(() => {
+    const res = validateAndIngestStageBMap(identity.canonicalRoot, mapPayload, { db: ctx.db })
+    refreshProjectViewsFromDb(ctx.db, ctx.homeDir, res.projectId, identity.canonicalRoot, portable)
+    ctx.poller.ensureWatched(identity.canonicalRoot)
+    return res
   })
 
   ctx.sse.publish("hubUpdated", {
-    projectId: project.project_id,
-    kind: "receipt",
-    receiptId,
-    outcome,
+    projectId: result.projectId,
+    kind: "ingest_map",
+    stage: "B_enriched",
   })
 
   return jsonResponse(200, {
-    ok: exitCode === 0 && outcome === "pass",
-    actionKind: "test",
-    receipt: newReceipt,
-    stale_invalidated: staleInvalidated,
-    synthesized_pattern_id: synthesizedPatternId,
-    closeout_gate: closeoutGate,
+    ok: true,
+    project_id: result.projectId,
+    init_stage: "B_enriched",
+    modules_updated: result.modulesUpdated,
+    docs_updated: result.docsUpdated,
+    decisions_recorded: result.decisionsRecorded,
+    base_commit_sha: result.baseCommitSha,
   })
 }
 
@@ -585,6 +490,19 @@ export async function handlePostHandoff(
       : "opencode"
   const sourceRunId = typeof body.source_run_id === "string" && body.source_run_id.trim() ? body.source_run_id.trim() : null
   const goal = typeof body.goal === "string" && body.goal.trim() ? body.goal.trim() : `Continue work on ${project.name}`
+  const requestedWorkUnitId =
+    typeof body.work_unit_id === "string" && body.work_unit_id.trim() ? body.work_unit_id.trim() : null
+  if (requestedWorkUnitId) {
+    const wu = ctx.db
+      .query("SELECT work_unit_id FROM work_unit WHERE work_unit_id = ? AND project_id = ?")
+      .get(requestedWorkUnitId, project.project_id)
+    if (!wu) {
+      throw new ValidationError(
+        `Unknown work_unit_id "${requestedWorkUnitId}" for project ${project.project_id}`,
+        "work_unit_id",
+      )
+    }
+  }
 
   const snap = queryHubSnapshot(ctx.db, { projectId: project.project_id })
   const packet = buildHandoffPacket({
@@ -628,7 +546,7 @@ export async function handlePostHandoff(
     const newRun: ExecutionRunRecord = {
       run_id: successorRunId,
       project_id: project.project_id,
-      work_unit_id: typeof body.work_unit_id === "string" ? body.work_unit_id : sourceRun.work_unit_id,
+      work_unit_id: requestedWorkUnitId ?? sourceRun.work_unit_id,
       root_run_id: sourceRun.root_run_id,
       parent_run_id: null,
       supersedes_run_id: sourceRun.run_id,
@@ -684,8 +602,43 @@ export async function handlePostAutoSplit(
   const project = resolveProjectByIdOrThrow(ctx.db, projectId)
   const body = await readBoundedJsonObject(req)
   const snap = queryHubSnapshot(ctx.db, { projectId: project.project_id })
+
+  const requestedRunId = typeof body.run_id === "string" && body.run_id.trim() ? body.run_id.trim() : null
+  const linkedForeignIds = new Set(snap.foreignRunLinks.map((fl) => fl.foreign_run_id))
+  const targetRun = requestedRunId
+    ? (ctx.db
+        .query("SELECT * FROM execution_run WHERE run_id = ? AND project_id = ?")
+        .get(requestedRunId, project.project_id) as ExecutionRunRecord | null)
+    : (snap.runs.find(
+        (r) =>
+          !linkedForeignIds.has(r.run_id) &&
+          (r.status === "running" || r.status === "waiting_human" || r.status === "compacting"),
+      ) ?? null)
+
+  let derivedNewerCommits: number | undefined
+  let derivedExternalOverlapRatio: number | undefined
+  if (targetRun) {
+    const stalenessMap = evaluateProjectRunsStaleness(ctx.db, {
+      projectId: project.project_id,
+      currentHeadSha: typeof body.headSha === "string" ? body.headSha : project.last_head_sha,
+      runs: [targetRun],
+      deltas: snap.deltas,
+    })
+    const evalRes = stalenessMap.get(targetRun.run_id)
+    if (evalRes) {
+      derivedNewerCommits = evalRes.newerCommits
+      derivedExternalOverlapRatio = evalRes.externalOverlapRatio
+    }
+  }
+
   const input: AutoSplitInput = {
     ...(body as unknown as AutoSplitInput),
+    ...(typeof body.newerCommits !== "number" && derivedNewerCommits !== undefined
+      ? { newerCommits: derivedNewerCommits }
+      : {}),
+    ...(typeof body.externalOverlapRatio !== "number" && derivedExternalOverlapRatio !== undefined
+      ? { externalOverlapRatio: derivedExternalOverlapRatio }
+      : {}),
     repoName: typeof body.repoName === "string" ? body.repoName : project.name,
     branch: typeof body.branch === "string" ? body.branch : project.default_branch,
     headSha: typeof body.headSha === "string" ? body.headSha : project.last_head_sha,

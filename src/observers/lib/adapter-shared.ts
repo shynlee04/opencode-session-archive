@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from "node:fs"
+import { existsSync, realpathSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 import {
@@ -174,11 +174,19 @@ export interface CanonicalTrajectoryBatch {
   readonly editAttributions: readonly CanonicalEditAttribution[]
 }
 
+export interface FileStatStamp {
+  readonly mtimeMs: number
+  readonly size: number
+  readonly walMtimeMs: number | null
+  readonly walSize: number | null
+}
+
 export interface AdapterNormalizeOptions {
   readonly projectRoot: string
   readonly projectId?: string
   readonly worktreeId?: string | null
   readonly nowMs?: number
+  readonly headSha?: string | null
   readonly clientResolvedHarnessId?: RegistryHarnessId
 }
 
@@ -222,6 +230,99 @@ export function parseTimestampMs(raw: unknown, fallbackMs: number): number {
   return fallbackMs
 }
 
+const SAFE_REALPATH_CACHE_MAX = 2_048
+const safeRealpathCache = new Map<string, string>()
+
+function stripTrailingSlashes(p: string): string {
+  const norm = p.replace(/\\/g, "/")
+  if (norm.length <= 1) return norm || "/"
+  return norm.replace(/\/+$/, "") || "/"
+}
+
+export function safeRealpath(targetPath: string): string {
+  const trimmed = targetPath.trim()
+  if (!trimmed) return "/"
+  const resolved = path.resolve(trimmed)
+  const cached = safeRealpathCache.get(resolved)
+  if (cached !== undefined) return cached
+
+  let out: string | null = null
+  try {
+    out = stripTrailingSlashes(realpathSync(resolved))
+  } catch {
+    // Walk up to longest existing ancestor so macOS /var -> /private/var resolves even for pending paths
+    const tailSegments: string[] = []
+    let cursor = resolved
+    while (true) {
+      const parent = path.dirname(cursor)
+      if (parent === cursor) break
+      tailSegments.unshift(path.basename(cursor))
+      cursor = parent
+      try {
+        const realAncestor = realpathSync(cursor)
+        out = stripTrailingSlashes(path.join(realAncestor, ...tailSegments))
+        break
+      } catch {
+        // intentional: keep walking up until an existing ancestor is found
+      }
+    }
+  }
+
+  const finalPath = out ?? stripTrailingSlashes(resolved)
+  if (safeRealpathCache.size >= SAFE_REALPATH_CACHE_MAX) {
+    const oldestKey = safeRealpathCache.keys().next().value
+    if (oldestKey !== undefined) safeRealpathCache.delete(oldestKey)
+  }
+  safeRealpathCache.set(resolved, finalPath)
+  return finalPath
+}
+
+export function readSqliteFileStatStamp(dbPath: string): FileStatStamp | null {
+  try {
+    const st = statSync(dbPath)
+    let walMtimeMs: number | null = null
+    let walSize: number | null = null
+    try {
+      const wst = statSync(`${dbPath}-wal`)
+      walMtimeMs = wst.mtimeMs
+      walSize = wst.size
+    } catch {
+      // intentional: -wal sidecar is absent on cleanly-closed DBs
+    }
+    return {
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      walMtimeMs,
+      walSize,
+    }
+  } catch {
+    // intentional: missing or inaccessible DB returns null stamp
+    return null
+  }
+}
+
+export function isSameFileStatStamp(a: FileStatStamp | undefined | null, b: FileStatStamp | undefined | null): boolean {
+  if (!a || !b) return false
+  return a.mtimeMs === b.mtimeMs && a.size === b.size && a.walMtimeMs === b.walMtimeMs && a.walSize === b.walSize
+}
+
+export function lookupProjectIdByRoot(
+  rootPath: string | null | undefined,
+  projectIdsByRoot?: ReadonlyMap<string, string>,
+): string | undefined {
+  if (!rootPath || !projectIdsByRoot || projectIdsByRoot.size === 0) return undefined
+  const clean = stripTrailingSlashes(rootPath)
+  const direct = projectIdsByRoot.get(clean) ?? projectIdsByRoot.get(rootPath)
+  if (direct !== undefined) return direct
+  const real = safeRealpath(clean)
+  const realHit = projectIdsByRoot.get(real)
+  if (realHit !== undefined) return realHit
+  for (const [k, v] of projectIdsByRoot.entries()) {
+    if (safeRealpath(k) === real) return v
+  }
+  return undefined
+}
+
 export function normalizeObserverPath(
   rawPath: string | null | undefined,
   worktreeRoot?: string,
@@ -229,6 +330,29 @@ export function normalizeObserverPath(
 ): string | null {
   const trimmed = asNonEmptyString(rawPath)
   if (!trimmed) return null
+
+  let candidate = trimmed
+  if (candidate.startsWith("file://")) {
+    try {
+      candidate = decodeURIComponent(new URL(candidate).pathname)
+    } catch {
+      // intentional: malformed file:// URI falls back to raw slice
+      candidate = candidate.slice("file://".length)
+    }
+  }
+
+  if (path.isAbsolute(candidate)) {
+    const realCandidate = safeRealpath(candidate)
+    const roots = [worktreeRoot, projectRoot].filter((r): r is string => Boolean(r && r.trim().length > 0))
+    for (const root of roots) {
+      const realRoot = safeRealpath(root)
+      if (realCandidate === realRoot) return "."
+      if (realCandidate.startsWith(`${realRoot}/`)) {
+        return realCandidate.slice(realRoot.length + 1)
+      }
+    }
+  }
+
   return normalizeRepoPath(trimmed, worktreeRoot ?? projectRoot) || normalizeRepoPath(trimmed, projectRoot) || null
 }
 

@@ -1,20 +1,27 @@
 import { existsSync } from "node:fs"
 import path from "node:path"
 import {
+  MCP_TOOL_DEFINITIONS,
   NotAGitRepoError,
   ValidationError,
   budgetPromptSection,
-  evaluateStalenessVerdict,
   formatFreshnessPillHuman,
   formatReceiptBadgeHuman,
   sanitizeHumanText,
+  type McpToolDefinition,
 } from "../../core/index.ts"
 import {
+  computeDirtyTreeDigest,
   inspectRepositoryGitIdentity,
   runStageADeterministicScan,
   type RepositoryGitIdentity,
 } from "../../git-intel/index.ts"
-import { queryGraphInspect, queryImpactData, queryOrientData } from "../../store/readonly.ts"
+import {
+  evaluateProjectRunsStaleness,
+  queryGraphInspect,
+  queryImpactData,
+  queryOrientData,
+} from "../../store/readonly.ts"
 import { jsonResponse } from "./auth.ts"
 import { readFileHeadShaFast, refreshProjectViewsFromDb } from "./poller.ts"
 import {
@@ -27,85 +34,7 @@ import {
 export const ORIENT_TOKEN_CEILING = 600
 export const TRAVERSE_TOKEN_CEILING = 800
 export const IMPACT_TOKEN_CEILING = 600
-export type { McpToolContext }
-
-export interface McpToolDefinition {
-  readonly name: string
-  readonly description: string
-  readonly inputSchema: Record<string, unknown>
-  readonly _meta?: Record<string, unknown>
-}
-
-export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
-  {
-    name: "hivemind_orient",
-    description:
-      "Orient on live Repo/Git state, active WorkUnits, sibling-harness overlap, recent CommitBatches, run StalenessVerdicts, and module pitfalls (<= 600 tok). Auto-bootstraps cold Git repos.",
-    _meta: { "antigravity/alwaysLoad": true },
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["repo"],
-      properties: {
-        repo: { type: "string", description: "Path inside the target Git repository" },
-        run_id: { type: "string", description: "Optional execution run ID for epoch focus" },
-        paths: { type: "array", items: { type: "string" }, description: "Optional repo-relative focus paths" },
-        max_tokens: { type: "number", description: "Optional token cap (max 600)" },
-      },
-    },
-  },
-  {
-    name: "hivemind_traverse",
-    description:
-      "Traverse 1-2 hops across WorkUnits, CommitBatches, ExecutionRuns, CompactionEpochs, VerificationReceipts, LearnedPatterns, RetrospectiveNotes, and RepoDocs with FTS5 recall (<= 800 tok).",
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["repo"],
-      properties: {
-        repo: { type: "string" },
-        node_id: { type: "string" },
-        query: { type: "string" },
-        depth: { type: "number", enum: [1, 2] },
-        kinds: { type: "array", items: { type: "string" } },
-        max_tokens: { type: "number" },
-      },
-    },
-  },
-  {
-    name: "hivemind_impact",
-    description:
-      "Analyze polyglot CoChangeEdge neighbors, affected ModuleNodes + test commands, stale/missing VerificationReceipts, and matching LearnedPatterns for paths (<= 600 tok).",
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["repo", "paths"],
-      properties: {
-        repo: { type: "string" },
-        paths: { type: "array", items: { type: "string" }, minItems: 1 },
-        max_tokens: { type: "number" },
-      },
-    },
-  },
-  {
-    name: "hivemind_record",
-    description:
-      "Git-validated atomic write for checkpoints, decisions, learned patterns, verification receipts, and retrospective notes (<= 300 tok ack).",
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["repo", "kind", "payload"],
-      properties: {
-        repo: { type: "string" },
-        kind: { type: "string", enum: ["checkpoint", "decision", "pattern", "receipt", "retro"] },
-        work_unit_id: { type: "string" },
-        run_id: { type: "string" },
-        portable: { type: "boolean" },
-        payload: { type: "object" },
-      },
-    },
-  },
-]
+export { MCP_TOOL_DEFINITIONS, type McpToolContext, type McpToolDefinition }
 
 const cachedIdentities = new Map<string, RepositoryGitIdentity>()
 const inflightIdentityLookups = new Map<string, Promise<RepositoryGitIdentity>>()
@@ -174,8 +103,16 @@ export async function executeOrientTool(
       const scan = runStageADeterministicScan({
         repoRoot: identity.canonicalRoot,
         db: ctx.db,
-        computeAsyncPatchIds: false,
+        computeAsyncPatchIds: true,
+        scheduleAsyncWrite: (fn) =>
+          ctx.runSerialWrite(() => {
+            if (ctx.isStopping?.()) return
+            fn()
+          }),
       })
+      if (scan.pendingPatchIdPromise) {
+        ctx.trackBackgroundTask?.(scan.pendingPatchIdPromise)
+      }
       refreshProjectViewsFromDb(ctx.db, ctx.homeDir, scan.project.project_id, identity.canonicalRoot, false)
       ctx.poller.ensureWatched(identity.canonicalRoot)
       ctx.sse.publish("hubUpdated", {
@@ -195,7 +132,12 @@ export async function executeOrientTool(
   })
 
   const liveHead = identity.headSha
-  const distinctHarnesses = [...new Set(data.recentRuns.map((r) => r.harness))]
+  const linkedForeignIds = new Set(data.foreignRunLinks.map((fl) => fl.foreign_run_id))
+  const deduplicatedRuns = data.recentRuns.filter((r) => !linkedForeignIds.has(r.run_id))
+  const activeRuns = deduplicatedRuns.filter(
+    (r) => r.status === "running" || r.status === "waiting_human" || r.status === "compacting",
+  )
+  const distinctHarnesses = [...new Set(activeRuns.map((r) => r.harness))]
   const siblingOverlapAlert =
     distinctHarnesses.length > 1
       ? `Multiple active harnesses observed: ${distinctHarnesses.join(", ")}`
@@ -213,16 +155,16 @@ export async function executeOrientTool(
     harness: cb.attributed_harness,
     summary: sanitizeHumanText(cb.summary).slice(0, 80),
   }))
-  const recentRuns = data.recentRuns.slice(0, 5).map((r) => {
-    const epoch = data.recentEpochs.find((e) => e.run_id === r.run_id)
-    const touched = epoch ? safeParseArray(epoch.touched_paths_json) : []
-    const staleness = evaluateStalenessVerdict({
-      anchorHeadSha: r.last_head_sha,
-      currentHeadSha: liveHead,
-      touchedPaths: touched,
-      externallyChangedPaths: data.deltas.map((d) => d.rel_path),
-      superseded: r.status === "stale_snapshot",
-    })
+  const topRuns = deduplicatedRuns.slice(0, 5)
+  const stalenessMap = evaluateProjectRunsStaleness(ctx.db, {
+    projectId: identity.projectId,
+    currentHeadSha: liveHead,
+    runs: topRuns,
+    epochs: data.recentEpochs,
+    deltas: data.deltas,
+  })
+  const recentRuns = topRuns.map((r) => {
+    const staleness = stalenessMap.get(r.run_id)!
     return {
       run_id: r.run_id,
       harness: r.harness,
@@ -246,6 +188,31 @@ export async function executeOrientTool(
     noise_dirty: wt.noise_dirty_count,
   }))
   const latestReceipt = data.recentReceipts[0] ?? null
+  let effectiveReceipt = latestReceipt
+  if (
+    latestReceipt &&
+    latestReceipt.is_stale === 0 &&
+    latestReceipt.exit_code === 0 &&
+    latestReceipt.outcome === "pass"
+  ) {
+    let drifted = Boolean(liveHead && latestReceipt.git_head_sha !== liveHead)
+    if (!drifted && existsSync(identity.canonicalRoot)) {
+      try {
+        const liveDigest = await computeDirtyTreeDigest(identity.canonicalRoot, { includeUntracked: true })
+        if (
+          (liveDigest.headSha && latestReceipt.git_head_sha !== liveDigest.headSha) ||
+          liveDigest.dirtyTreeDigest !== latestReceipt.dirty_tree_digest
+        ) {
+          drifted = true
+        }
+      } catch {
+        // intentional: unreadable repo checkout falls back to stored receipt state
+      }
+    }
+    if (drifted) {
+      effectiveReceipt = { ...latestReceipt, is_stale: 1 }
+    }
+  }
 
   const payload = {
     ok: true,
@@ -254,7 +221,7 @@ export async function executeOrientTool(
     repo: identity.name,
     branch: identity.defaultBranch,
     head_sha: liveHead ? liveHead.slice(0, 12) : null,
-    receipt: formatReceiptBadgeHuman(latestReceipt),
+    receipt: formatReceiptBadgeHuman(effectiveReceipt),
     ...(siblingOverlapAlert ? { sibling_overlap_alert: siblingOverlapAlert } : {}),
     worktrees,
     active_work_units: activeWorkUnits,
@@ -381,12 +348,34 @@ export async function executeImpactTool(
     root_path: m.root_path,
     test_commands: safeParseArray(m.test_commands_json),
   }))
-  const receipts = impact.receipts.slice(0, 6).map((r) => ({
-    receipt_id: r.receipt_id,
-    command: r.command,
-    outcome: r.outcome,
-    is_stale: r.is_stale,
-  }))
+  const rawReceipts = impact.receipts.slice(0, 6)
+  let liveHeadSha = identity.headSha
+  let liveDirtyDigest: string | null = null
+  if (rawReceipts.some((r) => r.is_stale === 0) && existsSync(identity.canonicalRoot)) {
+    try {
+      const liveDigest = await computeDirtyTreeDigest(identity.canonicalRoot, { includeUntracked: true })
+      if (liveDigest.headSha) liveHeadSha = liveDigest.headSha
+      liveDirtyDigest = liveDigest.dirtyTreeDigest
+    } catch {
+      // intentional: unreadable repo checkout falls back to stored receipt staleness
+    }
+  }
+  const receipts = rawReceipts.map((r) => {
+    let isStale = r.is_stale
+    if (isStale === 0) {
+      const headDrifted = Boolean(liveHeadSha && r.git_head_sha !== liveHeadSha)
+      const dirtyDrifted = liveDirtyDigest !== null && r.dirty_tree_digest !== liveDirtyDigest
+      if (headDrifted || dirtyDrifted) {
+        isStale = 1
+      }
+    }
+    return {
+      receipt_id: r.receipt_id,
+      command: r.command,
+      outcome: r.outcome,
+      is_stale: isStale,
+    }
+  })
   const matchingPatterns = impact.matchingPatterns.slice(0, 6).map((p) => ({
     pattern_id: p.pattern_id,
     category: p.category,

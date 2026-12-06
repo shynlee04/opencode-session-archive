@@ -71,14 +71,36 @@ export async function startControlPlaneDaemon(
   }
 
   // Serial async write queue guarantees single-writer WAL ordering without blocking reads
+  let stopping = false
   let writeChain: Promise<void> = Promise.resolve()
   const runSerialWrite = <T>(fn: () => T | Promise<T>): Promise<T> => {
-    const next = writeChain.then(() => fn())
+    if (stopping) {
+      return Promise.reject(new Error("Hivemind daemon is shutting down"))
+    }
+    const next = writeChain.then(() => {
+      if (stopping) {
+        throw new Error("Hivemind daemon is shutting down")
+      }
+      return fn()
+    })
     writeChain = next.then(
       () => undefined,
       () => undefined,
     )
     return next
+  }
+
+  const pendingBackgroundTasks = new Set<Promise<unknown>>()
+  const trackBackgroundTask = (promise: Promise<unknown>): void => {
+    const tracked = promise.catch((err) => {
+      console.warn(
+        `[hivemind-daemon] background task warning: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    })
+    pendingBackgroundTasks.add(tracked)
+    void tracked.finally(() => {
+      pendingBackgroundTasks.delete(tracked)
+    })
   }
 
   const sse = new SseBroker({
@@ -90,6 +112,8 @@ export async function startControlPlaneDaemon(
     homeDir,
     sse,
     runSerialWrite,
+    trackBackgroundTask,
+    isStopping: () => stopping,
     debounceMs: options.debounceMs,
     pollIntervalMs: options.pollIntervalMs,
     opencodeDbPath: options.opencodeDbPath,
@@ -114,6 +138,8 @@ export async function startControlPlaneDaemon(
           sse,
           poller,
           runSerialWrite,
+          trackBackgroundTask,
+          isStopping: () => stopping,
           getPort: () => srv.port ?? requestedPort,
           setRequestTimeout: (r, sec) => srv.timeout(r, sec),
         }),
@@ -173,13 +199,38 @@ export async function startControlPlaneDaemon(
         process.off("SIGTERM", onSigTerm)
         process.off("SIGINT", onSigInt)
       }
+      stopping = true
       poller.stop()
       sse.closeAll()
       server.stop(true)
-      // Drain any in-flight serial WAL write before checkpointing & closing SQLite
-      await writeChain.catch(() => {
-        // intentional: drain write queue even if a prior write threw
-      })
+      // Drain pending async patch-id tasks and serial WAL writes with a bounded 3s timeout before closing SQLite
+      const drainAll = (async () => {
+        while (pendingBackgroundTasks.size > 0) {
+          await Promise.allSettled([...pendingBackgroundTasks])
+        }
+        let lastChain: Promise<void> | null = null
+        while (writeChain !== lastChain) {
+          lastChain = writeChain
+          await lastChain.catch(() => {
+            // intentional: drain write queue even if a prior write threw
+          })
+        }
+      })()
+      let drainTimer: ReturnType<typeof setTimeout> | null = null
+      try {
+        await Promise.race([
+          drainAll,
+          new Promise<void>((resolve) => {
+            drainTimer = setTimeout(resolve, 3_000)
+            drainTimer.unref?.()
+          }),
+        ])
+      } finally {
+        if (drainTimer !== null) {
+          clearTimeout(drainTimer)
+          drainTimer = null
+        }
+      }
       try {
         checkpointAndClose(db)
       } finally {

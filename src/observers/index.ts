@@ -1,8 +1,10 @@
 export {
+  classifyImmutableSqliteError,
   closeExternalSqliteReadOnly,
   openExternalSqliteReadOnly,
   queryExternalSqliteReadOnly,
   type ExternalSqliteOpenResult,
+  type ImmutableSqliteErrorKind,
 } from "./lib/readonly-sqlite.ts"
 
 export {
@@ -24,9 +26,11 @@ export {
   orderExecutionRunsTopologically,
   parseTimestampMs,
   resolveOsDataDir,
+  safeRealpath,
   shouldPreserveTerminalStatus,
   stableShortHash,
   type AdapterNormalizeOptions,
+  type FileStatStamp,
   type CanonicalDriverId,
   type CanonicalEditAttribution,
   type CanonicalHarnessId,
@@ -63,6 +67,8 @@ export {
 export {
   discoverAntigravityRoots,
   observeAntigravitySources,
+  observeAntigravitySourcesAsync,
+  type AntigravityCachedEntry,
   type AntigravityObservationResult,
   type AntigravityRootSpec,
   type ObserveAntigravityOptions,

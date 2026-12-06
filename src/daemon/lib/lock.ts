@@ -1,15 +1,15 @@
+import { spawnSync } from "node:child_process"
+import { randomBytes } from "node:crypto"
 import {
   chmodSync,
-  closeSync,
-  constants,
   existsSync,
+  linkSync,
   mkdirSync,
-  openSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
-  writeSync,
 } from "node:fs"
 import path from "node:path"
 import { StoreLockError, ValidationError } from "../../core/index.ts"
@@ -39,6 +39,12 @@ export interface DaemonLockHandle {
   release(): void
 }
 
+const DEFAULT_HEALTH_PROBE_TIMEOUT_MS = 1_000
+const STARTUP_LOCK_GRACE_MS = 5_000
+const STARTUP_CONTENTION_WAIT_MS = 400
+const STARTUP_CONTENTION_STEP_MS = 100
+const HIVEMIND_DAEMON_CMD_RE = /hivemind|src[\\/]daemon[\\/]index\.ts/i
+
 export function ensureDaemonHomeDir(homeDirInput?: string): string {
   const homeDir = resolveHivemindHome(homeDirInput)
   if (!existsSync(homeDir)) {
@@ -65,6 +71,28 @@ export function isPidAlive(pid: number): boolean {
     const code = (err as NodeJS.ErrnoException).code
     if (code === "EPERM") return true
     return false
+  }
+}
+
+export function isHivemindDaemonProcess(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    const proc = spawnSync("ps", ["-p", String(pid), "-o", "command="], {
+      encoding: "utf8",
+      timeout: 1_000,
+    })
+    if (proc.error || proc.status !== 0) {
+      // Fail-safe true when ps fails while PID is still alive so we never steal a live daemon lock
+      return isPidAlive(pid)
+    }
+    const cmd = (proc.stdout ?? "").trim()
+    if (cmd.length === 0) {
+      return isPidAlive(pid)
+    }
+    return HIVEMIND_DAEMON_CMD_RE.test(cmd)
+  } catch {
+    // intentional: fail-safe to isPidAlive if ps invocation throws
+    return isPidAlive(pid)
   }
 }
 
@@ -123,43 +151,72 @@ export function writeDaemonDescriptorAtomic(homeDir: string, descriptor: DaemonD
   }
 }
 
+function isTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false
+  return err.name === "TimeoutError" || err.name === "AbortError"
+}
+
 export async function probeDaemonHealth(
   descriptor: Pick<DaemonDescriptor, "host" | "port" | "pid">,
-  timeoutMs = 100,
+  timeoutMs = DEFAULT_HEALTH_PROBE_TIMEOUT_MS,
 ): Promise<DaemonHealthPayload | null> {
   if (descriptor.host !== "127.0.0.1") return null
-  try {
-    const res = await fetch(`http://${descriptor.host}:${descriptor.port}/health`, {
-      method: "GET",
-      headers: { Host: `${descriptor.host}:${descriptor.port}` },
-      signal: AbortSignal.timeout(Math.max(20, timeoutMs)),
-    })
-    if (!res.ok) return null
-    const body = (await res.json()) as Partial<DaemonHealthPayload>
-    if (body?.ok !== true || typeof body.pid !== "number") return null
-    if (descriptor.pid > 0 && body.pid !== descriptor.pid) return null
-    return {
-      ok: true,
-      pid: body.pid,
-      version: typeof body.version === "string" ? body.version : "0.0.0",
-      projects: typeof body.projects === "number" ? body.projects : 0,
-      uptime_ms: typeof body.uptime_ms === "number" ? body.uptime_ms : 0,
+  const clampedTimeout = Math.max(20, Math.trunc(timeoutMs))
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const res = await fetch(`http://${descriptor.host}:${descriptor.port}/health`, {
+        method: "GET",
+        headers: { Host: `${descriptor.host}:${descriptor.port}` },
+        signal: AbortSignal.timeout(clampedTimeout),
+      })
+      if (!res.ok) return null
+      const body = (await res.json()) as Partial<DaemonHealthPayload>
+      if (body?.ok !== true || typeof body.pid !== "number") return null
+      if (descriptor.pid > 0 && body.pid !== descriptor.pid) return null
+      return {
+        ok: true,
+        pid: body.pid,
+        version: typeof body.version === "string" ? body.version : "0.0.0",
+        projects: typeof body.projects === "number" ? body.projects : 0,
+        uptime_ms: typeof body.uptime_ms === "number" ? body.uptime_ms : 0,
+      }
+    } catch (err) {
+      if (attempt === 0 && isTimeoutError(err)) {
+        continue
+      }
+      return null
     }
+  }
+  return null
+}
+
+interface ParsedLockFile {
+  readonly raw: string
+  readonly pid: number | null
+  readonly timestampMs: number | null
+  readonly nonce: string | null
+}
+
+function readRawLockFile(lockPath: string): string | null {
+  try {
+    return readFileSync(lockPath, "utf8")
   } catch {
-    // intentional: connection failure or < 100ms timeout indicates dead or unresponsive daemon
+    // intentional: missing or unreadable lock file treated as absent
     return null
   }
 }
 
-function readLockPid(lockPath: string): number | null {
-  try {
-    const raw = readFileSync(lockPath, "utf8").trim()
-    if (!raw) return null
-    const parsed = Number.parseInt(raw.split(/\s+/)[0] ?? "", 10)
-    return Number.isInteger(parsed) && parsed > 0 ? parsed : null
-  } catch {
-    // intentional: missing or unreadable lock file treated as absent
-    return null
+function parseLockFile(raw: string | null): ParsedLockFile {
+  if (raw === null) return { raw: "", pid: null, timestampMs: null, nonce: null }
+  const parts = raw.trim().split(/\s+/).filter(Boolean)
+  const pidNum = parts[0] ? Number.parseInt(parts[0], 10) : Number.NaN
+  const tsNum = parts[1] ? Number.parseInt(parts[1], 10) : Number.NaN
+  return {
+    raw,
+    pid: Number.isInteger(pidNum) && pidNum > 0 ? pidNum : null,
+    timestampMs: Number.isFinite(tsNum) && tsNum > 0 ? tsNum : null,
+    nonce: parts[2] ?? null,
   }
 }
 
@@ -174,18 +231,52 @@ function unlinkIfExists(targetPath: string): void {
   }
 }
 
+async function sleepMs(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms))
+}
+
 export async function acquireDaemonLock(homeDirInput?: string): Promise<DaemonLockHandle> {
   const homeDir = ensureDaemonHomeDir(homeDirInput)
   const lockPath = daemonLockPath(homeDir)
   const descriptorPath = daemonDescriptorPath(homeDir)
 
+  // Split-brain guard: if a live daemon is already serving per daemon.json even without daemon.lock, fail closed
+  const preExistingDesc = readDaemonDescriptor(homeDir)
+  if (preExistingDesc && isPidAlive(preExistingDesc.pid)) {
+    const health = await probeDaemonHealth(preExistingDesc, DEFAULT_HEALTH_PROBE_TIMEOUT_MS)
+    if (health) {
+      throw new StoreLockError(
+        `Live Hivemind daemon already running (pid=${preExistingDesc.pid}, port=${preExistingDesc.port})`,
+        lockPath,
+      )
+    }
+    if (
+      isPidAlive(preExistingDesc.pid) &&
+      (preExistingDesc.pid === process.pid || isHivemindDaemonProcess(preExistingDesc.pid))
+    ) {
+      throw new StoreLockError(
+        `Hivemind daemon is running but unresponsive (pid=${preExistingDesc.pid}, port=${preExistingDesc.port})`,
+        lockPath,
+      )
+    }
+  }
+
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      const fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600)
+      const nonce = randomBytes(8).toString("hex")
+      const lockContent = `${process.pid} ${Date.now()} ${nonce}\n`
+      const tmpLockPath = path.join(homeDir, `.daemon.lock.tmp-${process.pid}-${nonce}`)
       try {
-        writeSync(fd, `${process.pid}\n`)
+        writeFileSync(tmpLockPath, lockContent, { encoding: "utf8", mode: 0o600 })
+        chmodSync(tmpLockPath, 0o600)
+        // Atomic POSIX hard-link publish: never exposes a 0-byte lock file and fails with EEXIST on contention
+        linkSync(tmpLockPath, lockPath)
       } finally {
-        closeSync(fd)
+        try {
+          unlinkIfExists(tmpLockPath)
+        } catch {
+          // intentional: best-effort cleanup of temp lock staging file
+        }
       }
       chmodSync(lockPath, 0o600)
 
@@ -205,8 +296,9 @@ export async function acquireDaemonLock(homeDirInput?: string): Promise<DaemonLo
               // intentional: best-effort removal on daemon teardown
             }
           }
-          const lockPid = readLockPid(lockPath)
-          if (lockPid === null || lockPid === process.pid) {
+          const currentRaw = readRawLockFile(lockPath)
+          const parsedCurrent = parseLockFile(currentRaw)
+          if (currentRaw === null || currentRaw === lockContent || parsedCurrent.pid === process.pid) {
             try {
               unlinkIfExists(lockPath)
             } catch {
@@ -219,26 +311,108 @@ export async function acquireDaemonLock(homeDirInput?: string): Promise<DaemonLo
       const code = (err as NodeJS.ErrnoException).code
       if (code !== "EEXIST") throw err
 
-      const lockPid = readLockPid(lockPath)
+      const initialRaw = readRawLockFile(lockPath)
+      if (initialRaw === null) {
+        // Lock disappeared concurrently -> retry linkSync immediately
+        continue
+      }
+      const parsedLock = parseLockFile(initialRaw)
+      const lockPid = parsedLock.pid
+      const lockAgeMs = parsedLock.timestampMs !== null ? Math.max(0, Date.now() - parsedLock.timestampMs) : null
       const descriptor = readDaemonDescriptor(homeDir)
-      const candidatePid = descriptor?.pid ?? lockPid
 
-      if (candidatePid !== null && isPidAlive(candidatePid)) {
-        if (descriptor) {
-          const health = await probeDaemonHealth(descriptor, 100)
-          if (health) {
-            throw new StoreLockError(
-              `Live Hivemind daemon already running (pid=${descriptor.pid}, port=${descriptor.port})`,
-              lockPath,
-            )
-          }
-        } else if (lockPid === process.pid) {
-          throw new StoreLockError(`Daemon lock already held by current process (${process.pid})`, lockPath)
+      if (descriptor && isPidAlive(descriptor.pid)) {
+        const health = await probeDaemonHealth(descriptor, DEFAULT_HEALTH_PROBE_TIMEOUT_MS)
+        if (health) {
+          throw new StoreLockError(
+            `Live Hivemind daemon already running (pid=${descriptor.pid}, port=${descriptor.port})`,
+            lockPath,
+          )
+        }
+        if (isPidAlive(descriptor.pid) && (descriptor.pid === process.pid || isHivemindDaemonProcess(descriptor.pid))) {
+          throw new StoreLockError(
+            `Hivemind daemon is running but unresponsive (pid=${descriptor.pid}, port=${descriptor.port})`,
+            lockPath,
+          )
         }
       }
 
-      // Stale PID (ESRCH) or unresponsive /health (< 100 ms) -> reclaim atomically
-      unlinkIfExists(descriptorPath)
+      if (lockPid === null) {
+        let mtimeAgeMs: number
+        try {
+          mtimeAgeMs = Math.max(0, Date.now() - statSync(lockPath).mtimeMs)
+        } catch {
+          // intentional: lock disappeared before stat -> retry immediately
+          continue
+        }
+        if (mtimeAgeMs < STARTUP_LOCK_GRACE_MS) {
+          const waitDeadline = Date.now() + STARTUP_CONTENTION_WAIT_MS
+          while (Date.now() < waitDeadline) {
+            await sleepMs(STARTUP_CONTENTION_STEP_MS)
+            const nextDesc = readDaemonDescriptor(homeDir)
+            if (nextDesc && isPidAlive(nextDesc.pid)) {
+              const nextHealth = await probeDaemonHealth(nextDesc, DEFAULT_HEALTH_PROBE_TIMEOUT_MS)
+              if (nextHealth) {
+                throw new StoreLockError(
+                  `Live Hivemind daemon already running (pid=${nextDesc.pid}, port=${nextDesc.port})`,
+                  lockPath,
+                )
+              }
+            }
+            const curRaw = readRawLockFile(lockPath)
+            if (curRaw === null || parseLockFile(curRaw).pid !== null) break
+          }
+          const afterRaw = readRawLockFile(lockPath)
+          if (afterRaw === null) continue
+          if (parseLockFile(afterRaw).pid === null) {
+            throw new StoreLockError(
+              `Fresh empty or unparsed daemon.lock (age=${mtimeAgeMs}ms); refusing to unlink within startup grace`,
+              lockPath,
+            )
+          }
+          continue
+        }
+      }
+
+      if (lockPid !== null && isPidAlive(lockPid)) {
+        if (lockPid === process.pid) {
+          throw new StoreLockError(`Daemon lock already held by current process (${process.pid})`, lockPath)
+        }
+        const withinStartupGrace = lockAgeMs !== null && lockAgeMs < STARTUP_LOCK_GRACE_MS
+        if (withinStartupGrace || isHivemindDaemonProcess(lockPid)) {
+          // Wait briefly for a freshly-starting daemon to finish writing daemon.json before failing closed
+          const waitDeadline = Date.now() + STARTUP_CONTENTION_WAIT_MS
+          while (Date.now() < waitDeadline) {
+            await sleepMs(STARTUP_CONTENTION_STEP_MS)
+            const nextDesc = readDaemonDescriptor(homeDir)
+            if (nextDesc && isPidAlive(nextDesc.pid)) {
+              const nextHealth = await probeDaemonHealth(nextDesc, DEFAULT_HEALTH_PROBE_TIMEOUT_MS)
+              if (nextHealth) {
+                throw new StoreLockError(
+                  `Live Hivemind daemon already running (pid=${nextDesc.pid}, port=${nextDesc.port})`,
+                  lockPath,
+                )
+              }
+            }
+            if (!isPidAlive(lockPid)) break
+          }
+          if (isPidAlive(lockPid)) {
+            throw new StoreLockError(
+              `Hivemind daemon is running or starting (pid=${lockPid}); refusing to steal live lock`,
+              lockPath,
+            )
+          }
+        }
+      }
+
+      // Re-check raw lock content right before unlinking so a third contender's fresh lock is never deleted
+      if (readRawLockFile(lockPath) !== initialRaw) {
+        continue
+      }
+      const currentDesc = readDaemonDescriptor(homeDir)
+      if (!currentDesc || currentDesc.pid === descriptor?.pid) {
+        unlinkIfExists(descriptorPath)
+      }
       unlinkIfExists(lockPath)
     }
   }

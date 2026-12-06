@@ -1,7 +1,7 @@
 import { NotAGitRepoError, ValidationError } from "../../core/index.ts"
 import { ForbiddenPrivateStoreError } from "../../observers/index.ts"
 import { queryGraphInspect } from "../../store/readonly.ts"
-import { authorizeDaemonRequest, jsonResponse } from "./auth.ts"
+import { authorizeDaemonRequest, jsonResponse, parseRequestUrl } from "./auth.ts"
 import { handlePostHook } from "./hook-routes.ts"
 import { executeOrientTool, handleMcpHttpRequest } from "./mcp-server.ts"
 import {
@@ -10,26 +10,35 @@ import {
   handleGetHub,
   handlePostAutoSplit,
   handlePostHandoff,
+  handlePostIngestMap,
   handlePostInit,
-  handlePostRun,
-  inspectSetupReadiness,
   readBoundedBodyText,
   resolveProjectByIdOrThrow,
   type DaemonRouterContext,
 } from "./project-routes.ts"
+import { handlePostRun } from "./run-route.ts"
+import { inspectSetupReadiness } from "./setup-readiness.ts"
 
 export type { DaemonRouterContext }
+
+function decodePathSegment(raw: string, field: string): string {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    throw new ValidationError(`Malformed percent-encoding in ${field}`, field)
+  }
+}
 
 export async function routeDaemonHttpRequest(
   req: Request,
   ctx: DaemonRouterContext,
 ): Promise<Response> {
-  const url = new URL(req.url)
-  const pathname = url.pathname
-
   try {
+    const url = parseRequestUrl(req.url)
+    const pathname = url.pathname
+
     if (req.method === "GET" && pathname === "/health") {
-      const auth = authorizeDaemonRequest(req, ctx.token, { requireBearer: false })
+      const auth = authorizeDaemonRequest(req, ctx.token, { requireBearer: false, parsedUrl: url })
       if (!auth.ok) {
         return jsonResponse(auth.status, { ok: false, error: { code: auth.code, message: auth.message } })
       }
@@ -45,7 +54,7 @@ export async function routeDaemonHttpRequest(
       })
     }
 
-    const auth = authorizeDaemonRequest(req, ctx.token, { requireBearer: true })
+    const auth = authorizeDaemonRequest(req, ctx.token, { requireBearer: true, parsedUrl: url })
     if (!auth.ok) {
       return jsonResponse(auth.status, { ok: false, error: { code: auth.code, message: auth.message } })
     }
@@ -65,12 +74,13 @@ export async function routeDaemonHttpRequest(
     }
 
     if (req.method === "GET" && pathname === "/api/projects") {
-      return jsonResponse(200, { ok: true, projects: buildProjectsSummary(ctx.db) })
+      return jsonResponse(200, { ok: true, projects: await buildProjectsSummary(ctx.db) })
     }
 
-    const projectActionMatch = /^\/api\/projects\/([^/]+)\/(hub|graph|orient|init|run|handoff|autosplit)$/.exec(pathname)
+    const projectActionMatch =
+      /^\/api\/projects\/([^/]+)\/(hub|graph|orient|init|ingest-map|run|handoff|autosplit)$/.exec(pathname)
     if (projectActionMatch) {
-      const projectId = decodeURIComponent(projectActionMatch[1]!)
+      const projectId = decodePathSegment(projectActionMatch[1]!, "project_id")
       const action = projectActionMatch[2]!
       if (req.method === "GET" && action === "hub") return await handleGetHub(ctx, projectId)
       if (req.method === "GET" && action === "graph") {
@@ -104,6 +114,7 @@ export async function routeDaemonHttpRequest(
         return jsonResponse(200, payload)
       }
       if (req.method === "POST" && action === "init") return await handlePostInit(ctx, projectId, req)
+      if (req.method === "POST" && action === "ingest-map") return await handlePostIngestMap(ctx, projectId, req)
       if (req.method === "POST" && action === "run") return await handlePostRun(ctx, projectId, req)
       if (req.method === "POST" && action === "handoff") return await handlePostHandoff(ctx, projectId, req)
       if (req.method === "POST" && action === "autosplit") return await handlePostAutoSplit(ctx, projectId, req)
@@ -111,7 +122,7 @@ export async function routeDaemonHttpRequest(
 
     const hookMatch = /^\/hooks\/([^/]+)$/.exec(pathname)
     if (req.method === "POST" && hookMatch) {
-      return await handlePostHook(ctx, decodeURIComponent(hookMatch[1]!), req, url)
+      return await handlePostHook(ctx, decodePathSegment(hookMatch[1]!, "harness"), req, url)
     }
 
     return jsonResponse(404, {
@@ -121,6 +132,12 @@ export async function routeDaemonHttpRequest(
   } catch (err) {
     if (err instanceof PayloadTooLargeError) {
       return jsonResponse(413, { ok: false, error: { code: err.code, message: err.message } })
+    }
+    if (err instanceof URIError) {
+      return jsonResponse(400, {
+        ok: false,
+        error: { code: "VALIDATION_ERROR", message: err.message },
+      })
     }
     if (err instanceof ValidationError || err instanceof NotAGitRepoError || err instanceof ForbiddenPrivateStoreError) {
       return jsonResponse(400, {
