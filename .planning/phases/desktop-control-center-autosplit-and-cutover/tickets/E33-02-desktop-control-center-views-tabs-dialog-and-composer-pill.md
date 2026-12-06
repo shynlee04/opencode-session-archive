@@ -4,7 +4,7 @@ id: E33-02
 uri: hm://coding-projects/hivemind-substrate/tickets/E33-02
 phase: desktop-control-center-autosplit-and-cutover
 title: "Desktop Control Center Views (src/surfaces/gui.tsx, 1:Hub, 2:Graph & DB, 3:Setup & Harnesses, Dialog, ComposerPill, D7-1 Shortcuts)"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -57,11 +57,11 @@ github_issue: null
 
 - **Automated command:** `bun test test/gui-plugin.test.ts && tsc -p tsconfig.gui.json --noEmit`
 - **Failing direction (RED):** Fails if `setup(ctx)` returns a Promise/thenable; if `ctx.desktop === undefined` crashes instead of rendering honest Web fallback; if Home/Draft screens show `"Open a session first"`; if `1:Hub`, `3:Setup & Harnesses`, `ComposerPill`, `TitlebarItem`, `Slot["window.bottom"]`, or Dialog render `PageRank`/`[GOD FILE]`/`AST estimate`/`FRESH`/`SLICE`/`STALE`/raw `ses_*`/stack traces or fabricated `Lead · Working` / `"OpenCode"` defaults; if `actionKind: "audit"` mints a `VerificationReceipt`; if live SSE resets `userSelectedTab`; if `3:Setup & Harnesses` registers a `steward-*` `SettingsPage` or `/acp-harnesses`/`/harnesses`/`/acp` commands instead of `ctx.layout.settings("steward-acp-harnesses")`; if Stage B fails exact `server.client.session.create({ location: { directory } })` -> `ctx.tabs.open(..., { focus: true })` -> `session.prompt` flow; or if `[Send in Fresh Linked Session]` clears source composer on failed/cancelled prompt.
-- [ ] `REQ-E3-10`: `src/surfaces/gui.tsx` exports sync `setup(ctx)`, handles `ctx.desktop === undefined` Web fallback, mounts global `TitlebarItem` + `Slot["window.bottom"]` + Dialog + `Command("hivemind-control-center", "mod+shift+h", "/hivemind")` + `MenuItem("session.panel")`, and renders `Panel(region: "side", width: 480)` with `createKeyed`, `createLatest` `[Retry]`, `userSelectedTab`, `1:Hub` (`D7-1` shortcuts, plain-English badges, noise collapsed), `2:Graph & DB` (raw SQLite/graph inspector), and `3:Setup & Harnesses` (Stage A + live streaming Stage B + `ctx.layout.settings("steward-acp-harnesses")`).
-- [ ] `REQ-E3-11`: `composer-pill.tsx` reads real `screen.composer.model()` + Steward `kv`, stays quiet when clean, surfaces `Auto-Split` reasons in plain English, and executes `[Send in Fresh Linked Session]` (recording `supersedes_run_id`, clearing source composer only after `session.prompt` succeeds), `[Open Fresh Draft]` (`ctx.layout.draft`), `[Continue Here + Attach Drift Summary]` (`screen.composer.attach`), and `[Switch Harness / Model]`.
-- [ ] Verification: `bun test test/gui-plugin.test.ts && tsc -p tsconfig.gui.json --noEmit` passes with `0` errors, `0 any`, `0` casts.
+- [x] `REQ-E3-10`: `src/surfaces/gui.tsx` exports sync `setup(ctx)`, handles `ctx.desktop === undefined` Web fallback, mounts global `TitlebarItem` + `Slot["window.bottom"]` + Dialog + `Command("hivemind-control-center", "mod+shift+h", "/hivemind")` + `MenuItem("session.panel")`, and renders `Panel(region: "side", width: 480)` with `createKeyed`, `createLatest` `[Retry]`, `userSelectedTab`, `1:Hub` (`D7-1` shortcuts, plain-English badges, noise collapsed), `2:Graph & DB` (raw SQLite/graph inspector), and `3:Setup & Harnesses` (Stage A + live streaming Stage B + `ctx.layout.settings("steward-acp-harnesses")`).
+- [x] `REQ-E3-11`: `composer-pill.tsx` reads real `screen.composer.model()` + Steward `kv`, stays quiet when clean, surfaces `Auto-Split` reasons in plain English, and executes `[Send in Fresh Linked Session]` (recording `supersedes_run_id`, clearing source composer only after `session.prompt` succeeds), `[Open Fresh Draft]` (`ctx.layout.draft`), `[Continue Here + Attach Drift Summary]` (`screen.composer.attach`), and `[Switch Harness / Model]`.
+- [x] Verification: `bun test test/gui-plugin.test.ts && tsc -p tsconfig.gui.json --noEmit` passes with `0` errors, `0 any`, `0` casts.
 
 ## Runtime / UAT
 
 - **Real journey:** Human lead opens OpenCode Desktop on Home, Draft, or Active session, inspects multi-repo status/graph/setup, runs Stage B semantic init, and executes 1-click Auto-Split session handoffs cleanly.
-- **Gate status:** `todo`.
+- **Gate status:** `engineering_verified` (`bun test test/gui-plugin.test.ts test/gui-ipc.test.ts` -> `37 pass, 0 fail`, `384 expect()`; `bun run typecheck` -> `tsc --noEmit && tsc -p tsconfig.gui.json --noEmit` exit `0`; `bun run lint:boundaries` -> `0` violations across `139` modules / `574` dependencies; `node scripts/local-build.mjs list` -> exit `0`).
