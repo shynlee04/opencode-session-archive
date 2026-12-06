@@ -1,4 +1,7 @@
 import type { Database } from "bun:sqlite"
+import { sha256Hex } from "../../core/crypto.ts"
+
+export const MAX_COMPACTION_EPOCH_FTS_BODY_BYTES = 4096
 
 export type FtsEntityKind =
   | "work_unit"
@@ -65,31 +68,154 @@ export function buildSafeFts5MatchQuery(rawQuery: string): string | null {
   return ftsTerms.join(" ")
 }
 
-export function upsertFtsEntry(db: Database, entry: FtsIndexEntry): void {
+export function truncateUtf8ToBytes(raw: string, maxBytes: number): string {
+  if (maxBytes <= 0 || raw.length === 0) return ""
+  if (Buffer.byteLength(raw, "utf8") <= maxBytes) return raw
+
+  const buf = Buffer.from(raw, "utf8")
+  let end = Math.min(buf.length, maxBytes)
+  while (end > 0 && (buf[end]! & 0b1100_0000) === 0b1000_0000) {
+    end -= 1
+  }
+  return buf.subarray(0, end).toString("utf8")
+}
+
+function normalizeFtsEntry(entry: FtsIndexEntry): FtsIndexEntry {
+  if (entry.entityKind !== "compaction_epoch") {
+    return entry
+  }
+  const cappedBody = truncateUtf8ToBytes(entry.body, MAX_COMPACTION_EPOCH_FTS_BODY_BYTES)
+  if (cappedBody === entry.body) {
+    return entry
+  }
+  return {
+    ...entry,
+    body: cappedBody,
+  }
+}
+
+function rawFtsFingerprint(
+  entityId: string,
+  entityKind: FtsEntityKind,
+  projectId: string,
+  title: string,
+  body: string,
+  paths: string,
+): string {
+  return sha256Hex(JSON.stringify([entityId, entityKind, projectId, title, body, paths]))
+}
+
+export function computeFtsEntryFingerprint(entry: FtsIndexEntry): string {
+  const norm = normalizeFtsEntry(entry)
+  return rawFtsFingerprint(
+    norm.entityId,
+    norm.entityKind,
+    norm.projectId,
+    norm.title,
+    norm.body,
+    norm.paths,
+  )
+}
+
+export function upsertFtsEntry(db: Database, entry: FtsIndexEntry): boolean {
+  const norm = normalizeFtsEntry(entry)
+  const nextFingerprint = rawFtsFingerprint(
+    norm.entityId,
+    norm.entityKind,
+    norm.projectId,
+    norm.title,
+    norm.body,
+    norm.paths,
+  )
+  const existing = db
+    .query("SELECT project_id, title, body, paths FROM hivemind_fts WHERE entity_id = ? AND entity_kind = ?")
+    .all(norm.entityId, norm.entityKind) as Array<{
+    project_id: string
+    title: string
+    body: string
+    paths: string
+  }>
+  if (existing.length === 1) {
+    const row = existing[0]!
+    const currentFingerprint = rawFtsFingerprint(
+      norm.entityId,
+      norm.entityKind,
+      row.project_id,
+      row.title,
+      row.body,
+      row.paths,
+    )
+    if (currentFingerprint === nextFingerprint) {
+      return false
+    }
+  }
+
   db.query("DELETE FROM hivemind_fts WHERE entity_id = ? AND entity_kind = ?").run(
-    entry.entityId,
-    entry.entityKind,
+    norm.entityId,
+    norm.entityKind,
   )
   db.query(
     "INSERT INTO hivemind_fts (entity_id, entity_kind, project_id, title, body, paths) VALUES (?, ?, ?, ?, ?, ?)",
-  ).run(entry.entityId, entry.entityKind, entry.projectId, entry.title, entry.body, entry.paths)
+  ).run(norm.entityId, norm.entityKind, norm.projectId, norm.title, norm.body, norm.paths)
+  return true
 }
 
-export function upsertFtsEntriesBatch(db: Database, entries: readonly FtsIndexEntry[]): void {
-  if (entries.length === 0) return
+export function upsertFtsEntriesBatch(
+  db: Database,
+  entries: readonly FtsIndexEntry[],
+): { readonly written: number; readonly skipped: number } {
+  if (entries.length === 0) return { written: 0, skipped: 0 }
+  const selectStmt = db.prepare(
+    "SELECT project_id, title, body, paths FROM hivemind_fts WHERE entity_id = ? AND entity_kind = ?",
+  )
   const delStmt = db.prepare("DELETE FROM hivemind_fts WHERE entity_id = ? AND entity_kind = ?")
   const insStmt = db.prepare(
     "INSERT INTO hivemind_fts (entity_id, entity_kind, project_id, title, body, paths) VALUES (?, ?, ?, ?, ?, ?)",
   )
+  let written = 0
+  let skipped = 0
   try {
-    for (const entry of entries) {
-      delStmt.run(entry.entityId, entry.entityKind)
-      insStmt.run(entry.entityId, entry.entityKind, entry.projectId, entry.title, entry.body, entry.paths)
+    for (const rawEntry of entries) {
+      const norm = normalizeFtsEntry(rawEntry)
+      const nextFingerprint = rawFtsFingerprint(
+        norm.entityId,
+        norm.entityKind,
+        norm.projectId,
+        norm.title,
+        norm.body,
+        norm.paths,
+      )
+      const existing = selectStmt.all(norm.entityId, norm.entityKind) as Array<{
+        project_id: string
+        title: string
+        body: string
+        paths: string
+      }>
+      if (existing.length === 1) {
+        const row = existing[0]!
+        const currentFingerprint = rawFtsFingerprint(
+          norm.entityId,
+          norm.entityKind,
+          row.project_id,
+          row.title,
+          row.body,
+          row.paths,
+        )
+        if (currentFingerprint === nextFingerprint) {
+          skipped += 1
+          continue
+        }
+      }
+      delStmt.run(norm.entityId, norm.entityKind)
+      insStmt.run(norm.entityId, norm.entityKind, norm.projectId, norm.title, norm.body, norm.paths)
+      written += 1
     }
   } finally {
+    selectStmt.finalize()
     delStmt.finalize()
     insStmt.finalize()
   }
+  return { written, skipped }
 }
 
 export function deleteFtsEntry(db: Database, entityId: string, entityKind?: FtsEntityKind): void {

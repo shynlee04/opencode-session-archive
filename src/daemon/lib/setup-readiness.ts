@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 import { parse as parseJsonc } from "jsonc-parser"
+import { MCP_TOOL_DEFINITIONS } from "../../core/index.ts"
 import { loadRegistryCatalog } from "../../observers/index.ts"
 
 export interface SetupReadinessDaemonContext {
@@ -47,6 +48,60 @@ function hasOpenCodeSubstratePlugin(obj: Record<string, unknown> | null): boolea
     }
   }
   return false
+}
+
+function hasMcpEagerFlag(obj: Record<string, unknown> | null): boolean {
+  if (!obj || !isPlainObject(obj.mcpServers)) return false
+  const srv = obj.mcpServers.hivemind
+  if (!isPlainObject(srv)) return false
+  if (srv.eager === true || srv.alwaysLoad === true) return true
+  if (isPlainObject(srv._meta)) {
+    for (const [key, val] of Object.entries(srv._meta)) {
+      if ((key === "alwaysLoad" || key.endsWith("/alwaysLoad")) && val === true) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+function hasCodexEagerFlag(filePath: string): boolean {
+  if (!existsSync(filePath)) return false
+  let raw = ""
+  try {
+    raw = readFileSync(filePath, "utf8")
+  } catch {
+    // intentional: unreadable TOML config reports no eager flag cleanly
+    return false
+  }
+  let inHivemindSection = false
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = stripTomlComment(line).trim()
+    if (!trimmed) continue
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      const header = trimmed.replace(/^\[+|\]+$/g, "").trim()
+      inHivemindSection = header === "mcp_servers.hivemind"
+      continue
+    }
+    if (inHivemindSection && /^(?:eager|alwaysLoad)\s*=\s*true\b/i.test(trimmed)) {
+      return true
+    }
+  }
+  return false
+}
+
+function countMcpToolEagerFlags(): number {
+  let count = 0
+  for (const def of MCP_TOOL_DEFINITIONS) {
+    const meta = def._meta
+    if (!meta || typeof meta !== "object") continue
+    for (const [key, val] of Object.entries(meta)) {
+      if ((key === "alwaysLoad" || key.endsWith("/alwaysLoad") || key === "eager") && val === true) {
+        count += 1
+      }
+    }
+  }
+  return count
 }
 
 function hasMcpHivemindServer(obj: Record<string, unknown> | null): boolean {
@@ -197,17 +252,23 @@ export function inspectSetupReadiness(db: Database, ctx: SetupReadinessDaemonCon
 
   const agyMcpPath = path.join(userHome, ".gemini", "config", "mcp_config.json")
   const agyHooksPath = path.join(userHome, ".gemini", "config", "hooks.json")
-  const agyMcpWired = hasMcpHivemindServer(readJsoncObject(agyMcpPath))
+  const agyMcpObj = readJsoncObject(agyMcpPath)
+  const agyMcpWired = hasMcpHivemindServer(agyMcpObj)
+  const agyEager = hasMcpEagerFlag(agyMcpObj)
   const agyHooksWired = hasAntigravityHooks(readJsoncObject(agyHooksPath))
 
   const claudeMcpPath = path.join(userHome, ".claude.json")
   const claudeHooksPath = path.join(userHome, ".claude", "settings.json")
-  const claudeMcpWired = hasMcpHivemindServer(readJsoncObject(claudeMcpPath))
+  const claudeMcpObj = readJsoncObject(claudeMcpPath)
+  const claudeMcpWired = hasMcpHivemindServer(claudeMcpObj)
+  const claudeEager = hasMcpEagerFlag(claudeMcpObj)
   const claudeHooksWired = hasClaudeHooks(readJsoncObject(claudeHooksPath))
 
   const cursorMcpPath = path.join(userHome, ".cursor", "mcp.json")
   const cursorHooksPath = path.join(userHome, ".cursor", "hooks.json")
-  const cursorMcpWired = hasMcpHivemindServer(readJsoncObject(cursorMcpPath))
+  const cursorMcpObj = readJsoncObject(cursorMcpPath)
+  const cursorMcpWired = hasMcpHivemindServer(cursorMcpObj)
+  const cursorEager = hasMcpEagerFlag(cursorMcpObj)
   let cursorHooksWired = hasCursorHooks(readJsoncObject(cursorHooksPath))
   if (!cursorHooksWired) {
     try {
@@ -228,16 +289,24 @@ export function inspectSetupReadiness(db: Database, ctx: SetupReadinessDaemonCon
   const codexConfigPath = path.join(userHome, ".codex", "config.toml")
   const codexExists = existsSync(codexConfigPath)
   const codexWired = hasCodexHivemindSection(codexConfigPath)
+  const codexEager = hasCodexEagerFlag(codexConfigPath)
 
   const devinMcpPath = path.join(userHome, ".config", "devin", "mcp_config.json")
   const devinExists = existsSync(devinMcpPath)
-  const devinWired = hasMcpHivemindServer(readJsoncObject(devinMcpPath))
+  const devinMcpObj = readJsoncObject(devinMcpPath)
+  const devinWired = hasMcpHivemindServer(devinMcpObj)
+  const devinEager = hasMcpEagerFlag(devinMcpObj)
+
+  const eagerFlagsCount =
+    countMcpToolEagerFlags() +
+    [agyEager, claudeEager, cursorEager, codexEager, devinEager].filter(Boolean).length
 
   const configChecks = [
     {
       harness: "opencode",
       config_path: ocConfigPath,
       exists: ocExists,
+      eager_flag_detected: false,
       wired: ocWired,
     },
     {
@@ -245,39 +314,44 @@ export function inspectSetupReadiness(db: Database, ctx: SetupReadinessDaemonCon
       config_path: agyMcpPath,
       hooks_path: agyHooksPath,
       exists: existsSync(agyMcpPath) || existsSync(agyHooksPath),
-      mcp_wired: agyMcpWired,
+      mcp_wired: agyMcpWired && !agyEager,
       hooks_wired: agyHooksWired,
-      wired: agyMcpWired && agyHooksWired,
+      eager_flag_detected: agyEager,
+      wired: agyMcpWired && agyHooksWired && !agyEager,
     },
     {
       harness: "claude",
       config_path: claudeMcpPath,
       hooks_path: claudeHooksPath,
       exists: existsSync(claudeMcpPath) || existsSync(claudeHooksPath),
-      mcp_wired: claudeMcpWired,
+      mcp_wired: claudeMcpWired && !claudeEager,
       hooks_wired: claudeHooksWired,
-      wired: claudeMcpWired && claudeHooksWired,
+      eager_flag_detected: claudeEager,
+      wired: claudeMcpWired && claudeHooksWired && !claudeEager,
     },
     {
       harness: "cursor",
       config_path: cursorMcpPath,
       hooks_path: cursorHooksPath,
       exists: existsSync(cursorMcpPath) || existsSync(cursorHooksPath),
-      mcp_wired: cursorMcpWired,
+      mcp_wired: cursorMcpWired && !cursorEager,
       hooks_wired: cursorHooksWired,
-      wired: cursorMcpWired && cursorHooksWired,
+      eager_flag_detected: cursorEager,
+      wired: cursorMcpWired && cursorHooksWired && !cursorEager,
     },
     {
       harness: "codex",
       config_path: codexConfigPath,
       exists: codexExists,
-      wired: codexWired,
+      eager_flag_detected: codexEager,
+      wired: codexWired && !codexEager,
     },
     {
       harness: "devin",
       config_path: devinMcpPath,
       exists: devinExists,
-      wired: devinWired,
+      eager_flag_detected: devinEager,
+      wired: devinWired && !devinEager,
     },
   ]
 
@@ -325,6 +399,8 @@ export function inspectSetupReadiness(db: Database, ctx: SetupReadinessDaemonCon
       db_path: path.join(ctx.homeDir, "control-plane.sqlite"),
     },
     projects_count: projectsCount,
+    eager_flags_count: eagerFlagsCount,
+    zero_eager_flags: eagerFlagsCount === 0,
     harnesses: configChecks,
     acp_registry: acpRegistry,
   }

@@ -39,8 +39,46 @@ export type GitFileOp = "A" | "M" | "D" | "R"
 export type CompactionEpochKind = "auto" | "manual" | "checkpoint" | "handoff"
 export type StalenessVerdict = "VALID" | "BEHIND_CLEAN" | "PARTIAL_DRIFT" | "SUPERSEDED"
 export type ReceiptOutcome = "pass" | "fail" | "timeout" | "cancelled"
-export type ReceiptOrigin = "cli" | "hook" | "ci"
+export type ReceiptOrigin = "observed_tool" | "cli" | "hook" | "ci"
+export type VerificationScope = "full_gate" | "suite_test" | "targeted_test" | "typecheck" | "lint" | "build"
+export type CaptureTiming = "synchronous" | "polled_log"
+export type ReceiptFreshness = "current" | "stale_by_commit" | "stale_by_edit" | "missing"
+export type ReceiptHealthOutcome = ReceiptOutcome | "missing"
+export type ReceiptHealthStatus =
+  | "pass"
+  | "partial_pass"
+  | "fail"
+  | "timeout"
+  | "cancelled"
+  | "stale"
+  | "missing"
 export type ReceiptBadgeStatus = "PASS" | "STALE" | "NO_RECEIPT"
+
+export interface ReceiptLaneSummary {
+  readonly scope: VerificationScope
+  readonly outcome: ReceiptHealthOutcome
+  readonly freshness: ReceiptFreshness
+  readonly receiptId: string | null
+  readonly command: string | null
+  readonly executedAt: number | null
+  readonly completedAt: number | null
+  readonly gitHeadSha: string | null
+}
+
+export interface ReceiptHealth {
+  readonly status: ReceiptHealthStatus
+  readonly outcome: ReceiptHealthOutcome
+  readonly freshness: ReceiptFreshness
+  readonly dominantScope: VerificationScope | null
+  readonly dominantReceiptId: string | null
+  readonly gitHeadSha: string | null
+  readonly closeoutReady: boolean
+  readonly lanes: Readonly<Record<VerificationScope, ReceiptLaneSummary>>
+  readonly failingScopes: readonly VerificationScope[]
+  readonly timedOutScopes: readonly VerificationScope[]
+  readonly staleScopes: readonly VerificationScope[]
+  readonly summary: string
+}
 export type LearnedPatternCategory = "pitfall" | "build" | "test" | "contract" | "tool_quirk"
 export type RetrospectiveNoteKind = "decision" | "retrospective"
 export type RetrospectiveNoteScope = "project" | "module" | "harness"
@@ -253,6 +291,8 @@ export interface VerificationReceiptRecord {
   readonly receipt_id: string
   readonly project_id: string
   readonly work_unit_id: string | null
+  readonly workstream_id?: string | null
+  readonly workflow_loop_id?: string | null
   readonly run_id: string | null
   readonly module_id: string | null
   readonly command: string
@@ -265,6 +305,11 @@ export interface VerificationReceiptRecord {
   readonly error_sig_normalized: string | null
   readonly output_excerpt: string
   readonly origin: ReceiptOrigin
+  readonly receipt_scope?: VerificationScope
+  readonly capture_timing?: CaptureTiming
+  readonly freshness_state?: ReceiptFreshness
+  readonly started_at?: number
+  readonly completed_at?: number
   readonly executed_at: number
   readonly is_stale: 0 | 1
 }

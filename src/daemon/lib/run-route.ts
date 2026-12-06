@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process"
 import {
   ValidationError,
+  classifyTestCommandScope,
+  evaluateReceiptHealth,
   mintReceiptId,
   normalizeErrorSignature,
   scrubPortableText,
@@ -354,6 +356,7 @@ export async function handlePostRun(
       : DEFAULT_TIMEOUT_MS
   const timeoutMs = Math.max(MIN_TIMEOUT_MS, Math.min(MAX_TIMEOUT_MS, rawTimeout))
 
+  const startedAt = Date.now()
   const t0 = performance.now()
   const execResult = await spawnBoundedCommand({
     bin: spawnBin,
@@ -406,13 +409,19 @@ export async function handlePostRun(
     error_sig_normalized: errorSig,
     output_excerpt: scrubbedOutput,
     origin: resolveReceiptOrigin(body.origin),
+    receipt_scope: classifyTestCommandScope(commandLabel),
+    capture_timing: "synchronous",
+    freshness_state: "current",
+    started_at: startedAt,
+    completed_at: executedAt,
     executed_at: executedAt,
     is_stale: 0,
   }
 
-  const { staleInvalidated, synthesizedPatternId } = await ctx.runSerialWrite(() => {
+  const { staleInvalidated, synthesizedPatternId, receiptsForHealth } = await ctx.runSerialWrite(() => {
     let staleCount = 0
     let patternId: string | null = null
+    let recentRows: VerificationReceiptRecord[] = []
     const identity = inspectRepositoryGitIdentity(project.canonical_root)
 
     runImmediate(ctx.db, () => {
@@ -438,14 +447,21 @@ export async function handlePostRun(
         newReceipt,
         dirtyFiles: digest.dirtyFiles,
       })
+      recentRows = ctx.db
+        .query("SELECT * FROM verification_receipt WHERE project_id = ? ORDER BY executed_at DESC LIMIT 50")
+        .all(project.project_id) as VerificationReceiptRecord[]
     })
 
     refreshProjectViewsFromDb(ctx.db, ctx.homeDir, project.project_id, project.canonical_root, false)
-    return { staleInvalidated: staleCount, synthesizedPatternId: patternId }
+    const mergedReceipts = recentRows.some((r) => r.receipt_id === newReceipt.receipt_id)
+      ? recentRows.map((r) => (r.receipt_id === newReceipt.receipt_id ? { ...r, ...newReceipt } : r))
+      : [newReceipt, ...recentRows]
+    return { staleInvalidated: staleCount, synthesizedPatternId: patternId, receiptsForHealth: mergedReceipts }
   })
 
+  const receiptHealth = evaluateReceiptHealth(receiptsForHealth, gitHeadSha, digest.dirtyTreeDigest)
   const closeoutGate = verifyCloseoutReceipts({
-    receipts: [newReceipt],
+    receipts: receiptsForHealth,
     liveHeadSha: gitHeadSha,
     liveDirtyDigest: digest.dirtyTreeDigest,
     liveCoveredPathsSha256: coveredShaMap,
@@ -465,5 +481,6 @@ export async function handlePostRun(
     stale_invalidated: staleInvalidated,
     synthesized_pattern_id: synthesizedPatternId,
     closeout_gate: closeoutGate,
+    receipt_health: receiptHealth,
   })
 }

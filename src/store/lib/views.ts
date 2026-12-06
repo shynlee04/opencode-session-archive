@@ -5,6 +5,7 @@ import {
   budgetPromptSection,
   estimateTokens,
   formatReceiptBadgeHuman,
+  isExcludedNoisePath,
   sanitizeHumanText,
   scrubPortableText,
   type CompactionEpochRecord,
@@ -14,6 +15,7 @@ import {
   type RetrospectiveNoteRecord,
   type VerificationReceiptRecord,
   type WorkUnitRecord,
+  type WorkingTreeDeltaRecord,
   type WorktreeRecord,
 } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
@@ -35,6 +37,7 @@ export interface MarkdownViewsSnapshot {
   readonly patterns?: readonly LearnedPatternRecord[]
   readonly decisions?: readonly RetrospectiveNoteRecord[]
   readonly receipts?: readonly VerificationReceiptRecord[]
+  readonly deltas?: readonly WorkingTreeDeltaRecord[]
 }
 
 export interface WriteMarkdownViewsOptions {
@@ -53,6 +56,26 @@ const MAX_VIEW_TOKEN_CAP = 500
 function sanitizeViewText(raw: string): string {
   const scrubbed = scrubPortableText(raw, { allowSecretOnly: true })
   return sanitizeHumanText(scrubbed)
+}
+
+function filterNoiseJsonPaths(
+  rawJson: string,
+  canonicalRoot: string,
+  preserveRootDot = false,
+): string {
+  try {
+    const parsed = JSON.parse(rawJson)
+    if (!Array.isArray(parsed)) return rawJson
+    const filtered = parsed.filter((item): item is string => {
+      if (typeof item !== "string") return false
+      if (preserveRootDot && item.trim() === ".") return true
+      return !isExcludedNoisePath(item, canonicalRoot)
+    })
+    return JSON.stringify(filtered)
+  } catch {
+    // intentional: non-JSON path strings fall back to sanitized text rendering
+    return rawJson
+  }
 }
 
 function slugifyFileSegment(raw: string, fallback = "item"): string {
@@ -134,11 +157,17 @@ function buildIndexMarkdown(snapshot: MarkdownViewsSnapshot, maxTokens: number):
   const patterns = snapshot.patterns ?? []
   const receipts = snapshot.receipts ?? []
   const worktrees = snapshot.worktrees ?? []
+  const nonNoiseDeltas = (snapshot.deltas ?? []).filter(
+    (d) => d.materiality !== "noise" && !isExcludedNoisePath(d.rel_path, project.canonical_root),
+  )
 
   const latestReceipt = receipts[0] ?? null
   const receiptSummary = formatReceiptBadgeHuman(latestReceipt)
   const headShort = project.last_head_sha ? project.last_head_sha.slice(0, 12) : "unborn"
-  const materialDirty = worktrees.reduce((sum, wt) => sum + wt.material_dirty_count, 0)
+  const materialDirty =
+    worktrees.length > 0
+      ? worktrees.reduce((sum, wt) => sum + wt.material_dirty_count, 0)
+      : nonNoiseDeltas.filter((d) => d.materiality === "material").length
 
   const lines: string[] = [
     `# ${sanitizeViewText(project.name)} (${project.project_id})`,
@@ -165,18 +194,20 @@ function buildIndexMarkdown(snapshot: MarkdownViewsSnapshot, maxTokens: number):
   return renderBudgetedMarkdown(lines, maxTokens)
 }
 
-function buildWorkUnitMarkdown(wu: WorkUnitRecord, maxTokens: number): string {
+function buildWorkUnitMarkdown(wu: WorkUnitRecord, maxTokens: number, canonicalRoot: string): string {
+  const targetModules = filterNoiseJsonPaths(wu.target_modules_json, canonicalRoot, true)
   const lines: string[] = [
     `# Work Unit: ${sanitizeViewText(wu.title)}`,
     `ID: \`${wu.work_unit_id}\` | Kind: ${wu.kind} | Status: ${wu.status}`,
     `Branch: \`${wu.branch ?? "detached"}\` | Base: \`${wu.base_commit_sha?.slice(0, 12) ?? "none"}\` | Latest: \`${wu.latest_commit_sha?.slice(0, 12) ?? "none"}\``,
     ...(wu.external_ref ? [`Ref: ${sanitizeViewText(wu.external_ref)}`] : []),
-    `Target Modules: ${sanitizeViewText(wu.target_modules_json)}`,
+    `Target Modules: ${sanitizeViewText(targetModules)}`,
   ]
   return renderBudgetedMarkdown(lines, maxTokens)
 }
 
-function buildEpochMarkdown(epoch: CompactionEpochRecord, maxTokens: number): string {
+function buildEpochMarkdown(epoch: CompactionEpochRecord, maxTokens: number, canonicalRoot: string): string {
+  const touchedPaths = filterNoiseJsonPaths(epoch.touched_paths_json, canonicalRoot)
   const lines: string[] = [
     `# Epoch ${epoch.epoch_id} (seq ${epoch.seq}, ${epoch.kind})`,
     `Run: \`${epoch.run_id}\` | HEAD: \`${epoch.git_head_sha.slice(0, 12)}\` | Tree: \`${epoch.worktree_tree_sha.slice(0, 12)}\``,
@@ -184,7 +215,7 @@ function buildEpochMarkdown(epoch: CompactionEpochRecord, maxTokens: number): st
     "## Summary",
     sanitizeViewText(epoch.summary_md),
     "",
-    `Touched: ${sanitizeViewText(epoch.touched_paths_json)}`,
+    `Touched: ${sanitizeViewText(touchedPaths)}`,
     `Decisions: ${sanitizeViewText(epoch.decisions_json)}`,
     `Blockers: ${sanitizeViewText(epoch.open_blockers_json)}`,
   ]
@@ -235,7 +266,10 @@ export function writeMarkdownViews(
 
   for (const wu of snapshot.workUnits ?? []) {
     const wuSlug = resolveWorkUnitFileSlug(wu)
-    recordWrite(path.join("work-units", `wu_${wuSlug}.md`), buildWorkUnitMarkdown(wu, maxTokens))
+    recordWrite(
+      path.join("work-units", `wu_${wuSlug}.md`),
+      buildWorkUnitMarkdown(wu, maxTokens, snapshot.project.canonical_root),
+    )
   }
 
   const usedEpochNames = new Set<string>()
@@ -246,7 +280,10 @@ export function writeMarkdownViews(
       fileName = `${baseStem}-${sha256Hex(ep.epoch_id).slice(0, 6)}.md`
     }
     usedEpochNames.add(fileName)
-    recordWrite(path.join("epochs", fileName), buildEpochMarkdown(ep, maxTokens))
+    recordWrite(
+      path.join("epochs", fileName),
+      buildEpochMarkdown(ep, maxTokens, snapshot.project.canonical_root),
+    )
   }
 
   const usedPatternNames = new Set<string>()

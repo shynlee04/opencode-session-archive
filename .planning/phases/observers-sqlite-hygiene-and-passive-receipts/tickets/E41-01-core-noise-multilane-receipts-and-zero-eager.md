@@ -4,7 +4,7 @@ id: E41-01
 uri: hm://coding-projects/hivemind-substrate/tickets/E41-01
 phase: observers-sqlite-hygiene-and-passive-receipts
 title: "src/core/ & src/cli/ Unified Noise Exclusions, Multi-Lane ReceiptHealth & Zero eager:true/alwaysLoad"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -54,12 +54,12 @@ github_issue: null
 
 - **Automated command:** `bun test test/core.test.ts && bun run lint:boundaries && bun run typecheck`
 - **Failing direction (RED):** Fails if `.audit/foo.md` or `session-1.json` passes `noise.ts`, if `targeted_test = pass` clears a failing `full_gate` in `evaluateReceiptHealth`, if `src/core/index.ts` imports `node:*`/`bun:*`, or if `eager: true` / `alwaysLoad` remains in `setup.ts`, `mcp-stdio.ts`, or `mcp-schemas.ts`.
-- [ ] `REQ-E4-02`: `src/core/lib/noise.ts` excludes all banned directories/files deterministically with zero `node:*`/`bun:*` imports in `src/core/index.ts`.
-- [ ] `REQ-E4-03`: Multi-lane `evaluateReceiptHealth` and `CloseoutReceiptGate` prevent `targeted_test` from masking failed `full_gate`/`suite_test`/`typecheck`/`lint`/`build`.
-- [ ] `REQ-E4-12`: `0` occurrences of `eager: true` or `antigravity/alwaysLoad` in `src/cli/lib/{setup,mcp-stdio}.ts` and `src/core/lib/mcp-schemas.ts`.
-- [ ] Verification: `bun test test/core.test.ts && bun run lint:boundaries && bun run typecheck` exits `0`.
+- [x] `REQ-E4-02`: `src/core/lib/noise.ts` excludes all banned directories/files deterministically with zero `node:*`/`bun:*` imports in `src/core/index.ts`.
+- [x] `REQ-E4-03`: Multi-lane `evaluateReceiptHealth` and `CloseoutReceiptGate` prevent `targeted_test` from masking failed `full_gate`/`suite_test`/`typecheck`/`lint`/`build`.
+- [x] `REQ-E4-12`: `0` occurrences of `eager: true` or `antigravity/alwaysLoad` in `src/cli/lib/{setup,mcp-stdio}.ts` and `src/core/lib/mcp-schemas.ts`.
+- [x] Verification: `bun test test/core.test.ts && bun run lint:boundaries && bun run typecheck` exits `0`.
 
 ## Runtime / UAT
 
 - **Real journey:** Eliminates `agy 1.5.25` silent MCP tool drop and prevents partial tests from forging green closeout gates (`S9`).
-- **Gate status:** `todo`.
+- **Gate status:** `done`.

@@ -154,7 +154,6 @@ function formatHookShellCommand(launcher: LaunchdLauncherInfo, subcommand: strin
 function mergeMcpServersJson(
   raw: string | null,
   filePath: string,
-  eagerOrient: boolean,
   homeDir: string,
 ): string {
   const root = parseJsonObjectStrict(raw, filePath)
@@ -167,7 +166,7 @@ function mergeMcpServersJson(
           return root.mcpServers as Record<string, unknown>
         })()
       : {}
-  const entry = buildMcpStdioServerConfig({ eagerOrient, homeDir })
+  const entry = buildMcpStdioServerConfig({ homeDir })
   const next = {
     ...root,
     mcpServers: {
@@ -584,7 +583,7 @@ export function runSetupCommand(args: ParsedCliArgs, homeDirOverride?: string): 
         ? path.join(homeDir, ".gemini", "config", "hooks.json")
         : path.join(projectRoot, ".agents", "hooks.json")
       targetSpecs.push(
-        { harness, kind: "mcp", targetPath: mcpPath, transform: (r, p) => mergeMcpServersJson(r, p, true, homeDir) },
+        { harness, kind: "mcp", targetPath: mcpPath, transform: (r, p) => mergeMcpServersJson(r, p, homeDir) },
         { harness, kind: "hooks", targetPath: hooksPath, transform: (r, p) => mergeGeminiHooksJson(r, p, launcher) },
       )
     } else if (harness === "cursor") {
@@ -595,7 +594,7 @@ export function runSetupCommand(args: ParsedCliArgs, homeDirOverride?: string): 
         ? path.join(homeDir, ".cursor", "hooks.json")
         : path.join(projectRoot, ".cursor", "hooks.json")
       targetSpecs.push(
-        { harness, kind: "mcp", targetPath: mcpPath, transform: (r, p) => mergeMcpServersJson(r, p, false, homeDir) },
+        { harness, kind: "mcp", targetPath: mcpPath, transform: (r, p) => mergeMcpServersJson(r, p, homeDir) },
         { harness, kind: "hooks", targetPath: hooksPath, transform: (r, p) => mergeCursorHooksJson(r, p, launcher) },
       )
       if (!args.global) {
@@ -614,7 +613,7 @@ export function runSetupCommand(args: ParsedCliArgs, homeDirOverride?: string): 
         ? path.join(homeDir, ".claude", "settings.json")
         : path.join(projectRoot, ".claude", "settings.json")
       targetSpecs.push(
-        { harness, kind: "mcp", targetPath: mcpPath, transform: (r, p) => mergeMcpServersJson(r, p, false, homeDir) },
+        { harness, kind: "mcp", targetPath: mcpPath, transform: (r, p) => mergeMcpServersJson(r, p, homeDir) },
         { harness, kind: "hooks", targetPath: settingsPath, transform: (r, p) => mergeClaudeSettingsJson(r, p, launcher) },
       )
     } else if (harness === "codex") {
@@ -633,14 +632,14 @@ export function runSetupCommand(args: ParsedCliArgs, homeDirOverride?: string): 
           harness,
           kind: "mcp",
           targetPath: path.join(homeDir, ".config", "devin", "mcp_config.json"),
-          transform: (r, p) => mergeMcpServersJson(r, p, false, homeDir),
+          transform: (r, p) => mergeMcpServersJson(r, p, homeDir),
         })
       } else if (explicitDevin) {
         targetSpecs.push({
           harness,
           kind: "mcp",
           targetPath: path.join(projectRoot, ".devin", "mcp_config.json"),
-          transform: (r, p) => mergeMcpServersJson(r, p, false, homeDir),
+          transform: (r, p) => mergeMcpServersJson(r, p, homeDir),
         })
       }
     } else if (harness === "opencode") {

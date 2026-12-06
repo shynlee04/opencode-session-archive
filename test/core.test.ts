@@ -13,13 +13,17 @@ import {
   budgetPromptSection,
   buildGitContinuityPacket,
   buildHandoffPacket,
+  classifyTestCommandScope,
   containsForeignSessionId,
   estimateTokens,
   evaluateAutoSplit,
+  evaluateReceiptHealth,
   evaluateStalenessVerdict,
   formatFreshnessPillHuman,
   formatReceiptBadgeHuman,
   isCanonicalId,
+  isCochangeExcludedPath,
+  isExcludedNoisePath,
   mintCommitBatchId,
   mintDecisionId,
   mintDocId,
@@ -41,8 +45,10 @@ import {
   validateHandoffPacket,
   validateLearnedPatternChain,
   verifyCloseoutReceipts,
+  type ReceiptHealth,
   type VerificationReceiptRecord,
 } from "../src/core/index.ts"
+import { buildMcpStdioServerConfig, runCli } from "../src/cli/index.ts"
 import {
   randomTokenHex32,
   sha256Bytes,
@@ -678,7 +684,10 @@ describe("PLAN-E33-STAB-01 core cleanup & shared browser-safe MCP_TOOL_DEFINITIO
       "hivemind_record",
     ])
     const orientDef = MCP_TOOL_DEFINITIONS.find((t) => t.name === "hivemind_orient")
-    expect(orientDef?._meta).toEqual({ "antigravity/alwaysLoad": true })
+    expect(orientDef?._meta).toBeUndefined()
+    for (const def of MCP_TOOL_DEFINITIONS) {
+      expect(def._meta).toBeUndefined()
+    }
 
     const recordDef = MCP_TOOL_DEFINITIONS.find((t) => t.name === "hivemind_record")
     const recordProps = (recordDef?.inputSchema as { properties?: Record<string, Record<string, unknown>> })?.properties
@@ -865,11 +874,15 @@ describe("E31-02 sanitizeHumanText, handoff packets, error normalizer & closeout
     expect(flaky).toMatchObject({ valid: false, reason: "unchanged_tree_digest" })
   })
 
-  test("verifyCloseoutReceipts enforces fresh pass, matching HEAD/digest, and intact test file SHA-256s", () => {
+  test("verifyCloseoutReceipts enforces fresh full_gate/suite_test pass, matching HEAD/digest, and intact test file SHA-256s", () => {
     const head = "1111111111111111111111111111111111111111"
     const digest = "a".repeat(64)
     const testSha = "b".repeat(64)
-    const fresh = makeReceipt({ git_head_sha: head, dirty_tree_digest: digest })
+    const fresh = makeReceipt({
+      command: "bun test",
+      git_head_sha: head,
+      dirty_tree_digest: digest,
+    })
 
     expect(
       verifyCloseoutReceipts({
@@ -880,6 +893,23 @@ describe("E31-02 sanitizeHumanText, handoff packets, error normalizer & closeout
         requiredTestPaths: ["test/core.test.ts"],
       }).ok,
     ).toBe(true)
+
+    // Targeted-only receipt must NOT unlock closeout even with matching HEAD/digest
+    const targetedOnly = makeReceipt({
+      command: "bun test test/core.test.ts",
+      git_head_sha: head,
+      dirty_tree_digest: digest,
+    })
+    const targetedRes = verifyCloseoutReceipts({
+      receipts: [targetedOnly],
+      liveHeadSha: head,
+      liveDirtyDigest: digest,
+      liveCoveredPathsSha256: { "test/core.test.ts": testSha },
+      requiredTestPaths: ["test/core.test.ts"],
+    })
+    expect(targetedRes.ok).toBe(false)
+    expect(targetedRes.verified).toBe(false)
+    expect(targetedRes.reason).toBe("targeted_only_receipt")
 
     expect(
       verifyCloseoutReceipts({
@@ -932,5 +962,309 @@ describe("E31-02 sanitizeHumanText, handoff packets, error normalizer & closeout
     expect(missingLive.ok).toBe(false)
     expect(missingLive.reason).toBe("tampered_test_files")
     expect(missingLive.missingTestFiles).toEqual(["test/core.test.ts"])
+  })
+})
+
+describe("E41-01 unified noise exclusions, multi-lane ReceiptHealth, CloseoutReceiptGate & zero eager/alwaysLoad", () => {
+  test("isExcludedNoisePath and isCochangeExcludedPath enforce all banned dirs/files and co-change exclusions", () => {
+    const bannedPaths = [
+      ".git/HEAD",
+      "node_modules/zod/index.js",
+      "packages/acp-contract/node_modules/foo/bar.ts",
+      ".hivemind/map.md",
+      ".audit/report-1.md",
+      ".planning/archive/e2/SPEC.md",
+      ".planning/screenshots/shot1.png",
+      ".planning/human-used-prompting/prompt.md",
+      ".obsidian/workspace.json",
+      "dist/session-archive.ts",
+      "packages/web/dist/app.js",
+      "build/output.js",
+      ".next/server/app.js",
+      "target/debug/main",
+      "vendor/github.com/pkg/errors/errors.go",
+      ".local-builds/snapshots/abc/index.js",
+      "session-1.json",
+      "notes/session-cosmic-rocket.md",
+      "cargo.lock",
+      "package-lock.json",
+      "bun.lock",
+      "pnpm-lock.yaml",
+      "yarn.lock",
+      ".DS_Store",
+      "src/.DS_Store",
+      ".\\audit\\win.md".replace(".\\audit", ".audit"),
+    ]
+    for (const p of bannedPaths) {
+      expect(isExcludedNoisePath(p)).toBe(true)
+      expect(isCochangeExcludedPath(p)).toBe(true)
+    }
+
+    // Living docs STATE.md, STRUCTURE.md, UAT.md are NOT noise, but ARE excluded from co-change pairs
+    for (const livingOnly of [
+      ".planning/STATE.md",
+      "STATE.md",
+      "STRUCTURE.md",
+      ".planning/phases/e4/UAT.md",
+    ]) {
+      expect(isExcludedNoisePath(livingOnly)).toBe(false)
+      expect(isCochangeExcludedPath(livingOnly)).toBe(true)
+    }
+
+    // Real source, tests, and living specs/ADRs are NOT excluded
+    for (const valid of [
+      "src/core/lib/noise.ts",
+      "test/core.test.ts",
+      ".planning/SPEC.md",
+      ".planning/architecture/ADR-009.md",
+      "packages/acp-contract/index.ts",
+      "package.json",
+    ]) {
+      expect(isExcludedNoisePath(valid)).toBe(false)
+      expect(isCochangeExcludedPath(valid)).toBe(false)
+    }
+  })
+
+  test("classifyTestCommandScope classifies all 6 VerificationScopes accurately", () => {
+    expect(classifyTestCommandScope("bun run prepublishOnly")).toBe("full_gate")
+    expect(classifyTestCommandScope("npm run ci")).toBe("full_gate")
+    expect(classifyTestCommandScope("bun run typecheck && bun test")).toBe("full_gate")
+
+    expect(classifyTestCommandScope("bun test")).toBe("suite_test")
+    expect(classifyTestCommandScope("npm test")).toBe("suite_test")
+    expect(classifyTestCommandScope("pytest")).toBe("suite_test")
+    expect(classifyTestCommandScope("go test ./...")).toBe("suite_test")
+    expect(classifyTestCommandScope("cargo test --workspace")).toBe("suite_test")
+
+    expect(classifyTestCommandScope("bun test test/core.test.ts")).toBe("targeted_test")
+    expect(classifyTestCommandScope("bun test -t 'noise'")).toBe("targeted_test")
+    expect(classifyTestCommandScope("pytest tests/test_noise.py::test_a")).toBe("targeted_test")
+    expect(classifyTestCommandScope("go test ./pkg/auth -run TestLogin")).toBe("targeted_test")
+
+    expect(classifyTestCommandScope("bun run typecheck")).toBe("typecheck")
+    expect(classifyTestCommandScope("tsc --noEmit")).toBe("typecheck")
+    expect(classifyTestCommandScope("tsc -p tsconfig.gui.json --noEmit")).toBe("typecheck")
+    expect(classifyTestCommandScope("pyright")).toBe("typecheck")
+
+    expect(classifyTestCommandScope("bun run lint:boundaries")).toBe("lint")
+    expect(classifyTestCommandScope("eslint src/")).toBe("lint")
+    expect(classifyTestCommandScope("cargo clippy")).toBe("lint")
+
+    expect(classifyTestCommandScope("bun run build")).toBe("build")
+    expect(classifyTestCommandScope("cargo build")).toBe("build")
+  })
+
+  test("evaluateReceiptHealth enforces lane dominance (S9), keeps timeout as timeout (never stale), and checks polled_log edit race", () => {
+    const head = "1111111111111111111111111111111111111111"
+    const digest = "a".repeat(64)
+
+    // Empty -> missing
+    const empty: ReceiptHealth = evaluateReceiptHealth([], head, digest)
+    expect(empty.status).toBe("missing")
+    expect(empty.outcome).toBe("missing")
+    expect(empty.freshness).toBe("missing")
+    expect(empty.closeoutReady).toBe(false)
+
+    // S9: full_gate=fail at t=1000 MUST dominate passing targeted_test at t=2000
+    const failedFullGate = makeReceipt({
+      receipt_id: "rcpt_full00000001",
+      command: "bun run prepublishOnly",
+      exit_code: 1,
+      outcome: "fail",
+      git_head_sha: head,
+      dirty_tree_digest: digest,
+      executed_at: 1000,
+      completed_at: 1000,
+    })
+    const passedTargeted = makeReceipt({
+      receipt_id: "rcpt_targ00000002",
+      command: "bun test test/boundaries.test.ts",
+      exit_code: 0,
+      outcome: "pass",
+      git_head_sha: head,
+      dirty_tree_digest: digest,
+      executed_at: 2000,
+      completed_at: 2000,
+    })
+    const s9Health = evaluateReceiptHealth([failedFullGate, passedTargeted], head, digest)
+    expect(s9Health.status).toBe("fail")
+    expect(s9Health.outcome).toBe("fail")
+    expect(s9Health.dominantScope).toBe("full_gate")
+    expect(s9Health.closeoutReady).toBe(false)
+    expect(s9Health.failingScopes).toContain("full_gate")
+
+    // Failing typecheck/lint/build also dominates passing targeted_test and suite_test
+    const passedSuite = makeReceipt({
+      receipt_id: "rcpt_suite000003",
+      command: "bun test",
+      exit_code: 0,
+      outcome: "pass",
+      git_head_sha: head,
+      dirty_tree_digest: digest,
+      executed_at: 2500,
+      completed_at: 2500,
+    })
+    const failedLint = makeReceipt({
+      receipt_id: "rcpt_lint0000004",
+      command: "bun run lint:boundaries",
+      exit_code: 1,
+      outcome: "fail",
+      git_head_sha: head,
+      dirty_tree_digest: digest,
+      executed_at: 1500,
+      completed_at: 1500,
+    })
+    const lintDomHealth = evaluateReceiptHealth([failedLint, passedSuite, passedTargeted], head, digest)
+    expect(lintDomHealth.status).toBe("fail")
+    expect(lintDomHealth.dominantScope).toBe("lint")
+    expect(lintDomHealth.closeoutReady).toBe(false)
+
+    // Timeout MUST stay "timeout" even when edits occurred later (NEVER "stale")
+    const timedOutFull = makeReceipt({
+      receipt_id: "rcpt_time0000005",
+      command: "bun run prepublishOnly",
+      exit_code: 124,
+      outcome: "timeout",
+      git_head_sha: head,
+      dirty_tree_digest: "9".repeat(64),
+      executed_at: 1000,
+      completed_at: 1000,
+    })
+    const timeoutHealth = evaluateReceiptHealth([timedOutFull, passedTargeted], head, digest, 5000)
+    expect(timeoutHealth.status).toBe("timeout")
+    expect(timeoutHealth.outcome).toBe("timeout")
+    expect(timeoutHealth.dominantScope).toBe("full_gate")
+    expect(timeoutHealth.timedOutScopes).toContain("full_gate")
+    expect(timeoutHealth.closeoutReady).toBe(false)
+
+    // polled_log post-edit race: edit after completed_at -> stale_by_edit
+    const polledSuite = makeReceipt({
+      receipt_id: "rcpt_poll0000006",
+      command: "bun test",
+      origin: "observed_tool",
+      capture_timing: "polled_log",
+      receipt_scope: "suite_test",
+      exit_code: 0,
+      outcome: "pass",
+      git_head_sha: head,
+      dirty_tree_digest: digest,
+      executed_at: 2000,
+      completed_at: 2000,
+    })
+    const racedHealth = evaluateReceiptHealth([polledSuite], head, digest, 2500)
+    expect(racedHealth.status).toBe("stale")
+    expect(racedHealth.freshness).toBe("stale_by_edit")
+    expect(racedHealth.closeoutReady).toBe(false)
+
+    // targeted_test pass alone -> partial_pass (not closeoutReady)
+    const partialHealth = evaluateReceiptHealth([passedTargeted], head, digest)
+    expect(partialHealth.status).toBe("partial_pass")
+    expect(partialHealth.outcome).toBe("pass")
+    expect(partialHealth.freshness).toBe("current")
+    expect(partialHealth.closeoutReady).toBe(false)
+  })
+
+  test("CloseoutReceiptGate blocks targeted_test masking failed full_gate or stale typecheck/lint", () => {
+    const head = "1111111111111111111111111111111111111111"
+    const digest = "a".repeat(64)
+    const testSha = "b".repeat(64)
+
+    const failedFull = makeReceipt({
+      receipt_id: "rcpt_fullfail001",
+      command: "bun run prepublishOnly",
+      exit_code: 1,
+      outcome: "fail",
+      git_head_sha: head,
+      dirty_tree_digest: digest,
+      executed_at: 1000,
+      completed_at: 1000,
+    })
+    const passedTargeted = makeReceipt({
+      receipt_id: "rcpt_targpass002",
+      command: "bun test test/core.test.ts",
+      exit_code: 0,
+      outcome: "pass",
+      git_head_sha: head,
+      dirty_tree_digest: digest,
+      executed_at: 2000,
+      completed_at: 2000,
+    })
+    const blockedGate = verifyCloseoutReceipts({
+      receipts: [failedFull, passedTargeted],
+      liveHeadSha: head,
+      liveDirtyDigest: digest,
+      liveCoveredPathsSha256: { "test/core.test.ts": testSha },
+    })
+    expect(blockedGate.ok).toBe(false)
+    expect(blockedGate.reason).toBe("failing_gate_lane")
+
+    // suite_test pass + stale typecheck -> blocked
+    const passedSuite = makeReceipt({
+      receipt_id: "rcpt_suitepass03",
+      command: "bun test",
+      exit_code: 0,
+      outcome: "pass",
+      git_head_sha: head,
+      dirty_tree_digest: digest,
+      executed_at: 3000,
+      completed_at: 3000,
+    })
+    const staleTypecheck = makeReceipt({
+      receipt_id: "rcpt_tcstale0004",
+      command: "bun run typecheck",
+      exit_code: 0,
+      outcome: "pass",
+      git_head_sha: head,
+      dirty_tree_digest: "9".repeat(64),
+      executed_at: 2000,
+      completed_at: 2000,
+    })
+    const staleTcGate = verifyCloseoutReceipts({
+      receipts: [passedSuite, staleTypecheck],
+      liveHeadSha: head,
+      liveDirtyDigest: digest,
+      liveCoveredPathsSha256: { "test/core.test.ts": testSha },
+    })
+    expect(staleTcGate.ok).toBe(false)
+    expect(staleTcGate.reason).toBe("stale_receipt")
+
+    // suite_test pass + current typecheck + current lint -> verified
+    const currentTypecheck = { ...staleTypecheck, dirty_tree_digest: digest, executed_at: 3100, completed_at: 3100 }
+    const currentLint = makeReceipt({
+      receipt_id: "rcpt_lintok00005",
+      command: "bun run lint:boundaries",
+      exit_code: 0,
+      outcome: "pass",
+      git_head_sha: head,
+      dirty_tree_digest: digest,
+      executed_at: 3200,
+      completed_at: 3200,
+    })
+    const okGate = verifyCloseoutReceipts({
+      receipts: [passedSuite, currentTypecheck, currentLint],
+      liveHeadSha: head,
+      liveDirtyDigest: digest,
+      liveCoveredPathsSha256: { "test/core.test.ts": testSha },
+    })
+    expect(okGate.ok).toBe(true)
+    expect(okGate.verified).toBe(true)
+    expect(okGate.receiptHealth.status).toBe("pass")
+  })
+
+  test("zero eager:true or antigravity/alwaysLoad across src/core/, src/cli/lib/{setup,mcp-stdio}.ts, and buildMcpStdioServerConfig", () => {
+    const filesToCheck = [
+      "src/core/lib/mcp-schemas.ts",
+      "src/cli/lib/setup.ts",
+      "src/cli/lib/mcp-stdio.ts",
+    ]
+    for (const rel of filesToCheck) {
+      const content = readFileSync(path.join(REPO_ROOT, rel), "utf8")
+      expect(content).not.toMatch(/alwaysLoad|eagerOrient|\beager\s*:/)
+    }
+
+    const cfg = buildMcpStdioServerConfig({ command: "hivemind" }) as unknown as Record<string, unknown>
+    expect(cfg.tools).toBeUndefined()
+    expect(JSON.stringify(cfg)).not.toContain("eager")
+    expect(typeof runCli).toBe("function")
   })
 })

@@ -64,6 +64,8 @@ export interface AcpToolResultEvent extends AcpCanonicalEventBase {
   readonly toolCallId: string
   readonly toolName?: string
   readonly status: "completed" | "failed" | "canceled"
+  readonly command?: string
+  readonly workdir?: string
   readonly output?: string
   readonly exitCode?: number
   readonly errorMessage?: string

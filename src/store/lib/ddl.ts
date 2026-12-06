@@ -539,7 +539,7 @@ CREATE TABLE IF NOT EXISTS verification_receipt (
   duration_ms INTEGER NOT NULL DEFAULT 0,
   error_sig_normalized TEXT,
   output_excerpt TEXT NOT NULL DEFAULT '',
-  origin TEXT NOT NULL DEFAULT 'cli' CHECK (origin IN ('cli', 'hook', 'ci')),
+  origin TEXT NOT NULL DEFAULT 'cli' CHECK (origin IN ('observed_tool', 'cli', 'hook', 'ci')),
   executed_at INTEGER NOT NULL,
   is_stale INTEGER NOT NULL DEFAULT 0 CHECK (is_stale IN (0, 1))
 );

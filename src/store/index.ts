@@ -21,6 +21,13 @@ export {
 } from "./lib/wal.ts"
 
 export {
+  runStoreMaintenance,
+  type StoreCheckpointMode,
+  type StoreMaintenanceOptions,
+  type StoreMaintenanceResult,
+} from "./lib/wal-maintenance.ts"
+
+export {
   buildSafeFts5MatchQuery,
   deleteFtsEntry,
   queryFts5,

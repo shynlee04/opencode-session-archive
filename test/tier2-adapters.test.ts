@@ -37,6 +37,8 @@ import {
   normalizeCursorHookEvents,
   normalizeTier2HookPayload,
   observeT3CodeDb,
+  extractAcpCommandEvents,
+  extractTier2CommandEvents,
 } from "../src/observers/index.ts"
 import {
   checkpointAndClose,
@@ -957,5 +959,134 @@ describe("E32-04 Edge Cases & Security Regressions", () => {
     expect(acpNorm.runs[0]?.last_head_sha).toBe(headSha)
     expect(acpNorm.deltas[0]?.rel_path).toBe("src/acp.ts")
     expect(acpNorm.deltas[0]?.base_head_sha).toBe(headSha)
+  })
+
+  test("11. E41-03: Tier-2 PostToolUse/PostToolBatch/afterShellExecution/commandExecution and ACP tool_result emit read-only synchronous ObservedCommandEvents", () => {
+    const projectRoot = "/workspace/sample-project"
+    const claudeFixture = JSON.parse(readFileSync(path.join(FIXTURES_DIR, "claude-code-hooks.json"), "utf8")) as {
+      events: Record<string, unknown>[]
+    }
+    const cursorFixture = JSON.parse(readFileSync(path.join(FIXTURES_DIR, "cursor-hooks.json"), "utf8")) as {
+      events: Record<string, unknown>[]
+    }
+    const codexFixture = JSON.parse(readFileSync(path.join(FIXTURES_DIR, "codex-app-server.json"), "utf8")) as {
+      frames: Record<string, unknown>[]
+    }
+
+    const claudeNorm = normalizeTier2HookPayload("claude", claudeFixture, { projectRoot, nowMs: 1_796_500_000_000 })
+    expect(claudeNorm.commandEvents).toHaveLength(1)
+    expect(claudeNorm.commandEvents[0]).toMatchObject({
+      command: "bun test test/auth-session.test.ts",
+      receiptScope: "targeted_test",
+      captureTiming: "synchronous",
+      outcome: "pass",
+      exitCode: 0,
+      worktreePath: projectRoot,
+    })
+
+    const cursorEvents = extractTier2CommandEvents("cursor", cursorFixture, { projectRoot, nowMs: 1_796_500_000_000 })
+    expect(cursorEvents).toHaveLength(1)
+    expect(cursorEvents[0]).toMatchObject({
+      command: "bun test test/invoice.test.ts",
+      receiptScope: "targeted_test",
+      captureTiming: "synchronous",
+      outcome: "pass",
+      exitCode: 0,
+      durationMs: 184,
+      worktreePath: projectRoot,
+    })
+
+    const codexEvents = extractTier2CommandEvents("codex", codexFixture, { projectRoot })
+    expect(codexEvents).toHaveLength(1)
+    expect(codexEvents[0]).toMatchObject({
+      command: "bun test test/router.test.ts",
+      receiptScope: "targeted_test",
+      captureTiming: "synchronous",
+      outcome: "pass",
+      exitCode: 0,
+      startedAt: 1796360001000,
+      completedAt: 1796360001420,
+      durationMs: 420,
+      worktreePath: projectRoot,
+    })
+
+    // Non-zero exit / timeout / cancelled in Claude PostToolUse
+    const claudeFailureEvents = extractTier2CommandEvents(
+      "claude",
+      [
+        {
+          hook_event_name: "PostToolUse",
+          session_id: "ses_c_fail",
+          cwd: projectRoot,
+          tool_name: "Bash",
+          tool_use_id: "call_lint_fail",
+          tool_input: { command: "eslint src/" },
+          tool_response: { exit_code: 1, stderr: "error: no-unused-vars" },
+          timestamp: 1_796_500_010_000,
+        },
+        {
+          hook_event_name: "PostToolUse",
+          session_id: "ses_c_fail",
+          cwd: projectRoot,
+          tool_name: "Bash",
+          tool_use_id: "call_git_ignore",
+          tool_input: { command: "git status" },
+          tool_response: { exit_code: 0 },
+          timestamp: 1_796_500_011_000,
+        },
+      ],
+      { projectRoot },
+    )
+    expect(claudeFailureEvents).toHaveLength(1)
+    expect(claudeFailureEvents[0]).toMatchObject({
+      command: "eslint src/",
+      receiptScope: "lint",
+      captureTiming: "synchronous",
+      outcome: "fail",
+      exitCode: 1,
+    })
+    expect(claudeFailureEvents[0]?.errorSig).toContain("no-unused-vars")
+
+    // ACP tool_call + tool_result correlation
+    const acpCmdEvents = extractAcpCommandEvents(
+      [
+        {
+          frameKind: "session_update",
+          sessionId: "acp_1",
+          protocolVersion: "v2",
+          timestamp: "2026-12-06T12:00:00.000Z",
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_test_1",
+            title: "shell",
+            rawInput: { command: "bun run prepublishOnly", workdir: projectRoot },
+          },
+        },
+        {
+          frameKind: "session_update",
+          sessionId: "acp_1",
+          protocolVersion: "v2",
+          timestamp: "2026-12-06T12:00:05.000Z",
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_test_1",
+            title: "shell",
+            status: "completed",
+            rawOutput: { exitCode: 0, stdout: "All gates passed" },
+          },
+        },
+      ],
+      { projectRoot, clientResolvedHarnessId: parseRegistryHarnessId("goose") },
+    )
+    expect(acpCmdEvents).toHaveLength(1)
+    expect(acpCmdEvents[0]).toMatchObject({
+      command: "bun run prepublishOnly",
+      receiptScope: "full_gate",
+      captureTiming: "synchronous",
+      outcome: "pass",
+      exitCode: 0,
+      durationMs: 5000,
+      worktreePath: projectRoot,
+    })
   })
 })

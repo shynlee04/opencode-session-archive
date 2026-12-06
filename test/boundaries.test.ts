@@ -1947,3 +1947,19 @@ describe("PLAN-E33-STAB-01 boundary hardening: ban non-literal dynamic import() 
     expect(checkTestDynamicImportBoundaries(testFiles)).toEqual([])
   })
 })
+
+describe("E41-04 boundaries: zero eager/alwaysLoad in setup & MCP schemas while preserving CANONICAL_E3_SCHEMA_OBJECTS", () => {
+  test("setup-readiness.ts, setup.ts, mcp-stdio.ts, and mcp-schemas.ts emit zero eager:true or antigravity/alwaysLoad flags", () => {
+    const checkedFiles = [
+      "src/daemon/lib/setup-readiness.ts",
+      "src/core/lib/mcp-schemas.ts",
+      "src/cli/lib/setup.ts",
+      "src/cli/lib/mcp-stdio.ts",
+    ]
+    for (const rel of checkedFiles) {
+      const content = readFileSync(path.join(REPO_ROOT, rel), "utf8")
+      expect(content).not.toMatch(/antigravity\/alwaysLoad|\beagerOrient\b|\beager\s*:\s*true/)
+    }
+    expect(CANONICAL_E3_SCHEMA_OBJECTS).toHaveLength(17)
+  })
+})

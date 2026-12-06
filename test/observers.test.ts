@@ -68,7 +68,14 @@ import {
   safeRealpath,
   selectDialectIdForHarness,
   verifyArtifactIntegrity,
+  collapseCanonicalExecutionTree,
+  decodeAntigravityRawSummaryProtobuf,
+  extractOpenCodeCommandEvents,
+  extractOpenCodeTurnAnchors,
+  isBannedPlaceholderModel,
+  isRecognizedVerificationCommand,
   type AntigravityCachedEntry,
+  type ObservedCommandEvent,
 } from "../src/observers/index.ts"
 import { addKv, addMessage, addProject, addSession, addSessionPart, addStewardKv, makeDbFile } from "./helpers.ts"
 
@@ -1738,3 +1745,520 @@ describe("PLAN-E33-STAB-01 Unit 1B: Daemon Lock, SSE Backpressure & Hardened Cli
     }
   })
 })
+
+describe("E41-03: 5-Timestamp Liveness, Antigravity Protobuf/Subagents, 1:1 Collapse & Read-Only PassiveReceipts", () => {
+  function encodeProtobufVarintField(fieldNumber: number, value: number): Uint8Array {
+    const tag = encodeProtobufVarint((fieldNumber << 3) | 0)
+    const val = encodeProtobufVarint(value)
+    const out = new Uint8Array(tag.length + val.length)
+    out.set(tag, 0)
+    out.set(val, tag.length)
+    return out
+  }
+
+  function concatBytes(...chunks: Uint8Array[]): Uint8Array {
+    const total = chunks.reduce((sum, c) => sum + c.length, 0)
+    const out = new Uint8Array(total)
+    let off = 0
+    for (const c of chunks) {
+      out.set(c, off)
+      off += c.length
+    }
+    return out
+  }
+
+  test("S1: OpenCode 5-timestamp liveness, 6h orphan ceiling (misty-rocket), projectIdle time_idle cursor, activeSessionIds re-verify, immutable Git anchors, and turn extraction without 60KB skills[].text", () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e4103-oc-liveness-"))
+    try {
+      const repoDir = path.join(tmpDir, "repo")
+      mkdirSync(repoDir, { recursive: true })
+      const { db, dbPath } = makeDbFile(tmpDir)
+      addProject(db, "oc_p1", repoDir)
+
+      const nowMs = 1_796_500_000_000
+      const twentyFourDaysMs = 24 * 24 * 60 * 60 * 1000
+
+      // 1. misty-rocket: 24-day-old crashed session with time_busy > 0, time_idle IS NULL -> MUST NOT be "running"!
+      addSession(db, {
+        id: "ses_misty_rocket",
+        project_id: "oc_p1",
+        directory: repoDir,
+        title: "Analyze teamwork and boost patterns",
+        time_created: nowMs - twentyFourDaysMs - 10_000,
+        time_updated: nowMs - twentyFourDaysMs,
+        time_busy: nowMs - twentyFourDaysMs,
+      })
+
+      // 2. busy-then-idle (projectIdle did NOT bump time_updated!)
+      addSession(db, {
+        id: "ses_project_idle",
+        project_id: "oc_p1",
+        directory: repoDir,
+        title: "Completed via projectIdle",
+        time_created: nowMs - 120_000,
+        time_updated: nowMs - 100_000,
+        time_busy: nowMs - 80_000,
+      })
+      db.query("UPDATE session_v2 SET time_idle = ? WHERE id = ?").run(nowMs - 5_000, "ses_project_idle")
+
+      // 3. live-running within < 6h ceiling
+      addSession(db, {
+        id: "ses_live_running",
+        project_id: "oc_p1",
+        directory: repoDir,
+        title: "Live active run",
+        time_created: nowMs - 60_000,
+        time_updated: nowMs - 10_000,
+        time_busy: nowMs - 5_000,
+      })
+
+      // 4. live-compacting: time_compacting >= coalesce(time_idle, -1)
+      addSession(db, {
+        id: "ses_live_compacting",
+        project_id: "oc_p1",
+        directory: repoDir,
+        title: "Compacting run",
+        time_created: nowMs - 50_000,
+        time_updated: nowMs - 2_000,
+        time_busy: nowMs - 40_000,
+      })
+      db.query("UPDATE session_v2 SET time_idle = ?, time_compacting = ? WHERE id = ?").run(
+        nowMs - 30_000,
+        nowMs - 2_000,
+        "ses_live_compacting",
+      )
+
+      // 5. Turn extraction: metadata.displayText, attachments, comments, agents[].name, skills[].name ONLY (NO 60KB skills[].text), exclude hivemind_warmup!
+      const hugeSkillXml = `<skill_content name="to-spec">${"x".repeat(65_000)}</skill_content>`
+      addMessage(db, {
+        id: "msg_warmup",
+        session_id: "ses_project_idle",
+        type: "user",
+        seq: 1,
+        time_created: nowMs - 115_000,
+        data: {
+          text: "Injected L0/L1 warmup",
+          metadata: { source: "hivemind_warmup", displayText: "Warmup prompt" },
+        },
+      })
+      addMessage(db, {
+        id: "msg_real_turn",
+        session_id: "ses_project_idle",
+        type: "user",
+        seq: 2,
+        time_created: nowMs - 80_000,
+        time_updated: nowMs - 79_000,
+        data: {
+          text: "raw fallback text",
+          metadata: {
+            displayText: "Fix 5-timestamp liveness & inspect screenshot",
+            attachments: [{ name: "shot.png", mime: "image/png", path: "/tmp/shot.png" }],
+            comments: [{ label: "Orient Chip", text: "Active workstream context" }],
+          },
+          agents: [{ name: "executor" }],
+          skills: [{ name: "tdd", text: hugeSkillXml }],
+        },
+      })
+      addMessage(db, {
+        id: "msg_asst_turn",
+        session_id: "ses_project_idle",
+        type: "assistant",
+        seq: 3,
+        time_created: nowMs - 10_000,
+        time_updated: nowMs - 5_000,
+        data: { text: "Fixed liveness truth table and verified tests." },
+      })
+
+      // 6. Passive command parts (bun test pass, tsc fail, git status ignored)
+      addSessionPart(db, {
+        message_id: "msg_asst_turn",
+        session_id: "ses_project_idle",
+        ordinal: 0,
+        type: "tool",
+        call_id: "call_bun_test",
+        time_created: nowMs - 20_000,
+        time_updated: nowMs - 18_500,
+        data: {
+          type: "tool",
+          id: "call_bun_test",
+          name: "shell",
+          state: {
+            status: "completed",
+            input: { command: "bun test", workdir: repoDir },
+            metadata: { status: "completed", exit: 0 },
+            content: [{ type: "text", text: "12 pass, 0 fail" }],
+          },
+        },
+      })
+      addSessionPart(db, {
+        message_id: "msg_asst_turn",
+        session_id: "ses_project_idle",
+        ordinal: 1,
+        type: "tool",
+        call_id: "call_tsc_fail",
+        time_created: nowMs - 17_000,
+        time_updated: nowMs - 16_000,
+        data: {
+          type: "tool",
+          id: "call_tsc_fail",
+          name: "bash",
+          state: {
+            status: "error",
+            input: { command: "tsc --noEmit", workdir: repoDir },
+            metadata: { status: "error", exit: 2 },
+            output: "src/foo.ts(10,5): error TS2322: Type 'string' is not assignable to type 'number'.",
+          },
+        },
+      })
+      addSessionPart(db, {
+        message_id: "msg_asst_turn",
+        session_id: "ses_project_idle",
+        ordinal: 2,
+        type: "tool",
+        call_id: "call_git_status",
+        time_created: nowMs - 15_000,
+        time_updated: nowMs - 14_900,
+        data: {
+          type: "tool",
+          id: "call_git_status",
+          name: "shell",
+          state: {
+            status: "completed",
+            input: { command: "git status --short", workdir: repoDir },
+            metadata: { status: "completed", exit: 0 },
+          },
+        },
+      })
+      db.close()
+
+      const obs = observeOpenCodeDb(dbPath, {
+        canonicalRoot: repoDir,
+        nowMs,
+        headSha: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+      })
+
+      const byUri = new Map(obs.runs.map((r) => [r.native_uri, r]))
+      const misty = byUri.get("opencode://session/ses_misty_rocket")!
+      const projIdle = byUri.get("opencode://session/ses_project_idle")!
+      const liveRun = byUri.get("opencode://session/ses_live_running")!
+      const compacting = byUri.get("opencode://session/ses_live_compacting")!
+
+      // Zero phantom "running" rows from misty-rocket or projectIdle!
+      expect(misty.status).toBe("stale_snapshot")
+      expect(projIdle.status).toBe("idle")
+      expect(liveRun.status).toBe("running")
+      expect(compacting.status).toBe("compacting")
+      expect(obs.runs.filter((r) => r.status === "running").map((r) => r.native_uri)).toEqual([
+        "opencode://session/ses_live_running",
+      ])
+
+      // inferMode() title-substring regex MUST be deleted ("Analyze teamwork and boost patterns" -> interactive)
+      expect(misty.mode).toBe("interactive")
+
+      // 5 timestamps + duration recorded cleanly
+      const tsIdle = obs.runTimestampsById?.get(projIdle.run_id)
+      expect(tsIdle).toMatchObject({
+        created_at: nowMs - 120_000,
+        active_started_at: nowMs - 80_000,
+        completed_at: nowMs - 5_000,
+        duration_ms: 115_000,
+        last_event_at: nowMs - 5_000,
+      })
+      const tsLive = obs.runTimestampsById?.get(liveRun.run_id)
+      expect(tsLive?.completed_at).toBeNull()
+
+      // Incremental cursor catches projectIdle where time_updated < sinceMs <= time_idle!
+      const inc = observeOpenCodeDb(dbPath, {
+        canonicalRoot: repoDir,
+        nowMs,
+        sinceMs: nowMs - 50_000,
+      })
+      expect(inc.runs.some((r) => r.native_uri === "opencode://session/ses_project_idle" && r.status === "idle")).toBe(true)
+
+      // activeSessionIds re-checks open running IDs even if sinceMs is newer than all timestamps!
+      const recheck = observeOpenCodeDb(dbPath, {
+        canonicalRoot: repoDir,
+        nowMs,
+        sinceMs: nowMs - 1_000,
+        activeSessionIds: ["ses_project_idle"],
+      })
+      expect(recheck.runs.some((r) => r.native_uri === "opencode://session/ses_project_idle" && r.status === "idle")).toBe(true)
+
+      // Immutable historical Git anchors: passing existing terminal run preserves start_head_sha & last_head_sha even when live HEAD moves
+      const obsLater = observeOpenCodeDb(dbPath, {
+        canonicalRoot: repoDir,
+        nowMs,
+        headSha: "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222",
+        existingRunsByUri: new Map([[projIdle.native_uri, projIdle]]),
+      })
+      const projIdleLater = obsLater.runs.find((r) => r.native_uri === projIdle.native_uri)!
+      expect(projIdleLater.start_head_sha).toBe("aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111")
+      expect(projIdleLater.last_head_sha).toBe("aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111")
+
+      // Turn extraction: excludes hivemind_warmup, extracts displayText/attachments/comments/agents/skills[].name, ZERO 60KB skills[].text!
+      const turns = obs.turnAnchors ?? extractOpenCodeTurnAnchors(dbPath)
+      const idleTurns = turns.filter((t) => t.sessionId === "ses_project_idle")
+      expect(idleTurns).toHaveLength(1)
+      expect(idleTurns[0]?.displayText).toBe("Fix 5-timestamp liveness & inspect screenshot")
+      expect(idleTurns[0]?.attachments).toHaveLength(1)
+      expect(idleTurns[0]?.attachments[0]?.name).toBe("shot.png")
+      expect(idleTurns[0]?.comments).toHaveLength(1)
+      expect(idleTurns[0]?.agentNames).toEqual(["executor"])
+      expect(idleTurns[0]?.skillNames).toEqual(["tdd"])
+      expect(JSON.stringify(idleTurns[0]).length).toBeLessThan(2_000)
+      expect(JSON.stringify(idleTurns[0])).not.toContain("<skill_content")
+
+      // Passive command events from OpenCode session_part (ignores git status)
+      const cmdEvents: readonly ObservedCommandEvent[] = obs.commandEvents ?? extractOpenCodeCommandEvents(dbPath)
+      expect(isRecognizedVerificationCommand("bun test")).toBe(true)
+      expect(isRecognizedVerificationCommand("git status --short")).toBe(false)
+      expect(cmdEvents).toHaveLength(2)
+      expect(cmdEvents[0]).toMatchObject({
+        command: "bun test",
+        receiptScope: "suite_test",
+        captureTiming: "polled_log",
+        outcome: "pass",
+        exitCode: 0,
+        worktreePath: repoDir,
+      })
+      expect(cmdEvents[1]).toMatchObject({
+        command: "tsc --noEmit",
+        receiptScope: "typecheck",
+        captureTiming: "polled_log",
+        outcome: "fail",
+        exitCode: 2,
+      })
+      expect(cmdEvents[1]?.errorSig).toContain("ts2322")
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("S2 & D0..D3: Antigravity protobuf f5/f6/f17/f8.1/f8.2, killed=1, subagents/*.json, transcript.jsonl model precedence (banning */nd-delegate), annotations/*.pbtxt, .user_uploaded/, structural mode, passive commands & 1:1 mirror collapse", () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e4103-agy-proto-"))
+    try {
+      const repoDir = path.join(tmpDir, "repo")
+      mkdirSync(repoDir, { recursive: true })
+      const projectId = mintProjectId(sha256Hex(repoDir).slice(0, 8), "repo")
+      const geminiRoot = path.join(tmpDir, "home", ".gemini", "antigravity")
+
+      // Build raw_summary protobuf with nested f17 containing f5 (parent), f6 (root), f17 (depth=2), f8 (f8.1=teamwork_implementer, f8.2=Executor)
+      const f8Child = concatBytes(
+        encodeProtobufStringField(1, "teamwork_implementer"),
+        encodeProtobufStringField(2, "Executor"),
+        encodeProtobufStringField(12, "neon"),
+      )
+      const f17Child = concatBytes(
+        encodeProtobufStringField(5, "conv_d1_coord"),
+        encodeProtobufStringField(6, "conv_d0_root"),
+        encodeProtobufBytesField(8, f8Child),
+        encodeProtobufVarintField(17, 2),
+      )
+      const rawSummaryChild = concatBytes(
+        encodeProtobufVarintField(2, 18),
+        encodeProtobufBytesField(17, f17Child),
+      )
+
+      const decodedProto = decodeAntigravityRawSummaryProtobuf(rawSummaryChild)
+      expect(decodedProto).toMatchObject({
+        parentConversationId: "conv_d1_coord",
+        rootConversationId: "conv_d0_root",
+        depth: 2,
+        typeName: "teamwork_implementer",
+        role: "Executor",
+      })
+
+      seedAntigravitySummariesDb(path.join(geminiRoot, "conversation_summaries.db"), [
+        {
+          conversation_id: "conv_d0_root",
+          title: "Study teamwork and boost ideas", // title has "teamwork" & "boost", NO structural teamwork -> must stay "interactive"!
+          workspace_uris: JSON.stringify([`file://${repoDir}`]),
+          status: "CASCADE_RUN_STATUS_IDLE",
+          step_count: 5,
+        },
+        {
+          conversation_id: "conv_d1_coord",
+          title: "Coordinator",
+          workspace_uris: JSON.stringify([`file://${repoDir}`]),
+          status: "CASCADE_RUN_STATUS_IDLE",
+          parent_conversation_id: "conv_d0_root",
+          nesting_depth: 1,
+          step_count: 10,
+        },
+        {
+          conversation_id: "conv_d2_worker",
+          title: "Worker killed with deliverable",
+          workspace_uris: JSON.stringify([`file://${repoDir}`]),
+          status: "CASCADE_RUN_STATUS_RUNNING", // STILL says RUNNING in status, but killed=1!
+          step_count: 18,
+        },
+      ])
+
+      const sumDb = new Database(path.join(geminiRoot, "conversation_summaries.db"))
+      sumDb
+        .query("UPDATE conversation_summaries SET killed = 1, raw_summary = ? WHERE conversation_id = ?")
+        .run(rawSummaryChild, "conv_d2_worker")
+      sumDb.close()
+
+      // Seed brain/<parent>/.system_generated/subagents/<child>.json + .user_uploaded/ + annotations/<cid>.pbtxt
+      const subDir = path.join(geminiRoot, "brain", "conv_d1_coord", ".system_generated", "subagents")
+      mkdirSync(subDir, { recursive: true })
+      writeFileSync(
+        path.join(subDir, "conv_d2_worker.json"),
+        JSON.stringify({
+          conversationId: "conv_d2_worker",
+          subagentDescriptor: { typeName: "teamwork_implementer", role: "Executor" },
+          state: "SUBAGENT_STATE_KILLED",
+          spawnStepIndex: 4,
+          workspaceUris: [`file://${repoDir}`],
+        }),
+      )
+      const uploadDir = path.join(geminiRoot, "brain", "conv_d0_root", ".user_uploaded")
+      mkdirSync(uploadDir, { recursive: true })
+      writeFileSync(path.join(uploadDir, "screenshot.png"), "png-bytes")
+
+      const annDir = path.join(geminiRoot, "annotations")
+      mkdirSync(annDir, { recursive: true })
+      writeFileSync(
+        path.join(annDir, "conv_d0_root.pbtxt"),
+        "last_user_view_time:{seconds:1796500100 nanos:0}\n",
+      )
+
+      // S2: Hallucinated spliced orphan directory in scratch/teamwork/ -> quarantined warning, ZERO fake runs!
+      const orphanTwDir = path.join(geminiRoot, "scratch", "teamwork", "deadbeef-hallucinated-orphan", ".agents", "teamwork")
+      mkdirSync(orphanTwDir, { recursive: true })
+      writeFileSync(path.join(orphanTwDir, "ORIGINAL_REQUEST.md"), "# Orphan hallucinated folder\n")
+
+      // transcript.jsonl with real model_ref + passive command execution
+      writeFileSync(
+        path.join(geminiRoot, "transcript.jsonl"),
+        [
+          JSON.stringify({
+            conversation_id: "conv_d2_worker",
+            cwd: repoDir,
+            model: "google/gemini-4-neon#xhigh",
+            input_tokens: 1200,
+            output_tokens: 450,
+            timestamp: 1_796_500_050_000,
+          }),
+          JSON.stringify({
+            conversation_id: "conv_d2_worker",
+            cwd: repoDir,
+            tool_name: "run_command",
+            command: "bun test test/observers.test.ts",
+            exit_code: 0,
+            status: "completed",
+            started_at: 1_796_500_051_000,
+            completed_at: 1_796_500_052_500,
+          }),
+        ].join("\n") + "\n",
+      )
+
+      // OpenCode DB with ses_fsub* mirror pointing to conv_d1_coord and banned antigravity/nd-delegate placeholder!
+      const ocDir = path.join(tmpDir, "oc")
+      mkdirSync(ocDir, { recursive: true })
+      const { db: ocDb, dbPath: ocDbPath } = makeDbFile(ocDir)
+      addProject(ocDb, "oc_p1", repoDir)
+      addSession(ocDb, {
+        id: "ses_oc_main",
+        project_id: "oc_p1",
+        directory: repoDir,
+        title: "Main session",
+        model: { id: "gemini-4-neon", providerID: "antigravity" },
+        time_created: 1_796_500_000_000,
+        time_updated: 1_796_500_060_000,
+      })
+      addSession(dbSessionSafe(ocDb), {
+        id: "ses_fsub_mirror_1",
+        project_id: "oc_p1",
+        parent_id: "ses_oc_main",
+        directory: repoDir,
+        title: "Delegated coordinator",
+        agent: "antigravity-delegate",
+        model: { id: "nd-delegate", providerID: "antigravity" },
+        time_created: 1_796_500_010_000,
+        time_updated: 1_796_500_055_000,
+      })
+      addStewardKv(ocDb, {
+        logicalKey: "bindings/ses_fsub_mirror_1",
+        value: {
+          version: 1,
+          harness: "antigravity",
+          childSessionID: "ses_fsub_mirror_1",
+          foreignSessionID: "conv_d1_coord",
+          turn: 1,
+          phase: "acknowledged",
+          digest: "dig_1",
+          foreignAck: { turn: 1, stopReason: "end_turn" },
+          servingWitness: { model: "antigravity/gemini-4-neon", observedAt: "2026-12-06T00:00:00Z" },
+        },
+      })
+      ocDb.close()
+
+      expect(isBannedPlaceholderModel("antigravity/nd-delegate")).toBe(true)
+      expect(isBannedPlaceholderModel("devin/nd-delegate")).toBe(true)
+      expect(isBannedPlaceholderModel("google/gemini-4-neon#xhigh")).toBe(false)
+
+      const ocObs = observeOpenCodeDb(ocDbPath, { canonicalRoot: repoDir, projectId })
+      const fsubRun = ocObs.runs.find((r) => r.native_uri === "opencode://session/ses_fsub_mirror_1")!
+      // Banned antigravity/nd-delegate MUST NOT survive; Steward binding model wins!
+      expect(fsubRun.model_ref).toBe("antigravity/gemini-4-neon")
+
+      const agyObs = observeAntigravitySources({
+        geminiDirs: [geminiRoot],
+        stewardAccountsDir: path.join(tmpDir, "no-steward"),
+        projectId,
+        canonicalRoot: repoDir,
+        stewardBindings: ocObs.stewardBindings,
+      })
+
+      // Ensure 0 -shm/-wal created on Antigravity DBs
+      expect(existsSync(path.join(geminiRoot, "conversation_summaries.db-shm"))).toBe(false)
+      expect(existsSync(path.join(geminiRoot, "conversation_summaries.db-wal"))).toBe(false)
+
+      // Orphan scratch/teamwork dir quarantined as warning, NOT emitted as a run
+      expect(agyObs.warnings.some((w) => w.includes("deadbeef-hallucinated-orphan"))).toBe(true)
+      expect(agyObs.runs.some((r) => r.native_uri.includes("deadbeef-hallucinated-orphan"))).toBe(false)
+
+      const agyByUri = new Map(agyObs.runs.map((r) => [r.native_uri, r]))
+      const d0 = agyByUri.get("antigravity://conversation/conv_d0_root")!
+      const d1 = agyByUri.get("antigravity://conversation/conv_d1_coord")!
+      const d2 = agyByUri.get("antigravity://conversation/conv_d2_worker")!
+
+      // Structural ExecutionMode (deleted inferMode() title regex)
+      expect(d0.mode).toBe("interactive")
+      expect(d2.mode).toBe("teamwork")
+      expect(d2.role).toBe("Executor")
+      expect(d2.status).toBe("completed") // killed=1 overrides CASCADE_RUN_STATUS_RUNNING!
+      expect(d2.model_ref).toBe("google/gemini-4-neon#xhigh")
+      expect(d2.tok_in).toBe(1200)
+      expect(d2.tok_out).toBe(450)
+      expect(d2.parent_run_id).toBe(d1.run_id)
+      expect(d2.root_run_id).toBe(d0.run_id)
+      expect(d2.depth).toBe(2)
+
+      // .user_uploaded/ and annotations/*.pbtxt reflected
+      expect(agyObs.userUploadsByConversationId?.get("conv_d0_root")).toHaveLength(1)
+      expect(agyObs.commandEvents?.some((c) => c.command === "bun test test/observers.test.ts" && c.receiptScope === "targeted_test")).toBe(true)
+
+      // 1-to-1 mirror collapse across OpenCode + Steward kv + ses_fsub* + Antigravity foreign runs (D0..D3)
+      const collapsed = collapseCanonicalExecutionTree({
+        opencodeResult: ocObs,
+        antigravityResult: agyObs,
+      })
+      // ses_fsub_mirror_1 + conv_d1_coord collapse into ONE canonical run!
+      expect(collapsed.collapsedCount).toBe(1)
+      expect(collapsed.runs.some((r) => r.run_id === d1.run_id)).toBe(false)
+      const collapsedWorker = collapsed.runs.find((r) => r.run_id === d2.run_id)!
+      expect(collapsedWorker.parent_run_id).toBe(fsubRun.run_id)
+      expect(collapsedWorker.depth).toBeLessThanOrEqual(3)
+      expect(collapsed.runs.every((r) => !isBannedPlaceholderModel(r.model_ref))).toBe(true)
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+})
+
+function dbSessionSafe(db: Database): Database {
+  return db
+}

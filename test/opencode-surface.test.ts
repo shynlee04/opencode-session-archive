@@ -614,7 +614,8 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       "hivemind_impact",
       "hivemind_record",
     ])
-    expect(listResp.result.tools[0]!._meta?.["antigravity/alwaysLoad"]).toBe(true)
+    expect(listResp.result.tools[0]!._meta?.["antigravity/alwaysLoad"]).toBeUndefined()
+    expect(listResp.result.tools.every((t) => t._meta?.["antigravity/alwaysLoad"] === undefined)).toBe(true)
 
     const callResp = JSON.parse(lines[3]!) as {
       id: number
@@ -630,6 +631,7 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
   })
 
   test("4. daemon {start,status,stop}, hook <claude|cursor|codex>, live-daemon CLI routing with SSE, and rebuild/ingest-map quiesce+restart", async () => {
+    const isolatedHome = makeTempDir("hm-cli-userhome-")
     const hivemindHome = makeTempDir("hm-cli-daemon-")
     trackedDaemonHomes.push(hivemindHome)
     const { repoDir, headSha } = createTempGitRepo("hm-cli-daemon-repo-")
@@ -786,7 +788,10 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
 
     // rebuild quiesces live daemon via daemon.lock, replaces SQLite, restores portable decisions, and restarts daemon
     const prevPid = afterIngestDaemon!.pid
-    const rebuildRes = await runCli(["rebuild", "--repo", repoDir, "--json"], { hivemindHome })
+    const rebuildRes = await runCli(["rebuild", "--repo", repoDir, "--json"], {
+      hivemindHome,
+      homeDir: isolatedHome,
+    })
     expect(rebuildRes.exitCode).toBe(0)
     const rebuildJson = JSON.parse(rebuildRes.stdout) as {
       ok: boolean

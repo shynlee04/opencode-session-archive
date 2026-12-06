@@ -276,7 +276,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
     expect(okApi.headers.get("access-control-allow-origin")).not.toBe("*")
   })
 
-  test("3. /mcp 4 tools: alwaysLoad, cold auto-Stage-A, non-Git -32602, 50x concurrent < 20ms p95, <= 600/800/600/300 tok, hallucination rejection", async () => {
+  test("3. /mcp 4 tools: zero alwaysLoad, cold auto-Stage-A, non-Git -32602, 50x concurrent < 20ms p95, <= 600/800/600/300 tok, hallucination rejection", async () => {
     const homeDir = makeTempDir("hm-daemon-mcp-")
     const { repoDir, headSha } = createTempGitRepo()
     const nonGitDir = makeTempDir("hm-not-git-")
@@ -291,7 +291,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
     })
     activeDaemons.push(daemon)
 
-    // tools/list exposes exact 4 tools with _meta["antigravity/alwaysLoad"] on hivemind_orient
+    // tools/list exposes exact 4 tools with zero _meta["antigravity/alwaysLoad"]
     const tools = await listMcpTools({ homeDir })
     expect(tools.map((t) => t.name)).toEqual([
       "hivemind_orient",
@@ -300,7 +300,8 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       "hivemind_record",
     ])
     const orientTool = tools.find((t) => t.name === "hivemind_orient")!
-    expect(orientTool._meta?.["antigravity/alwaysLoad"]).toBe(true)
+    expect(orientTool._meta?.["antigravity/alwaysLoad"]).toBeUndefined()
+    expect(tools.every((t) => t._meta?.["antigravity/alwaysLoad"] === undefined)).toBe(true)
 
     // Non-Git repo rejected loudly with JSON-RPC -32602 (NOT_A_GIT_REPO)
     const nonGitRes = await fetch(`${daemon.baseUrl}/mcp`, {
@@ -1745,6 +1746,478 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       }>("hivemind_impact", { repo: repoA, paths: ["src/app.ts"] }, { homeDir })
       expect(impactDrifted.receipts.length).toBeGreaterThan(0)
       expect(impactDrifted.receipts.every((r) => r.is_stale === 1)).toBe(true)
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
+    }
+  })
+
+  test("10. E41-04 (S9, S4): polled_log capture-timing soundness, synchronous PostToolUse receipts, module-scoped LearnedPattern synthesis, orphan reconciliation & 20-poll SQLite maintenance", async () => {
+    const homeDir = makeTempDir("hm-daemon-e41-04-")
+    const fakeHome = makeTempDir("hm-daemon-e41-user-")
+    const { repoDir } = createTempGitRepo("hm-e41-repo-")
+
+    const ocDir = makeTempDir("hm-e41-oc-")
+    const { db: ocDb, dbPath: ocDbPath } = makeDbFile(ocDir)
+    const now = Date.now()
+    addProject(ocDb, "oc_e41", repoDir)
+    addSession(ocDb, {
+      id: "ses_e41_live",
+      project_id: "oc_e41",
+      directory: repoDir,
+      title: "E41 Passive Receipt Session",
+      time_created: now - 120_000,
+      time_updated: now - 5_000,
+      time_busy: now - 10_000,
+    })
+
+    // Seed failing `bun test` tool part at t1 = now - 60_000
+    ocDb
+      .query(
+        "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, 'assistant', 1, ?, ?, ?)",
+      )
+      .run("msg_e41_1", "ses_e41_live", now - 60_000, now - 55_000, JSON.stringify({ role: "assistant" }))
+    ocDb
+      .query(
+        "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?, ?, 0, 'tool', 'call_fail_1', ?, ?, ?)",
+      )
+      .run(
+        "msg_e41_1",
+        "ses_e41_live",
+        now - 60_000,
+        now - 55_000,
+        JSON.stringify({
+          name: "bash",
+          state: {
+            status: "error",
+            input: { command: "bun test", workdir: repoDir },
+            metadata: { exit: 1 },
+            error: "AssertionError: Expected 3 to be -1 in src/app.ts",
+            output: "1 fail\nAssertionError: Expected 3 to be -1",
+            time: { start: now - 60_000, end: now - 55_000 },
+          },
+        }),
+      )
+    ocDb.close()
+
+    const agyDir = path.join(fakeHome, ".gemini", "antigravity-acp")
+    mkdirSync(path.join(agyDir, "conversations"), { recursive: true })
+    mkdirSync(path.join(fakeHome, ".gemini", "config"), { recursive: true })
+    writeFileSync(
+      path.join(fakeHome, ".gemini", "config", "mcp_config.json"),
+      JSON.stringify({ mcpServers: { hivemind: { command: "bun", args: ["run", "/cli", "mcp-stdio"], eager: true } } }),
+    )
+
+    const prevHome = process.env.HOME
+    process.env.HOME = fakeHome
+    try {
+      const daemon = await startControlPlaneDaemon({
+        homeDir,
+        host: "127.0.0.1",
+        port: 0,
+        installSignalHandlers: false,
+        pollIntervalMs: 60_000,
+        opencodeDbPath: ocDbPath,
+        geminiDirs: [agyDir],
+        stewardAccountsDir: path.join(fakeHome, "no-steward"),
+        t3DbPath: path.join(fakeHome, "no-t3.sqlite"),
+      })
+      activeDaemons.push(daemon)
+
+      // setup-readiness detects eager: true in Antigravity MCP config
+      const setupWithEager = await fetchDaemonApi<{
+        zero_eager_flags: boolean
+        eager_flags_count: number
+        harnesses: Array<{ harness: string; wired: boolean; eager_flag_detected?: boolean }>
+      }>("/api/setup", { homeDir })
+      expect(setupWithEager.zero_eager_flags).toBe(false)
+      expect(setupWithEager.eager_flags_count).toBeGreaterThanOrEqual(1)
+      const agySetup = setupWithEager.harnesses.find((h) => h.harness === "antigravity")
+      expect(agySetup?.eager_flag_detected).toBe(true)
+      expect(agySetup?.wired).toBe(false)
+
+      // Clean eager: true -> setup-readiness verifies 0 eager / alwaysLoad flags
+      writeFileSync(
+        path.join(fakeHome, ".gemini", "config", "mcp_config.json"),
+        JSON.stringify({ mcpServers: { hivemind: { command: "bun", args: ["run", "/cli", "mcp-stdio"] } } }),
+      )
+      const setupClean = await fetchDaemonApi<{
+        zero_eager_flags: boolean
+        eager_flags_count: number
+      }>("/api/setup", { homeDir })
+      expect(setupClean.zero_eager_flags).toBe(true)
+      expect(setupClean.eager_flags_count).toBe(0)
+
+      // Init project + module_node at `src`
+      const initRes = await fetchDaemonApi<{ ok: boolean; project_id: string }>("/api/projects/by-path/init", {
+        homeDir,
+        method: "POST",
+        body: { repo_path: repoDir },
+      })
+      const pid = initRes.project_id
+
+      await fetchDaemonApi(`/api/projects/${pid}/ingest-map`, {
+        homeDir,
+        method: "POST",
+        body: {
+          map: {
+            base_commit_sha: runGit(repoDir, ["rev-parse", "HEAD"]),
+            modules: [
+              {
+                root_path: "src",
+                name: "app-core",
+                kind: "domain",
+                language_primary: "typescript",
+                entrypoints: ["src/app.ts"],
+                test_commands: ["bun test"],
+              },
+            ],
+          },
+        },
+      })
+
+      // Seed an > 6h orphaned running execution_run directly in store to verify poller active-run reconciliation
+      const { openControlPlaneStore, checkpointAndClose, upsertExecutionRun } = await import("../src/store/index.ts")
+      await daemon.stop()
+      activeDaemons.pop()
+      const seedDb = openControlPlaneStore({ homeDir })
+      try {
+        const oldTs = Date.now() - 7 * 60 * 60 * 1000
+        upsertExecutionRun(seedDb, {
+          run_id: "run_opencode_orphan6h00000",
+          project_id: pid,
+          work_unit_id: null,
+          root_run_id: "run_opencode_orphan6h00000",
+          parent_run_id: null,
+          supersedes_run_id: null,
+          depth: 0,
+          harness: "opencode",
+          driver: "opencode_db",
+          mode: "interactive",
+          role: "lead",
+          model_ref: "anthropic/claude-opus-4-6",
+          worktree_id: null,
+          title: "Stale 7h Orphan",
+          status: "running",
+          native_uri: "opencode://session/ses_orphan_7h",
+          start_head_sha: null,
+          last_head_sha: null,
+          step_count: 1,
+          tok_in: 10,
+          tok_cache_read: 0,
+          tok_out: 5,
+          started_at: oldTs,
+          last_active_at: oldTs,
+        })
+      } finally {
+        checkpointAndClose(seedDb)
+      }
+
+      const daemon2 = await startControlPlaneDaemon({
+        homeDir,
+        host: "127.0.0.1",
+        port: 0,
+        installSignalHandlers: false,
+        pollIntervalMs: 60_000,
+        opencodeDbPath: ocDbPath,
+        geminiDirs: [agyDir],
+        stewardAccountsDir: path.join(fakeHome, "no-steward"),
+        t3DbPath: path.join(fakeHome, "no-t3.sqlite"),
+      })
+      activeDaemons.push(daemon2)
+
+      // Poll 1: persists failing observed `bun test` receipt (origin = 'observed_tool') + reconciles 7h orphan
+      const poll1 = await daemon2.pollObserversNow()
+      expect(poll1.runsPersisted).toBeGreaterThanOrEqual(1)
+
+      // Bounded repair in src/app.ts (<= 15 files, <= 400 LOC) + passing `bun test` tool part at t3 > repair mtime
+      writeFileSync(
+        path.join(repoDir, "src", "app.ts"),
+        "export function add(a: number, b: number) { return a + b /* s4 repaired */ }\nexport const VERSION = 1\n",
+      )
+      const repairMtime = statSync(path.join(repoDir, "src", "app.ts")).mtimeMs
+      const passCompletedAt = Math.max(Date.now() + 100, Math.ceil(repairMtime) + 100)
+
+      const ocDb2 = new Database(ocDbPath)
+      ocDb2
+        .query(
+          "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, 'assistant', 2, ?, ?, ?)",
+        )
+        .run("msg_e41_2", "ses_e41_live", passCompletedAt - 500, passCompletedAt, JSON.stringify({ role: "assistant" }))
+      ocDb2
+        .query(
+          "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?, ?, 0, 'tool', 'call_pass_2', ?, ?, ?)",
+        )
+        .run(
+          "msg_e41_2",
+          "ses_e41_live",
+          passCompletedAt - 500,
+          passCompletedAt,
+          JSON.stringify({
+            name: "bash",
+            state: {
+              status: "completed",
+              input: { command: "bun test", workdir: repoDir },
+              metadata: { exit: 0 },
+              output: "1 pass\n0 fail",
+              time: { start: passCompletedAt - 500, end: passCompletedAt },
+            },
+          }),
+        )
+      ocDb2
+        .query("UPDATE session_v2 SET time_idle = ?, time_updated = ? WHERE id = ?")
+        .run(passCompletedAt, passCompletedAt, "ses_e41_live")
+      ocDb2.close()
+
+      await daemon2.pollObserversNow()
+
+      const roDb = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
+      try {
+        const receipts = roDb
+          .query("SELECT * FROM verification_receipt WHERE project_id = ? ORDER BY executed_at ASC")
+          .all(pid) as Array<{
+          receipt_id: string
+          origin: string
+          outcome: string
+          is_stale: number
+        }>
+        expect(receipts.filter((r) => r.origin === "observed_tool").length).toBeGreaterThanOrEqual(2)
+        expect(receipts.some((r) => r.origin === "observed_tool" && r.outcome === "fail")).toBe(true)
+        expect(receipts.some((r) => r.origin === "observed_tool" && r.outcome === "pass" && r.is_stale === 0)).toBe(true)
+
+        const patterns = roDb
+          .query("SELECT * FROM learned_pattern WHERE project_id = ?")
+          .all(pid) as Array<{ pattern_id: string; module_id: string | null; category: string }>
+        expect(patterns.length).toBeGreaterThanOrEqual(1)
+        expect(patterns[0]!.module_id).not.toBeNull()
+
+        const runRow = roDb
+          .query("SELECT status FROM execution_run WHERE native_uri = 'opencode://session/ses_e41_live'")
+          .get() as { status: string } | null
+        expect(runRow?.status).toBe("idle")
+
+        const orphanRow = roDb
+          .query("SELECT status FROM execution_run WHERE run_id = 'run_opencode_orphan6h00000'")
+          .get() as { status: string } | null
+        expect(orphanRow?.status).toBe("stale_snapshot")
+      } finally {
+        closeReadOnlyControlPlane(roDb)
+      }
+
+      // S9 (stale_by_edit): polled_log passing event older than material edit MUST persist is_stale = 1
+      const stalePassCompletedAt = Date.now() - 10_000
+      writeFileSync(
+        path.join(repoDir, "src", "app.ts"),
+        "export function add(a: number, b: number) { return a + b /* edited after polled test */ }\nexport const VERSION = 2\n",
+      )
+      const ocDb3 = new Database(ocDbPath)
+      ocDb3
+        .query(
+          "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, 'assistant', 3, ?, ?, ?)",
+        )
+        .run(
+          "msg_e41_3",
+          "ses_e41_live",
+          stalePassCompletedAt - 200,
+          stalePassCompletedAt,
+          JSON.stringify({ role: "assistant" }),
+        )
+      ocDb3
+        .query(
+          "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?, ?, 0, 'tool', 'call_stale_3', ?, ?, ?)",
+        )
+        .run(
+          "msg_e41_3",
+          "ses_e41_live",
+          stalePassCompletedAt - 200,
+          stalePassCompletedAt,
+          JSON.stringify({
+            name: "bash",
+            state: {
+              status: "completed",
+              input: { command: "bun test", workdir: repoDir },
+              metadata: { exit: 0 },
+              output: "1 pass",
+              time: { start: stalePassCompletedAt - 200, end: stalePassCompletedAt },
+            },
+          }),
+        )
+      ocDb3.close()
+      await daemon2.pollObserversNow()
+
+      const roDbS9 = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
+      try {
+        const staleObs = roDbS9
+          .query(
+            "SELECT outcome, is_stale, origin FROM verification_receipt WHERE project_id = ? AND origin = 'observed_tool' AND output_excerpt = '1 pass'",
+          )
+          .get(pid) as { outcome: string; is_stale: number; origin: string } | null
+        expect(staleObs?.outcome).toBe("pass")
+        expect(staleObs?.is_stale).toBe(1)
+
+        // Prior passing receipt is also invalidated once dirty tree changes
+        const prevPassObs = roDbS9
+          .query(
+            "SELECT is_stale FROM verification_receipt WHERE project_id = ? AND origin = 'observed_tool' AND output_excerpt LIKE '%0 fail%'",
+          )
+          .get(pid) as { is_stale: number } | null
+        expect(prevPassObs?.is_stale).toBe(1)
+      } finally {
+        closeReadOnlyControlPlane(roDbS9)
+      }
+
+      // S9 (stale_by_commit): commit newer than polled_log completedAt MUST persist is_stale = 1
+      runGit(repoDir, ["add", "src/app.ts"])
+      runGit(repoDir, ["commit", "-m", "feat: commit after polled test"])
+      await fetchDaemonApi("/api/projects/by-path/init", {
+        homeDir,
+        method: "POST",
+        body: { repo_path: repoDir },
+      })
+      const preCommitCompletedAt = Date.now() - 60_000
+      const ocDb4 = new Database(ocDbPath)
+      ocDb4
+        .query(
+          "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, 'assistant', 4, ?, ?, ?)",
+        )
+        .run(
+          "msg_e41_4",
+          "ses_e41_live",
+          preCommitCompletedAt - 200,
+          preCommitCompletedAt,
+          JSON.stringify({ role: "assistant" }),
+        )
+      ocDb4
+        .query(
+          "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?, ?, 0, 'tool', 'call_stale_commit_4', ?, ?, ?)",
+        )
+        .run(
+          "msg_e41_4",
+          "ses_e41_live",
+          preCommitCompletedAt - 200,
+          preCommitCompletedAt,
+          JSON.stringify({
+            name: "bash",
+            state: {
+              status: "completed",
+              input: { command: "bun test", workdir: repoDir },
+              metadata: { exit: 0 },
+              output: "1 pass pre-commit",
+              time: { start: preCommitCompletedAt - 200, end: preCommitCompletedAt },
+            },
+          }),
+        )
+      ocDb4.close()
+      await daemon2.pollObserversNow()
+
+      const roDbS9Commit = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
+      try {
+        const latestCommitObs = roDbS9Commit
+          .query(
+            "SELECT output_excerpt, is_stale FROM verification_receipt WHERE project_id = ? AND origin = 'observed_tool' AND output_excerpt LIKE '%pre-commit%'",
+          )
+          .get(pid) as { output_excerpt: string; is_stale: number } | null
+        expect(latestCommitObs).not.toBeNull()
+        expect(latestCommitObs?.is_stale).toBe(1)
+      } finally {
+        closeReadOnlyControlPlane(roDbS9Commit)
+      }
+
+      // Synchronous PostToolUse hook binds live HEAD + O(dirty) digest and persists current verification_receipt
+      const hookNow = Date.now() + 2_000
+      const hookRes = await fetchDaemonApi<{ ok: boolean }>("/hooks/claude", {
+        homeDir,
+        method: "POST",
+        body: {
+          hook_event_name: "PostToolUse",
+          session_id: "claude_e41_sync",
+          cwd: repoDir,
+          tool_name: "Bash",
+          tool_input: { command: "bun test" },
+          tool_response: { exit_code: 0, stdout: "1 pass\n0 fail" },
+          started_at: hookNow - 100,
+          completed_at: hookNow,
+        },
+      })
+      expect(hookRes.ok).toBe(true)
+
+      const roDbHook = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
+      try {
+        const hookRcpt = roDbHook
+          .query(
+            "SELECT origin, outcome, is_stale FROM verification_receipt WHERE project_id = ? AND origin = 'hook' ORDER BY executed_at DESC LIMIT 1",
+          )
+          .get(pid) as { origin: string; outcome: string; is_stale: number } | null
+        expect(hookRcpt?.origin).toBe("hook")
+        expect(hookRcpt?.outcome).toBe("pass")
+        expect(hookRcpt?.is_stale).toBe(0)
+      } finally {
+        closeReadOnlyControlPlane(roDbHook)
+      }
+
+      // 20 poll cycles invoke periodic runStoreMaintenance -> freelist_count == 0
+      for (let i = 0; i < 20; i += 1) {
+        await daemon2.pollObserversNow()
+      }
+      const roDbMaint = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
+      try {
+        const avRow = roDbMaint.query("PRAGMA auto_vacuum").get() as { auto_vacuum: number }
+        const flRow = roDbMaint.query("PRAGMA freelist_count").get() as { freelist_count: number }
+        expect(avRow.auto_vacuum).toBe(2)
+        expect(flRow.freelist_count).toBe(0)
+      } finally {
+        closeReadOnlyControlPlane(roDbMaint)
+      }
+
+      // run-route exposes multi-lane receipt_health and preserves timeout as timeout (never stale)
+      const timeoutRun = await fetchDaemonApi<{
+        ok: boolean
+        receipt: { outcome: string }
+        receipt_health: { status: string; outcome: string }
+      }>(`/api/projects/${pid}/run`, {
+        homeDir,
+        method: "POST",
+        body: {
+          argv: [process.execPath, "-e", "setTimeout(() => {}, 10000)"],
+          timeout_ms: 1000,
+        },
+      })
+      expect(timeoutRun.ok).toBe(false)
+      expect(timeoutRun.receipt.outcome).toBe("timeout")
+      expect(timeoutRun.receipt_health.status).toBe("timeout")
+      expect(timeoutRun.receipt_health.outcome).toBe("timeout")
+
+      // Multi-lane dominance: failing full_gate stays dominant over passing targeted_test on /run
+      const failGate = await fetchDaemonApi<{
+        ok: boolean
+        receipt_health: { status: string; dominantScope: string | null }
+      }>(`/api/projects/${pid}/run`, {
+        homeDir,
+        method: "POST",
+        body: {
+          command: "bun run check",
+          argv: [process.execPath, "-e", "process.exit(1)"],
+        },
+      })
+      expect(failGate.ok).toBe(false)
+      expect(failGate.receipt_health.status).toBe("fail")
+      expect(failGate.receipt_health.dominantScope).toBe("full_gate")
+
+      const passTargeted = await fetchDaemonApi<{
+        ok: boolean
+        receipt_health: { status: string; dominantScope: string | null; closeoutReady: boolean }
+      }>(`/api/projects/${pid}/run`, {
+        homeDir,
+        method: "POST",
+        body: {
+          command: "bun test test/app.test.ts",
+          argv: [process.execPath, "-e", "process.exit(0)"],
+        },
+      })
+      expect(passTargeted.ok).toBe(true)
+      expect(passTargeted.receipt_health.status).toBe("fail")
+      expect(passTargeted.receipt_health.dominantScope).toBe("full_gate")
+      expect(passTargeted.receipt_health.closeoutReady).toBe(false)
     } finally {
       if (prevHome === undefined) delete process.env.HOME
       else process.env.HOME = prevHome

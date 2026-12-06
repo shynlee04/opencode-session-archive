@@ -31,10 +31,12 @@ import {
   type CanonicalTrajectoryItem,
   type CanonicalTrajectorySession,
   type CanonicalTrajectoryTurn,
+  type ObservedCommandEvent,
   type ObservedRunBundle,
   type TrajectorySessionStatus,
 } from "./adapter-shared.ts"
 import { normalizeAcpFrame } from "./dialect-router.ts"
+import { extractAcpCommandEvents, extractTier2CommandEvents } from "./tier2-receipts.ts"
 
 export type Tier2HookHarness = "claude" | "cursor" | "codex"
 
@@ -755,7 +757,11 @@ export function normalizeTier2HookPayload(
   harness: Tier2HookHarness,
   payload: unknown,
   options: AdapterNormalizeOptions,
-): { readonly batch: CanonicalTrajectoryBatch; readonly bundle: ObservedRunBundle } {
+): {
+  readonly batch: CanonicalTrajectoryBatch
+  readonly bundle: ObservedRunBundle
+  readonly commandEvents: readonly ObservedCommandEvent[]
+} {
   if (harness !== "claude" && harness !== "cursor" && harness !== "codex") {
     throw new ValidationError(`Unsupported Tier-2 hook harness: ${String(harness)}`, "harness")
   }
@@ -802,7 +808,9 @@ export function normalizeTier2HookPayload(
         ? normalizeCursorHookEvents(rawList, options)
         : normalizeCodexHookEvents(rawList, options)
 
-  return { batch, bundle: batchToObservedBundle(batch, options) }
+  const commandEvents = extractTier2CommandEvents(harness, rawList, options)
+  const bundle = { ...batchToObservedBundle(batch, options), commandEvents }
+  return { batch, bundle, commandEvents }
 }
 
 export function normalizeAcpFramesToObservedBundle(
@@ -878,5 +886,6 @@ export function normalizeAcpFramesToObservedBundle(
     }
   }
 
-  return { runs: [...runsBySession.values()], foreignRunLinks: [], compactionEpochs: [], graphEdges: [], deltas, warnings: [] }
+  const commandEvents = extractAcpCommandEvents(frames, options)
+  return { runs: [...runsBySession.values()], foreignRunLinks: [], compactionEpochs: [], graphEdges: [], deltas, warnings: [], commandEvents }
 }

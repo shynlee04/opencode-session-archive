@@ -55,6 +55,7 @@ import {
   resolveControlPlaneDbPath,
   resolveHivemindHome,
   runImmediate,
+  runStoreMaintenance,
   upsertCoChangeEdge,
   upsertCoChangeEdgesBatch,
   upsertCommitBatch,
@@ -75,6 +76,8 @@ import {
   upsertWorkUnit,
   upsertWorkingTreeDelta,
   upsertWorktree,
+  upsertFtsEntriesBatch,
+  upsertFtsEntry,
   writeMarkdownViews,
 } from "../src/store/index.ts"
 import {
@@ -1581,5 +1584,268 @@ describe("E31-03 src/store/: out-of-repo 16-table + hivemind_fts WAL store, view
     const expectedSlug = "escape-wu-id"
     expect(indexMd).toContain(`work-units/wu_${expectedSlug}.md`)
     expect(existsSync(path.join(views.projectDir, "work-units", `wu_${expectedSlug}.md`))).toBe(true)
+  })
+})
+
+describe("E41-02 src/store/: auto_vacuum=INCREMENTAL migration, fingerprinted FTS5, <= 4 KB epoch cap & noise exclusion", () => {
+  test("migrates existing auto_vacuum = 0 DBs cleanly to auto_vacuum = 2 (INCREMENTAL) and sets INCREMENTAL on fresh DBs", () => {
+    const dir = makeTempDir()
+    const freshPath = path.join(dir, "fresh.sqlite")
+    const freshDb = openControlPlaneStore(freshPath)
+    try {
+      const avRow = freshDb.query("PRAGMA auto_vacuum").get() as { auto_vacuum: number }
+      expect(avRow.auto_vacuum).toBe(2)
+    } finally {
+      checkpointAndClose(freshDb)
+    }
+
+    // Create a legacy auto_vacuum = 0 DB with tables and rows, close it, then reopen via openControlPlaneStore
+    const legacyPath = path.join(dir, "legacy-none.sqlite")
+    const raw = new Database(legacyPath, { create: true, readwrite: true })
+    raw.exec("PRAGMA auto_vacuum = NONE")
+    raw.exec("PRAGMA journal_mode = WAL")
+    raw.exec("PRAGMA foreign_keys = ON")
+    const repoRoot = path.join(dir, "legacy-repo")
+    const data = buildSampleDataset(repoRoot)
+    // Seed canonical E3 schema on auto_vacuum = 0 by opening DDL tables manually
+    raw.close(false)
+
+    // Initialize via openControlPlaneStore first? No: build raw auto_vacuum=0 DB directly from schema
+    const legacyRaw = new Database(legacyPath, { create: true, readwrite: true })
+    try {
+      legacyRaw.exec("PRAGMA auto_vacuum = NONE")
+      expect((legacyRaw.query("PRAGMA auto_vacuum").get() as { auto_vacuum: number }).auto_vacuum).toBe(0)
+      const tempMirror = openControlPlaneStore(":memory:")
+      const ddls = tempMirror
+        .query("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'hivemind_fts_%'")
+        .all() as Array<{ sql: string }>
+      tempMirror.close(false)
+      for (const row of ddls) {
+        legacyRaw.exec(row.sql)
+      }
+      legacyRaw
+        .query(
+          "INSERT INTO project (project_id, canonical_root, name, git_remote_fp, default_branch, init_stage, last_head_sha, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          data.project.project_id,
+          data.project.canonical_root,
+          data.project.name,
+          data.project.git_remote_fp,
+          data.project.default_branch,
+          data.project.init_stage,
+          data.project.last_head_sha,
+          data.project.updated_at,
+        )
+      expect((legacyRaw.query("PRAGMA auto_vacuum").get() as { auto_vacuum: number }).auto_vacuum).toBe(0)
+    } finally {
+      legacyRaw.close(false)
+    }
+
+    const migrated = openControlPlaneStore(legacyPath)
+    try {
+      const avAfter = migrated.query("PRAGMA auto_vacuum").get() as { auto_vacuum: number }
+      expect(avAfter.auto_vacuum).toBe(2)
+      const projects = migrated.query("SELECT project_id, name FROM project").all() as Array<{
+        project_id: string
+        name: string
+      }>
+      expect(projects).toEqual([{ project_id: data.project.project_id, name: data.project.name }])
+    } finally {
+      checkpointAndClose(migrated)
+    }
+  })
+
+  test("gates FTS5 writes with SHA-256 content_fingerprint (0 rewrites across 20 unchanged polls) and caps compaction_epoch FTS body at <= 4 KB", () => {
+    const dir = makeTempDir()
+    const dbPath = path.join(dir, "control-plane.sqlite")
+    const repoRoot = path.join(dir, "repo")
+    const db = openControlPlaneStore(dbPath)
+    const data = buildSampleDataset(repoRoot)
+
+    try {
+      runImmediate(db, () => {
+        upsertProject(db, data.project)
+        upsertWorktree(db, data.worktree)
+        upsertWorkUnit(db, data.workUnit)
+        upsertExecutionRun(db, data.runs[0])
+      })
+
+      // 108 KB summary_md including multi-byte UTF-8 characters near boundary
+      const prefixToken = "unique_epoch_anchor_token"
+      const hugeSummary = `${prefixToken} ${"a".repeat(4000)} 🚀 ${"x".repeat(106 * 1024)}`
+      expect(Buffer.byteLength(hugeSummary, "utf8")).toBeGreaterThan(108 * 1024)
+
+      const hugeEpoch: CompactionEpochRecord = {
+        ...data.epoch,
+        summary_md: hugeSummary,
+      }
+      upsertCompactionEpoch(db, hugeEpoch)
+
+      const ftsRow = db
+        .query("SELECT body FROM hivemind_fts WHERE entity_id = ? AND entity_kind = 'compaction_epoch'")
+        .get(hugeEpoch.epoch_id) as { body: string } | null
+      expect(ftsRow).not.toBeNull()
+      expect(Buffer.byteLength(ftsRow!.body, "utf8")).toBeLessThanOrEqual(4096)
+
+      // Searchable prefix token is preserved
+      const hits = searchFts5(db, {
+        query: prefixToken,
+        projectId: data.project.project_id,
+        kinds: ["compaction_epoch"],
+      })
+      expect(hits.map((h) => h.entityId)).toContain(hugeEpoch.epoch_id)
+
+      // 20 consecutive unchanged FTS5 upserts must perform 0 FTS5 rewrites
+      const segBefore = (db.query("SELECT COUNT(*) AS cnt FROM hivemind_fts_data").get() as { cnt: number }).cnt
+      const changesBefore = (db.query("SELECT total_changes() AS cnt").get() as { cnt: number }).cnt
+
+      for (let i = 0; i < 20; i += 1) {
+        const changed = upsertFtsEntry(db, {
+          entityId: hugeEpoch.epoch_id,
+          entityKind: "compaction_epoch",
+          projectId: hugeEpoch.project_id,
+          title: `Epoch ${hugeEpoch.seq} (${hugeEpoch.kind})`,
+          body: [hugeEpoch.summary_md, data.notes[0].retro_id].join(" "),
+          paths: "src/store/index.ts src/store/readonly.ts",
+        })
+        expect(changed).toBe(false)
+      }
+
+      const segAfter = (db.query("SELECT COUNT(*) AS cnt FROM hivemind_fts_data").get() as { cnt: number }).cnt
+      const changesAfter = (db.query("SELECT total_changes() AS cnt").get() as { cnt: number }).cnt
+      expect(changesAfter).toBe(changesBefore)
+      expect(segAfter).toBe(segBefore)
+
+      // 20 consecutive unchanged upsertCompactionEpoch calls also produce 0 new FTS5 segments and 0 freelist pages
+      for (let i = 0; i < 20; i += 1) {
+        upsertCompactionEpoch(db, hugeEpoch)
+      }
+      const segAfterEpochPolls = (db.query("SELECT COUNT(*) AS cnt FROM hivemind_fts_data").get() as { cnt: number }).cnt
+      const freelistAfterEpochPolls = (db.query("PRAGMA freelist_count").get() as { freelist_count: number }).freelist_count
+      expect(segAfterEpochPolls).toBe(segBefore)
+      expect(freelistAfterEpochPolls).toBe(0)
+
+      // Changing content triggers an FTS5 update
+      const updated = upsertFtsEntry(db, {
+        entityId: hugeEpoch.epoch_id,
+        entityKind: "compaction_epoch",
+        projectId: hugeEpoch.project_id,
+        title: `Epoch ${hugeEpoch.seq} (${hugeEpoch.kind})`,
+        body: "changed_epoch_marker_xyz summary",
+        paths: "src/store/index.ts",
+      })
+      expect(updated).toBe(true)
+      const updatedHits = searchFts5(db, {
+        query: "changed_epoch_marker_xyz",
+        projectId: data.project.project_id,
+      })
+      expect(updatedHits.map((h) => h.entityId)).toContain(hugeEpoch.epoch_id)
+    } finally {
+      checkpointAndClose(db)
+    }
+  })
+
+  test("writeMarkdownViews filters excluded noise paths via isExcludedNoisePath while preserving valid paths", () => {
+    const homeDir = path.join(makeTempDir(), ".hivemind")
+    const repoRoot = "/tmp/views-noise-repo"
+    const data = buildSampleDataset(repoRoot)
+
+    const noisyEpoch: CompactionEpochRecord = {
+      ...data.epoch,
+      touched_paths_json: JSON.stringify([
+        "src/store/lib/wal.ts",
+        ".audit/noisy-report.md",
+        "node_modules/pkg/index.js",
+        ".hivemind/map.md",
+        ".planning/archive/old-spec.md",
+        "bun.lock",
+        "session-abc.json",
+        ".DS_Store",
+        "dist/gui-experimental.cjs",
+      ]),
+    }
+
+    const res = writeMarkdownViews(homeDir, {
+      project: data.project,
+      epochs: [noisyEpoch],
+    })
+
+    const epochMd = readFileSync(path.join(res.projectDir, "epochs", `${noisyEpoch.epoch_id}.md`), "utf8")
+    expect(epochMd).toContain("src/store/lib/wal.ts")
+    expect(epochMd).not.toContain(".audit/noisy-report.md")
+    expect(epochMd).not.toContain("node_modules/pkg/index.js")
+    expect(epochMd).not.toContain(".planning/archive/old-spec.md")
+    expect(epochMd).not.toContain("bun.lock")
+    expect(epochMd).not.toContain("session-abc.json")
+    expect(epochMd).not.toContain(".DS_Store")
+  })
+
+  test("runStoreMaintenance optimizes hivemind_fts and reclaims freelist pages to freelist_count == 0", () => {
+    const dir = makeTempDir()
+    const dbPath = path.join(dir, "maintenance.sqlite")
+    const repoRoot = path.join(dir, "repo")
+    const db = openControlPlaneStore(dbPath)
+    const data = buildSampleDataset(repoRoot)
+
+    try {
+      runImmediate(db, () => {
+        upsertProject(db, data.project)
+        upsertWorktree(db, data.worktree)
+        upsertWorkUnit(db, data.workUnit)
+        upsertExecutionRun(db, data.runs[0])
+      })
+
+      // Induce SQLite + FTS5 page allocations and deletions so freelist_count > 0
+      const docs: RepoDocRecord[] = []
+      for (let i = 0; i < 120; i += 1) {
+        docs.push({
+          ...data.repoDoc,
+          doc_id: mintDocId(sha256Hex(`doc-churn-${i}`).slice(0, 12)),
+          rel_path: `docs/churn-${i}.md`,
+          title: `Churn Document ${i}`,
+          summary_1line: `Detailed churn summary ${i} ${"payload ".repeat(40)}`,
+        })
+      }
+      upsertRepoDocsBatch(db, docs)
+
+      // 20 unchanged batch poll upserts must skip all rows
+      const batchChangesBefore = (db.query("SELECT total_changes() AS cnt").get() as { cnt: number }).cnt
+      const batchEntries = docs.map((d) => ({
+        entityId: d.doc_id,
+        entityKind: "repo_doc" as const,
+        projectId: d.project_id,
+        title: d.title,
+        body: ["architecture", "current", d.summary_1line, "WAL Custody FTS5 Recall"].join(" "),
+        paths: `${d.rel_path} src/store`,
+      }))
+      for (let poll = 0; poll < 20; poll += 1) {
+        const res = upsertFtsEntriesBatch(db, batchEntries)
+        expect(res.written).toBe(0)
+        expect(res.skipped).toBe(docs.length)
+      }
+      const batchChangesAfter = (db.query("SELECT total_changes() AS cnt").get() as { cnt: number }).cnt
+      expect(batchChangesAfter).toBe(batchChangesBefore)
+
+      runImmediate(db, () => {
+        db.exec("DELETE FROM repo_doc")
+        db.exec("DELETE FROM hivemind_fts WHERE entity_kind = 'repo_doc'")
+      })
+
+      const freelistBefore = (db.query("PRAGMA freelist_count").get() as { freelist_count: number }).freelist_count
+      expect(freelistBefore).toBeGreaterThan(0)
+
+      const maint = runStoreMaintenance(db)
+      expect(maint.autoVacuumMode).toBe(2)
+      expect(maint.ftsOptimized).toBe(true)
+      expect(maint.freelistBefore).toBe(freelistBefore)
+      expect(maint.freelistAfter).toBe(0)
+      expect(maint.reclaimedPages).toBeGreaterThanOrEqual(freelistBefore)
+
+      const freelistAfter = (db.query("PRAGMA freelist_count").get() as { freelist_count: number }).freelist_count
+      expect(freelistAfter).toBe(0)
+    } finally {
+      checkpointAndClose(db)
+    }
   })
 })

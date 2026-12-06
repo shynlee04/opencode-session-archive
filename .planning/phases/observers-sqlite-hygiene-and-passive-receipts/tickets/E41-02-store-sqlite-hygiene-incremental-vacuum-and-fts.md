@@ -4,7 +4,7 @@ id: E41-02
 uri: hm://coding-projects/hivemind-substrate/tickets/E41-02
 phase: observers-sqlite-hygiene-and-passive-receipts
 title: "src/store/ SQLite auto_vacuum=INCREMENTAL Migration, Fingerprinted FTS5, <= 4 KB Epoch Cap & wal-maintenance"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -54,11 +54,11 @@ github_issue: null
 
 - **Automated command:** `bun test test/store.test.ts && bun run lint:boundaries && bun run typecheck`
 - **Failing direction (RED):** Fails if an existing `auto_vacuum = 0` DB stays at `auto_vacuum = 0` after opening, if 20 unchanged poll cycles trigger FTS5 rewrites or non-zero `freelist_count`, or if a `108 KB` `compaction_epoch` exceeds `4 KB` in FTS5.
-- [ ] `REQ-E4-02`: Opening an `auto_vacuum = 0` SQLite DB migrates it to `auto_vacuum = 2` (`INCREMENTAL`), and `runStoreMaintenance` leaves `freelist_count == 0`.
-- [ ] `REQ-E4-02`: 20 consecutive unchanged poll upserts perform `0` FTS5 rewrites, and `compaction_epoch` bodies truncate cleanly to `<= 4 KB`.
-- [ ] Verification: `bun test test/store.test.ts && bun run lint:boundaries && bun run typecheck` exits `0`.
+- [x] `REQ-E4-02`: Opening an `auto_vacuum = 0` SQLite DB migrates it to `auto_vacuum = 2` (`INCREMENTAL`), and `runStoreMaintenance` leaves `freelist_count == 0`.
+- [x] `REQ-E4-02`: 20 consecutive unchanged poll upserts perform `0` FTS5 rewrites, and `compaction_epoch` bodies truncate cleanly to `<= 4 KB`.
+- [x] Verification: `bun test test/store.test.ts && bun run lint:boundaries && bun run typecheck` exits `0`.
 
 ## Runtime / UAT
 
 - **Real journey:** Shrinks multi-repo `~/.hivemind/control-plane.sqlite` from `69.7 MB` down to `< 15 MB` with zero freelist churn.
-- **Gate status:** `todo`.
+- **Gate status:** `done`.

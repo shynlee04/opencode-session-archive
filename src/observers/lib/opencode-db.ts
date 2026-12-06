@@ -12,14 +12,13 @@ import {
   type ForeignRunLinkRecord,
   type GraphEdgeRecord,
 } from "../../core/index.ts"
-import {
-  decodeStewardKvKey,
-  parseStewardKvRecord,
-  type StewardAuthStateRecord,
-  type StewardCatalogEvidenceRecord,
-  type StewardKvRecord,
+import type {
+  StewardAuthStateRecord,
+  StewardCatalogEvidenceRecord,
+  StewardKvRecord,
 } from "../../../packages/acp-contract/index.ts"
 import {
+  ORPHAN_RUNNING_CEILING_MS,
   assertExternalPathAllowed,
   asNonEmptyString,
   deriveProjectIdForRoot,
@@ -29,9 +28,15 @@ import {
   orderExecutionRunsTopologically,
   readSqliteFileStatStamp,
   safeRealpath,
+  sanitizeModelRef,
+  type ExecutionRunTimestamps,
   type FileStatStamp,
+  type ObservedCommandEvent,
   type ObservedRunBundle,
+  type ObservedTurnAnchor,
 } from "./adapter-shared.ts"
+import { extractOpenCodeTurnAnchorsFromDb, extractStewardKvData } from "./opencode-turns.ts"
+import { extractCommandEventsFromOpenCodeDb } from "./passive-receipts.ts"
 import { queryExternalSqliteReadOnly } from "./readonly-sqlite.ts"
 
 export class SessionPartSchemaDriftError extends SchemaDriftError {
@@ -81,10 +86,16 @@ export interface ObserveOpenCodeDbOptions {
   readonly projectIdsByRoot?: ReadonlyMap<string, string>
   readonly limit?: number
   readonly sinceMs?: number
+  readonly nowMs?: number
+  readonly liveSessionIds?: ReadonlySet<string>
+  readonly activeSessionIds?: readonly string[]
+  readonly existingRunsByUri?: ReadonlyMap<string, ExecutionRunRecord>
   readonly headSha?: string | null
   readonly headShaByProjectId?: ReadonlyMap<string, string | null>
   readonly treeSha?: string
   readonly includeRawKv?: boolean
+  readonly includeTurns?: boolean
+  readonly includeCommandEvents?: boolean
   readonly previousStat?: FileStatStamp
 }
 
@@ -133,42 +144,6 @@ interface RawMessageRow {
   readonly seq: number
   readonly time_created: number
   readonly data: string
-}
-
-interface RawKvRow {
-  readonly key: string
-  readonly value: string
-  readonly time_created: number | null
-  readonly time_updated: number | null
-}
-
-interface RawScalarBindingKvRow {
-  readonly key: string
-  readonly time_created: number | null
-  readonly time_updated: number | null
-  readonly version: unknown
-  readonly child_session_id: unknown
-  readonly foreign_session_id: unknown
-  readonly foreign_session_id_alt: unknown
-  readonly harness: unknown
-  readonly turn: unknown
-  readonly phase: unknown
-  readonly digest: unknown
-  readonly foreign_ack_type: string | null
-  readonly ack_turn: unknown
-  readonly ack_stop_reason: unknown
-  readonly serving_witness_type: string | null
-  readonly witness_model: unknown
-  readonly witness_serving_model: unknown
-  readonly witness_observed_at: unknown
-  readonly witness_at: unknown
-  readonly model: unknown
-  readonly parent_session_id: unknown
-  readonly parent_session_id_alt: unknown
-  readonly recovered_at: unknown
-  readonly creation_admission: unknown
-  readonly creation_refusal: unknown
-  readonly foreign_executed_type: string | null
 }
 
 const SESSION_V2_SELECT_COLS = [
@@ -271,20 +246,52 @@ function inferOpenCodeHarness(
   return "opencode"
 }
 
-function mapSessionStatus(row: RawSessionRow): ExecutionRunStatus {
-  if (row.time_compacting !== null && row.time_compacting > 0) return "compacting"
-  if (row.time_busy !== null && row.time_busy > 0) return "running"
+const TERMINAL_EXECUTION_STATUSES = new Set<ExecutionRunStatus>([
+  "idle",
+  "completed",
+  "failed",
+  "cancelled",
+  "stale_snapshot",
+])
+
+function mapSessionStatus(
+  row: RawSessionRow,
+  nowMsOverride?: number,
+  liveSessionIds?: ReadonlySet<string>,
+): ExecutionRunStatus {
+  const idleTs = row.time_idle ?? -1
+  const lastWatermark = Math.max(
+    row.time_created,
+    row.time_updated,
+    row.time_idle ?? 0,
+    row.time_busy ?? 0,
+    row.time_compacting ?? 0,
+  )
+  const effectiveNowMs = nowMsOverride ?? (lastWatermark >= 1_000_000_000_000 ? Date.now() : lastWatermark)
+  const hasHeartbeat = liveSessionIds?.has(row.id) === true
+
+  if (row.time_compacting !== null && row.time_compacting > 0 && row.time_compacting >= idleTs) {
+    if (hasHeartbeat || effectiveNowMs - row.time_compacting <= ORPHAN_RUNNING_CEILING_MS) {
+      return "compacting"
+    }
+    if (row.idle_outcome === "failed") return "failed"
+    if (row.idle_outcome === "interrupted") return "cancelled"
+    return "stale_snapshot"
+  }
+  if (row.time_busy !== null && row.time_busy > idleTs) {
+    if (hasHeartbeat || effectiveNowMs - row.time_busy <= ORPHAN_RUNNING_CEILING_MS) {
+      return "running"
+    }
+    if (row.idle_outcome === "failed") return "failed"
+    if (row.idle_outcome === "interrupted") return "cancelled"
+    return "stale_snapshot"
+  }
   if (row.idle_outcome === "failed") return "failed"
   if (row.idle_outcome === "interrupted") return "cancelled"
-  if (row.time_idle !== null && row.time_idle > 0) return "idle"
-  return "idle"
+  return row.parent_id ? "completed" : "idle"
 }
 
-function inferMode(row: RawSessionRow): ExecutionRunMode {
-  const combined = `${row.agent ?? ""} ${row.title ?? ""}`.toLowerCase()
-  if (combined.includes("teamwork")) return "teamwork"
-  if (combined.includes("boost")) return "boost"
-  if (combined.includes("swarm")) return "swarm"
+function resolveOpenCodeStructuralMode(row: RawSessionRow): ExecutionRunMode {
   if (row.parent_id) return "subagent"
   return "interactive"
 }
@@ -324,314 +331,6 @@ function computeDepthAndRoot(
   return { rootSessionId: curId, depth }
 }
 
-function buildScalarBindingJson(row: RawScalarBindingKvRow): string {
-  const obj: Record<string, unknown> = {}
-  if (row.version !== null && row.version !== undefined) obj.version = row.version
-  if (row.child_session_id !== null && row.child_session_id !== undefined) obj.childSessionID = row.child_session_id
-  if (row.foreign_session_id !== null && row.foreign_session_id !== undefined) obj.foreignSessionID = row.foreign_session_id
-  if (row.harness !== null && row.harness !== undefined) obj.harness = row.harness
-  if (row.turn !== null && row.turn !== undefined) obj.turn = row.turn
-  if (row.phase !== null && row.phase !== undefined) obj.phase = row.phase
-  if (row.digest !== null && row.digest !== undefined) obj.digest = row.digest
-  if (row.foreign_ack_type === "null") {
-    obj.foreignAck = null
-  } else if (row.foreign_ack_type === "object") {
-    obj.foreignAck = { turn: row.ack_turn, stopReason: row.ack_stop_reason }
-  } else if (row.foreign_ack_type !== null) {
-    obj.foreignAck = "invalid"
-  }
-  if (row.serving_witness_type === "object") {
-    const witness: Record<string, unknown> = {}
-    if (row.witness_model !== null && row.witness_model !== undefined) witness.model = row.witness_model
-    if (row.witness_serving_model !== null && row.witness_serving_model !== undefined) {
-      witness.servingModel = row.witness_serving_model
-    }
-    if (row.witness_observed_at !== null && row.witness_observed_at !== undefined) {
-      witness.observedAt = row.witness_observed_at
-    }
-    if (row.witness_at !== null && row.witness_at !== undefined) witness.at = row.witness_at
-    obj.servingWitness = witness
-  } else if (row.serving_witness_type !== null) {
-    obj.servingWitness = "invalid"
-  }
-  if (row.recovered_at !== null && row.recovered_at !== undefined) obj.recoveredAt = row.recovered_at
-  if (row.creation_admission !== null && row.creation_admission !== undefined) {
-    obj.creationAdmission = row.creation_admission
-  }
-  if (row.creation_refusal !== null && row.creation_refusal !== undefined) obj.creationRefusal = row.creation_refusal
-  if (row.foreign_executed_type === "true") obj.foreignExecuted = true
-  else if (row.foreign_executed_type !== null) obj.foreignExecuted = false
-  return JSON.stringify(obj)
-}
-
-const KV_BINDING_SESSION_EXPR =
-  "CASE WHEN instr(key, ':bindings/') > 0 THEN substr(key, instr(key, ':bindings/') + 10) WHEN instr(key, ':root-bindings/') > 0 THEN substr(key, instr(key, ':root-bindings/') + 15) END"
-
-const SCALAR_BINDING_SELECT = `
-  SELECT
-    key, time_created, time_updated,
-    json_extract(value, '$.version') AS version,
-    json_extract(value, '$.childSessionID') AS child_session_id,
-    json_extract(value, '$.foreignSessionID') AS foreign_session_id,
-    json_extract(value, '$.foreignSessionId') AS foreign_session_id_alt,
-    json_extract(value, '$.harness') AS harness,
-    json_extract(value, '$.turn') AS turn,
-    json_extract(value, '$.phase') AS phase,
-    json_extract(value, '$.digest') AS digest,
-    json_type(value, '$.foreignAck') AS foreign_ack_type,
-    json_extract(value, '$.foreignAck.turn') AS ack_turn,
-    json_extract(value, '$.foreignAck.stopReason') AS ack_stop_reason,
-    json_type(value, '$.servingWitness') AS serving_witness_type,
-    json_extract(value, '$.servingWitness.model') AS witness_model,
-    json_extract(value, '$.servingWitness.servingModel') AS witness_serving_model,
-    json_extract(value, '$.servingWitness.observedAt') AS witness_observed_at,
-    json_extract(value, '$.servingWitness.at') AS witness_at,
-    json_extract(value, '$.model') AS model,
-    json_extract(value, '$.parentSessionID') AS parent_session_id,
-    json_extract(value, '$.parentSessionId') AS parent_session_id_alt,
-    json_extract(value, '$.recoveredAt') AS recovered_at,
-    json_extract(value, '$.creationAdmission') AS creation_admission,
-    json_extract(value, '$.creationRefusal') AS creation_refusal,
-    json_type(value, '$.foreignExecuted') AS foreign_executed_type
-  FROM kv
-`
-
-interface RawBindingInfo {
-  foreignSessionId: string
-  harness: string
-  model: string | null
-  phase: string | null
-  observedAt: number
-  rawKey: string
-  parentSessionId: string | null
-}
-
-interface RawForeignIndexEntry {
-  harness: string
-  foreignSessionId: string
-  childSessionId: string
-  rawKey: string
-  observedAt: number
-}
-
-function extractStewardKvData(
-  db: Database,
-  sinceMs?: number,
-  includeRawKv = true,
-  activeSessionIds: readonly string[] = [],
-): {
-  readonly stewardKvRecords: StewardKvRecord[]
-  readonly rawBindingsBySessionId: Map<string, RawBindingInfo>
-  readonly foreignIndex: RawForeignIndexEntry[]
-  readonly authStates: StewardAuthStateRecord[]
-  readonly catalogEvidence: StewardCatalogEvidenceRecord[]
-} {
-  const stewardKvRecords: StewardKvRecord[] = []
-  const rawBindingsBySessionId = new Map<string, RawBindingInfo>()
-  const foreignIndex: RawForeignIndexEntry[] = []
-  const authStates: StewardAuthStateRecord[] = []
-  const catalogEvidence: StewardCatalogEvidenceRecord[] = []
-
-  const processFullKvRow = (row: RawKvRow): void => {
-    const parsedStrict = parseStewardKvRecord(row.key, row.value, row.time_created, row.time_updated)
-    if (parsedStrict) {
-      stewardKvRecords.push(parsedStrict)
-      if (parsedStrict.kind === "auth-state") {
-        authStates.push(parsedStrict)
-      } else if (parsedStrict.kind === "catalog-evidence") {
-        catalogEvidence.push(parsedStrict)
-      } else if (parsedStrict.kind === "binding") {
-        rawBindingsBySessionId.set(parsedStrict.childSessionID || parsedStrict.sessionID, {
-          foreignSessionId: parsedStrict.foreignSessionID,
-          harness: parsedStrict.harness,
-          model: parsedStrict.servingWitness?.model ?? null,
-          phase: parsedStrict.phase,
-          observedAt: row.time_updated ?? row.time_created ?? Date.now(),
-          rawKey: row.key,
-          parentSessionId: null,
-        })
-      }
-      return
-    }
-
-    const decoded = decodeStewardKvKey(row.key)
-    if (!decoded) return
-    const val = parseJsonSafe(row.value)
-    if (!val) return
-
-    const logicalKey = decoded.logicalKey
-    if (logicalKey.startsWith("bindings/") || logicalKey.startsWith("root-bindings/")) {
-      const prefixLen = logicalKey.startsWith("bindings/") ? 9 : 14
-      const targetSessionId = logicalKey.slice(prefixLen)
-      const foreignSessionId = asNonEmptyString(val.foreignSessionID) ?? asNonEmptyString(val.foreignSessionId)
-      if (targetSessionId && foreignSessionId) {
-        const harness = asNonEmptyString(val.harness) ?? "antigravity"
-        const witness = isPlainRecord(val.servingWitness) ? val.servingWitness : null
-        rawBindingsBySessionId.set(targetSessionId, {
-          foreignSessionId,
-          harness,
-          model: asNonEmptyString(witness?.model) ?? asNonEmptyString(witness?.servingModel) ?? asNonEmptyString(val.model),
-          phase: asNonEmptyString(val.phase),
-          observedAt: row.time_updated ?? row.time_created ?? Date.now(),
-          rawKey: row.key,
-          parentSessionId: asNonEmptyString(val.parentSessionID) ?? asNonEmptyString(val.parentSessionId),
-        })
-      }
-    } else if (logicalKey === "foreign-session-index") {
-      for (const [k, v] of Object.entries(val)) {
-        const childSessionId = asNonEmptyString(v)
-        if (!childSessionId) continue
-        const colonIdx = k.indexOf(":")
-        const harness = colonIdx > 0 ? k.slice(0, colonIdx) : "unknown"
-        const foreignSessionId = colonIdx > 0 ? k.slice(colonIdx + 1) : k
-        if (foreignSessionId) {
-          foreignIndex.push({
-            harness,
-            foreignSessionId,
-            childSessionId,
-            rawKey: row.key,
-            observedAt: row.time_updated ?? row.time_created ?? Date.now(),
-          })
-        }
-      }
-    }
-  }
-
-  const seenKvKeys = new Set<string>()
-  const bindingChunkSize = Math.floor(SQL_IN_CHUNK_SIZE / 2)
-
-  if (includeRawKv) {
-    const rows = (
-      sinceMs !== undefined
-        ? db
-            .query(
-              "SELECT key, value, time_created, time_updated FROM kv WHERE key LIKE 'plugin:%' AND time_updated >= ? ORDER BY time_updated ASC, key ASC",
-            )
-            .all(sinceMs)
-        : db
-            .query(
-              "SELECT key, value, time_created, time_updated FROM kv WHERE key LIKE 'plugin:%' ORDER BY time_updated ASC, key ASC",
-            )
-            .all()
-    ) as RawKvRow[]
-    for (const row of rows) {
-      seenKvKeys.add(row.key)
-      processFullKvRow(row)
-    }
-    if (sinceMs !== undefined && activeSessionIds.length > 0) {
-      for (let offset = 0; offset < activeSessionIds.length; offset += bindingChunkSize) {
-        const chunk = activeSessionIds.slice(offset, offset + bindingChunkSize)
-        const placeholders = chunk.map(() => "?").join(", ")
-        const extra = db
-          .query(
-            `SELECT key, value, time_created, time_updated FROM kv
-             WHERE (key LIKE 'plugin:%:bindings/%' OR key LIKE 'plugin:%:root-bindings/%')
-               AND (${KV_BINDING_SESSION_EXPR} IN (${placeholders}) OR (json_valid(value) = 1 AND json_extract(value, '$.childSessionID') IN (${placeholders})))
-             ORDER BY time_updated ASC, key ASC`,
-          )
-          .all(...chunk, ...chunk) as RawKvRow[]
-        for (const row of extra) {
-          if (seenKvKeys.has(row.key)) continue
-          seenKvKeys.add(row.key)
-          processFullKvRow(row)
-        }
-      }
-    }
-    return { stewardKvRecords, rawBindingsBySessionId, foreignIndex, authStates, catalogEvidence }
-  }
-
-  const processScalarBindingRow = (row: RawScalarBindingKvRow): void => {
-    if (seenKvKeys.has(row.key)) return
-    seenKvKeys.add(row.key)
-    const parsedStrict = parseStewardKvRecord(row.key, buildScalarBindingJson(row), row.time_created, row.time_updated)
-    if (parsedStrict && parsedStrict.kind === "binding") {
-      stewardKvRecords.push(parsedStrict)
-      rawBindingsBySessionId.set(parsedStrict.childSessionID || parsedStrict.sessionID, {
-        foreignSessionId: parsedStrict.foreignSessionID,
-        harness: parsedStrict.harness,
-        model: parsedStrict.servingWitness?.model ?? null,
-        phase: parsedStrict.phase,
-        observedAt: row.time_updated ?? row.time_created ?? Date.now(),
-        rawKey: row.key,
-        parentSessionId: asNonEmptyString(row.parent_session_id) ?? asNonEmptyString(row.parent_session_id_alt),
-      })
-      return
-    }
-
-    const decoded = decodeStewardKvKey(row.key)
-    if (!decoded) return
-    const logicalKey = decoded.logicalKey
-    if (logicalKey.startsWith("bindings/") || logicalKey.startsWith("root-bindings/")) {
-      const prefixLen = logicalKey.startsWith("bindings/") ? 9 : 14
-      const targetSessionId = logicalKey.slice(prefixLen)
-      const foreignSessionId =
-        asNonEmptyString(row.foreign_session_id) ?? asNonEmptyString(row.foreign_session_id_alt)
-      if (targetSessionId && foreignSessionId) {
-        rawBindingsBySessionId.set(targetSessionId, {
-          foreignSessionId,
-          harness: asNonEmptyString(row.harness) ?? "antigravity",
-          model:
-            asNonEmptyString(row.witness_model) ??
-            asNonEmptyString(row.witness_serving_model) ??
-            asNonEmptyString(row.model),
-          phase: asNonEmptyString(row.phase),
-          observedAt: row.time_updated ?? row.time_created ?? Date.now(),
-          rawKey: row.key,
-          parentSessionId: asNonEmptyString(row.parent_session_id) ?? asNonEmptyString(row.parent_session_id_alt),
-        })
-      }
-    }
-  }
-
-  // Scalar json_extract projection excludes multi-hundred-KB sentText/consumedInputs blobs from JS heap
-  const scalarSelectSql = `
-    ${SCALAR_BINDING_SELECT}
-    WHERE (key LIKE 'plugin:%:bindings/%' OR key LIKE 'plugin:%:root-bindings/%')
-      AND json_valid(value) = 1
-      ${sinceMs !== undefined ? "AND time_updated >= ?" : ""}
-    ORDER BY time_updated ASC, key ASC
-  `
-  const bindingRows = (
-    sinceMs !== undefined ? db.query(scalarSelectSql).all(sinceMs) : db.query(scalarSelectSql).all()
-  ) as RawScalarBindingKvRow[]
-  for (const row of bindingRows) processScalarBindingRow(row)
-
-  if (sinceMs !== undefined && activeSessionIds.length > 0) {
-    for (let offset = 0; offset < activeSessionIds.length; offset += bindingChunkSize) {
-      const chunk = activeSessionIds.slice(offset, offset + bindingChunkSize)
-      const placeholders = chunk.map(() => "?").join(", ")
-      const extraRows = db
-        .query(
-          `${SCALAR_BINDING_SELECT}
-           WHERE (key LIKE 'plugin:%:bindings/%' OR key LIKE 'plugin:%:root-bindings/%')
-             AND json_valid(value) = 1
-             AND (${KV_BINDING_SESSION_EXPR} IN (${placeholders}) OR json_extract(value, '$.childSessionID') IN (${placeholders}))
-           ORDER BY time_updated ASC, key ASC`,
-        )
-        .all(...chunk, ...chunk) as RawScalarBindingKvRow[]
-      for (const row of extraRows) processScalarBindingRow(row)
-    }
-  }
-
-  const smallKvSql = `
-    SELECT key, value, time_created, time_updated
-    FROM kv
-    WHERE (
-      key LIKE 'plugin:%:auth-state/%'
-      OR key LIKE 'plugin:%:catalog-evidence/%'
-      OR key LIKE 'plugin:%:foreign-session-index'
-    )
-    ${sinceMs !== undefined ? "AND time_updated >= ?" : ""}
-    ORDER BY time_updated ASC, key ASC
-  `
-  const smallRows = (
-    sinceMs !== undefined ? db.query(smallKvSql).all(sinceMs) : db.query(smallKvSql).all()
-  ) as RawKvRow[]
-  for (const row of smallRows) processFullKvRow(row)
-
-  return { stewardKvRecords, rawBindingsBySessionId, foreignIndex, authStates, catalogEvidence }
-}
-
 function emptyOpenCodeObservation(
   dbPath: string,
   exists: boolean,
@@ -641,6 +340,7 @@ function emptyOpenCodeObservation(
   return {
     dbPath, exists, ...(fileStat ? { fileStat } : {}), skippedUnchanged,
     runs: [], foreignRunLinks: [], compactionEpochs: [], graphEdges: [], deltas: [], warnings: [],
+    runTimestampsById: new Map(), turnAnchors: [], commandEvents: [],
     sessionIdToRunId: new Map(), stewardBindings: [], stewardKvRecords: [], authStates: [], catalogEvidence: [],
   }
 }
@@ -693,13 +393,32 @@ export function observeOpenCodeDb(
       queryParams.push(...matchedProjectIds)
     }
     if (options.sinceMs !== undefined) {
-      whereClauses.push("time_updated >= ?")
+      whereClauses.push("MAX(time_updated, COALESCE(time_idle, 0), COALESCE(time_busy, 0)) >= ?")
       queryParams.push(options.sinceMs)
     }
     const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : ""
     const sessionRows = db
       .query(`SELECT ${SESSION_V2_SELECT_COLS} FROM session_v2 ${whereSql} ORDER BY time_updated DESC, id ASC LIMIT ?`)
       .all(...queryParams, limit) as RawSessionRow[]
+
+    const fetchedIds = new Set(sessionRows.map((r) => r.id))
+    if (options.activeSessionIds && options.activeSessionIds.length > 0) {
+      const missingActiveIds = options.activeSessionIds.filter((id) => !fetchedIds.has(id))
+      for (let offset = 0; offset < missingActiveIds.length; offset += SQL_IN_CHUNK_SIZE) {
+        const chunk = missingActiveIds.slice(offset, offset + SQL_IN_CHUNK_SIZE)
+        const placeholders = chunk.map(() => "?").join(", ")
+        const activeRows = db
+          .query(`SELECT ${SESSION_V2_SELECT_COLS} FROM session_v2 WHERE id IN (${placeholders})`)
+          .all(...chunk) as RawSessionRow[]
+        for (const ar of activeRows) {
+          if (matchedProjectIds.length > 0 && !matchedProjectIds.includes(ar.project_id)) continue
+          if (!fetchedIds.has(ar.id)) {
+            fetchedIds.add(ar.id)
+            sessionRows.push(ar)
+          }
+        }
+      }
+    }
 
     const filteredRows = normFilterRoot
       ? sessionRows.filter((r) => {
@@ -769,17 +488,56 @@ export function observeOpenCodeDb(
       }
     }
 
-    // Second pass: construct ExecutionRunRecord tree
+    // Second pass: construct ExecutionRunRecord tree + 5-timestamp records
+    const runTimestampsById = new Map<string, ExecutionRunTimestamps>()
+    const sessionWorkdirById = new Map<string, string>()
+
     for (const row of filteredRows) {
       const runId = sessionIdToRunId.get(row.id)!
       const harness = harnessBySessionId.get(row.id)!
+      const binding = kvData.rawBindingsBySessionId.get(row.id)
       const { modelRef } = formatModelRef(row.model)
+      const resolvedModelRef = sanitizeModelRef(binding?.model) ?? sanitizeModelRef(modelRef)
       const { rootSessionId, depth } = computeDepthAndRoot(row.id, sessionById)
       const rootRunId = sessionIdToRunId.get(rootSessionId) ?? runId
       const parentRunId = row.parent_id ? (sessionIdToRunId.get(row.parent_id) ?? null) : null
       const supersedesRunId = row.fork_session_id ? (sessionIdToRunId.get(row.fork_session_id) ?? null) : null
       const projectId = resolveProjectId(row, projectRootsById, realProjectIdsByRoot, options)
       const runHeadSha = options.headShaByProjectId?.get(projectId) ?? options.headSha ?? null
+      const nativeUri = `opencode://session/${row.id}`
+      const existingRun = options.existingRunsByUri?.get(nativeUri)
+      const startHeadSha = existingRun?.start_head_sha ?? runHeadSha
+      const lastHeadSha =
+        existingRun && TERMINAL_EXECUTION_STATUSES.has(existingRun.status) && existingRun.last_head_sha !== null
+          ? existingRun.last_head_sha
+          : runHeadSha
+
+      const status = mapSessionStatus(row, options.nowMs, options.liveSessionIds)
+      const isTerminal = TERMINAL_EXECUTION_STATUSES.has(status)
+      const createdAt = row.time_created
+      const activeStartedAt = row.time_busy ?? null
+      const completedAt = isTerminal ? (row.time_idle ?? row.time_updated) : null
+      const lastEventAt = Math.max(
+        row.time_created,
+        row.time_updated,
+        row.time_idle ?? 0,
+        row.time_busy ?? 0,
+        row.time_compacting ?? 0,
+      )
+      const durationMs =
+        completedAt !== null ? Math.max(0, completedAt - createdAt) : Math.max(0, lastEventAt - createdAt)
+
+      sessionWorkdirById.set(row.id, row.directory)
+      runTimestampsById.set(runId, {
+        runId,
+        created_at: createdAt,
+        active_started_at: activeStartedAt,
+        completed_at: completedAt,
+        duration_ms: durationMs,
+        last_event_at: lastEventAt,
+        start_head_sha: startHeadSha,
+        end_head_sha: isTerminal ? lastHeadSha : null,
+      })
 
       runs.push({
         run_id: runId,
@@ -788,24 +546,24 @@ export function observeOpenCodeDb(
         root_run_id: rootRunId,
         parent_run_id: parentRunId,
         supersedes_run_id: supersedesRunId,
-        depth,
+        depth: Math.min(3, depth),
         harness,
         driver: "opencode_db",
-        mode: inferMode(row),
+        mode: resolveOpenCodeStructuralMode(row),
         role: row.agent ?? (parentRunId ? "subagent" : "lead"),
-        model_ref: modelRef,
+        model_ref: resolvedModelRef,
         worktree_id: null,
         title: row.title ?? row.slug ?? row.id,
-        status: mapSessionStatus(row),
-        native_uri: `opencode://session/${row.id}`,
-        start_head_sha: runHeadSha,
-        last_head_sha: runHeadSha,
+        status,
+        native_uri: nativeUri,
+        start_head_sha: startHeadSha,
+        last_head_sha: lastHeadSha,
         step_count: msgCountBySession.get(row.id) ?? 0,
         tok_in: row.tokens_input ?? 0,
         tok_cache_read: row.tokens_cache_read ?? 0,
         tok_out: row.tokens_output ?? 0,
-        started_at: row.time_created,
-        last_active_at: row.time_updated,
+        started_at: createdAt,
+        last_active_at: lastEventAt,
       })
 
       if (supersedesRunId) {
@@ -911,6 +669,15 @@ export function observeOpenCodeDb(
       })
     }
 
+    const turnAnchors: ObservedTurnAnchor[] =
+      options.includeTurns !== false
+        ? extractOpenCodeTurnAnchorsFromDb(db, sessionIds, sessionIdToRunId)
+        : []
+    const commandEvents: ObservedCommandEvent[] =
+      options.includeCommandEvents !== false
+        ? extractCommandEventsFromOpenCodeDb(db, sessionIds, sessionIdToRunId, sessionWorkdirById, harnessBySessionId)
+        : []
+
     return {
       dbPath,
       exists: true,
@@ -922,6 +689,9 @@ export function observeOpenCodeDb(
       graphEdges,
       deltas: [],
       warnings: [],
+      runTimestampsById,
+      turnAnchors,
+      commandEvents,
       sessionIdToRunId,
       stewardBindings,
       stewardKvRecords: kvData.stewardKvRecords,

@@ -1,5 +1,4 @@
-import type { Database } from "bun:sqlite"
-import { existsSync, readdirSync, readFileSync, type Stats } from "node:fs"
+import { existsSync, readdirSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 import {
@@ -16,27 +15,40 @@ import {
   asNonEmptyString,
   deriveProjectIdForRoot,
   deriveRunId,
-  isPlainRecord,
   orderExecutionRunsTopologically,
   parseTimestampMs,
-  readSqliteFileStatStamp,
   resolveOsDataDir,
   safeRealpath,
+  sanitizeModelRef,
+  type ExecutionRunTimestamps,
+  type ObservedCommandEvent,
   type ObservedRunBundle,
 } from "./adapter-shared.ts"
 import {
-  cacheMatchesFile,
-  cacheMatchesSqlite,
+  listSortedConversationCandidates,
   parseWorkspaceUri,
-  putFileCache,
+  readConversationDb,
+  readConversationMeta,
+  readSummariesDb,
   readTranscriptJsonl,
+  scanAntigravityBrainAndAnnotations,
   scanTeamworkArtifacts,
-  statSafe,
   type AntigravityCachedEntry,
+  type CandidateConvFile,
+  type ParsedConversationCheckpoint,
+  type ParsedConversationDbData,
+  type RawSummaryRow,
 } from "./antigravity-artifacts.ts"
-import { decodeCheckpointStepPayload } from "./antigravity-checkpoint.ts"
+import {
+  decodeAntigravityRawSummaryProtobuf,
+  resolveAntigravityRole,
+  resolveStructuralAntigravityMode,
+} from "./antigravity-protobuf.ts"
+import {
+  extractAntigravityCommandEventsFromTranscript,
+  type ParsedTranscriptCommandEntry,
+} from "./passive-receipts.ts"
 import type { StewardBindingLink } from "./opencode-db.ts"
-import { queryExternalSqliteReadOnly } from "./readonly-sqlite.ts"
 
 export type { AntigravityCachedEntry }
 
@@ -54,6 +66,7 @@ export interface ObserveAntigravityOptions {
   readonly canonicalRoot?: string
   readonly projectIdsByRoot?: ReadonlyMap<string, string>
   readonly stewardBindings?: readonly StewardBindingLink[]
+  readonly existingRunsByUri?: ReadonlyMap<string, ExecutionRunRecord>
   readonly conversationIds?: readonly string[]
   readonly limit?: number
   readonly headSha?: string | null
@@ -61,50 +74,15 @@ export interface ObserveAntigravityOptions {
   readonly treeSha?: string
   readonly fileCache?: Map<string, AntigravityCachedEntry>
   readonly yieldEvery?: number
+  readonly includeCommandEvents?: boolean
 }
 
 export interface AntigravityObservationResult extends ObservedRunBundle {
   readonly rootsScanned: readonly string[]
   readonly conversationRunIds: ReadonlyMap<string, string>
+  readonly userUploadsByConversationId: ReadonlyMap<string, readonly string[]>
   readonly joinedBindingCount: number
   readonly totalBindingCount: number
-}
-
-interface RawSummaryRow {
-  readonly conversation_id: string
-  readonly title: string
-  readonly step_count: number
-  readonly last_modified_time: string
-  readonly workspace_uris: string
-  readonly status: string
-  readonly agent_name: string
-  readonly resolved_parent_id: string | null
-  readonly nesting_depth: number
-  readonly last_user_input_time: string
-}
-
-interface RawConvStepRow {
-  readonly idx: number
-  readonly step_type: number
-  readonly step_payload: Uint8Array | null
-  readonly metadata: Uint8Array | null
-}
-
-interface RawTrajectoryMetaRow {
-  readonly trajectory_id: string
-  readonly cascade_id: string | null
-}
-
-interface RawConversationMetaFile {
-  readonly cwd?: string
-  readonly mode_id?: string
-}
-
-interface ParsedConversationDbData {
-  readonly trajectoryId: string | null
-  readonly cascadeId: string | null
-  readonly stepCount: number
-  readonly checkpoints: RawConversationRecord["checkpoints"]
 }
 
 interface RawConversationRecord {
@@ -112,32 +90,45 @@ interface RawConversationRecord {
   readonly title: string
   readonly workspacePath: string | null
   readonly parentId: string | null
+  readonly rootIdHint: string | null
   readonly depth: number
   readonly status: ExecutionRunStatus
   readonly mode: ExecutionRunMode | null
+  readonly typeName: string | null
+  readonly agentName: string | null
+  readonly role: string | null
+  readonly modelRef: string | null
+  readonly killed: boolean
+  readonly hasTeamworkArtifact: boolean
+  readonly tokIn: number
+  readonly tokOut: number
+  readonly tokCacheRead: number
   readonly stepCount: number
   readonly createdAt: number
+  readonly activeStartedAt: number | null
   readonly updatedAt: number
   readonly nativeUri: string
   readonly cascadeId: string | null
-  readonly checkpoints: ReadonlyArray<{
-    readonly idx: number
-    readonly summaryMd: string
-    readonly touchedPaths: readonly string[]
-    readonly decisions: readonly string[]
-    readonly openBlockers: readonly string[]
-  }>
+  readonly checkpoints: readonly ParsedConversationCheckpoint[]
 }
 
-function mapAntigravityStatus(rawStatus: string | null | undefined): ExecutionRunStatus {
+const TERMINAL_AGY_STATUSES = new Set<ExecutionRunStatus>(["idle", "completed", "failed", "cancelled", "stale_snapshot"])
+
+function mapAntigravityStatus(
+  rawStatus: string | null | undefined,
+  opts: { readonly killed?: boolean; readonly hasDeliverable?: boolean; readonly isChild?: boolean } = {},
+): ExecutionRunStatus {
   const s = (rawStatus ?? "").toUpperCase()
+  if (opts.killed) {
+    if (s.includes("CANCEL") || s.includes("ABORT")) return "cancelled"
+    return opts.hasDeliverable ? "completed" : "cancelled"
+  }
   if (s.includes("RUNNING") || s.includes("EXECUTING")) return "running"
   if (s.includes("WAIT") || s.includes("PERMISSION")) return "waiting_human"
   if (s.includes("COMPACT")) return "compacting"
   if (s.includes("FAIL") || s.includes("ERROR")) return "failed"
   if (s.includes("CANCEL") || s.includes("ABORT")) return "cancelled"
-  if (s.includes("IDLE") || s.includes("DONE") || s.includes("COMPLETE")) return "idle"
-  return "idle"
+  return opts.isChild ? "completed" : "idle"
 }
 
 export function discoverAntigravityRoots(options: ObserveAntigravityOptions = {}): AntigravityRootSpec[] {
@@ -188,205 +179,6 @@ export function discoverAntigravityRoots(options: ObserveAntigravityOptions = {}
   return roots
 }
 
-function readSummariesDb(
-  sumDbPath: string,
-  limit: number,
-  warnings: string[],
-  fileCache?: Map<string, AntigravityCachedEntry>,
-): {
-  readonly rows: RawSummaryRow[]
-  readonly parentMap: Map<string, string>
-  readonly fallbackMtimeMs: number
-  readonly openedDb: boolean
-} {
-  assertExternalPathAllowed(sumDbPath, "antigravitySummariesDb")
-  const stamp = readSqliteFileStatStamp(sumDbPath)
-  const fallbackMtimeMs = stamp ? Math.floor(stamp.mtimeMs) : 0
-  const cacheKey = `${sumDbPath}#limit=${limit}`
-  if (stamp && fileCache) {
-    const cached = fileCache.get(cacheKey)
-    if (cacheMatchesSqlite(cached, stamp)) {
-      const parsed = cached!.parsed as { rows: RawSummaryRow[]; parentEntries: Array<[string, string]> }
-      return {
-        rows: parsed.rows,
-        parentMap: new Map(parsed.parentEntries),
-        fallbackMtimeMs,
-        openedDb: false,
-      }
-    }
-  }
-
-  const parentMap = new Map<string, string>()
-  try {
-    const rows = queryExternalSqliteReadOnly(sumDbPath, (db: Database) => {
-      const tableRows = db
-        .query("SELECT name FROM sqlite_master WHERE type = 'table'")
-        .all() as Array<{ name: string }>
-      const tables = new Set(tableRows.map((t) => t.name))
-      if (!tables.has("conversation_summaries")) return [] as RawSummaryRow[]
-
-      const hasParentsTable = tables.has("conversation_parents")
-      if (hasParentsTable) {
-        const pRows = db
-          .query("SELECT conversation_id, parent_id FROM conversation_parents")
-          .all() as Array<{ conversation_id: string; parent_id: string }>
-        for (const p of pRows) {
-          if (p.conversation_id && p.parent_id) parentMap.set(p.conversation_id, p.parent_id)
-        }
-      }
-
-      const sql = hasParentsTable
-        ? `SELECT
-             cs.conversation_id,
-             cs.title,
-             cs.step_count,
-             cs.last_modified_time,
-             cs.workspace_uris,
-             cs.status,
-             cs.agent_name,
-             COALESCE(NULLIF(cs.parent_conversation_id, ''), cp.parent_id) AS resolved_parent_id,
-             cs.nesting_depth,
-             cs.last_user_input_time
-           FROM conversation_summaries cs
-           LEFT JOIN conversation_parents cp ON cp.conversation_id = cs.conversation_id
-           ORDER BY cs.last_modified_time DESC
-           LIMIT ?`
-        : `SELECT
-             cs.conversation_id,
-             cs.title,
-             cs.step_count,
-             cs.last_modified_time,
-             cs.workspace_uris,
-             cs.status,
-             cs.agent_name,
-             NULLIF(cs.parent_conversation_id, '') AS resolved_parent_id,
-             cs.nesting_depth,
-             cs.last_user_input_time
-           FROM conversation_summaries cs
-           ORDER BY cs.last_modified_time DESC
-           LIMIT ?`
-
-      return db.query(sql).all(limit) as RawSummaryRow[]
-    })
-    if (stamp) {
-      putFileCache(fileCache, cacheKey, {
-        mtimeMs: stamp.mtimeMs,
-        size: stamp.size,
-        walMtimeMs: stamp.walMtimeMs,
-        walSize: stamp.walSize,
-        parsed: { rows, parentEntries: [...parentMap.entries()] },
-      })
-    }
-    return { rows, parentMap, fallbackMtimeMs, openedDb: true }
-  } catch (error) {
-    warnings.push(`antigravity summaries read warning (${sumDbPath}): ${error instanceof Error ? error.message : String(error)}`)
-    return { rows: [], parentMap, fallbackMtimeMs, openedDb: true }
-  }
-}
-
-function readConversationMeta(
-  metaPath: string,
-  metaStat: Stats | null,
-  fileCache?: Map<string, AntigravityCachedEntry>,
-): RawConversationMetaFile | null {
-  assertExternalPathAllowed(metaPath, "antigravityMetaPath")
-  if (!metaStat) return null
-  if (fileCache) {
-    const cached = fileCache.get(metaPath)
-    if (cacheMatchesFile(cached, metaStat)) {
-      return cached!.parsed as RawConversationMetaFile | null
-    }
-  }
-  try {
-    const parsed = JSON.parse(readFileSync(metaPath, "utf8"))
-    const result = isPlainRecord(parsed) ? (parsed as RawConversationMetaFile) : null
-    putFileCache(fileCache, metaPath, { mtimeMs: metaStat.mtimeMs, size: metaStat.size, parsed: result })
-    return result
-  } catch {
-    // intentional: malformed .meta JSON degrades cleanly to null
-    return null
-  }
-}
-
-function readConversationDb(
-  convDbPath: string,
-  warnings: string[],
-  fileCache?: Map<string, AntigravityCachedEntry>,
-): { readonly data: ParsedConversationDbData; readonly openedDb: boolean } {
-  assertExternalPathAllowed(convDbPath, "antigravityConvDbPath")
-  const stamp = readSqliteFileStatStamp(convDbPath)
-  if (stamp && fileCache) {
-    const cached = fileCache.get(convDbPath)
-    if (cacheMatchesSqlite(cached, stamp)) {
-      return { data: cached!.parsed as ParsedConversationDbData, openedDb: false }
-    }
-  }
-
-  try {
-    const data = queryExternalSqliteReadOnly(convDbPath, (db: Database) => {
-      const tableRows = db
-        .query("SELECT name FROM sqlite_master WHERE type = 'table'")
-        .all() as Array<{ name: string }>
-      const tables = new Set(tableRows.map((t) => t.name))
-
-      let trajectoryId: string | null = null
-      let cascadeId: string | null = null
-      if (tables.has("trajectory_meta")) {
-        const metaRow = db
-          .query("SELECT trajectory_id, cascade_id FROM trajectory_meta LIMIT 1")
-          .get() as RawTrajectoryMetaRow | null
-        trajectoryId = metaRow?.trajectory_id ?? null
-        cascadeId = metaRow?.cascade_id ?? null
-      }
-
-      let stepCount = 0
-      const checkpoints: Array<{
-        readonly idx: number
-        readonly summaryMd: string
-        readonly touchedPaths: readonly string[]
-        readonly decisions: readonly string[]
-        readonly openBlockers: readonly string[]
-      }> = []
-
-      if (tables.has("steps")) {
-        const cntRow = db.query("SELECT COUNT(*) AS cnt FROM steps").get() as { cnt: number } | null
-        stepCount = Number(cntRow?.cnt ?? 0)
-        const cpRows = db
-          .query("SELECT idx, step_type, step_payload, metadata FROM steps WHERE step_type = 23 ORDER BY idx ASC")
-          .all() as RawConvStepRow[]
-
-        for (const cp of cpRows) {
-          const decoded = decodeCheckpointStepPayload(cp.step_payload, cp.metadata)
-          if (decoded.summaryMd.length > 0 || decoded.decodeMode !== "empty_fallback") {
-            checkpoints.push({
-              idx: cp.idx,
-              summaryMd: decoded.summaryMd || `Antigravity checkpoint step ${cp.idx}`,
-              touchedPaths: decoded.touchedPaths,
-              decisions: decoded.decisions,
-              openBlockers: decoded.openBlockers,
-            })
-          }
-        }
-      }
-
-      return { trajectoryId, cascadeId, stepCount, checkpoints }
-    })
-    if (stamp) {
-      putFileCache(fileCache, convDbPath, {
-        mtimeMs: stamp.mtimeMs,
-        size: stamp.size,
-        walMtimeMs: stamp.walMtimeMs,
-        walSize: stamp.walSize,
-        parsed: data,
-      })
-    }
-    return { data, openedDb: true }
-  } catch (error) {
-    warnings.push(`antigravity conversation read warning (${convDbPath}): ${error instanceof Error ? error.message : String(error)}`)
-    return { data: { trajectoryId: null, cascadeId: null, stepCount: 0, checkpoints: [] }, openedDb: true }
-  }
-}
-
 function resolveMultiLevelParent(
   conversationId: string,
   recordsById: ReadonlyMap<string, RawConversationRecord>,
@@ -404,44 +196,6 @@ function resolveMultiLevelParent(
     depth += 1
   }
   return { rootId: curId, directParentId, depth }
-}
-
-interface CandidateConvFile {
-  readonly cid: string
-  readonly dbPath: string
-  readonly metaPath: string
-  readonly dbStat: Stats | null
-  readonly metaStat: Stats | null
-  readonly sortMtimeMs: number
-}
-
-function listSortedConversationCandidates(
-  convDir: string,
-  filterSet: ReadonlySet<string> | null,
-  limit: number,
-): CandidateConvFile[] {
-  const entries = readdirSync(convDir, { withFileTypes: true })
-  const idsInDir = new Set<string>()
-  for (const entry of entries) {
-    if (!entry.isFile()) continue
-    if (entry.name.endsWith(".db")) idsInDir.add(entry.name.slice(0, -3))
-    else if (entry.name.endsWith(".meta")) idsInDir.add(entry.name.slice(0, -5))
-  }
-
-  const candidates: CandidateConvFile[] = []
-  for (const cid of idsInDir) {
-    if (filterSet && !filterSet.has(cid)) continue
-    const dbPath = path.join(convDir, `${cid}.db`)
-    const metaPath = path.join(convDir, `${cid}.meta`)
-    const dbStat = statSafe(dbPath)
-    const metaStat = statSafe(metaPath)
-    const sortMtimeMs = Math.max(dbStat?.mtimeMs ?? 0, metaStat?.mtimeMs ?? 0)
-    candidates.push({ cid, dbPath, metaPath, dbStat, metaStat, sortMtimeMs })
-  }
-
-  // Sort newest mtimeMs descending before applying limit so active conversations are never dropped
-  candidates.sort((a, b) => (b.sortMtimeMs !== a.sortMtimeMs ? b.sortMtimeMs - a.sortMtimeMs : a.cid.localeCompare(b.cid)))
-  return candidates.slice(0, limit)
 }
 
 function mergeConversationCandidate(
@@ -477,11 +231,22 @@ function mergeConversationCandidate(
     title: existing?.title ?? cid,
     workspacePath,
     parentId: existing?.parentId ?? globalParentMap.get(cid) ?? null,
+    rootIdHint: existing?.rootIdHint ?? null,
     depth: existing?.depth ?? 0,
     status: existing?.status ?? "idle",
     mode: existing?.mode ?? null,
+    typeName: existing?.typeName ?? null,
+    agentName: existing?.agentName ?? null,
+    role: existing?.role ?? null,
+    modelRef: existing?.modelRef ?? null,
+    killed: existing?.killed ?? false,
+    hasTeamworkArtifact: existing?.hasTeamworkArtifact ?? false,
+    tokIn: existing?.tokIn ?? 0,
+    tokOut: existing?.tokOut ?? 0,
+    tokCacheRead: existing?.tokCacheRead ?? 0,
     stepCount: Math.max(existing?.stepCount ?? 0, dbData.stepCount),
     createdAt: existing?.createdAt ?? createdMs,
+    activeStartedAt: existing?.activeStartedAt ?? createdMs,
     updatedAt: existing?.updatedAt ?? updatedMs,
     nativeUri: existing?.nativeUri ?? `antigravity://conversation/${cid}`,
     cascadeId: dbData.cascadeId ?? dbData.trajectoryId ?? existing?.cascadeId ?? null,
@@ -491,14 +256,26 @@ function mergeConversationCandidate(
 }
 
 function applyRootEnrichments(
-  rootDir: string,
+  root: AntigravityRootSpec,
   filterSet: ReadonlySet<string> | null,
   recordsById: Map<string, RawConversationRecord>,
+  globalParentMap: Map<string, string>,
+  userUploadsByCid: Map<string, string[]>,
+  transcriptCommands: ParsedTranscriptCommandEntry[],
+  warnings: string[],
   fileCache?: Map<string, AntigravityCachedEntry>,
 ): void {
-  const transcript = readTranscriptJsonl(rootDir, fileCache)
+  const transcript = readTranscriptJsonl(root.rootDir, fileCache)
+  for (const cmd of transcript.commandEntries) {
+    if (!filterSet || filterSet.has(cmd.conversationId)) {
+      transcriptCommands.push(cmd)
+    }
+  }
   for (const entry of transcript.entries) {
     if (filterSet && !filterSet.has(entry.conversationId)) continue
+    if (entry.parentId && !globalParentMap.has(entry.conversationId)) {
+      globalParentMap.set(entry.conversationId, entry.parentId)
+    }
     const existing = recordsById.get(entry.conversationId)
     if (existing) {
       const enrichedTitle =
@@ -507,7 +284,14 @@ function applyRootEnrichments(
         ...existing,
         title: enrichedTitle,
         workspacePath: existing.workspacePath ?? entry.workspacePath,
+        parentId: existing.parentId ?? entry.parentId,
         mode: existing.mode ?? entry.mode,
+        modelRef: sanitizeModelRef(entry.modelRef) ?? existing.modelRef,
+        role: existing.role ?? entry.role,
+        tokIn: Math.max(existing.tokIn, entry.tokIn),
+        tokOut: Math.max(existing.tokOut, entry.tokOut),
+        tokCacheRead: Math.max(existing.tokCacheRead, entry.tokCacheRead),
+        updatedAt: Math.max(existing.updatedAt, entry.updatedAt ?? 0),
       })
     } else if (entry.workspacePath) {
       const ts = entry.updatedAt ?? transcript.mtimeMs
@@ -515,12 +299,23 @@ function applyRootEnrichments(
         conversationId: entry.conversationId,
         title: entry.title ?? entry.conversationId,
         workspacePath: entry.workspacePath,
-        parentId: null,
-        depth: 0,
-        status: "idle",
+        parentId: entry.parentId,
+        rootIdHint: null,
+        depth: entry.parentId ? 1 : 0,
+        status: entry.parentId ? "completed" : "idle",
         mode: entry.mode,
+        typeName: null,
+        agentName: null,
+        role: entry.role,
+        modelRef: sanitizeModelRef(entry.modelRef),
+        killed: false,
+        hasTeamworkArtifact: false,
+        tokIn: entry.tokIn,
+        tokOut: entry.tokOut,
+        tokCacheRead: entry.tokCacheRead,
         stepCount: 0,
         createdAt: ts,
+        activeStartedAt: ts,
         updatedAt: ts,
         nativeUri: `antigravity://conversation/${entry.conversationId}`,
         cascadeId: null,
@@ -529,13 +324,93 @@ function applyRootEnrichments(
     }
   }
 
-  const teamworkMap = scanTeamworkArtifacts(rootDir, filterSet, fileCache)
+  if (root.sourceKind === "standalone") {
+    const brainScan = scanAntigravityBrainAndAnnotations(root.rootDir, filterSet, fileCache)
+    for (const sub of brainScan.subagents) {
+      if (sub.parentConversationId && !globalParentMap.has(sub.conversationId)) {
+        globalParentMap.set(sub.conversationId, sub.parentConversationId)
+      }
+      const existing = recordsById.get(sub.conversationId)
+      if (existing) {
+        const nextKilled = existing.killed || sub.killed
+        const nextParent = existing.parentId ?? sub.parentConversationId
+        const nextStatus =
+          nextKilled && existing.status === "running"
+            ? mapAntigravityStatus(null, {
+                killed: true,
+                hasDeliverable: existing.stepCount > 0 || existing.checkpoints.length > 0 || sub.completed,
+                isChild: Boolean(nextParent),
+              })
+            : existing.status
+        recordsById.set(sub.conversationId, {
+          ...existing,
+          parentId: nextParent,
+          typeName: existing.typeName ?? sub.typeName,
+          role: sub.role ?? existing.role,
+          killed: nextKilled,
+          status: nextStatus,
+          workspacePath: existing.workspacePath ?? sub.workspacePath,
+        })
+      } else if (sub.workspacePath) {
+        recordsById.set(sub.conversationId, {
+          conversationId: sub.conversationId,
+          title: sub.role ?? sub.typeName ?? sub.conversationId,
+          workspacePath: sub.workspacePath,
+          parentId: sub.parentConversationId,
+          rootIdHint: null,
+          depth: 1,
+          status: mapAntigravityStatus(null, {
+            killed: sub.killed,
+            hasDeliverable: sub.completed,
+            isChild: true,
+          }),
+          mode: null,
+          typeName: sub.typeName,
+          agentName: null,
+          role: sub.role,
+          modelRef: null,
+          killed: sub.killed,
+          hasTeamworkArtifact: false,
+          tokIn: 0,
+          tokOut: 0,
+          tokCacheRead: 0,
+          stepCount: 0,
+          createdAt: sub.updatedAt,
+          activeStartedAt: sub.updatedAt,
+          updatedAt: sub.updatedAt,
+          nativeUri: `antigravity://conversation/${sub.conversationId}`,
+          cascadeId: null,
+          checkpoints: [],
+        })
+      }
+    }
+    for (const [cid, paths] of brainScan.userUploadsByCid.entries()) {
+      const prev = userUploadsByCid.get(cid) ?? []
+      userUploadsByCid.set(cid, [...new Set([...prev, ...paths])])
+    }
+    for (const [cid, ann] of brainScan.annotationsByCid.entries()) {
+      const existing = recordsById.get(cid)
+      if (!existing) continue
+      recordsById.set(cid, {
+        ...existing,
+        title: (!existing.title || existing.title === cid) && ann.title ? ann.title : existing.title,
+        updatedAt: Math.max(existing.updatedAt, ann.lastUserViewTimeMs ?? 0),
+      })
+    }
+  }
+
+  const teamworkMap = scanTeamworkArtifacts(root.rootDir, filterSet, fileCache)
   for (const [cid, tw] of teamworkMap.entries()) {
     const existing = recordsById.get(cid)
-    if (!existing) continue
+    if (!existing) {
+      // S2: Hallucinated spliced UUID folder without conversation record -> quarantine as warning!
+      warnings.push(`Quarantined orphan Antigravity teamwork directory (S2): ${cid}`)
+      continue
+    }
     const enrichedTitle = (!existing.title || existing.title === cid) && tw.title ? tw.title : existing.title
     recordsById.set(cid, {
       ...existing,
+      hasTeamworkArtifact: true,
       mode: "teamwork",
       title: enrichedTitle,
     })
@@ -555,20 +430,40 @@ function mergeSummaryRows(
   }
   for (const row of rows) {
     if (filterSet && !filterSet.has(row.conversation_id)) continue
-    if (row.resolved_parent_id) globalParentMap.set(row.conversation_id, row.resolved_parent_id)
-    const wsPath = parseWorkspaceUri(row.workspace_uris)
+    const proto = decodeAntigravityRawSummaryProtobuf(row.raw_summary)
+    const parentId = asNonEmptyString(row.resolved_parent_id) ?? proto.parentConversationId ?? null
+    if (parentId) globalParentMap.set(row.conversation_id, parentId)
+    const protoWs = proto.workspaceUris[0] ? parseWorkspaceUri(proto.workspaceUris[0]) : null
+    const wsPath = parseWorkspaceUri(row.workspace_uris) ?? protoWs
     const updatedAt = parseTimestampMs(row.last_modified_time, fallbackMtimeMs)
     const createdAt = parseTimestampMs(row.last_user_input_time, updatedAt)
+    const killed = Number(row.killed ?? 0) === 1
+    const stepCount = row.step_count ?? 0
     recordsById.set(row.conversation_id, {
       conversationId: row.conversation_id,
-      title: row.title || row.conversation_id,
+      title: row.title || proto.role || row.conversation_id,
       workspacePath: wsPath,
-      parentId: row.resolved_parent_id,
-      depth: row.nesting_depth ?? 0,
-      status: mapAntigravityStatus(row.status),
+      parentId,
+      rootIdHint: proto.rootConversationId,
+      depth: Math.max(row.nesting_depth ?? 0, proto.depth ?? 0),
+      status: mapAntigravityStatus(row.status, {
+        killed,
+        hasDeliverable: stepCount > 0,
+        isChild: Boolean(parentId),
+      }),
       mode: null,
-      stepCount: row.step_count ?? 0,
+      typeName: proto.typeName,
+      agentName: asNonEmptyString(row.agent_name),
+      role: proto.role,
+      modelRef: null,
+      killed,
+      hasTeamworkArtifact: false,
+      tokIn: 0,
+      tokOut: 0,
+      tokCacheRead: 0,
+      stepCount,
       createdAt: Math.min(createdAt, updatedAt),
+      activeStartedAt: createdAt || null,
       updatedAt,
       nativeUri: `antigravity://conversation/${row.conversation_id}`,
       cascadeId: null,
@@ -581,6 +476,8 @@ function finalizeAntigravityObservation(
   roots: readonly AntigravityRootSpec[],
   recordsById: ReadonlyMap<string, RawConversationRecord>,
   globalParentMap: ReadonlyMap<string, string>,
+  userUploadsByConversationId: ReadonlyMap<string, readonly string[]>,
+  transcriptCommands: readonly ParsedTranscriptCommandEntry[],
   warnings: readonly string[],
   options: ObserveAntigravityOptions,
 ): AntigravityObservationResult {
@@ -602,22 +499,33 @@ function finalizeAntigravityObservation(
   const activeById = new Map(activeRecords.map((r) => [r.conversationId, r]))
   const conversationRunIds = new Map<string, string>()
   const lookupByForeignKey = new Map<string, string>()
+  const workdirByCid = new Map<string, string | null>()
+  const bindings = options.stewardBindings ?? []
+  const bindingByForeignId = new Map<string, StewardBindingLink>()
+  for (const b of bindings) {
+    bindingByForeignId.set(b.foreignSessionId, b)
+  }
 
   for (const rec of activeRecords) {
     const runId = deriveRunId("antigravity", rec.nativeUri)
     conversationRunIds.set(rec.conversationId, runId)
     lookupByForeignKey.set(rec.conversationId, runId)
+    workdirByCid.set(rec.conversationId, rec.workspacePath)
     if (rec.cascadeId) lookupByForeignKey.set(rec.cascadeId, runId)
   }
 
   const runs: ExecutionRunRecord[] = []
   const compactionEpochs: CompactionEpochRecord[] = []
+  const runTimestampsById = new Map<string, ExecutionRunTimestamps>()
 
   for (const rec of activeRecords) {
     const runId = conversationRunIds.get(rec.conversationId)!
     const { rootId, directParentId, depth } = resolveMultiLevelParent(rec.conversationId, activeById, globalParentMap)
     const parentRunId = directParentId ? (conversationRunIds.get(directParentId) ?? null) : null
-    const rootRunId = conversationRunIds.get(rootId) ?? runId
+    const rootRunId =
+      conversationRunIds.get(rootId) ??
+      (rec.rootIdHint ? conversationRunIds.get(rec.rootIdHint) : undefined) ??
+      runId
 
     const rawRoot = rec.workspacePath || options.canonicalRoot || "/"
     const cleanRoot = rawRoot === "/" ? "/" : safeRealpath(rawRoot)
@@ -627,6 +535,45 @@ function finalizeAntigravityObservation(
       options.projectId ??
       deriveProjectIdForRoot(cleanRoot)
     const runHeadSha = options.headShaByProjectId?.get(projectId) ?? options.headSha ?? null
+    const existingRun = options.existingRunsByUri?.get(rec.nativeUri)
+    const startHeadSha = existingRun?.start_head_sha ?? runHeadSha
+    const lastHeadSha =
+      existingRun && TERMINAL_AGY_STATUSES.has(existingRun.status) && existingRun.last_head_sha !== null
+        ? existingRun.last_head_sha
+        : runHeadSha
+
+    const linkedBinding =
+      bindingByForeignId.get(rec.conversationId) ?? (rec.cascadeId ? bindingByForeignId.get(rec.cascadeId) : undefined)
+    const resolvedModelRef = sanitizeModelRef(rec.modelRef) ?? sanitizeModelRef(linkedBinding?.model)
+    const resolvedMode = resolveStructuralAntigravityMode({
+      typeName: rec.typeName,
+      agentName: rec.agentName,
+      transcriptMode: rec.mode,
+      hasTeamworkArtifact: rec.hasTeamworkArtifact,
+      parentId: directParentId,
+    })
+    const resolvedRole = resolveAntigravityRole({
+      role: rec.role,
+      typeName: rec.typeName,
+      agentName: rec.agentName,
+      parentId: directParentId,
+    })
+
+    const isTerminal = TERMINAL_AGY_STATUSES.has(rec.status)
+    const completedAt = isTerminal ? rec.updatedAt : null
+    const lastEventAt = Math.max(rec.createdAt, rec.activeStartedAt ?? 0, rec.updatedAt)
+    const durationMs =
+      completedAt !== null ? Math.max(0, completedAt - rec.createdAt) : Math.max(0, lastEventAt - rec.createdAt)
+    runTimestampsById.set(runId, {
+      runId,
+      created_at: rec.createdAt,
+      active_started_at: rec.activeStartedAt,
+      completed_at: completedAt,
+      duration_ms: durationMs,
+      last_event_at: lastEventAt,
+      start_head_sha: startHeadSha,
+      end_head_sha: isTerminal ? lastHeadSha : null,
+    })
 
     runs.push({
       run_id: runId,
@@ -635,24 +582,24 @@ function finalizeAntigravityObservation(
       root_run_id: rootRunId,
       parent_run_id: parentRunId,
       supersedes_run_id: null,
-      depth: Math.max(depth, rec.depth),
+      depth: Math.min(3, Math.max(depth, rec.depth)),
       harness: "antigravity",
       driver: "antigravity_db",
-      mode: rec.mode ?? (directParentId ? "subagent" : "interactive"),
-      role: directParentId ? "subagent" : "lead",
-      model_ref: null,
+      mode: resolvedMode,
+      role: resolvedRole,
+      model_ref: resolvedModelRef,
       worktree_id: null,
       title: rec.title,
       status: rec.status,
       native_uri: rec.nativeUri,
-      start_head_sha: runHeadSha,
-      last_head_sha: runHeadSha,
+      start_head_sha: startHeadSha,
+      last_head_sha: lastHeadSha,
       step_count: rec.stepCount,
-      tok_in: 0,
-      tok_cache_read: 0,
-      tok_out: 0,
+      tok_in: rec.tokIn,
+      tok_cache_read: rec.tokCacheRead,
+      tok_out: rec.tokOut,
       started_at: rec.createdAt,
-      last_active_at: rec.updatedAt,
+      last_active_at: lastEventAt,
     })
 
     for (let seq = 0; seq < rec.checkpoints.length; seq += 1) {
@@ -663,7 +610,7 @@ function finalizeAntigravityObservation(
         project_id: projectId,
         seq,
         kind: "checkpoint",
-        git_head_sha: runHeadSha ?? "",
+        git_head_sha: lastHeadSha ?? "",
         worktree_tree_sha: options.treeSha ?? "",
         summary_md: cp.summaryMd,
         touched_paths_json: JSON.stringify(cp.touchedPaths),
@@ -678,7 +625,6 @@ function finalizeAntigravityObservation(
   // Steward FK join -> ForeignRunLinkRecord
   const foreignRunLinks: ForeignRunLinkRecord[] = []
   const graphEdges: GraphEdgeRecord[] = []
-  const bindings = options.stewardBindings ?? []
   const seenLinks = new Set<string>()
   let joinedBindingCount = 0
 
@@ -707,6 +653,11 @@ function finalizeAntigravityObservation(
     })
   }
 
+  const commandEvents: ObservedCommandEvent[] =
+    options.includeCommandEvents !== false
+      ? extractAntigravityCommandEventsFromTranscript(transcriptCommands, conversationRunIds, workdirByCid)
+      : []
+
   return {
     rootsScanned: roots.map((r) => r.rootDir),
     runs: orderExecutionRunsTopologically(runs),
@@ -715,7 +666,10 @@ function finalizeAntigravityObservation(
     graphEdges,
     deltas: [],
     warnings,
+    runTimestampsById,
+    commandEvents,
     conversationRunIds,
+    userUploadsByConversationId,
     joinedBindingCount,
     totalBindingCount: bindings.length,
   }
@@ -728,6 +682,8 @@ export function observeAntigravitySources(options: ObserveAntigravityOptions = {
   const warnings: string[] = []
   const recordsById = new Map<string, RawConversationRecord>()
   const globalParentMap = new Map<string, string>()
+  const userUploadsByConversationId = new Map<string, string[]>()
+  const transcriptCommands: ParsedTranscriptCommandEntry[] = []
 
   for (const root of roots) {
     const sumDbPath = path.join(root.rootDir, "conversation_summaries.db")
@@ -745,10 +701,27 @@ export function observeAntigravitySources(options: ObserveAntigravityOptions = {
       }
     }
 
-    applyRootEnrichments(root.rootDir, filterSet, recordsById, options.fileCache)
+    applyRootEnrichments(
+      root,
+      filterSet,
+      recordsById,
+      globalParentMap,
+      userUploadsByConversationId,
+      transcriptCommands,
+      warnings,
+      options.fileCache,
+    )
   }
 
-  return finalizeAntigravityObservation(roots, recordsById, globalParentMap, warnings, options)
+  return finalizeAntigravityObservation(
+    roots,
+    recordsById,
+    globalParentMap,
+    userUploadsByConversationId,
+    transcriptCommands,
+    warnings,
+    options,
+  )
 }
 
 export async function observeAntigravitySourcesAsync(
@@ -761,6 +734,8 @@ export async function observeAntigravitySourcesAsync(
   const warnings: string[] = []
   const recordsById = new Map<string, RawConversationRecord>()
   const globalParentMap = new Map<string, string>()
+  const userUploadsByConversationId = new Map<string, string[]>()
+  const transcriptCommands: ParsedTranscriptCommandEntry[] = []
   let dbOpensSinceYield = 0
 
   const maybeYield = async (): Promise<void> => {
@@ -794,8 +769,25 @@ export async function observeAntigravitySourcesAsync(
       }
     }
 
-    applyRootEnrichments(root.rootDir, filterSet, recordsById, options.fileCache)
+    applyRootEnrichments(
+      root,
+      filterSet,
+      recordsById,
+      globalParentMap,
+      userUploadsByConversationId,
+      transcriptCommands,
+      warnings,
+      options.fileCache,
+    )
   }
 
-  return finalizeAntigravityObservation(roots, recordsById, globalParentMap, warnings, options)
+  return finalizeAntigravityObservation(
+    roots,
+    recordsById,
+    globalParentMap,
+    userUploadsByConversationId,
+    transcriptCommands,
+    warnings,
+    options,
+  )
 }

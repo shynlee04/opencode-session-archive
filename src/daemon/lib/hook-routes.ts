@@ -10,7 +10,11 @@ import {
 } from "../../observers/index.ts"
 import { runImmediate, upsertWorkingTreeDelta } from "../../store/index.ts"
 import { jsonResponse } from "./auth.ts"
-import { persistObservedBundles } from "./poller.ts"
+import {
+  persistObservedBundles,
+  persistObservedCommandEventsInTx,
+  prepareLiveProjectGitSnapshots,
+} from "./poller.ts"
 import { readBoundedBodyText, type DaemonRouterContext } from "./project-routes.ts"
 
 function isPlausibleHookPayloadForAutoInit(harness: Tier2HookHarness, payload: unknown): boolean {
@@ -138,8 +142,13 @@ export async function handlePostHook(
     headSha,
   })
   const bundle = normalized.bundle
+  const commandEvents = normalized.commandEvents
+  const snapshots =
+    projectId && commandEvents.length > 0
+      ? await prepareLiveProjectGitSnapshots(ctx.db, [projectId])
+      : new Map()
 
-  const runsPersisted = await ctx.runSerialWrite(() => {
+  const { runsPersisted, receiptsPersisted } = await ctx.runSerialWrite(() => {
     const count = persistObservedBundles(ctx.db, [bundle])
     if (worktreeId && bundle.deltas.length > 0) {
       runImmediate(ctx.db, () => {
@@ -148,7 +157,11 @@ export async function handlePostHook(
         }
       })
     }
-    return count
+    const rcptRes =
+      projectId && commandEvents.length > 0
+        ? persistObservedCommandEventsInTx(ctx.db, commandEvents, snapshots, projectId)
+        : { receiptsPersisted: 0, patternsSynthesized: 0 }
+    return { runsPersisted: count, receiptsPersisted: rcptRes.receiptsPersisted }
   })
 
   ctx.sse.publish("hubUpdated", {
@@ -157,6 +170,7 @@ export async function handlePostHook(
     harness,
     runsUpdated: runsPersisted,
     deltasUpdated: bundle.deltas.length,
+    receiptsUpdated: receiptsPersisted,
   })
 
   return jsonResponse(200, {
@@ -165,5 +179,6 @@ export async function handlePostHook(
     project_id: projectId ?? null,
     runs_updated: runsPersisted,
     deltas_updated: bundle.deltas.length,
+    receipts_updated: receiptsPersisted,
   })
 }

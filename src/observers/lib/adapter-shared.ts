@@ -6,10 +6,13 @@ import {
   mintProjectId,
   mintRunId,
   normalizeRepoPath,
+  type CaptureTiming,
   type CompactionEpochRecord,
   type ExecutionRunRecord,
   type ForeignRunLinkRecord,
   type GraphEdgeRecord,
+  type ReceiptOutcome,
+  type VerificationScope,
   type WorkingTreeDeltaRecord,
 } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
@@ -53,6 +56,65 @@ export type ObserverDriverId =
   | "codex_app_server"
   | "t3_statev2"
 
+export const ORPHAN_RUNNING_CEILING_MS = 6 * 60 * 60 * 1000
+
+export interface ExecutionRunTimestamps {
+  readonly runId: string
+  readonly created_at: number
+  readonly active_started_at: number | null
+  readonly completed_at: number | null
+  readonly duration_ms: number
+  readonly last_event_at: number
+  readonly start_head_sha: string | null
+  readonly end_head_sha: string | null
+}
+
+export interface ObservedAttachmentRef {
+  readonly name: string
+  readonly mime: string | null
+  readonly path: string | null
+}
+
+export interface ObservedTurnComment {
+  readonly label: string | null
+  readonly text: string
+}
+
+export interface ObservedTurnAnchor {
+  readonly sessionId: string
+  readonly runId: string
+  readonly messageId: string
+  readonly turnSeq: number
+  readonly displayText: string
+  readonly attachments: readonly ObservedAttachmentRef[]
+  readonly comments: readonly ObservedTurnComment[]
+  readonly agentNames: readonly string[]
+  readonly skillNames: readonly string[]
+  readonly assistantOutcomeSummary: string | null
+  readonly startedAt: number
+  readonly endedAt: number | null
+  readonly durationMs: number
+}
+
+export interface ObservedCommandEvent {
+  readonly eventId: string
+  readonly command: string
+  readonly receiptScope: VerificationScope
+  readonly captureTiming: CaptureTiming
+  readonly outcome: ReceiptOutcome
+  readonly exitCode: number
+  readonly errorSig: string | null
+  readonly outputExcerpt: string
+  readonly startedAt: number
+  readonly completedAt: number
+  readonly durationMs: number
+  readonly runId: string | null
+  readonly sessionId: string | null
+  readonly harness: string
+  readonly worktreePath: string | null
+  readonly rawSourceRef: string
+}
+
 export interface ObservedRunBundle {
   readonly runs: readonly ExecutionRunRecord[]
   readonly foreignRunLinks: readonly ForeignRunLinkRecord[]
@@ -60,6 +122,22 @@ export interface ObservedRunBundle {
   readonly graphEdges: readonly GraphEdgeRecord[]
   readonly deltas: readonly WorkingTreeDeltaRecord[]
   readonly warnings: readonly string[]
+  readonly runTimestampsById?: ReadonlyMap<string, ExecutionRunTimestamps>
+  readonly turnAnchors?: readonly ObservedTurnAnchor[]
+  readonly commandEvents?: readonly ObservedCommandEvent[]
+}
+
+export function isBannedPlaceholderModel(modelRef: string | null | undefined): boolean {
+  if (!modelRef) return false
+  const clean = modelRef.trim().toLowerCase()
+  if (!clean) return false
+  return clean === "nd-delegate" || clean.endsWith("/nd-delegate") || clean.includes("/nd-delegate#")
+}
+
+export function sanitizeModelRef(modelRef: string | null | undefined): string | null {
+  const clean = asNonEmptyString(modelRef)
+  if (!clean || isBannedPlaceholderModel(clean)) return null
+  return clean
 }
 
 export type CanonicalHarnessId = ObserverHarnessId

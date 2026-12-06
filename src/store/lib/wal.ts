@@ -70,6 +70,13 @@ export function isSqliteLockError(error: unknown): boolean {
 function configureWriterPragmas(db: Database, busyTimeoutMs: number, dbPath: string): void {
   try {
     db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.trunc(busyTimeoutMs))}`)
+    // auto_vacuum must be set before page 1 is initialized (before WAL / tables on fresh DBs),
+    // and existing auto_vacuum != 2 DBs require VACUUM outside a transaction to convert.
+    db.exec("PRAGMA auto_vacuum = INCREMENTAL")
+    const initialAv = db.query("PRAGMA auto_vacuum").get() as { auto_vacuum?: number } | null
+    if (initialAv?.auto_vacuum !== 2) {
+      db.exec("VACUUM")
+    }
     db.exec("PRAGMA journal_mode = WAL")
     db.exec("PRAGMA synchronous = NORMAL")
     db.exec("PRAGMA foreign_keys = ON")
@@ -80,8 +87,14 @@ function configureWriterPragmas(db: Database, busyTimeoutMs: number, dbPath: str
     throw error
   }
 
+  const avRow = db.query("PRAGMA auto_vacuum").get() as { auto_vacuum?: number } | null
   const journalRow = db.query("PRAGMA journal_mode").get() as { journal_mode?: string } | null
   const fkRow = db.query("PRAGMA foreign_keys").get() as { foreign_keys?: number } | null
+  if (avRow?.auto_vacuum !== 2) {
+    throw new SchemaDriftError(
+      `Expected auto_vacuum = INCREMENTAL (2) for ${dbPath}, got ${String(avRow?.auto_vacuum)}`,
+    )
+  }
   if (dbPath !== ":memory:" && journalRow?.journal_mode?.toLowerCase() !== "wal") {
     throw new SchemaDriftError(
       `Expected WAL journal_mode for ${dbPath}, got "${String(journalRow?.journal_mode)}"`,

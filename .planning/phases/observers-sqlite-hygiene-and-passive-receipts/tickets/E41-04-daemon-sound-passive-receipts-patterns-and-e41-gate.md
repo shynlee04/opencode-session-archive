@@ -4,7 +4,7 @@ id: E41-04
 uri: hm://coding-projects/hivemind-substrate/tickets/E41-04
 phase: observers-sqlite-hygiene-and-passive-receipts
 title: "src/daemon/ Soundness-Checked PassiveReceipt Persistence, LearnedPattern Synthesis & E4.1 Boundary Gate"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -54,11 +54,11 @@ github_issue: null
 
 - **Automated command:** `bun run prepublishOnly`
 - **Failing direction (RED):** Fails if a `polled_log` test completion followed by a material file edit before poll mints `current` instead of `stale_by_edit` (`S9`), if `fail -> bounded fix -> pass` fails to mint a `LearnedPattern` (`S4`), if `runStoreMaintenance` leaves freelist bloat, or if `bun run prepublishOnly` fails.
-- [ ] `REQ-E4-03`: `polled_log` post-edit race (`S9`) mints `stale_by_edit` / `stale_by_commit`, and bounded `fail -> fix -> pass` (`S4`) auto-synthesizes a module-scoped `LearnedPattern`.
-- [ ] `REQ-E4-01` / `REQ-E4-02`: Open `running` orphans reconcile cleanly and 20 poll cycles keep `freelist_count == 0` / `< 15 MB`.
-- [ ] Verification: `bun run prepublishOnly` (`typecheck`, `lint:boundaries`, `build`, `test`) passes with `0` violations.
+- [x] `REQ-E4-03`: `polled_log` post-edit race (`S9`) mints `stale_by_edit` / `stale_by_commit`, and bounded `fail -> fix -> pass` (`S4`) auto-synthesizes a module-scoped `LearnedPattern`.
+- [x] `REQ-E4-01` / `REQ-E4-02`: Open `running` orphans reconcile cleanly and 20 poll cycles keep `freelist_count == 0` / `< 15 MB`.
+- [x] Verification: `bun run prepublishOnly` (`typecheck`, `lint:boundaries`, `build`, `test`) passes with `0` violations.
 
 ## Runtime / UAT
 
 - **Real journey:** Delivers truthful `0`-phantom-running liveness, `< 15 MB` SQLite hygiene, and passive multi-lane receipts without manual `hivemind run --`.
-- **Gate status:** `todo`.
+- **Gate status:** `done`.

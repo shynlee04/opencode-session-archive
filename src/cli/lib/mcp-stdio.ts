@@ -20,7 +20,6 @@ export interface McpStdioEntryConfig {
   readonly command: string
   readonly args: readonly string[]
   readonly env?: Readonly<Record<string, string>>
-  readonly tools?: Readonly<Record<string, { readonly eager?: boolean }>>
 }
 
 const BUN_BINARY_BASENAME_RE = /^bun(?:\.exe)?$/i
@@ -102,7 +101,6 @@ export function buildMcpStdioServerConfig(options: {
   readonly command?: string
   readonly hivemindHome?: string
   readonly homeDir?: string
-  readonly eagerOrient?: boolean
   readonly includeEnv?: boolean
 } = {}): McpStdioEntryConfig {
   const tailArgs = options.hivemindHome
@@ -114,7 +112,6 @@ export function buildMcpStdioServerConfig(options: {
     return {
       command: options.command.trim(),
       args: tailArgs,
-      ...(options.eagerOrient ? { tools: { hivemind_orient: { eager: true } } } : {}),
     }
   }
 
@@ -123,7 +120,6 @@ export function buildMcpStdioServerConfig(options: {
     command: launcher.bunBin,
     args: ["run", launcher.cliEntry, ...tailArgs],
     ...(options.includeEnv !== false ? { env: { PATH: launcher.pathEnv } } : {}),
-    ...(options.eagerOrient ? { tools: { hivemind_orient: { eager: true } } } : {}),
   }
 }
 

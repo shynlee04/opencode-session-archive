@@ -248,6 +248,19 @@ export function validateLearnedPatternChain(
     }
   }
 
+  const bothHaveWs =
+    typeof failing.workstream_id === "string" &&
+    failing.workstream_id.length > 0 &&
+    typeof passing.workstream_id === "string" &&
+    passing.workstream_id.length > 0
+  if (bothHaveWs && failing.workstream_id !== passing.workstream_id) {
+    return {
+      valid: false,
+      reason: "mismatched_branch_or_work_unit",
+      detail: "Failing and passing receipts belong to different Workstreams.",
+    }
+  }
+
   if (
     input.failingBranch &&
     input.passingBranch &&
@@ -285,7 +298,9 @@ export function validateLearnedPatternChain(
     }
   }
 
-  if (passing.receipt_id === failing.receipt_id || passing.executed_at <= failing.executed_at) {
+  const failingCompletedAt = failing.completed_at ?? failing.executed_at
+  const passingCompletedAt = passing.completed_at ?? passing.executed_at
+  if (passing.receipt_id === failing.receipt_id || passingCompletedAt <= failingCompletedAt) {
     return {
       valid: false,
       reason: "inverted_receipt_order",

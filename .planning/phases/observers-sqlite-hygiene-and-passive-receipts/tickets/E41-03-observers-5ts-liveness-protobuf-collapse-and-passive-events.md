@@ -4,7 +4,7 @@ id: E41-03
 uri: hm://coding-projects/hivemind-substrate/tickets/E41-03
 phase: observers-sqlite-hygiene-and-passive-receipts
 title: "src/observers/ 5-Timestamp Liveness, Antigravity Protobuf/Subagents, 1:1 Collapse & Read-Only PassiveReceipt Events"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -55,12 +55,12 @@ github_issue: null
 
 - **Automated command:** `bun test test/observers.test.ts test/tier2-adapters.test.ts && bun run lint:boundaries && bun run typecheck`
 - **Failing direction (RED):** Fails if `time_busy > 0 && time_idle >= time_busy` or 24-day-old `misty-rocket` reads `"running"`, if `skills[].text` (`60 KB`) enters extracted turn data, if `*/nd-delegate` leaks into `model_ref`, if `inferMode()` title regex survives, if any external DB creates `-shm`/`-wal`, or if `src/observers/**` imports `src/git-intel/` or writable `src/store/`.
-- [ ] `REQ-E4-01`: Live-shape `opencode.db` + Antigravity protobuf (`S1`, `S2`) produces `0` phantom `"running"` rows, `D0..D3` 1:1 collapsed trees with real models, `skills[].name` only, and `0` `-shm`/`-wal` sidecars.
-- [ ] `REQ-E4-03`: `src/observers/lib/passive-receipts.ts` emits raw `ObservedCommandEvent`s for OpenCode `session_message` tool parts, Antigravity `transcript.jsonl`, and Tier-2 `PostToolUse` hooks with zero `src/git-intel/` or writable `src/store/` imports.
-- [ ] `REQ-E4-12`: All files in `src/observers/**` remain `< 1,000` LOC with `0` empty `catch {}` blocks.
-- [ ] Verification: `bun test test/observers.test.ts test/tier2-adapters.test.ts && bun run lint:boundaries && bun run typecheck` exits `0`.
+- [x] `REQ-E4-01`: Live-shape `opencode.db` + Antigravity protobuf (`S1`, `S2`) produces `0` phantom `"running"` rows, `D0..D3` 1:1 collapsed trees with real models, `skills[].name` only, and `0` `-shm`/`-wal` sidecars.
+- [x] `REQ-E4-03`: `src/observers/lib/passive-receipts.ts` emits raw `ObservedCommandEvent`s for OpenCode `session_message` tool parts, Antigravity `transcript.jsonl`, and Tier-2 `PostToolUse` hooks with zero `src/git-intel/` or writable `src/store/` imports.
+- [x] `REQ-E4-12`: All files in `src/observers/**` remain `< 1,000` LOC with `0` empty `catch {}` blocks.
+- [x] Verification: `bun test test/observers.test.ts test/tier2-adapters.test.ts && bun run lint:boundaries && bun run typecheck` exits `0`.
 
 ## Runtime / UAT
 
 - **Real journey:** Fixes `1,293 -> 0` phantom running counts and captures real `bun test` executions passively (`S1`, `S2`, `S4`).
-- **Gate status:** `todo`.
+- **Gate status:** `done`.

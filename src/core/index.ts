@@ -1,6 +1,7 @@
 export * from "./lib/types.ts"
 export * from "./lib/errors.ts"
 export * from "./lib/ids.ts"
+export * from "./lib/noise.ts"
 export * from "./lib/staleness.ts"
 export * from "./lib/sanitize.ts"
 export * from "./lib/scrubber.ts"

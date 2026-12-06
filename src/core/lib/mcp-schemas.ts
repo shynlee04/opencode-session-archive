@@ -10,7 +10,6 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     name: "hivemind_orient",
     description:
       "Orient on live Repo/Git state, active WorkUnits, sibling-harness overlap, recent CommitBatches, run StalenessVerdicts, and module pitfalls (<= 600 tok). Auto-bootstraps cold Git repos.",
-    _meta: { "antigravity/alwaysLoad": true },
     inputSchema: {
       type: "object",
       additionalProperties: false,

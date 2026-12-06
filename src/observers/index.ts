@@ -10,6 +10,7 @@ export {
 export {
   ForbiddenPrivateStoreError,
   OPAQUE_HOOK_METADATA_KEYS,
+  ORPHAN_RUNNING_CEILING_MS,
   UNKNOWN_UNVERIFIED_STORE_FORBIDDEN,
   assertExternalPathAllowed,
   assertExternalPayloadAllowed,
@@ -20,6 +21,7 @@ export {
   deriveRunId,
   excerptText,
   findForbiddenExternalPathReason,
+  isBannedPlaceholderModel,
   isPlainRecord,
   mapEditOp,
   normalizeObserverPath,
@@ -27,9 +29,11 @@ export {
   parseTimestampMs,
   resolveOsDataDir,
   safeRealpath,
+  sanitizeModelRef,
   shouldPreserveTerminalStatus,
   stableShortHash,
   type AdapterNormalizeOptions,
+  type ExecutionRunTimestamps,
   type FileStatStamp,
   type CanonicalDriverId,
   type CanonicalEditAttribution,
@@ -38,7 +42,11 @@ export {
   type CanonicalTrajectoryItem,
   type CanonicalTrajectorySession,
   type CanonicalTrajectoryTurn,
+  type ObservedAttachmentRef,
+  type ObservedCommandEvent,
   type ObservedRunBundle,
+  type ObservedTurnAnchor,
+  type ObservedTurnComment,
   type ObserverDriverId,
   type ObserverHarnessId,
   type TrajectoryAttributionKind,
@@ -54,6 +62,18 @@ export {
 } from "./lib/antigravity-checkpoint.ts"
 
 export {
+  collapseCanonicalExecutionTree,
+  decodeAntigravityRawSummaryProtobuf,
+  parseAnnotationPbtxt,
+  resolveAntigravityRole,
+  resolveStructuralAntigravityMode,
+  type CollapseCanonicalExecutionTreeInput,
+  type CollapseCanonicalExecutionTreeResult,
+  type DecodedAntigravitySummaryProtobuf,
+  type ParsedPbtxtAnnotation,
+} from "./lib/antigravity-protobuf.ts"
+
+export {
   REQUIRED_OPENCODE_V244_SCHEMA,
   SessionPartSchemaDriftError,
   defaultOpenCodeDbPath,
@@ -63,6 +83,19 @@ export {
   type OpenCodeObservationResult,
   type StewardBindingLink,
 } from "./lib/opencode-db.ts"
+
+export { extractOpenCodeTurnAnchors } from "./lib/opencode-turns.ts"
+
+export {
+  extractAntigravityCommandEventsFromTranscript,
+  extractOpenCodeCommandEvents,
+  isRecognizedVerificationCommand,
+} from "./lib/passive-receipts.ts"
+
+export {
+  extractAcpCommandEvents,
+  extractTier2CommandEvents,
+} from "./lib/tier2-receipts.ts"
 
 export {
   discoverAntigravityRoots,
