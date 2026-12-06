@@ -80,6 +80,11 @@ import {
   evaluateStageBoundaryAutoSplit,
   flattenWorkflowLoopTree,
   linkPrecedingLoop,
+  // E44-01 exports
+  DEFAULT_TRIGRAM_RELEVANCE_FLOOR,
+  DEFAULT_VECTOR_RELEVANCE_FLOOR,
+  charTrigramSimilarity,
+  fusePalaceHybridScores,
 } from "../src/core/index.ts"
 import { buildMcpStdioServerConfig, runCli } from "../src/cli/index.ts"
 import {
@@ -704,29 +709,59 @@ describe("E31-02 scrubPortableText & scrubPortableRecord: fail-closed secret & P
   })
 })
 
-describe("PLAN-E33-STAB-01 core cleanup & shared browser-safe MCP_TOOL_DEFINITIONS", () => {
-  test("removes unused TUI fitLine/padRight exports and exposes all 4 MCP tool schemas including work_unit", async () => {
+describe("PLAN-E33-STAB-01 / E44-01 core cleanup & strict 4-tool browser-safe MCP_TOOL_DEFINITIONS", () => {
+  test("removes unused TUI fitLine/padRight exports and enforces strict 4-tool MCP_TOOL_DEFINITIONS with zero hivemind_impact or eager flags", async () => {
     const coreExports = (await import("../src/core/index.ts")) as Record<string, unknown>
     expect(coreExports.fitLine).toBeUndefined()
     expect(coreExports.padRight).toBeUndefined()
 
+    expect(MCP_TOOL_DEFINITIONS).toHaveLength(4)
     expect(MCP_TOOL_DEFINITIONS.map((t) => t.name)).toEqual([
       "hivemind_orient",
+      "hivemind_search",
       "hivemind_traverse",
-      "hivemind_impact",
       "hivemind_record",
     ])
-    const orientDef = MCP_TOOL_DEFINITIONS.find((t) => t.name === "hivemind_orient")
-    expect(orientDef?._meta).toBeUndefined()
+    expect(MCP_TOOL_DEFINITIONS.some((t) => t.name === "hivemind_impact")).toBe(false)
     for (const def of MCP_TOOL_DEFINITIONS) {
       expect(def._meta).toBeUndefined()
+      expect((def as unknown as Record<string, unknown>).eager).toBeUndefined()
+      expect((def as unknown as Record<string, unknown>).alwaysLoad).toBeUndefined()
     }
+
+    const orientProps = (MCP_TOOL_DEFINITIONS[0]?.inputSchema as { properties?: Record<string, Record<string, unknown>> })?.properties
+    expect(orientProps?.mode?.enum).toEqual(["main", "subagent"])
+    expect(orientProps?.role?.type).toBe("string")
+    expect(orientProps?.prompt_hint?.type).toBe("string")
+    expect(orientProps?.scope_paths?.type).toBe("array")
+
+    const searchProps = (MCP_TOOL_DEFINITIONS[1]?.inputSchema as { properties?: Record<string, Record<string, unknown>> })?.properties
+    expect(searchProps?.query?.type).toBe("string")
+    expect(searchProps?.wing_project_id?.type).toBe("string")
+    expect(searchProps?.room_id?.type).toBe("string")
+    expect(searchProps?.hall?.enum).toHaveLength(8)
+    expect(searchProps?.include_history?.type).toBe("boolean")
+
+    const traverseProps = (MCP_TOOL_DEFINITIONS[2]?.inputSchema as { properties?: Record<string, Record<string, unknown>> })?.properties
+    expect(traverseProps?.mode?.enum).toEqual(["impact", "lineage", "artifacts", "loops", "tunnels"])
+    expect(traverseProps?.paths?.type).toBe("array")
 
     const recordDef = MCP_TOOL_DEFINITIONS.find((t) => t.name === "hivemind_record")
     const recordProps = (recordDef?.inputSchema as { properties?: Record<string, Record<string, unknown>> })?.properties
-    expect(recordProps?.kind?.enum).toEqual(["checkpoint", "decision", "pattern", "receipt", "retro", "work_unit"])
+    expect(recordProps?.kind?.enum).toEqual([
+      "decision",
+      "retro",
+      "receipt",
+      "pattern",
+      "checkpoint",
+      "workstream",
+      "work_unit",
+      "loop_gate",
+      "workstream_reassign",
+      "workflow_init",
+    ])
     expect(typeof recordProps?.payload?.description).toBe("string")
-    expect(String(recordProps?.payload?.description)).toContain("work_unit")
+    expect(String(recordProps?.payload?.description)).toContain("workstream")
   })
 })
 
@@ -2125,5 +2160,164 @@ describe("E43-01 nested WorkflowLoop, 6-factor Staleness/Conflict, ambiguity-saf
     expect(secondIdx).toBe(-1)
     expect(bundle.manifestMarkdown).not.toContain(marker)
     expect(bundle.fullPromptMarkdown).toContain("## New Refactor Instructions\n\n- Keep `src/core/index.ts` browser-safe")
+  })
+})
+
+describe("E44-01 src/core/lib/palace-ranker.ts: relevance-gated 4-signal RRF, trigrams & validity weighting", () => {
+  test("exports theta_vec = 0.25 and computes symmetric identifier-aware charTrigramSimilarity", () => {
+    expect(DEFAULT_VECTOR_RELEVANCE_FLOOR).toBe(0.25)
+    expect(DEFAULT_TRIGRAM_RELEVANCE_FLOOR).toBeGreaterThan(0)
+    expect(charTrigramSimilarity("", "anything")).toBe(0)
+    expect(charTrigramSimilarity("duplicate permission ID", "duplicate permission ID")).toBe(1)
+
+    const camelSim = charTrigramSimilarity("duplicate permission id", "duplicatePermissionId handler")
+    const disjointSim = charTrigramSimilarity("duplicate permission id", "postgres migration vacuum")
+    expect(camelSim).toBeGreaterThanOrEqual(DEFAULT_TRIGRAM_RELEVANCE_FLOOR)
+    expect(disjointSim).toBeLessThan(DEFAULT_TRIGRAM_RELEVANCE_FLOOR)
+    expect(charTrigramSimilarity("alpha beta", "beta gamma")).toBeCloseTo(
+      charTrigramSimilarity("beta gamma", "alpha beta"),
+      10,
+    )
+  })
+
+  test("negative-proof relevance gate: zero-relevance graphHop=1 active-wing neighbor NEVER outranks exact cross-wing Tunnel hit", () => {
+    const activeWing = "prj_substrate_11111111"
+    const crossWing = "prj_steward_22222222"
+
+    const hits = fusePalaceHybridScores({
+      queryText: "duplicate permission ID bug in OpenCode",
+      activeWingProjectId: activeWing,
+      candidates: [
+        {
+          id: "art_noise_neighbor",
+          entityKind: "living_artifact",
+          entityId: "art_noise_neighbor",
+          wingProjectId: activeWing,
+          hall: "living_artifacts",
+          title: "Unrelated styling theme note",
+          text: "Color palette border radius padding CSS",
+          vectorCosine: 0.12, // below theta_vec = 0.25
+          bm25Score: 0,
+          graphHop: 1, // direct active-wing neighbor!
+          factVerdict: "GROUNDED",
+          stalenessVerdict: "VALID",
+        },
+        {
+          id: "pat_cross_wing_tunnel",
+          entityKind: "learned_pattern",
+          entityId: "pat_cross_wing_tunnel",
+          wingProjectId: crossWing,
+          hall: "decisions_patterns",
+          title: "Fix duplicate permission ID race in OpenCode ACP bridge",
+          text: "Deduplicate pending permission ID requests across reconnect",
+          vectorCosine: 0.64,
+          bm25Score: 8.5,
+          isTunnel: true,
+          tunnelKind: "tunnel_structural",
+          tunnelScore: 0.92,
+          factVerdict: "GROUNDED",
+          stalenessVerdict: "VALID",
+        },
+      ],
+    })
+
+    expect(hits).toHaveLength(1)
+    expect(hits[0]!.id).toBe("pat_cross_wing_tunnel")
+    expect(hits[0]!.badges).toContain("CROSS_WING_TUNNEL")
+    expect(hits[0]!.badges).toContain("TUNNEL_STRUCTURAL")
+    expect(hits[0]!.passedRelevanceGate).toBe(true)
+  })
+
+  test("applies active-wing 1.05 tie-break, filters CONTRADICTS_CODE/SUPERSEDED/PRECEDENT_INVALIDATED by default, and downranks 0.25-0.40 when includeHistory=true", () => {
+    const activeWing = "prj_active_aaaaaaaa"
+    const otherWing = "prj_other_bbbbbbbb"
+
+    const baseCandidates = [
+      {
+        id: "hit_active",
+        wingProjectId: activeWing,
+        hall: "decisions_patterns" as const,
+        title: "SQLite WAL busy timeout rule",
+        vectorCosine: 0.7,
+        bm25Score: 5.0,
+        factVerdict: "GROUNDED" as const,
+        stalenessVerdict: "VALID" as const,
+      },
+      {
+        id: "hit_other",
+        wingProjectId: otherWing,
+        hall: "decisions_patterns" as const,
+        title: "SQLite WAL busy timeout rule",
+        vectorCosine: 0.7,
+        bm25Score: 5.0,
+        factVerdict: "GROUNDED" as const,
+        stalenessVerdict: "VALID" as const,
+      },
+      {
+        id: "hit_contradicts",
+        wingProjectId: otherWing,
+        hall: "living_artifacts" as const,
+        title: "SQLite WAL busy timeout legacy spec",
+        vectorCosine: 0.85,
+        bm25Score: 9.0,
+        factVerdict: "CONTRADICTS_CODE" as const,
+        stalenessVerdict: "VALID" as const,
+      },
+      {
+        id: "hit_superseded",
+        wingProjectId: otherWing,
+        hall: "loops_gates" as const,
+        title: "SQLite WAL busy timeout old run",
+        vectorCosine: 0.82,
+        bm25Score: 8.5,
+        validTo: 1_760_000_000_000,
+        stalenessVerdict: "SUPERSEDED" as const,
+      },
+      {
+        id: "hit_precedent_inv",
+        wingProjectId: otherWing,
+        hall: "loops_gates" as const,
+        title: "SQLite WAL busy timeout failed loop",
+        vectorCosine: 0.8,
+        bm25Score: 7.5,
+        stalenessVerdict: "PRECEDENT_INVALIDATED" as const,
+      },
+    ]
+
+    const defaultHits = fusePalaceHybridScores({
+      candidates: baseCandidates,
+      activeWingProjectId: activeWing,
+    })
+    expect(defaultHits.map((h) => h.id)).toEqual(["hit_active", "hit_other"])
+    expect(defaultHits[0]!.validityGroundingWeight).toBeCloseTo(1.05, 5)
+    expect(defaultHits[1]!.validityGroundingWeight).toBeCloseTo(1.0, 5)
+    expect(defaultHits[0]!.badges).toContain("ACTIVE_WING")
+
+    const historyHits = fusePalaceHybridScores({
+      candidates: baseCandidates,
+      activeWingProjectId: activeWing,
+      includeHistory: true,
+    })
+    expect(historyHits).toHaveLength(5)
+    // Healthy hits still outrank higher-vector contradicted/superseded hits!
+    expect(historyHits[0]!.id).toBe("hit_active")
+    expect(historyHits[1]!.id).toBe("hit_other")
+
+    const contradictsHit = historyHits.find((h) => h.id === "hit_contradicts")!
+    const supersededHit = historyHits.find((h) => h.id === "hit_superseded")!
+    const precedentHit = historyHits.find((h) => h.id === "hit_precedent_inv")!
+
+    expect(contradictsHit.validityGroundingWeight).toBeGreaterThanOrEqual(0.25)
+    expect(contradictsHit.validityGroundingWeight).toBeLessThanOrEqual(0.4)
+    expect(contradictsHit.badges).toContain("CONTRADICTS_CODE")
+
+    expect(supersededHit.validityGroundingWeight).toBeGreaterThanOrEqual(0.25)
+    expect(supersededHit.validityGroundingWeight).toBeLessThanOrEqual(0.4)
+    expect(supersededHit.badges).toContain("SUPERSEDED")
+    expect(supersededHit.badges).toContain("HISTORICAL")
+
+    expect(precedentHit.validityGroundingWeight).toBeGreaterThanOrEqual(0.25)
+    expect(precedentHit.validityGroundingWeight).toBeLessThanOrEqual(0.4)
+    expect(precedentHit.badges).toContain("PRECEDENT_INVALIDATED")
   })
 })

@@ -77,7 +77,22 @@ export interface MarkdownViewsSnapshot {
   readonly decisions?: readonly { readonly retro_id: string; readonly kind: string; readonly summary: string }[]
   readonly receipts?: readonly VerificationReceiptRecord[]
   readonly deltas?: readonly WorkingTreeDeltaRecord[]
+  readonly warmup?: WarmupViewInput | string
 }
+
+export interface WarmupViewInput {
+  readonly mode?: "main" | "subagent"
+  readonly role?: string
+  readonly summaryMarkdown?: string
+  readonly pulseLine?: string
+  readonly relevantSessions?: readonly string[]
+  readonly recentCommits?: readonly string[]
+  readonly rejectedClaims?: readonly string[]
+  readonly pitfalls?: readonly string[]
+  readonly contracts?: readonly string[]
+}
+
+export interface WriteWarmupViewResult { readonly warmupPath: string; readonly relPath: string; readonly tokens: number }
 
 export interface WriteMarkdownViewsOptions {
   readonly maxTokensPerView?: number
@@ -89,40 +104,11 @@ export interface WriteMarkdownViewsResult {
   readonly tokenCounts: Readonly<Record<string, number>>
 }
 
-export interface StoreAttachmentInput {
-  readonly originalName: string
-  readonly mimeType?: string
-  readonly content?: Uint8Array | string
-  readonly sourcePath?: string
-  readonly nowMs?: number
-}
-
-export interface StoredAttachmentResult extends HandoffAttachmentRef {
-  readonly deduplicated: boolean
-  readonly scrubbed: boolean
-}
-
-export interface PruneAttachmentsOptions {
-  readonly db?: Database
-  readonly referencedSha256s?: ReadonlySet<string>
-  readonly referencedPaths?: ReadonlySet<string>
-  readonly nowMs?: number
-}
-
-export interface PruneAttachmentsResult {
-  readonly scanned: number
-  readonly removed: number
-  readonly kept: number
-  readonly freedBytes: number
-  readonly removedPaths: readonly string[]
-}
-
-export interface WriteHandoffManifestResult {
-  readonly manifestPath: string
-  readonly relPath: string
-  readonly tokens: number
-  readonly result: HandoffManifestResult
-}
+export interface StoreAttachmentInput { readonly originalName: string; readonly mimeType?: string; readonly content?: Uint8Array | string; readonly sourcePath?: string; readonly nowMs?: number }
+export interface StoredAttachmentResult extends HandoffAttachmentRef { readonly deduplicated: boolean; readonly scrubbed: boolean }
+export interface PruneAttachmentsOptions { readonly db?: Database; readonly referencedSha256s?: ReadonlySet<string>; readonly referencedPaths?: ReadonlySet<string>; readonly nowMs?: number }
+export interface PruneAttachmentsResult { readonly scanned: number; readonly removed: number; readonly kept: number; readonly freedBytes: number; readonly removedPaths: readonly string[] }
+export interface WriteHandoffManifestResult { readonly manifestPath: string; readonly relPath: string; readonly tokens: number; readonly result: HandoffManifestResult }
 
 const DEFAULT_VIEW_TOKEN_CAP = 450
 const MAX_VIEW_TOKEN_CAP = 800
@@ -706,6 +692,45 @@ function claimUniqueFileName(used: Set<string>, baseStem: string, uniqueSeed: st
   return fileName
 }
 
+export function writeWarmupView(
+  homeDirInput: string | undefined,
+  project: ProjectRecord,
+  warmupInput: WarmupViewInput | string,
+  options: WriteMarkdownViewsOptions = {},
+): WriteWarmupViewResult {
+  const homeDir = resolveHivemindHome(homeDirInput)
+  mkdirSync(homeDir, { recursive: true, mode: 0o700 })
+  chmodSync(homeDir, 0o700)
+
+  const defaultCap = typeof warmupInput === "object" && warmupInput.mode === "subagent" ? 450 : 500
+  const maxTokens = Math.max(64, Math.min(500, Math.trunc(options.maxTokensPerView ?? defaultCap)))
+  const projectDir = path.resolve(path.join(homeDir, "projects", resolveProjectViewDirName(project)))
+  const warmupPath = path.resolve(projectDir, "00-WARMUP.md")
+  const relCheck = path.relative(projectDir, warmupPath)
+  if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+    throw new ValidationError("Warmup view path escapes project view directory", "relPath")
+  }
+  const scrub = (s: string) => scrubPortableText(s, { allowSecretOnly: true })
+  const rawLines: string[] =
+    typeof warmupInput === "string"
+      ? [scrub(warmupInput)]
+      : warmupInput.summaryMarkdown
+        ? [scrub(warmupInput.summaryMarkdown)]
+        : [
+            `# ${warmupInput.mode === "subagent" ? `Subagent Warm-Up (${warmupInput.role || "subagent"})` : "Session Warm-Up"}: ${sanitizeViewText(project.name)} (${project.project_id})`,
+            warmupInput.pulseLine ? scrub(warmupInput.pulseLine) : `Branch: \`${project.default_branch}\` | HEAD: \`${project.last_head_sha?.slice(0, 12) ?? "unborn"}\``,
+            ...(warmupInput.contracts?.length ? ["", "## Contracts", ...warmupInput.contracts.map((c) => `- ${scrub(c)}`)] : []),
+            ...(warmupInput.relevantSessions?.length ? ["", "## Relevant Sessions", ...warmupInput.relevantSessions.map((s) => `- ${scrub(s)}`)] : []),
+            ...(warmupInput.recentCommits?.length ? ["", "## Recent Commits", ...warmupInput.recentCommits.map((c) => `- ${scrub(c)}`)] : []),
+            ...(warmupInput.rejectedClaims?.length ? ["", "## DO NOT RE-PROPOSE", ...warmupInput.rejectedClaims.map((r) => `- ${scrub(r)}`)] : []),
+            ...(warmupInput.pitfalls?.length ? ["", "## Pitfalls", ...warmupInput.pitfalls.map((p) => `- ${scrub(p)}`)] : []),
+          ]
+
+  const content = renderBudgetedMarkdown(rawLines, maxTokens)
+  writeFileAtomic(warmupPath, content)
+  return { warmupPath, relPath: "00-WARMUP.md", tokens: estimateTokens(content) }
+}
+
 export function writeMarkdownViews(
   homeDirInput: string | undefined,
   snapshot: MarkdownViewsSnapshot,
@@ -738,6 +763,13 @@ export function writeMarkdownViews(
     tokenCounts[relFile] = estimateTokens(content)
   }
 
+  if (snapshot.warmup !== undefined) {
+    const warmupRes = writeWarmupView(homeDir, snapshot.project, snapshot.warmup, {
+      maxTokensPerView: options.maxTokensPerView !== undefined ? Math.min(500, maxTokens) : undefined,
+    })
+    filesWritten.push(warmupRes.warmupPath)
+    tokenCounts[warmupRes.relPath] = warmupRes.tokens
+  }
   recordWrite("00-INDEX.md", buildIndexMarkdown(snapshot, indexMaxTokens))
   if ((snapshot.modules?.length ?? 0) > 0 || (snapshot.livingArtifacts?.length ?? 0) > 0) {
     recordWrite("01-ATLAS.md", buildAtlasMarkdown(snapshot, atlasMaxTokens))

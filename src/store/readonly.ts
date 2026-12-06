@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite"
 import { existsSync } from "node:fs"
 import { pathToFileURL } from "node:url"
-import { queryFts5, type FtsSearchHit, type SearchFts5Options } from "./lib/fts.ts"
+import { queryFts5, lookupFtsDrawersByEntity, type FtsDrawerRow, type FtsSearchHit, type SearchFts5Options } from "./lib/fts.ts"
 import {
   listTableRowCountsFromDb,
   queryGraphInspectFromDb,
@@ -19,9 +19,17 @@ import {
   type TableRowCountsResult,
 } from "./lib/queries.ts"
 import {
+  PALACE_HALLS,
+  explainVectorPalaceQueries,
+  fetchPendingMemoryChunks,
+  joinVectorHitsWithControlPlane,
   openReadOnlyVectorPalace,
   resolveVectorDbPath,
   searchVectorPalaceExact,
+  searchVectorPalaceWithDrawers,
+  type FetchPendingChunksOptions,
+  type HydratedVectorHit,
+  type PendingMemoryChunk,
   type VectorScoreHit,
   type VectorSearchScope,
 } from "./lib/vectors.ts"
@@ -84,9 +92,19 @@ export {
 } from "./lib/queries-artifacts.ts"
 
 export {
+  PALACE_HALLS,
+  explainVectorPalaceQueries,
+  fetchPendingMemoryChunks,
+  joinVectorHitsWithControlPlane,
+  lookupFtsDrawersByEntity,
   openReadOnlyVectorPalace,
   resolveVectorDbPath,
   searchVectorPalaceExact,
+  searchVectorPalaceWithDrawers,
+  type FetchPendingChunksOptions,
+  type FtsDrawerRow,
+  type HydratedVectorHit,
+  type PendingMemoryChunk,
   type VectorScoreHit,
   type VectorSearchScope,
 }

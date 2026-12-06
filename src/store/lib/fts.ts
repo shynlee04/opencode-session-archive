@@ -5,6 +5,13 @@ export const MAX_COMPACTION_EPOCH_FTS_BODY_BYTES = 4096
 
 export type FtsEntityKind =
   | "work_unit"
+  | "workstream"
+  | "workflow_loop"
+  | "living_artifact"
+  | "module_node"
+  | "turn_anchor"
+  | "task_dispatch"
+  | "handoff_bundle"
   | "commit_batch"
   | "execution_run"
   | "compaction_epoch"
@@ -28,6 +35,7 @@ export interface SearchFts5Options {
   readonly query: string
   readonly projectId?: string
   readonly kinds?: readonly FtsKindFilter[]
+  readonly matchMode?: "and" | "or"
   readonly limit?: number
 }
 
@@ -42,12 +50,32 @@ export interface FtsSearchHit {
   readonly snippet: string
 }
 
-export function buildSafeFts5MatchQuery(rawQuery: string): string | null {
+export interface FtsDrawerRow {
+  readonly entityId: string
+  readonly entityKind: string
+  readonly projectId: string
+  readonly title: string
+  readonly body: string
+  readonly paths: string
+}
+
+const NL_OR_STOPWORDS = new Set([
+  "a", "an", "and", "are", "as", "at", "be", "but", "by", "did", "do", "does",
+  "for", "from", "had", "has", "have", "how", "i", "in", "into", "is", "it",
+  "its", "of", "on", "or", "our", "so", "that", "the", "their", "them", "then",
+  "there", "these", "they", "this", "to", "was", "we", "were", "what", "when",
+  "where", "which", "who", "why", "will", "with", "would", "you", "your",
+])
+
+export function buildSafeFts5MatchQuery(
+  rawQuery: string,
+  matchMode: "and" | "or" = "and",
+): string | null {
   const cleaned = rawQuery.trim()
   if (!cleaned) return null
 
   const rawTokens = cleaned.split(/\s+/).filter(Boolean)
-  const ftsTerms: string[] = []
+  const extracted: Array<{ readonly stripped: string; readonly isPrefix: boolean }> = []
 
   for (const token of rawTokens) {
     const upper = token.toUpperCase()
@@ -57,15 +85,31 @@ export function buildSafeFts5MatchQuery(rawQuery: string): string | null {
     const isPrefix = token.endsWith("*") && token.length > 1
     const stripped = token
       .replace(/\*+$/, "")
-      .replace(/^["'`()]+|["'`()]+$/g, "")
+      .replace(/^["'`()?!.,;]+|["'`()?!.,;]+$/g, "")
       .replace(/[^\p{L}\p{N}_./:-]/gu, "")
     if (!stripped) continue
-    const escaped = stripped.replace(/"/g, '""')
-    ftsTerms.push(isPrefix ? `"${escaped}"*` : `"${escaped}"`)
+    extracted.push({ stripped, isPrefix })
   }
 
-  if (ftsTerms.length === 0) return null
-  return ftsTerms.join(" ")
+  if (extracted.length === 0) return null
+
+  if (matchMode === "or") {
+    const nonStop = extracted.filter((t) => !NL_OR_STOPWORDS.has(t.stripped.toLowerCase()))
+    const chosen = nonStop.length > 0 ? nonStop : extracted
+    return chosen
+      .map((t) => {
+        const escaped = t.stripped.replace(/"/g, '""')
+        return t.isPrefix ? `"${escaped}"*` : `"${escaped}"`
+      })
+      .join(" OR ")
+  }
+
+  return extracted
+    .map((t) => {
+      const escaped = t.stripped.replace(/"/g, '""')
+      return t.isPrefix ? `"${escaped}"*` : `"${escaped}"`
+    })
+    .join(" ")
 }
 
 export function truncateUtf8ToBytes(raw: string, maxBytes: number): string {
@@ -226,8 +270,51 @@ export function deleteFtsEntry(db: Database, entityId: string, entityKind?: FtsE
   }
 }
 
+export function lookupFtsDrawersByEntity(
+  db: Database,
+  keys: ReadonlyArray<{ readonly entityKind: string; readonly entityId: string }>,
+): Map<string, FtsDrawerRow> {
+  const out = new Map<string, FtsDrawerRow>()
+  if (keys.length === 0) return out
+  const byKindAndId = db.prepare(
+    "SELECT entity_id, entity_kind, project_id, title, body, paths FROM hivemind_fts WHERE entity_id = ? AND entity_kind = ? LIMIT 1",
+  )
+  const byIdOnly = db.prepare(
+    "SELECT entity_id, entity_kind, project_id, title, body, paths FROM hivemind_fts WHERE entity_id = ? LIMIT 1",
+  )
+  try {
+    for (const { entityKind, entityId } of keys) {
+      const key = `${entityKind}\0${entityId}`
+      if (out.has(key)) continue
+      const exact = byKindAndId.get(entityId, entityKind) as {
+        entity_id: string
+        entity_kind: string
+        project_id: string
+        title: string
+        body: string
+        paths: string
+      } | null
+      const row = exact ?? (byIdOnly.get(entityId) as typeof exact)
+      if (row) {
+        out.set(key, {
+          entityId: row.entity_id,
+          entityKind: row.entity_kind,
+          projectId: row.project_id,
+          title: row.title,
+          body: row.body,
+          paths: row.paths,
+        })
+      }
+    }
+  } finally {
+    byKindAndId.finalize()
+    byIdOnly.finalize()
+  }
+  return out
+}
+
 export function queryFts5(db: Database, options: SearchFts5Options): FtsSearchHit[] {
-  const matchExpr = buildSafeFts5MatchQuery(options.query)
+  const matchExpr = buildSafeFts5MatchQuery(options.query, options.matchMode ?? "and")
   if (!matchExpr) return []
 
   const limit = Math.max(1, Math.min(200, Math.trunc(options.limit ?? 25)))

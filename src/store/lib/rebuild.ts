@@ -89,7 +89,8 @@ export {
   upsertWorkstream,
   upsertWorkstreamsBatch,
 } from "./rebuild-loops.ts"
-import { writeMarkdownViews } from "./views.ts"
+import { writeMarkdownViews, writeWarmupView, type WarmupViewInput } from "./views.ts"
+export { writeWarmupView, type WarmupViewInput }
 import {
   checkpointAndClose,
   ensurePrivateParentDir,
@@ -403,6 +404,7 @@ export interface RebuildProjectInput {
   readonly learnedPatterns?: readonly LearnedPatternE4Input[]
   readonly retrospectiveNotes?: readonly RetrospectiveNoteE4Input[]
   readonly portableDir?: string
+  readonly warmup?: WarmupViewInput | string
 }
 
 export interface RebuildObserverData {
@@ -782,6 +784,7 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
         patterns: [...(entry.learnedPatterns ?? []), ...portablePatterns],
         decisions: allDecisions,
         receipts: entry.verificationReceipts,
+        warmup: entry.warmup,
       })
       viewsWritten.push(...viewResult.filesWritten)
     }

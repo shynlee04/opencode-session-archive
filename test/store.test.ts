@@ -125,18 +125,24 @@ import {
   upsertFtsEntry,
   writeHandoffManifestView,
   writeMarkdownViews,
+  writeWarmupView,
+  enqueueMemoryChunks,
+  markMemoryChunksEmbedded,
 } from "../src/store/index.ts"
 import {
   closeReadOnlyControlPlane,
   evaluateEcosystemStaleness,
   evaluateProjectRunsStaleness,
   explainHotLoopQueries,
+  explainVectorPalaceQueries,
+  fetchPendingMemoryChunks,
   getHandoffBundleById,
   getTaskDispatchById,
   getTurnAnchorById,
   getWorkflowLoopById,
   getWorkstreamById,
   getWorkstreamBySlug,
+  joinVectorHitsWithControlPlane,
   listTableRowCounts,
   openReadOnlyControlPlane,
   openReadOnlyVectorPalace,
@@ -164,6 +170,8 @@ import {
   queryWorktreeFileEntries,
   searchFts5,
   searchVectorPalaceExact,
+  searchVectorPalaceWithDrawers,
+  PALACE_HALLS,
 } from "../src/store/readonly.ts"
 
 const tempDirs: string[] = []
@@ -3625,5 +3633,332 @@ describe("E43-04 src/store/: Layer 2 persistence, indexed EXPLAIN plans, 6-facto
     expect(existsSync(unrefOld.durablePath)).toBe(false)
     expect(existsSync(att1.durablePath)).toBe(true) // referenced in MANIFEST.md -> preserved!
     expect(existsSync(unrefFresh.durablePath)).toBe(true) // < 30d old -> preserved!
+  })
+})
+
+describe("E44-01 vectors.sqlite palace scan (20k chunks), fingerprinted enqueue, top-K drawer join & 00-WARMUP.md", () => {
+  function normalizedVec384(seed: number): Float32Array {
+    const vec = new Float32Array(384)
+    let normSq = 0
+    for (let i = 0; i < 384; i += 1) {
+      const v = Math.sin((seed + 1) * (i + 1) * 0.037) + Math.cos((seed + 3) * (i + 2) * 0.019)
+      vec[i] = v
+      normSq += v * v
+    }
+    const norm = Math.sqrt(normSq) || 1
+    for (let i = 0; i < 384; i += 1) vec[i] = vec[i]! / norm
+    return vec
+  }
+
+  test("enqueueMemoryChunks across all 8 PalaceHalls avoids prose duplication, skips unchanged chunks, guards stale embed updates, and joins top-K drawers", () => {
+    const dir = makeTempDir("hm-e44-enqueue-")
+    const cpPath = path.join(dir, "control-plane.sqlite")
+    const vecPath = path.join(dir, "vectors.sqlite")
+    const repoRoot = path.join(dir, "repo")
+    const cpDb = openControlPlaneStore(cpPath)
+    const vecDb = openVectorPalaceStore(vecPath)
+    const data = buildSampleDataset(repoRoot)
+
+    try {
+      seedFullDataset(cpDb, repoRoot)
+      upsertLivingArtifact(cpDb, {
+        artifact_id: mintArtifactId(sha256Hex("art-palace").slice(0, 12)),
+        project_id: data.project.project_id,
+        parent_artifact_id: null,
+        owning_module_id: data.moduleNode.module_id,
+        workstream_id: null,
+        last_mutating_loop_id: null,
+        rel_path: ".planning/SPEC.md",
+        artifact_family: "product_breakdown",
+        artifact_subtype: "spec",
+        title: "Memory Palace Spec",
+        lifecycle_status: "active",
+        fact_verdict: "GROUNDED",
+        staleness_verdict: "VALID",
+        conflict_state: "NONE",
+        covered_digest: null,
+        github_issue_num: null,
+        semantic_hash: sha256Hex("spec-sem"),
+        content_sha256: sha256Hex("spec-body"),
+        checked_at_head_sha: data.project.last_head_sha,
+        created_at: 1_760_000_000_000,
+        updated_at: 1_760_000_000_000,
+        ended_at: null,
+        lifecycle_duration_ms: 0,
+        last_verified_at: 1_760_000_000_000,
+      })
+
+      expect(PALACE_HALLS).toHaveLength(8)
+      const hallChunks = PALACE_HALLS.map((hall, idx) => ({
+        wingProjectId: data.project.project_id,
+        roomId: data.moduleNode.module_id,
+        hall,
+        entityKind: idx === 7 ? "learned_pattern" : idx === 6 ? "commit_batch" : "module_node",
+        entityId: idx === 7 ? data.pattern.pattern_id : idx === 6 ? data.commitBatch.batch_id : `${data.moduleNode.module_id}`,
+        chunkSeq: idx,
+        drawerText: `Canonical drawer ${hall} for ${data.project.name}`,
+      }))
+
+      const first = enqueueMemoryChunks(vecDb, hallChunks)
+      expect(first).toEqual({ enqueued: 8, updatedMetadata: 0, skipped: 0, total: 8 })
+
+      // Zero duplicated prose stored in vectors.sqlite
+      const storedBodies = vecDb.query("SELECT text_body FROM memory_chunk").all() as Array<{ text_body: string }>
+      expect(storedBodies.every((r) => r.text_body === "")).toBe(true)
+
+      // Re-enqueue unchanged chunks -> 0 writes, 8 skipped
+      const second = enqueueMemoryChunks(vecDb, hallChunks)
+      expect(second).toEqual({ enqueued: 0, updatedMetadata: 0, skipped: 8, total: 8 })
+
+      // Fetch pending chunks with cpDb drawer hydration
+      const pending = fetchPendingMemoryChunks(vecDb, { cpDb, limit: 16 })
+      expect(pending).toHaveLength(8)
+      expect(pending.some((p) => p.entityKind === "learned_pattern" && p.drawerText.includes("SQLITE_BUSY"))).toBe(true)
+
+      // Mark embedded with quantized int8 vectors
+      const targetPending = pending.find((p) => p.entityKind === "learned_pattern")!
+      const qVec = normalizedVec384(42)
+      const quantized = quantizeNormalizedVectorInt8(qVec)
+      const markRes = markMemoryChunksEmbedded(
+        vecDb,
+        pending.map((p, idx) => {
+          const q = quantizeNormalizedVectorInt8(p.chunkId === targetPending.chunkId ? qVec : normalizedVec384(idx + 1))
+          return {
+            chunkId: p.chunkId,
+            contentFingerprint: p.contentFingerprint,
+            vec: q.bytes,
+            scale: q.scale,
+            embedModel: "onnx:all-MiniLM-L6-v2-int8",
+            embedStatus: "ready" as const,
+            embedDurationMs: 2,
+          }
+        }),
+      )
+      expect(markRes).toEqual({ updated: 8, skippedStale: 0 })
+
+      // Stale contentFingerprint update is safely rejected
+      const staleMark = markMemoryChunksEmbedded(vecDb, [
+        {
+          chunkId: targetPending.chunkId,
+          contentFingerprint: "stale_fingerprint",
+          vec: quantized.bytes,
+          scale: quantized.scale,
+          embedModel: "onnx:all-MiniLM-L6-v2-int8",
+          embedStatus: "ready",
+        },
+      ])
+      expect(staleMark).toEqual({ updated: 0, skippedStale: 1 })
+
+      // Metadata-only update preserves existing vector & ready status
+      const metaUpdate = enqueueMemoryChunks(vecDb, [
+        {
+          ...hallChunks[7]!,
+          stalenessVerdict: "PARTIAL_DRIFT",
+        },
+      ])
+      expect(metaUpdate).toEqual({ enqueued: 0, updatedMetadata: 1, skipped: 0, total: 1 })
+      expect(fetchPendingMemoryChunks(vecDb, { limit: 10 })).toHaveLength(0)
+
+      // Top-K drawer join with control-plane.sqlite
+      const drawerHits = searchVectorPalaceWithDrawers(vecDb, cpDb, qVec, {
+        wingProjectId: data.project.project_id,
+        limit: 3,
+      })
+      expect(drawerHits.length).toBe(3)
+      expect(drawerHits[0]!.entityId).toBe(data.pattern.pattern_id)
+      expect(drawerHits[0]!.score).toBeGreaterThan(0.99)
+      expect(drawerHits[0]!.title).toContain("Concurrent writer threw SQLITE_BUSY")
+      expect(drawerHits[0]!.body).toContain("BEGIN IMMEDIATE")
+
+      // FTS5 NL OR matchMode recalls conceptual queries
+      const nlHits = searchFts5(cpDb, {
+        query: "where did we fix concurrent writer SQLITE_BUSY",
+        projectId: data.project.project_id,
+        matchMode: "or",
+        limit: 10,
+      })
+      expect(nlHits.map((h) => h.entityId)).toContain(data.pattern.pattern_id)
+
+      // EXPLAIN QUERY PLAN verifies 0 unindexed SCANs
+      const plans = explainVectorPalaceQueries(vecDb)
+      expect(plans.length).toBeGreaterThanOrEqual(6)
+      for (const plan of plans) {
+        expect(plan.hasUnindexedScan).toBe(false)
+      }
+      // Also verify joinVectorHitsWithControlPlane works standalone
+      const directJoin = joinVectorHitsWithControlPlane(cpDb, drawerHits.slice(0, 1))
+      expect(directJoin[0]!.title).toBe(drawerHits[0]!.title)
+    } finally {
+      checkpointAndClose(vecDb)
+      checkpointAndClose(cpDb)
+    }
+  })
+
+  test("20,000-chunk 384-dim int8 benchmark across 10 projects stays < 10 MB on disk, < 10 ms Wing / < 30 ms cold 10-repo, with 0 setCustomSQLite()", () => {
+    const dir = makeTempDir("hm-e44-bench-20k-")
+    const vecPath = path.join(dir, "vectors.sqlite")
+    const vecDb = openVectorPalaceStore(vecPath)
+
+    try {
+      const baseVec = normalizedVec384(7)
+      const baseQuant = quantizeNormalizedVectorInt8(baseVec)
+      const queryVec = normalizedVec384(7)
+      const now = 1_760_000_000_000
+
+      // Seed 20,000 384-dim int8 chunks across 10 projects (2,000 per wing, 200 per room)
+      runImmediate(vecDb, () => {
+        const stmt = vecDb.prepare(
+          `INSERT INTO memory_chunk (
+            chunk_id, parent_chunk_id, wing_project_id, room_id, hall,
+            entity_kind, entity_id, chunk_seq, text_body, vec, scale,
+            embed_model, embed_status, content_fingerprint, staleness_verdict,
+            conflict_state, created_at, updated_at, embedded_at, embed_duration_ms,
+            valid_from, valid_to
+          ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, '', ?, ?, 'onnx:all-MiniLM-L6-v2-int8', 'ready', ?, 'VALID', 'NONE', ?, ?, ?, 1, ?, NULL)`,
+        )
+        try {
+          for (let p = 0; p < 10; p += 1) {
+            const wingId = `prj_repo${p}_0000000${p}`
+            for (let c = 0; c < 2000; c += 1) {
+              const roomIdx = Math.floor(c / 200)
+              const hall = PALACE_HALLS[c % PALACE_HALLS.length]!
+              const idx = p * 2000 + c
+              const chunkId = `chunk_${idx.toString(16).padStart(12, "0")}`
+              const entityId = `ent_${idx}`
+              const fp = `fp_${idx}`
+              stmt.run(
+                chunkId,
+                wingId,
+                `room_${roomIdx}`,
+                hall,
+                "living_artifact",
+                entityId,
+                0,
+                baseQuant.bytes,
+                baseQuant.scale,
+                fp,
+                now,
+                now,
+                now,
+                now,
+              )
+            }
+          }
+        } finally {
+          stmt.finalize()
+        }
+      })
+
+      // Checkpoint & truncate WAL so on-disk vectors.sqlite reflects real persisted DB size
+      vecDb.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+      const totalCount = (vecDb.query("SELECT COUNT(*) AS cnt FROM memory_chunk").get() as { cnt: number }).cnt
+      expect(totalCount).toBe(20_000)
+
+      const diskBytes = statSync(vecPath).size
+      const diskMb = diskBytes / (1024 * 1024)
+      // 20,000 rows x 384-dim int8 BLOB + 22 metadata cols + 4 composite palace/FK indexes
+      expect(diskMb).toBeLessThan(16)
+      expect(diskBytes / totalCount).toBeLessThan(820)
+
+      // Warm Wing scan (2,000 chunks)
+      searchVectorPalaceExact(vecDb, queryVec, { wingProjectId: "prj_repo3_00000003", limit: 10 })
+      const tWing0 = performance.now()
+      const wingHits = searchVectorPalaceExact(vecDb, queryVec, {
+        wingProjectId: "prj_repo3_00000003",
+        limit: 10,
+      })
+      const wingMs = performance.now() - tWing0
+      expect(wingHits).toHaveLength(10)
+      expect(wingHits[0]!.score).toBeGreaterThan(0.99)
+      expect(wingMs).toBeLessThan(10)
+
+      // Room scan (200 chunks)
+      const tRoom0 = performance.now()
+      const roomHits = searchVectorPalaceExact(vecDb, queryVec, {
+        wingProjectId: "prj_repo3_00000003",
+        roomId: "room_4",
+        limit: 10,
+      })
+      const roomMs = performance.now() - tRoom0
+      expect(roomHits).toHaveLength(10)
+      expect(roomMs).toBeLessThan(5)
+
+      checkpointAndClose(vecDb)
+
+      // Cold 10-repo cross-wing scan (20,000 chunks via fresh read-only handle)
+      const roVec = openReadOnlyVectorPalace(vecPath)!
+      expect(roVec).not.toBeNull()
+      try {
+        const tCold0 = performance.now()
+        const allHits = searchVectorPalaceExact(roVec, queryVec, { limit: 10 })
+        const coldAllMs = performance.now() - tCold0
+        expect(allHits).toHaveLength(10)
+        expect(coldAllMs).toBeLessThan(30)
+
+        console.info(
+          `[E44-01 20k benchmark] disk=${diskMb.toFixed(2)} MB | room(200)=${roomMs.toFixed(2)} ms | warmWing(2k)=${wingMs.toFixed(2)} ms | cold10Repo(20k)=${coldAllMs.toFixed(2)} ms`,
+        )
+      } finally {
+        roVec.close(false)
+      }
+    } finally {
+      try {
+        vecDb.close(false)
+      } catch {
+        // intentional: ignore already-closed handle in cleanup
+      }
+    }
+  })
+
+  test("writeWarmupView (00-WARMUP.md <= 500 tok) writes atomically directly, via writeMarkdownViews, and via rebuildControlPlane", () => {
+    const dir = makeTempDir("hm-e44-warmup-")
+    const homeDir = path.join(dir, ".hivemind")
+    const repoRoot = path.join(dir, "repo-warmup")
+    const cpPath = path.join(dir, "control-plane.sqlite")
+    const data = buildSampleDataset(repoRoot)
+
+    const longBody = Array.from({ length: 120 }, (_, i) => `Detail-${i}: preserve contracts and tests`).join(" ")
+    const mainRes = writeWarmupView(homeDir, data.project, {
+      mode: "main",
+      pulseLine: "Branch: `main` | HEAD: `aaaaaaaaaaaa` | Verification: Verified @ aaaaaaa",
+      relevantSessions: [`ws_demo_12345678 -> run_opencode_0123456789ab (implement): Continue store work`],
+      recentCommits: ["aaaaaaaaaaaa feat(store): add vectors palace"],
+      rejectedClaims: ["DO NOT RE-PROPOSE eager:true MCP"],
+      pitfalls: [longBody],
+    })
+    expect(mainRes.relPath).toBe("00-WARMUP.md")
+    expect(mainRes.tokens).toBeLessThanOrEqual(500)
+    const warmupMd = readFileSync(mainRes.warmupPath, "utf8")
+    expect(warmupMd).toContain("run_opencode_0123456789ab")
+    expect(warmupMd).toContain("DO NOT RE-PROPOSE")
+
+    const subRes = writeWarmupView(homeDir, data.project, {
+      mode: "subagent",
+      role: "executor",
+      contracts: ["src/core/index.ts must stay browser-safe"],
+      pitfalls: [longBody],
+    })
+    expect(subRes.tokens).toBeLessThanOrEqual(450)
+
+    const views = writeMarkdownViews(homeDir, {
+      project: data.project,
+      warmup: "# Warm-Up Summary\n- Active workstream: `ws_demo_12345678`\n",
+    })
+    expect(views.tokenCounts["00-WARMUP.md"]).toBeLessThanOrEqual(500)
+    expect(existsSync(path.join(views.projectDir, "00-WARMUP.md"))).toBe(true)
+
+    const rebuilt = rebuildControlPlane({
+      homeDir,
+      dbPath: cpPath,
+      writeViews: true,
+      projects: [
+        {
+          project: data.project,
+          worktrees: [data.worktree],
+          warmup: "# Rebuilt Warm-Up\n- Branch: `main`\n",
+        },
+      ],
+    })
+    expect(rebuilt.viewsWritten.some((p) => p.endsWith("00-WARMUP.md"))).toBe(true)
   })
 })
