@@ -17,11 +17,12 @@ export type BoundaryRuleId =
   | "readonly-writable-db-import"
   | "non-opencode-runtime-import"
   | "plugin-opencode-type-only"
+  | "surface-opencode-isolation"
   | "loc-ceiling-exceeded"
   | "stale-monolith-allowlist"
   | "stale-readonly-allowlist"
   | "forbidden-private-store-access"
-  | "t3code-readonly-sqlite-required"
+  | "observer-readonly-sqlite-required"
   | "e3-import-cycle"
   | "e3-empty-catch"
   | "steward-credential-path-forbidden"
@@ -216,19 +217,35 @@ function isUiFile(relPath: string): boolean {
 }
 
 function isReadonlyQueryFile(relPath: string): boolean {
-  return (
-    relPath.startsWith("src/viewports/") ||
-    relPath.startsWith("src/changes/") ||
-    relPath === "src/cli-renderers.ts"
-  )
+  return relPath === "src/store/readonly.ts" || relPath.startsWith("src/observers/")
 }
 
 function isHostFreeRuntimeFile(relPath: string): boolean {
   return (
-    relPath.startsWith("src/changes/") ||
-    relPath.startsWith("src/registry/") ||
-    relPath.startsWith("src/control/")
+    relPath.startsWith("src/control/") ||
+    relPath.startsWith("src/core/") ||
+    relPath.startsWith("src/store/") ||
+    relPath.startsWith("src/git-intel/") ||
+    relPath.startsWith("src/observers/") ||
+    relPath.startsWith("src/daemon/") ||
+    relPath.startsWith("src/cli/")
   )
+}
+
+function isOpenCodeSurfaceFile(relPath: string): boolean {
+  return relPath === "src/surfaces/opencode.ts" || relPath.startsWith("src/surfaces/lib/opencode/")
+}
+
+function forbiddenOpenCodeSurfaceReason(ref: ModuleReference): string | null {
+  if (ref.isStatementTypeOnly) return null
+  if (ref.specifier === "bun:sqlite") return "bun:sqlite"
+  const resolved = ref.resolvedPath
+  if (resolved === null) return null
+  if (/^src\/(?:store|git-intel|observers|cli)(?:\/|$)/.test(resolved)) return resolved
+  if (/^src\/daemon\/index(?:\.[cm]?[jt]s)?$/.test(resolved)) return resolved
+  if (/^src\/core\/crypto(?:\.[cm]?[jt]s)?$/.test(resolved)) return resolved
+  if (/^src\/surfaces\/(?:gui(?:\.tsx)?|lib\/gui(?:\/|$))/.test(resolved)) return resolved
+  return null
 }
 
 function forbiddenUiImportReason(ref: ModuleReference): string | null {
@@ -239,47 +256,26 @@ function forbiddenUiImportReason(ref: ModuleReference): string | null {
   const resolved = ref.resolvedPath
   if (resolved === null) return null
   if (resolved === "." || /^index(?:\.[cm]?[jt]s)?$/.test(resolved)) return `root index barrel (${resolved})`
-  if (resolved === "src/archive" || resolved.startsWith("src/archive/")) return resolved
-  if (resolved === "src/spine" || resolved.startsWith("src/spine/")) return resolved
-  if (resolved === "src/honeycomb" || resolved.startsWith("src/honeycomb/")) return resolved
-  if (/^src\/plugin(?:\.[cm]?[jt]s)?$/.test(resolved)) return resolved
+  if (resolved === "src/store" || resolved.startsWith("src/store/")) return resolved
+  if (resolved === "src/observers" || resolved.startsWith("src/observers/")) return resolved
+  if (resolved === "src/git-intel" || resolved.startsWith("src/git-intel/")) return resolved
+  if (/^src\/surfaces\/opencode(?:\.[cm]?[jt]s)?$/.test(resolved)) return resolved
   return null
 }
 
 const WRITABLE_DB_EXPORTS = new Set([
-  "initSyncDatabase",
-  "ensureHoneycombSchema",
-  "runImmediateTransaction",
-  "configureWalPragmas",
-  "writeIncrementalIndex",
-  "writeIndex",
-  "applyIncrementalIndex",
-  "commitWithOutbox",
-  "commitWithOutboxLocked",
-  "enqueueEffect",
-  "acquireWriterLock",
-  "acquireWriterLockAsync",
-  "releaseWriterLock",
-  "withWriterLock",
-  "withWriterLockAsync",
-  "reclaimExpiredLeases",
-  "leaseNextEffect",
-  "completeEffect",
-  "failEffect",
-  "runEffectWorkerOnce",
-  "syncAnalyzedFilesToDb",
-  "recordTestImpactEdges",
-  "processL1OutboxEffect",
-  "indexCodebase",
-  "indexSingleFileSkeleton",
-  "mineGitCochange",
-  "updateGitCoChangeIncremental",
-  "ensureCodeGraphSchema",
-  "ensureCochangeSchema",
+  "openControlPlaneStore",
+  "initializeControlPlaneSchema",
+  "runImmediate",
+  "rebuildControlPlane",
+  "checkpointAndClose",
+  "upsertProject",
+  "upsertWorktree",
+  "upsertExecutionRun",
+  "upsertForeignRunLink",
+  "upsertCompactionEpoch",
+  "upsertWorkingTreeDelta",
 ])
-
-const WRITABLE_HONEYCOMB_MODULE_RE =
-  /^src\/honeycomb(?:\/(?:index|schema-ddl|watermark-repo|outbox-repo)(?:\.[cm]?[jt]s)?)?$/
 
 function writableDbImportReason(ref: ModuleReference): string | null {
   if (ref.isStatementTypeOnly) return null
@@ -288,18 +284,12 @@ function writableDbImportReason(ref: ModuleReference): string | null {
     return `${writableNames.join(", ")} from ${ref.specifier}`
   }
   const resolved = ref.resolvedPath ?? ""
-  if (/^src\/archive\/index-db(?:\.[cm]?[jt]s)?$/.test(resolved)) {
-    return `writable DB initializer module ${resolved}`
+  if (/^src\/store\/(?:index|lib\/(?:ddl|views|rebuild))(?:\.[cm]?[jt]s)?$/.test(resolved)) {
+    return `writable store module ${resolved}`
   }
   const isUnscopedImport = ref.isNamespaceOrDefault || ref.importedNames.length === 0
-  if (isUnscopedImport && /^src\/(?:archive|spine)(?:\/index(?:\.[cm]?[jt]s)?)?$/.test(resolved)) {
-    return `barrel namespace/default import from ${resolved} (re-exports initSyncDatabase)`
-  }
-  if (
-    isUnscopedImport &&
-    (WRITABLE_HONEYCOMB_MODULE_RE.test(resolved) || ref.specifier.includes("outbox-repo"))
-  ) {
-    return `namespace/default/unscoped import from writable honeycomb module ${resolved || ref.specifier}`
+  if (isUnscopedImport && /^src\/store\/lib\/wal(?:\.[cm]?[jt]s)?$/.test(resolved)) {
+    return `unscoped import from writable WAL module ${resolved}`
   }
   return null
 }
@@ -379,7 +369,7 @@ export function checkBoundaries(
       }
     }
 
-    if (relPath === "src/plugin.ts" || relPath.startsWith("src/opencode/")) {
+    if (isOpenCodeSurfaceFile(relPath)) {
       for (const ref of refs) {
         if (ref.specifier.startsWith("@opencode/") && !ref.isStatementTypeOnly) {
           violations.push({
@@ -387,6 +377,15 @@ export function checkBoundaries(
             file: relPath,
             line: ref.line,
             detail: `${relPath} must keep "${ref.specifier}" strictly statement-level import type (found ${ref.kind})`,
+          })
+        }
+        const isolationReason = forbiddenOpenCodeSurfaceReason(ref)
+        if (isolationReason) {
+          violations.push({
+            rule: "surface-opencode-isolation",
+            file: relPath,
+            line: ref.line,
+            detail: `${relPath} forbids importing ${isolationReason} (via ${ref.kind} "${ref.specifier}")`,
           })
         }
       }
@@ -425,15 +424,9 @@ const FORBIDDEN_STORE_LITERAL_CHECKS: ReadonlyArray<{ readonly label: string; re
   { label: "userdata/clerk", re: /userdata(?:\/|\\|\[\\\\\/\])clerk/i },
 ]
 
-const DENYLIST_VALIDATOR_FILES = new Set([
-  "src/daemon/adapters/index.ts",
-  "src/daemon/adapters/t3code.ts",
-])
+const DENYLIST_VALIDATOR_FILES = new Set(["src/observers/lib/adapter-shared.ts"])
 
-const DENYLIST_CONST_NAMES = new Set([
-  "FORBIDDEN_PRIVATE_STORE_PATTERNS",
-  "T3_FORBIDDEN_PATH_PATTERNS",
-])
+const DENYLIST_CONST_NAMES = new Set(["VSCDB_BASE_RE"])
 
 function foldPlusStringExpr(node: ts.Expression): string {
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text
@@ -515,6 +508,100 @@ function hasReadonlyTrueArg(args: ts.NodeArray<ts.Expression> | undefined): bool
   )
 }
 
+export function checkObserverReadonlySqliteBoundaries(
+  files: readonly SourceFileSnapshot[],
+): readonly BoundaryViolation[] {
+  const violations: BoundaryViolation[] = []
+  let observerDbOpens = 0
+
+  for (const file of files) {
+    const relPath = normalizePosix(file.relPath)
+    if (!relPath.startsWith("src/observers/")) continue
+
+    const scriptKind = relPath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+    const sf = ts.createSourceFile(relPath, file.content, ts.ScriptTarget.Latest, true, scriptKind)
+    const lineOf = (node: ts.Node): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+    const sqliteBindings = collectBunSqliteBindings(sf)
+
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node)) {
+        const callee = node.expression.getText(sf)
+        if (callee === "encodeURI" || callee.endsWith(".encodeURI")) {
+          violations.push({
+            rule: "observer-readonly-sqlite-required",
+            file: relPath,
+            line: lineOf(node),
+            detail: `${relPath} forbids encodeURI() in SQLite URI construction; use pathToFileURL`,
+          })
+        }
+
+        const firstArg = node.arguments[0]
+        const isDynamicSqlite =
+          (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+            (ts.isIdentifier(node.expression) && node.expression.text === "require")) &&
+          firstArg !== undefined &&
+          ts.isStringLiteralLike(firstArg) &&
+          firstArg.text === "bun:sqlite"
+        if (isDynamicSqlite) {
+          violations.push({
+            rule: "observer-readonly-sqlite-required",
+            file: relPath,
+            line: lineOf(node),
+            detail: `${relPath} forbids dynamic import/require of "bun:sqlite"`,
+          })
+        } else if (isBunSqliteOpenExpr(node.expression, sf, sqliteBindings)) {
+          observerDbOpens += 1
+          if (!hasReadonlyTrueArg(node.arguments)) {
+            violations.push({
+              rule: "observer-readonly-sqlite-required",
+              file: relPath,
+              line: lineOf(node),
+              detail: `${relPath} MUST open SQLite strictly with { readonly: true }`,
+            })
+          }
+        }
+      } else if (ts.isNewExpression(node) && isBunSqliteOpenExpr(node.expression, sf, sqliteBindings)) {
+        observerDbOpens += 1
+        if (!hasReadonlyTrueArg(node.arguments)) {
+          violations.push({
+            rule: "observer-readonly-sqlite-required",
+            file: relPath,
+            line: lineOf(node),
+            detail: `${relPath} MUST open SQLite strictly with { readonly: true }`,
+          })
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+
+    visit(sf)
+
+    const refs = extractModuleReferences(relPath, file.content)
+    for (const ref of refs) {
+      if (ref.isStatementTypeOnly) continue
+      const reason = writableDbImportReason(ref)
+      if (reason) {
+        violations.push({
+          rule: "observer-readonly-sqlite-required",
+          file: relPath,
+          line: ref.line,
+          detail: `${relPath} forbids importing writable store symbol/module (${reason})`,
+        })
+      }
+    }
+  }
+
+  if (files.some((f) => normalizePosix(f.relPath) === "src/observers/lib/readonly-sqlite.ts") && observerDbOpens === 0) {
+    violations.push({
+      rule: "observer-readonly-sqlite-required",
+      file: "src/observers/lib/readonly-sqlite.ts",
+      detail: "src/observers/lib/readonly-sqlite.ts must open external SQLite strictly with { readonly: true }",
+    })
+  }
+
+  return violations
+}
+
 export function checkForbiddenPrivateStoreBoundaries(
   files: readonly SourceFileSnapshot[],
 ): readonly BoundaryViolation[] {
@@ -539,9 +626,6 @@ export function checkForbiddenPrivateStoreBoundaries(
         }
       }
     }
-
-    let t3DbOpens = 0
-    const sqliteBindings = relPath === "src/daemon/adapters/t3code.ts" ? collectBunSqliteBindings(sf) : null
 
     const isPlusChild = (n: ts.Node): boolean =>
       Boolean(
@@ -575,74 +659,12 @@ export function checkForbiddenPrivateStoreBoundaries(
           )
           if (litParts.length > 0) checkText(node, litParts.join("/"))
         }
-        if (sqliteBindings) {
-          const firstArg = node.arguments[0]
-          const isDynamicSqlite =
-            (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-              (ts.isIdentifier(node.expression) && node.expression.text === "require")) &&
-            firstArg !== undefined &&
-            ts.isStringLiteralLike(firstArg) &&
-            firstArg.text === "bun:sqlite"
-          if (isDynamicSqlite) {
-            violations.push({
-              rule: "t3code-readonly-sqlite-required",
-              file: relPath,
-              line: lineOf(node),
-              detail: 'src/daemon/adapters/t3code.ts forbids dynamic import/require of "bun:sqlite"',
-            })
-          } else if (isBunSqliteOpenExpr(node.expression, sf, sqliteBindings)) {
-            t3DbOpens += 1
-            if (!hasReadonlyTrueArg(node.arguments)) {
-              violations.push({
-                rule: "t3code-readonly-sqlite-required",
-                file: relPath,
-                line: lineOf(node),
-                detail: "src/daemon/adapters/t3code.ts MUST open SQLite strictly with { readonly: true }",
-              })
-            }
-          }
-        }
-      }
-
-      if (sqliteBindings && ts.isNewExpression(node) && isBunSqliteOpenExpr(node.expression, sf, sqliteBindings)) {
-        t3DbOpens += 1
-        if (!hasReadonlyTrueArg(node.arguments)) {
-          violations.push({
-            rule: "t3code-readonly-sqlite-required",
-            file: relPath,
-            line: lineOf(node),
-            detail: "src/daemon/adapters/t3code.ts MUST open SQLite strictly with { readonly: true }",
-          })
-        }
       }
 
       ts.forEachChild(node, visit)
     }
 
     visit(sf)
-
-    if (relPath === "src/daemon/adapters/t3code.ts") {
-      const refs = extractModuleReferences(relPath, file.content)
-      for (const ref of refs) {
-        if (ref.isStatementTypeOnly) continue
-        const bad = ref.importedNames.filter((n) => n === "initSyncDatabase" || n === "ensureHoneycombSchema" || n === "configureWalPragmas")
-        if (bad.length > 0) {
-          violations.push({
-            rule: "t3code-readonly-sqlite-required",
-            file: relPath,
-            line: ref.line,
-            detail: `src/daemon/adapters/t3code.ts forbids importing writable DB initializer (${bad.join(", ")})`,
-          })
-        }
-      }
-      if (t3DbOpens === 0) {
-        violations.push({
-          rule: "t3code-readonly-sqlite-required",
-          file: relPath,
-          detail: "src/daemon/adapters/t3code.ts must open statev2.sqlite via new Database(dbPath, { readonly: true })",
-        })
-      }
-    }
   }
 
   return violations
@@ -651,24 +673,24 @@ export function checkForbiddenPrivateStoreBoundaries(
 const REPO_ROOT = path.resolve(import.meta.dir, "..")
 
 describe("CTL0-01 boundaries: Blueprint Section 5 negative-case enforcement (RED proof)", () => {
-  test("rejects bun:sqlite, src/archive/**, src/honeycomb/**, and src/plugin.ts imports from src/tui/**, src/ui/**, and tui.tsx", () => {
+  test("rejects bun:sqlite, src/store/**, src/observers/**, src/git-intel/**, and src/surfaces/opencode.ts imports from src/tui/**, src/ui/**, and tui.tsx", () => {
     const synthetic: SourceFileSnapshot[] = [
       {
         relPath: "src/tui/panel.tsx",
         content: [
           'import { Database } from "bun:sqlite"',
-          'import { persist } from "../archive/index.ts"',
-          'import { renderRepoMap } from "../honeycomb/pagerank.ts"',
-          'import plugin from "../plugin.ts"',
+          'import { openControlPlaneStore } from "../store/index.ts"',
+          'import { observeOpenCodeDb } from "../observers/index.ts"',
+          'import plugin from "../surfaces/opencode.ts"',
         ].join("\n"),
       },
       {
         relPath: "src/ui/app.tsx",
-        content: 'const mod = await import("bun:sqlite")\nexport * from "../archive/primitives.ts"\n',
+        content: 'const mod = await import("bun:sqlite")\nexport * from "../git-intel/index.ts"\n',
       },
       {
         relPath: "tui.tsx",
-        content: 'import type { Plugin } from "./src/plugin.ts"\n',
+        content: 'import type { Plugin } from "./src/surfaces/opencode.ts"\n',
       },
     ]
 
@@ -676,12 +698,12 @@ describe("CTL0-01 boundaries: Blueprint Section 5 negative-case enforcement (RED
     const tuiViolations = violations.filter((v) => v.rule === "tui-forbidden-import")
     expect(tuiViolations.length).toBe(7)
     expect(tuiViolations.some((v) => v.file === "src/tui/panel.tsx" && v.detail.includes("bun:sqlite"))).toBe(true)
-    expect(tuiViolations.some((v) => v.file === "src/tui/panel.tsx" && v.detail.includes("src/archive"))).toBe(true)
-    expect(tuiViolations.some((v) => v.file === "src/tui/panel.tsx" && v.detail.includes("src/honeycomb"))).toBe(true)
-    expect(tuiViolations.some((v) => v.file === "src/tui/panel.tsx" && v.detail.includes("src/plugin.ts"))).toBe(true)
+    expect(tuiViolations.some((v) => v.file === "src/tui/panel.tsx" && v.detail.includes("src/store"))).toBe(true)
+    expect(tuiViolations.some((v) => v.file === "src/tui/panel.tsx" && v.detail.includes("src/observers"))).toBe(true)
+    expect(tuiViolations.some((v) => v.file === "src/tui/panel.tsx" && v.detail.includes("src/surfaces/opencode.ts"))).toBe(true)
     expect(tuiViolations.some((v) => v.file === "src/ui/app.tsx" && v.detail.includes("bun:sqlite"))).toBe(true)
-    expect(tuiViolations.some((v) => v.file === "src/ui/app.tsx" && v.detail.includes("src/archive"))).toBe(true)
-    expect(tuiViolations.some((v) => v.file === "tui.tsx" && v.detail.includes("src/plugin.ts"))).toBe(true)
+    expect(tuiViolations.some((v) => v.file === "src/ui/app.tsx" && v.detail.includes("src/git-intel"))).toBe(true)
+    expect(tuiViolations.some((v) => v.file === "tui.tsx" && v.detail.includes("src/surfaces/opencode.ts"))).toBe(true)
   })
 
   test("rejects root index barrel and bare package self-imports from tui.tsx, src/tui/**, and src/ui/**", () => {
@@ -716,137 +738,49 @@ describe("CTL0-01 boundaries: Blueprint Section 5 negative-case enforcement (RED
     expect(tuiViolations.filter((v) => v.file === "src/ui/cockpit.tsx").length).toBe(1)
   })
 
-  test("rejects namespace and default barrel imports from src/archive/index or src/spine/index in read-only query modules", () => {
+  test("rejects writable store imports in read-only query/observer modules and catches stale readonly allowlist entries", () => {
     const synthetic: SourceFileSnapshot[] = [
       {
-        relPath: "src/viewports/recall.ts",
+        relPath: "src/store/readonly.ts",
         content: [
-          'import * as archive from "../archive/index.ts"',
-          'import spineDefault from "../spine/index.ts"',
-          'import type * as archiveTypes from "../archive/index.ts"',
+          'import { openControlPlaneStore } from "./index.ts"',
+          'import * as walNs from "./lib/wal.ts"',
+          'import type { ControlPlaneStore } from "./index.ts"',
         ].join("\n"),
       },
       {
-        relPath: "src/changes/trace.ts",
-        content: 'import * as spine from "../spine"\nconst dyn = await import("../archive/index.ts")\n',
+        relPath: "src/observers/lib/bad-observer.ts",
+        content: [
+          'import { runImmediate } from "../../store/index.ts"',
+          'import { initializeControlPlaneSchema } from "../../store/lib/ddl.ts"',
+        ].join("\n"),
       },
       {
-        relPath: "src/cli-renderers.ts",
-        content: 'import * as archiveBarrel from "./archive/index"\nexport * from "./spine/index.ts"\n',
-      },
-    ]
-
-    const violations = checkBoundaries(synthetic, { monolithAllowlist: {}, readonlyAllowlist: {} })
-    const roViolations = violations.filter((v) => v.rule === "readonly-writable-db-import")
-    expect(roViolations.length).toBe(6)
-    expect(roViolations.filter((v) => v.file === "src/viewports/recall.ts").map((v) => v.line)).toEqual([1, 2])
-    expect(roViolations.filter((v) => v.file === "src/changes/trace.ts").map((v) => v.line)).toEqual([1, 2])
-    expect(roViolations.filter((v) => v.file === "src/cli-renderers.ts").map((v) => v.line)).toEqual([1, 2])
-  })
-
-  test("rejects writable DB initializers (initSyncDatabase, outbox-repo) in read-only query modules and catches stale readonly allowlist entries", () => {
-    const synthetic: SourceFileSnapshot[] = [
-      {
-        relPath: "src/viewports/recall.ts",
-        content: 'import { initSyncDatabase as openDb } from "../archive/index.ts"\n',
-      },
-      {
-        relPath: "src/changes/trace.ts",
-        content: 'import { enqueueEffect } from "../honeycomb/outbox-repo.ts"\n',
-      },
-      {
-        relPath: "src/cli-renderers.ts",
-        content: 'import * as indexDb from "./archive/index-db.ts"\n',
-      },
-      {
-        relPath: "src/viewports/clean.ts",
+        relPath: "src/observers/lib/clean.ts",
         content: 'import type { Database } from "bun:sqlite"\n',
       },
     ]
 
     const violations = checkBoundaries(synthetic, {
       monolithAllowlist: {},
-      readonlyAllowlist: { "src/viewports/clean.ts": "CTL0-04" },
+      readonlyAllowlist: { "src/observers/lib/clean.ts": "E32-04" },
     })
     const roViolations = violations.filter((v) => v.rule === "readonly-writable-db-import")
-    expect(roViolations.map((v) => v.file)).toEqual([
-      "src/viewports/recall.ts",
-      "src/changes/trace.ts",
-      "src/cli-renderers.ts",
+    expect(roViolations.map((v) => `${v.file}:${v.line}`)).toEqual([
+      "src/store/readonly.ts:1",
+      "src/store/readonly.ts:2",
+      "src/observers/lib/bad-observer.ts:1",
+      "src/observers/lib/bad-observer.ts:2",
     ])
     expect(violations.filter((v) => v.rule === "stale-readonly-allowlist").map((v) => v.file)).toEqual([
-      "src/viewports/clean.ts",
+      "src/observers/lib/clean.ts",
     ])
   })
 
-  test("rejects writable exports and namespace/default imports from split src/honeycomb/{schema-ddl,watermark-repo,outbox-repo,index} while allowing read-only named imports and import type", () => {
+  test("rejects any runtime @opencode/* imports in backend modules and src/control/** while allowing statement-level import type", () => {
     const synthetic: SourceFileSnapshot[] = [
       {
-        relPath: "src/viewports/bad-ddl.ts",
-        content: [
-          'import { initSyncDatabase, ensureHoneycombSchema, runImmediateTransaction, configureWalPragmas } from "../honeycomb/schema-ddl.ts"',
-          'import * as ddlNs from "../honeycomb/schema-ddl.ts"',
-          'import { openReadOnlyIndexDatabase } from "../honeycomb/schema-ddl.ts"',
-          'import type { WalPragmaStatus } from "../honeycomb/schema-ddl.ts"',
-        ].join("\n"),
-      },
-      {
-        relPath: "src/changes/bad-wm.ts",
-        content: [
-          'import { writeIncrementalIndex, writeIndex, applyIncrementalIndex } from "../honeycomb/watermark-repo.ts"',
-          'import * as wmNs from "../honeycomb/watermark-repo.ts"',
-          'import { readRootWatermarks } from "../honeycomb/watermark-repo.ts"',
-          'import type { RootWatermarksSnapshot } from "../honeycomb/watermark-repo.ts"',
-        ].join("\n"),
-      },
-      {
-        relPath: "src/viewports/bad-outbox.ts",
-        content: [
-          'import { commitWithOutbox, enqueueEffect, acquireWriterLock, withWriterLock } from "../honeycomb/outbox-repo.ts"',
-          'import * as outboxNs from "../honeycomb/outbox-repo.ts"',
-          'import { listDeadLetterEffects } from "../honeycomb/outbox-repo.ts"',
-          'import type { EffectOutboxRow } from "../honeycomb/outbox-repo.ts"',
-        ].join("\n"),
-      },
-      {
-        relPath: "src/cli-renderers.ts",
-        content: [
-          'import * as honeycombRoot from "./honeycomb"',
-          'import honeycombDefault from "./honeycomb/index.ts"',
-          'import { commitWithOutbox } from "./honeycomb/index.ts"',
-          'import { openReadOnlyIndexDatabase, readRootWatermarks, listDeadLetterEffects } from "./honeycomb/index.ts"',
-          'import type * as honeycombTypes from "./honeycomb/index.ts"',
-        ].join("\n"),
-      },
-    ]
-
-    const violations = checkBoundaries(synthetic, { monolithAllowlist: {}, readonlyAllowlist: {} })
-    const roViolations = violations.filter((v) => v.rule === "readonly-writable-db-import")
-    expect(roViolations.map((v) => `${v.file}:${v.line}`)).toEqual([
-      "src/viewports/bad-ddl.ts:1",
-      "src/viewports/bad-ddl.ts:2",
-      "src/changes/bad-wm.ts:1",
-      "src/changes/bad-wm.ts:2",
-      "src/viewports/bad-outbox.ts:1",
-      "src/viewports/bad-outbox.ts:2",
-      "src/cli-renderers.ts:1",
-      "src/cli-renderers.ts:2",
-      "src/cli-renderers.ts:3",
-    ])
-  })
-
-  test("rejects any runtime @opencode/* imports in src/changes/**, src/registry/**, and src/control/** while allowing statement-level import type", () => {
-    const synthetic: SourceFileSnapshot[] = [
-      {
-        relPath: "src/changes/model.ts",
-        content: [
-          'import { Plugin } from "@opencode/plugin"',
-          'import { OpenCode } from "@opencode/client"',
-          'import { type OpenCodeClient } from "@opencode/client"',
-        ].join("\n"),
-      },
-      {
-        relPath: "src/registry/acp-registry.ts",
+        relPath: "src/observers/lib/acp-registry.ts",
         content: [
           'const p = await import("@opencode/plugin/tui")',
           'import { theme } from "@opencode/theme"',
@@ -860,17 +794,19 @@ describe("CTL0-01 boundaries: Blueprint Section 5 negative-case enforcement (RED
           'const dyn = await import("@opencode/client")',
         ].join("\n"),
       },
+      {
+        relPath: "src/daemon/lib/bad-daemon.ts",
+        content: 'import { Plugin } from "@opencode/plugin"\n',
+      },
     ]
 
     const violations = checkBoundaries(synthetic, { monolithAllowlist: {}, readonlyAllowlist: {} })
     const runtimeViolations = violations.filter((v) => v.rule === "non-opencode-runtime-import")
     expect(runtimeViolations.map((v) => `${v.file}:${v.line}`)).toEqual([
-      "src/changes/model.ts:1",
-      "src/changes/model.ts:2",
-      "src/changes/model.ts:3",
-      "src/registry/acp-registry.ts:1",
-      "src/registry/acp-registry.ts:2",
+      "src/observers/lib/acp-registry.ts:1",
+      "src/observers/lib/acp-registry.ts:2",
       "src/control/intent-router.ts:3",
+      "src/daemon/lib/bad-daemon.ts:1",
     ])
   })
 
@@ -897,34 +833,44 @@ describe("CTL0-01 boundaries: Blueprint Section 5 negative-case enforcement (RED
     }
   })
 
-  test("rejects non-type @opencode/* imports in src/plugin.ts and src/opencode/** while allowing statement-level import type", () => {
+  test("rejects non-type @opencode/* imports and forbidden backend/GUI imports in src/surfaces/opencode.ts and src/surfaces/lib/opencode/**", () => {
     const synthetic: SourceFileSnapshot[] = [
       {
-        relPath: "src/plugin.ts",
+        relPath: "src/surfaces/opencode.ts",
         content: [
           'import type { Plugin } from "@opencode/plugin"',
           'import { Plugin as RuntimePlugin } from "@opencode/plugin"',
           'import { type OpenCodeClient } from "@opencode/client"',
           'const dyn = await import("@opencode/plugin")',
+          'import { Database } from "bun:sqlite"',
+          'import { startControlPlaneDaemon } from "../daemon/index.ts"',
         ].join("\n"),
       },
       {
-        relPath: "src/opencode/tool-router.ts",
+        relPath: "src/surfaces/lib/opencode/hooks.ts",
         content: [
           'import type { Plugin } from "@opencode/plugin"',
           'import { Tool } from "@opencode/schema/tool"',
+          'import { openControlPlaneStore } from "../../../store/index.ts"',
+          'import { guiPlugin } from "../../gui.tsx"',
         ].join("\n"),
       },
     ]
 
     const violations = checkBoundaries(synthetic, { monolithAllowlist: {}, readonlyAllowlist: {} })
     const pluginViolations = violations.filter((v) => v.rule === "plugin-opencode-type-only")
-    expect(pluginViolations.length).toBe(4)
     expect(pluginViolations.map((v) => `${v.file}:${v.line}`)).toEqual([
-      "src/plugin.ts:2",
-      "src/plugin.ts:3",
-      "src/plugin.ts:4",
-      "src/opencode/tool-router.ts:2",
+      "src/surfaces/opencode.ts:2",
+      "src/surfaces/opencode.ts:3",
+      "src/surfaces/opencode.ts:4",
+      "src/surfaces/lib/opencode/hooks.ts:2",
+    ])
+    const isoViolations = violations.filter((v) => v.rule === "surface-opencode-isolation")
+    expect(isoViolations.map((v) => `${v.file}:${v.line}`)).toEqual([
+      "src/surfaces/opencode.ts:5",
+      "src/surfaces/opencode.ts:6",
+      "src/surfaces/lib/opencode/hooks.ts:3",
+      "src/surfaces/lib/opencode/hooks.ts:4",
     ])
   })
 
@@ -961,12 +907,12 @@ describe("CTL0-01 boundaries: Blueprint Section 5 negative-case enforcement (RED
         relPath: "src/tui/panel.tsx",
         content: [
           '// import { Database } from "bun:sqlite"',
-          '/* import plugin from "../plugin.ts" */',
+          '/* import plugin from "../surfaces/opencode.ts" */',
           'export const msg = \'import { Database } from "bun:sqlite"\'',
         ].join("\n"),
       },
       {
-        relPath: "src/plugin.ts",
+        relPath: "src/surfaces/opencode.ts",
         content: [
           'import type { Plugin } from "@opencode/plugin"',
           'export const doc = \'import { Plugin } from "@opencode/plugin"\'',
@@ -986,18 +932,20 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
     expect(liveViolations.filter((v) => v.rule === "tui-forbidden-import")).toEqual([])
   })
 
-  test("Rule 2: read-only query modules have zero unallowlisted writable DB init imports and zero stale allowlist entries", () => {
+  test("Rule 2: read-only query/observer modules have zero writable DB init imports and zero stale allowlist entries", () => {
     expect(
       liveViolations.filter((v) => v.rule === "readonly-writable-db-import" || v.rule === "stale-readonly-allowlist"),
     ).toEqual([])
   })
 
-  test("Rule 3: src/changes/**, src/registry/**, and src/control/** have zero @opencode/* runtime imports", () => {
+  test("Rule 3: backend modules and src/control/** have zero @opencode/* runtime imports", () => {
     expect(liveViolations.filter((v) => v.rule === "non-opencode-runtime-import")).toEqual([])
   })
 
-  test("Rule 4: src/plugin.ts and src/opencode/** keep all @opencode/* imports strictly statement-level import type", () => {
-    expect(liveViolations.filter((v) => v.rule === "plugin-opencode-type-only")).toEqual([])
+  test("Rule 4: src/surfaces/opencode.ts and src/surfaces/lib/opencode/** keep @opencode/* strictly import type and isolate from backend/GUI", () => {
+    expect(
+      liveViolations.filter((v) => v.rule === "plugin-opencode-type-only" || v.rule === "surface-opencode-isolation"),
+    ).toEqual([])
   })
 
   test("Rule 5: active TS/TSX files enforce < 1,000 LOC ceiling matching exact LEGACY_MONOLITH_ALLOWLIST", () => {
@@ -1009,101 +957,6 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
       .map((f) => f.relPath)
       .sort()
     expect(currentMonoliths).toEqual(Object.keys(LEGACY_MONOLITH_ALLOWLIST).sort())
-  })
-
-  test("CTL0-02: every src/spine/*.ts module is strictly < 600 LOC and archive barrels stay < 100 LOC", () => {
-    const spineFiles = activeFiles.filter((f) => f.relPath.startsWith("src/spine/"))
-    expect(spineFiles.map((f) => f.relPath).sort()).toEqual([
-      "src/spine/blob-sink.ts",
-      "src/spine/delegation-extractor.ts",
-      "src/spine/index.ts",
-      "src/spine/part-normalizer.ts",
-      "src/spine/source.ts",
-    ])
-    const oversizedSpine = spineFiles
-      .map((f) => ({ relPath: f.relPath, loc: countLoc(f.content) }))
-      .filter((entry) => entry.loc >= 600)
-    expect(oversizedSpine).toEqual([])
-
-    const normalizeBarrel = activeFiles.find((f) => f.relPath === "src/archive/normalize.ts")
-    const sourceBarrel = activeFiles.find((f) => f.relPath === "src/archive/source.ts")
-    expect(normalizeBarrel).toBeDefined()
-    expect(sourceBarrel).toBeDefined()
-    expect(countLoc(normalizeBarrel!.content)).toBeLessThan(100)
-    expect(countLoc(sourceBarrel!.content)).toBeLessThan(100)
-  })
-
-  test("CTL0-03: split src/changes/ modules stay < 600 LOC", () => {
-    const splitPaths = [
-      "src/changes/changes-types.ts",
-      "src/changes/evidence-classifier.ts",
-      "src/changes/hash-chain-solver.ts",
-      "src/changes/model.ts",
-    ]
-    for (const relPath of splitPaths) {
-      const file = activeFiles.find((f) => f.relPath === relPath)
-      expect(file).toBeDefined()
-      expect(countLoc(file!.content)).toBeLessThan(600)
-    }
-  })
-
-  test("CTL0-04: split src/honeycomb/{schema-ddl,watermark-repo,outbox-repo}.ts stay < 600 LOC and index-db barrel < 150 LOC", () => {
-    for (const relPath of [
-      "src/honeycomb/schema-ddl.ts",
-      "src/honeycomb/watermark-repo.ts",
-      "src/honeycomb/outbox-repo.ts",
-    ]) {
-      const file = activeFiles.find((f) => f.relPath === relPath)
-      expect(file).toBeDefined()
-      expect(countLoc(file!.content)).toBeLessThan(600)
-    }
-    const indexDbBarrel = activeFiles.find((f) => f.relPath === "src/archive/index-db.ts")
-    expect(indexDbBarrel).toBeDefined()
-    expect(countLoc(indexDbBarrel!.content)).toBeLessThan(150)
-  })
-
-  test("CTL0-05: split src/viewports/{valve-state,context-hook,blob-resolver}.ts stay < 600 LOC and src/archive/valve.ts barrel < 150 LOC", () => {
-    for (const relPath of [
-      "src/viewports/valve-state.ts",
-      "src/viewports/context-hook.ts",
-      "src/viewports/blob-resolver.ts",
-    ]) {
-      const file = activeFiles.find((f) => f.relPath === relPath)
-      expect(file).toBeDefined()
-      expect(countLoc(file!.content)).toBeLessThan(600)
-      expect(file!.content).not.toMatch(/\bfunction\s+estimateTokens\s*\(/)
-    }
-    const valveBarrel = activeFiles.find((f) => f.relPath === "src/archive/valve.ts")
-    expect(valveBarrel).toBeDefined()
-    expect(countLoc(valveBarrel!.content)).toBeLessThan(150)
-    expect(valveBarrel!.content).not.toMatch(/\bfunction\s+estimateTokens\s*\(/)
-  })
-
-  test("CTL0-06: src/plugin.ts < 250 LOC and all src/opencode/*.ts + src/cli.ts + src/cli-renderers.ts stay < 600 LOC with zero @opencode/* runtime imports", () => {
-    const pluginFile = activeFiles.find((f) => f.relPath === "src/plugin.ts")
-    expect(pluginFile).toBeDefined()
-    expect(countLoc(pluginFile!.content)).toBeLessThan(250)
-
-    const opencodeFiles = activeFiles.filter((f) => f.relPath.startsWith("src/opencode/"))
-    expect(opencodeFiles.map((f) => f.relPath)).toContain("src/opencode/cockpit-rpc.ts")
-    for (const file of opencodeFiles) {
-      expect(countLoc(file.content)).toBeLessThan(600)
-      const refs = extractModuleReferences(file.relPath, file.content)
-      expect(refs.filter((r) => !r.isStatementTypeOnly && r.specifier.startsWith("@opencode/"))).toEqual([])
-    }
-
-    for (const relPath of [
-      "src/opencode/tool-router.ts",
-      "src/opencode/lifecycle-hooks.ts",
-      "src/opencode/background-worker.ts",
-      "src/opencode/cockpit-rpc.ts",
-      "src/cli.ts",
-      "src/cli-renderers.ts",
-    ]) {
-      const file = activeFiles.find((f) => f.relPath === relPath)
-      expect(file).toBeDefined()
-      expect(countLoc(file!.content)).toBeLessThan(600)
-    }
   })
 
   test("CTL1-01: src/rpc.ts and all src/control/** files stay < 600 LOC with zero bun:sqlite imports", () => {
@@ -1119,12 +972,7 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
     }
   })
 
-  test("CTL2-01: packages/acp-contract/** has 0 external or escaping deps and src/registry/** stays < 600 LOC", () => {
-    const registryFiles = activeFiles.filter((f) => f.relPath.startsWith("src/registry/"))
-    expect(registryFiles.length).toBeGreaterThanOrEqual(2)
-    for (const file of registryFiles) {
-      expect(countLoc(file.content)).toBeLessThan(600)
-    }
+  test("CTL2-01: packages/acp-contract/** has 0 external or escaping deps and stays < 600 LOC", () => {
     const contractDir = path.join(path.dirname(import.meta.dir), "packages/acp-contract")
     const contractFiles = readdirSync(contractDir)
       .filter((name) => /\.(?:[cm]?ts|tsx)$/.test(name))
@@ -1142,23 +990,6 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
     }
   })
 
-  test("CTL3-01: split src/honeycomb/{analyzer-contract,ts-bun-analyzer,skeleton-renderer}.ts stay < 600 LOC and ast-skeleton barrel < 150 LOC", () => {
-    for (const relPath of [
-      "src/honeycomb/analyzer-contract.ts",
-      "src/honeycomb/ts-bun-analyzer.ts",
-      "src/honeycomb/skeleton-renderer.ts",
-    ]) {
-      const file = activeFiles.find((f) => f.relPath === relPath)
-      expect(file).toBeDefined()
-      expect(countLoc(file!.content)).toBeLessThan(600)
-      expect(file!.content).not.toMatch(/\bfunction\s+estimateTokens\s*\(/)
-    }
-    const astBarrel = activeFiles.find((f) => f.relPath === "src/honeycomb/ast-skeleton.ts")
-    expect(astBarrel).toBeDefined()
-    expect(countLoc(astBarrel!.content)).toBeLessThan(150)
-    expect(astBarrel!.content).not.toMatch(/\bfunction\s+estimateTokens\s*\(/)
-  })
-
   test("CTL1-02: tui.tsx and all src/tui/*.tsx stay < 600 LOC with zero forbidden imports", () => {
     expect(liveViolations.filter((v) => v.rule === "tui-forbidden-import")).toEqual([])
     const tuiFiles = activeFiles.filter((f) => f.relPath === "tui.tsx" || f.relPath.startsWith("src/tui/"))
@@ -1169,148 +1000,52 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
     }
   })
 
-  test("CTL3-02: src/honeycomb/intel-{queries,drift}.ts, src/opencode/{tool-router,lifecycle-hooks}.ts, and src/viewports/brief.ts stay < 600 LOC", () => {
-    for (const relPath of [
-      "src/honeycomb/intel-queries.ts",
-      "src/honeycomb/intel-drift.ts",
-      "src/opencode/tool-router.ts",
-      "src/opencode/lifecycle-hooks.ts",
-      "src/viewports/brief.ts",
-    ]) {
-      const file = activeFiles.find((f) => f.relPath === relPath)
-      expect(file).toBeDefined()
-      expect(countLoc(file!.content)).toBeLessThan(600)
-    }
+  test("CTL2-02: src/control/handoff.ts stays < 600 LOC (Wave 3 UI boundary preserved)", () => {
+    const handoffFile = activeFiles.find((f) => f.relPath === "src/control/handoff.ts")
+    expect(handoffFile).toBeDefined()
+    expect(countLoc(handoffFile!.content)).toBeLessThan(600)
   })
 
-  test("CTL2-02: split src/viewports/{compaction-packet,continuity-queries,provenance-view}.ts and src/control/handoff.ts stay < 600 LOC and continuity barrel < 150 LOC", () => {
-    for (const relPath of [
-      "src/viewports/compaction-packet.ts",
-      "src/viewports/continuity-queries.ts",
-      "src/viewports/provenance-view.ts",
-      "src/control/handoff.ts",
-    ]) {
-      const file = activeFiles.find((f) => f.relPath === relPath)
-      expect(file).toBeDefined()
-      expect(countLoc(file!.content)).toBeLessThan(600)
-    }
-    const continuityBarrel = activeFiles.find((f) => f.relPath === "src/viewports/continuity.ts")
-    expect(continuityBarrel).toBeDefined()
-    expect(countLoc(continuityBarrel!.content)).toBeLessThan(150)
-  })
-
-  test("CTL4-01: src/governance/*.ts stay < 600 LOC with zero @opencode/* runtime imports", () => {
-    const govFiles = activeFiles.filter((f) => f.relPath.startsWith("src/governance/"))
-    expect(govFiles.map((f) => f.relPath)).toContain("src/governance/readiness.ts")
-    expect(govFiles.map((f) => f.relPath)).toContain("src/governance/frontmatter-graph.ts")
-    expect(govFiles.map((f) => f.relPath)).toContain("src/governance/onboarding.ts")
-    for (const file of govFiles) {
-      expect(countLoc(file.content)).toBeLessThan(600)
-      const refs = extractModuleReferences(file.relPath, file.content)
-      expect(refs.filter((r) => !r.isStatementTypeOnly && r.specifier.startsWith("@opencode/"))).toEqual([])
-    }
-  })
-
-  test("CTL4-02: src/kb/*.ts and src/governance/closeout-gate.ts stay < 600 LOC with zero @opencode/* runtime imports", () => {
-    const kbFiles = activeFiles.filter((f) => f.relPath.startsWith("src/kb/"))
-    expect(kbFiles.map((f) => f.relPath).sort()).toEqual([
-      "src/kb/error-patterns.ts",
-      "src/kb/index.ts",
-      "src/kb/reference-pins.ts",
-    ])
-    const closeoutFile = activeFiles.find((f) => f.relPath === "src/governance/closeout-gate.ts")
-    expect(closeoutFile).toBeDefined()
-    for (const file of [...kbFiles, closeoutFile!]) {
-      expect(countLoc(file.content)).toBeLessThan(600)
-      const refs = extractModuleReferences(file.relPath, file.content)
-      expect(refs.filter((r) => !r.isStatementTypeOnly && r.specifier.startsWith("@opencode/"))).toEqual([])
-    }
-  })
-
-  test("CTL5-01: src/daemon/*.ts stay < 600 LOC (index < 100 LOC) with 0 @opencode/* runtime imports and dist/session-archive.ts excludes src/daemon/ & setCustomSQLite", () => {
-    const daemonFiles = activeFiles.filter(
-      (f) => f.relPath.startsWith("src/daemon/") && !f.relPath.startsWith("src/daemon/adapters/"),
-    )
-    expect(daemonFiles.map((f) => f.relPath).sort()).toEqual([
-      "src/daemon/daemon-ctl.ts",
-      "src/daemon/effect-worker.ts",
-      "src/daemon/index.ts",
-      "src/daemon/mcp.ts",
-      "src/daemon/native-engines.ts",
-      "src/daemon/server.ts",
-    ])
-    for (const file of daemonFiles) {
-      expect(countLoc(file.content)).toBeLessThan(600)
-      if (file.relPath === "src/daemon/index.ts") {
-        expect(countLoc(file.content)).toBeLessThan(100)
-      }
-      const refs = extractModuleReferences(file.relPath, file.content)
-      expect(refs.filter((r) => !r.isStatementTypeOnly && r.specifier.startsWith("@opencode/"))).toEqual([])
-    }
-
-    const cliFile = activeFiles.find((f) => f.relPath === "src/cli.ts")
-    expect(cliFile).toBeDefined()
-    expect(countLoc(cliFile!.content)).toBeLessThan(600)
-
+  test("E32-04 bundle isolation: dist/session-archive.ts excludes daemon server, bun:sqlite, store, observers, git-intel & native engines", () => {
     const bundlePath = path.join(REPO_ROOT, "dist/session-archive.ts")
     expect(existsSync(bundlePath)).toBe(true)
     const bundleContent = readFileSync(bundlePath, "utf8")
-    expect(bundleContent).not.toContain("setCustomSQLite")
-    expect(bundleContent).not.toContain("src/daemon/")
-    expect(bundleContent).not.toContain("web-tree-sitter")
-    expect(bundleContent).not.toContain("@ast-grep/napi")
-    expect(bundleContent).not.toContain("sqlite-vec")
-  })
-
-  test("CTL5-02: LEGACY_MONOLITH_ALLOWLIST is empty (0 files >= 1,000 LOC across all of src/), split digest/rrf modules < 600 LOC, semantic-digest barrel < 150 LOC", () => {
-    expect(Object.keys(LEGACY_MONOLITH_ALLOWLIST)).toEqual([])
-    const oversizedAll = activeFiles
-      .map((f) => ({ relPath: f.relPath, loc: countLoc(f.content) }))
-      .filter((entry) => entry.loc >= HARD_LOC_CEILING)
-    expect(oversizedAll).toEqual([])
-
-    for (const relPath of [
-      "src/viewports/digest-incremental.ts",
-      "src/viewports/rrf-recall.ts",
-      "src/viewports/digest-vibe.ts",
+    for (const banned of [
+      "src/daemon/index.ts",
+      "src/daemon/lib/",
+      "bun:sqlite",
+      "src/store/",
+      "src/observers/",
+      "src/git-intel/",
+      "setCustomSQLite",
+      "web-tree-sitter",
+      "@ast-grep/napi",
+      "sqlite-vec",
     ]) {
-      const file = activeFiles.find((f) => f.relPath === relPath)
-      expect(file).toBeDefined()
-      expect(countLoc(file!.content)).toBeLessThan(600)
-      expect(file!.content).not.toMatch(/\bfunction\s+estimateTokens\s*\(/)
-    }
-
-    const barrel = activeFiles.find((f) => f.relPath === "src/viewports/semantic-digest.ts")
-    expect(barrel).toBeDefined()
-    expect(countLoc(barrel!.content)).toBeLessThan(150)
-
-    for (const wired of ["src/opencode/tool-router.ts", "src/daemon/mcp.ts"]) {
-      const file = activeFiles.find((f) => f.relPath === wired)
-      expect(file).toBeDefined()
-      expect(countLoc(file!.content)).toBeLessThan(600)
+      expect(bundleContent).not.toContain(banned)
     }
   })
 
-  test("CTL5-03 negative-case proof: rejects forbidden private store reads and writable T3 Code SQLite opens", () => {
+  test("Universal { readonly: true } & private store negative-case proof (RED): rejects private store reads, writable/dynamic SQLite opens, encodeURI, and writable store imports across src/observers/**", () => {
     const synthetic: SourceFileSnapshot[] = [
       {
-        relPath: "src/daemon/adapters/bad-claude.ts",
+        relPath: "src/observers/lib/bad-claude.ts",
         content: 'import { readFileSync } from "node:fs"\nexport const x = readFileSync("/tmp/.claude/projects/repo/s.jsonl", "utf8")\n',
       },
       {
-        relPath: "src/daemon/adapters/bad-cursor.ts",
+        relPath: "src/observers/lib/bad-cursor.ts",
         content: 'import { Database } from "bun:sqlite"\nexport const d = new Database("/tmp/Cursor/state.vscdb", { readonly: true })\n',
       },
       {
-        relPath: "src/daemon/adapters/bad-codex.ts",
+        relPath: "src/observers/lib/bad-codex.ts",
         content: 'import { Database } from "bun:sqlite"\nexport const d = new Database("/tmp/.codex/state_5.sqlite", { readonly: true })\n',
       },
       {
-        relPath: "src/daemon/adapters/bad-t3-secrets.ts",
+        relPath: "src/observers/lib/bad-t3-secrets.ts",
         content: 'export const s = Bun.file("/tmp/.t3/userdata/secrets/key.json")\nexport const c = Bun.file("/tmp/.t3/userdata/clerk/auth.db")\n',
       },
       {
-        relPath: "src/daemon/adapters/bad-split-path.ts",
+        relPath: "src/observers/lib/bad-split-path.ts",
         content: [
           'import path from "node:path"',
           'export const a = `${home}/.claude/projects/${proj}/${id}.jsonl`',
@@ -1319,61 +1054,62 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
         ].join("\n"),
       },
       {
-        relPath: "src/daemon/adapters/t3code.ts",
+        relPath: "src/observers/lib/bad-sqlite-open.ts",
         content: [
           'import { Database as Db } from "bun:sqlite"',
+          'import { openControlPlaneStore } from "../../store/index.ts"',
+          'export const u = encodeURI("/tmp/a#b.db")',
           'export const d1 = new Db("/tmp/statev2.sqlite")',
           'export const d2 = Db.open("/tmp/statev2.sqlite")',
           'export const d3 = await import("bun:sqlite")',
+          'export const d4 = require("bun:sqlite")',
+          'export const s = openControlPlaneStore',
         ].join("\n"),
       },
     ]
 
-    const violations = checkForbiddenPrivateStoreBoundaries(synthetic)
-    const storeViolations = violations.filter((v) => v.rule === "forbidden-private-store-access")
+    const storeViolations = checkForbiddenPrivateStoreBoundaries(synthetic).filter(
+      (v) => v.rule === "forbidden-private-store-access",
+    )
     expect(storeViolations.map((v) => v.file)).toEqual([
-      "src/daemon/adapters/bad-claude.ts",
-      "src/daemon/adapters/bad-cursor.ts",
-      "src/daemon/adapters/bad-codex.ts",
-      "src/daemon/adapters/bad-t3-secrets.ts",
-      "src/daemon/adapters/bad-t3-secrets.ts",
-      "src/daemon/adapters/bad-split-path.ts",
-      "src/daemon/adapters/bad-split-path.ts",
-      "src/daemon/adapters/bad-split-path.ts",
+      "src/observers/lib/bad-claude.ts",
+      "src/observers/lib/bad-cursor.ts",
+      "src/observers/lib/bad-codex.ts",
+      "src/observers/lib/bad-t3-secrets.ts",
+      "src/observers/lib/bad-t3-secrets.ts",
+      "src/observers/lib/bad-split-path.ts",
+      "src/observers/lib/bad-split-path.ts",
+      "src/observers/lib/bad-split-path.ts",
     ])
-    const roViolations = violations.filter((v) => v.rule === "t3code-readonly-sqlite-required")
-    expect(roViolations).toHaveLength(3)
-    expect(roViolations.every((v) => v.file === "src/daemon/adapters/t3code.ts")).toBe(true)
+
+    const roViolations = checkObserverReadonlySqliteBoundaries(synthetic).filter(
+      (v) => v.rule === "observer-readonly-sqlite-required",
+    )
+    expect(roViolations.map((v) => `${v.file}:${v.line}`)).toEqual([
+      "src/observers/lib/bad-sqlite-open.ts:3",
+      "src/observers/lib/bad-sqlite-open.ts:4",
+      "src/observers/lib/bad-sqlite-open.ts:5",
+      "src/observers/lib/bad-sqlite-open.ts:6",
+      "src/observers/lib/bad-sqlite-open.ts:7",
+      "src/observers/lib/bad-sqlite-open.ts:2",
+    ])
   })
 
-  test("CTL5-03: src/daemon/adapters/*.ts stay < 600 LOC with 0 @opencode/* runtime imports, 0 forbidden private store reads across src/, and strictly { readonly: true } SQLite in t3code.ts", () => {
-    const adapterFiles = activeFiles.filter((f) => f.relPath.startsWith("src/daemon/adapters/"))
-    expect(adapterFiles.map((f) => f.relPath).sort()).toEqual([
-      "src/daemon/adapters/acp-generic.ts",
-      "src/daemon/adapters/claude-code.ts",
-      "src/daemon/adapters/codex.ts",
-      "src/daemon/adapters/cursor.ts",
-      "src/daemon/adapters/index.ts",
-      "src/daemon/adapters/t3code.ts",
-    ])
-
-    for (const file of adapterFiles) {
-      expect(countLoc(file.content)).toBeLessThan(600)
-      const refs = extractModuleReferences(file.relPath, file.content)
-      expect(refs.filter((r) => !r.isStatementTypeOnly && r.specifier.startsWith("@opencode/"))).toEqual([])
-    }
-
+  test("Live observers & store hygiene: 0 forbidden private store reads across src/ and universal { readonly: true } + 0 encodeURI across src/observers/**", () => {
     expect(checkForbiddenPrivateStoreBoundaries(activeFiles)).toEqual([])
+    expect(checkObserverReadonlySqliteBoundaries(activeFiles)).toEqual([])
   })
 })
 
 // =============================================================================
-// Epic E3 Wave 1 Structural Gates (REQ-E3-12)
-// Scoped to active E3 modules (^src/(?:core|store|git-intel|cli)/ + ^packages/acp-contract/)
-// during Wave 1 so frozen legacy E2 directories stay untouched until Waves 2-3.
+// Epic E3 Wave 2 Structural Gates (REQ-E3-12)
+// Covers all Wave 2 E3 modules:
+//   core | store | git-intel | observers | daemon | cli | surfaces/opencode | packages/acp-contract
 // =============================================================================
 
 export const E3_WAVE1_MODULE_RE = /^(?:src\/(?:core|store|git-intel|cli)\/|packages\/acp-contract\/)/
+export const E3_WAVE2_MODULE_RE =
+  /^(?:src\/(?:core|store|git-intel|observers|daemon|cli)\/|src\/surfaces\/(?:opencode\.ts|lib\/opencode\/)|packages\/acp-contract\/)/
 
 export const CANONICAL_E3_SCHEMA_OBJECTS = [
   "cochange_edge",
@@ -1397,6 +1133,10 @@ export const CANONICAL_E3_SCHEMA_OBJECTS = [
 
 export function isWave1E3Module(relPath: string): boolean {
   return E3_WAVE1_MODULE_RE.test(normalizePosix(relPath))
+}
+
+export function isWave2E3Module(relPath: string): boolean {
+  return E3_WAVE2_MODULE_RE.test(normalizePosix(relPath))
 }
 
 export function collectActiveE3SourceFiles(repoRoot: string): SourceFileSnapshot[] {
@@ -1733,9 +1473,9 @@ export function checkE3DocConsistency(docs: E3DocInputs): readonly BoundaryViola
   return violations
 }
 
-describe("E31-01 Wave 1 E3 structural gates (RED proof + live checks)", () => {
+describe("E32-04 Wave 2 E3 structural gates (RED proof + live checks)", () => {
   const e3AllFiles = collectActiveE3SourceFiles(REPO_ROOT)
-  const wave1Files = e3AllFiles.filter((f) => isWave1E3Module(f.relPath))
+  const wave2Files = e3AllFiles.filter((f) => isWave2E3Module(f.relPath))
 
   test("Tarjan SCC synthetic negative proof: rejects file-level and directory-level import cycles in active E3 modules", () => {
     const cyclic: SourceFileSnapshot[] = [
@@ -1841,11 +1581,18 @@ describe("E31-01 Wave 1 E3 structural gates (RED proof + live checks)", () => {
     expect(badViolations.some((v) => v.file.includes("ADR-008") && v.detail.includes(":42"))).toBe(true)
   })
 
-  test("Live Wave 1 E3 gate: zero import cycles, zero bare empty catch {}, zero Steward credential leaks, and GLOSSARY/schema docs consistent", () => {
-    expect(wave1Files.some((f) => f.relPath === "packages/acp-contract/steward-kv.ts")).toBe(true)
-    expect(checkE3ImportCycles(wave1Files)).toEqual([])
-    expect(checkE3EmptyCatchBlocks(wave1Files)).toEqual([])
+  test("Live Wave 2 E3 gate: zero import cycles, zero bare empty catch {}, zero Steward credential leaks, and GLOSSARY/schema docs consistent", () => {
+    expect(wave2Files.some((f) => f.relPath === "packages/acp-contract/steward-kv.ts")).toBe(true)
+    expect(wave2Files.some((f) => f.relPath === "src/observers/index.ts")).toBe(true)
+    expect(wave2Files.some((f) => f.relPath === "src/daemon/index.ts")).toBe(true)
+    expect(wave2Files.some((f) => f.relPath === "src/surfaces/opencode.ts")).toBe(true)
+    expect(checkE3ImportCycles(wave2Files)).toEqual([])
+    expect(checkE3EmptyCatchBlocks(wave2Files)).toEqual([])
+    expect(checkObserverReadonlySqliteBoundaries(wave2Files)).toEqual([])
     expect(checkStewardCredentialBoundaries(e3AllFiles)).toEqual([])
+
+    const gitIntelLibs = wave2Files.filter((f) => f.relPath.startsWith("src/git-intel/lib/"))
+    expect(gitIntelLibs.every((f) => countLoc(f.content) < 400)).toBe(true)
 
     const storeDdlPath = path.join(REPO_ROOT, "src/store/lib/ddl.ts")
     const docViolations = checkE3DocConsistency({

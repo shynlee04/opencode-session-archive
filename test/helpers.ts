@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite"
 import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { encodeUtf16BeHex } from "../src/spine/source.ts"
+import { encodeUtf16BeHex } from "../packages/acp-contract/index.ts"
 
 // Verbatim host DDL from OpenCode v2.4.4 (`opencode.db` `sqlite_master`).
 // Includes 37-column `session_v2`, `session_part`, `session_message`, `project`, `kv`,

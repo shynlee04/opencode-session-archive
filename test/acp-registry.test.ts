@@ -42,8 +42,6 @@ import {
   UnpinnedArtifactConsentError,
   verifyArchiveSha256FailClosed,
   verifyArtifactIntegrity,
-} from "../src/registry/acp-registry.ts"
-import {
   antigravityDialect,
   createDialectRouter,
   devinDialect,
@@ -51,7 +49,7 @@ import {
   resolveWireDialect,
   selectDialectIdForHarness,
   standardDialect,
-} from "../src/registry/dialect-router.ts"
+} from "../src/observers/index.ts"
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..")
 
@@ -1347,7 +1345,7 @@ describe("CTL2-01 Cycle 4: Dialect router security invariant & vendor dialect is
     expect(agyExitOnlyResult[0]!.kind === "tool_result" ? agyExitOnlyResult[0]!.output : "unexpected").toBeUndefined()
   })
 
-  test("enforces fail-closed malformed sha256, non-object quarantine.json, auth_required status, and zero @opencode/* runtime imports in src/registry", () => {
+  test("enforces fail-closed malformed sha256, non-object quarantine.json, auth_required status, and zero @opencode/* runtime imports in src/observers", () => {
     expect(() =>
       verifyArchiveSha256FailClosed(
         parseRegistryHarnessId("antigravity-acp"),
@@ -1489,9 +1487,11 @@ describe("CTL2-01 Cycle 4: Dialect router security invariant & vendor dialect is
       rmSync(tempBinDir, { recursive: true, force: true })
     }
 
-    // Verify Rule 3 directly on src/registry/** (zero @opencode/* runtime imports)
-    const registryDir = path.join(REPO_ROOT, "src", "registry")
-    const opencodeSpecs = collectExternalSpecifiers(registryDir).filter((spec) => spec.includes("@opencode/"))
-    expect(opencodeSpecs).toEqual([])
+    // Verify Rule 3 directly on src/observers/** (zero @opencode/* runtime imports)
+    const observersSpecs = [
+      ...collectExternalSpecifiers(path.join(REPO_ROOT, "src", "observers")),
+      ...collectExternalSpecifiers(path.join(REPO_ROOT, "src", "observers", "lib")),
+    ].filter((spec) => spec.includes("@opencode/"))
+    expect(observersSpecs).toEqual([])
   })
 })
