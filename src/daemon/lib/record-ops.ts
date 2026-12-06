@@ -1,0 +1,569 @@
+import type { Database } from "bun:sqlite"
+import { existsSync, lstatSync, readFileSync } from "node:fs"
+import path from "node:path"
+import {
+  ValidationError,
+  estimateTokens,
+  mintDecisionId,
+  mintEpochId,
+  mintPatternId,
+  mintReceiptId,
+  mintRetroId,
+  mintRunId,
+  normalizeErrorSignature,
+  normalizeRepoPath,
+  validateLearnedPatternChain,
+  type CompactionEpochKind,
+  type LearnedPatternCategory,
+  type ReceiptOutcome,
+  type RetrospectiveNoteScope,
+  type VerificationReceiptRecord,
+} from "../../core/index.ts"
+import { sha256Hex } from "../../core/crypto.ts"
+import {
+  computeCoveredPathsSha256,
+  computeDirtyTreeDigest,
+  inspectRepositoryGitIdentity,
+  runStageADeterministicScan,
+} from "../../git-intel/index.ts"
+import {
+  runImmediate,
+  upsertCompactionEpoch,
+  upsertExecutionRun,
+  upsertLearnedPattern,
+  upsertRetrospectiveNote,
+  upsertVerificationReceipt,
+} from "../../store/index.ts"
+import {
+  invalidateStaleReceiptsInTx,
+  refreshProjectViewsFromDb,
+  type DaemonPoller,
+} from "./poller.ts"
+import type { SseBroker } from "./sse.ts"
+
+export const RECORD_TOKEN_CEILING = 300
+const UNBORN_SHA = "0".repeat(40)
+
+const VALID_RECORD_KINDS = new Set(["checkpoint", "decision", "pattern", "receipt", "retro"])
+const VALID_EPOCH_KINDS = new Set<CompactionEpochKind>(["auto", "manual", "checkpoint", "handoff"])
+const VALID_SCOPES = new Set<RetrospectiveNoteScope>(["project", "module", "harness"])
+const VALID_PATTERN_CATS = new Set<LearnedPatternCategory>(["pitfall", "build", "test", "contract", "tool_quirk"])
+const VALID_OUTCOMES = new Set<ReceiptOutcome>(["pass", "fail", "timeout", "cancelled"])
+
+export interface McpToolContext {
+  readonly db: Database
+  readonly homeDir: string
+  readonly version: string
+  readonly sse: SseBroker
+  readonly poller: DaemonPoller
+  readonly runSerialWrite: <T>(fn: () => T | Promise<T>) => Promise<T>
+}
+
+export function clampBudget(requested: unknown, ceiling: number, floor = 64): number {
+  if (requested === undefined || requested === null) return ceiling
+  if (typeof requested !== "number" || !Number.isFinite(requested)) {
+    throw new ValidationError("max_tokens must be a finite number", "max_tokens")
+  }
+  return Math.max(floor, Math.min(ceiling, Math.trunc(requested)))
+}
+
+export function serializeBoundedPayload<T extends Record<string, unknown>>(
+  payload: T,
+  maxTokens: number,
+  shrinkSteps: ReadonlyArray<() => boolean>,
+): T & { truncated: boolean; token_estimate: number } {
+  let truncated = false
+  const renderObj = (est: number, isTrunc: boolean) => ({
+    ...payload,
+    truncated: isTrunc,
+    token_estimate: est,
+  })
+
+  let candidateStr = JSON.stringify(renderObj(maxTokens, false))
+  while (estimateTokens(candidateStr) > maxTokens) {
+    let shrank = false
+    for (const step of shrinkSteps) {
+      if (step()) {
+        shrank = true
+        truncated = true
+        break
+      }
+    }
+    if (!shrank) break
+    candidateStr = JSON.stringify(renderObj(estimateTokens(candidateStr), truncated))
+  }
+
+  let est = estimateTokens(candidateStr)
+  let out = renderObj(est, truncated)
+  for (let i = 0; i < 2; i += 1) {
+    const nextEst = estimateTokens(JSON.stringify(out))
+    if (nextEst === est) break
+    est = nextEst
+    out = renderObj(est, truncated)
+  }
+
+  if (estimateTokens(JSON.stringify(out)) > maxTokens) {
+    truncated = true
+    const minimal: Record<string, unknown> = {
+      ok: payload.ok ?? true,
+      ...(payload.bootstrapped !== undefined ? { bootstrapped: payload.bootstrapped } : {}),
+      ...(payload.project_id !== undefined ? { project_id: payload.project_id } : {}),
+      ...(payload.id !== undefined ? { id: payload.id } : {}),
+      truncated: true,
+      token_estimate: 0,
+    }
+    const minEst = estimateTokens(JSON.stringify(minimal))
+    out = { ...minimal, token_estimate: minEst } as unknown as T & { truncated: boolean; token_estimate: number }
+  }
+
+  return out
+}
+
+export function listTrackedSet(repoRoot: string): Set<string> {
+  const proc = Bun.spawnSync(["git", "ls-files", "-z"], { cwd: repoRoot, stdout: "pipe", stderr: "pipe" })
+  if (proc.exitCode !== 0) return new Set()
+  return new Set(proc.stdout.toString("utf8").split("\0").map((s) => normalizeRepoPath(s)).filter(Boolean))
+}
+
+export function assertRepoPathValid(
+  repoRoot: string,
+  trackedSet: ReadonlySet<string>,
+  rawPath: string,
+  field: string,
+): string {
+  const norm = normalizeRepoPath(rawPath, repoRoot)
+  if (!norm || norm.includes("..")) {
+    throw new ValidationError(`Invalid or escaping repository path "${rawPath}"`, field)
+  }
+  if (norm === "." || trackedSet.has(norm) || existsSync(path.join(repoRoot, norm))) {
+    return norm
+  }
+  throw new ValidationError(`Referenced repository path does not exist: "${rawPath}"`, field)
+}
+
+export function assertGitCommitValid(repoRoot: string, rawSha: string, field: string): string {
+  const sha = rawSha.trim().toLowerCase()
+  if (!/^[0-9a-f]{7,40}$/.test(sha)) {
+    throw new ValidationError(`Invalid commit SHA "${rawSha}"`, field)
+  }
+  const proc = Bun.spawnSync(["git", "cat-file", "-t", sha], { cwd: repoRoot, stdout: "pipe", stderr: "pipe" })
+  if (proc.exitCode !== 0 || proc.stdout.toString("utf8").trim() !== "commit") {
+    throw new ValidationError(`Unknown Git commit SHA "${rawSha}"`, field)
+  }
+  const rev = Bun.spawnSync(["git", "rev-parse", sha], { cwd: repoRoot, stdout: "pipe", stderr: "pipe" })
+  return rev.exitCode === 0 ? rev.stdout.toString("utf8").trim().toLowerCase() : sha
+}
+
+export function collectDiffStatsForPattern(
+  repoRoot: string,
+  fromHead: string,
+  toHead: string,
+  dirtyFiles: ReadonlyArray<{ readonly relPath: string; readonly kind: string }>,
+): { readonly files: string[]; readonly loc: number } {
+  const fileSet = new Set<string>()
+  let totalLoc = 0
+  const addNumstat = (raw: string) => {
+    for (const line of raw.split(/\r?\n/)) {
+      const m = /^(\d+|-)\t(\d+|-)\t(.+)$/.exec(line.trim())
+      if (!m) continue
+      const adds = m[1] === "-" ? 0 : Number.parseInt(m[1]!, 10)
+      const dels = m[2] === "-" ? 0 : Number.parseInt(m[2]!, 10)
+      const rel = normalizeRepoPath(m[3]!)
+      if (rel) {
+        fileSet.add(rel)
+        totalLoc += adds + dels
+      }
+    }
+  }
+  if (fromHead && toHead && fromHead !== UNBORN_SHA && toHead !== UNBORN_SHA && fromHead !== toHead) {
+    const diff = Bun.spawnSync(["git", "diff", "--numstat", fromHead, toHead], { cwd: repoRoot, stdout: "pipe", stderr: "pipe" })
+    if (diff.exitCode === 0) addNumstat(diff.stdout.toString("utf8"))
+  }
+  if (toHead && toHead !== UNBORN_SHA) {
+    const wtDiff = Bun.spawnSync(["git", "diff", "--numstat", "HEAD"], { cwd: repoRoot, stdout: "pipe", stderr: "pipe" })
+    if (wtDiff.exitCode === 0) addNumstat(wtDiff.stdout.toString("utf8"))
+  }
+  for (const df of dirtyFiles) {
+    if (fileSet.has(df.relPath)) continue
+    fileSet.add(df.relPath)
+    if (df.kind === "file") {
+      try {
+        const abs = path.join(repoRoot, df.relPath)
+        const st = lstatSync(abs)
+        if (st.isFile() && st.size <= 512_000) {
+          totalLoc += readFileSync(abs, "utf8").split(/\r?\n/).length
+        }
+      } catch {
+        // intentional: unreadable dirty file contributes 0 LOC
+      }
+    }
+  }
+  return { files: [...fileSet].sort(), loc: totalLoc }
+}
+
+export function inferPatternCategoryFromCommand(command: string): LearnedPatternCategory {
+  const lower = command.toLowerCase()
+  if (/\b(?:test|vitest|jest|pytest|mocha)\b/.test(lower)) return "test"
+  if (/\b(?:build|tsc|typecheck|compile|cargo\s+build|go\s+build)\b/.test(lower)) return "build"
+  return "pitfall"
+}
+
+export function synthesizePatternFromChainInTx(
+  db: Database,
+  params: {
+    readonly canonicalRoot: string
+    readonly projectId: string
+    readonly branch: string
+    readonly command: string
+    readonly prevSameCmd: VerificationReceiptRecord | null
+    readonly newReceipt: VerificationReceiptRecord
+    readonly dirtyFiles: ReadonlyArray<{ readonly relPath: string; readonly kind: string }>
+  },
+): string | null {
+  const { prevSameCmd, newReceipt } = params
+  if (
+    newReceipt.outcome !== "pass" ||
+    !prevSameCmd ||
+    (prevSameCmd.exit_code === 0 && prevSameCmd.outcome !== "fail")
+  ) {
+    return null
+  }
+  const diff = collectDiffStatsForPattern(
+    params.canonicalRoot,
+    prevSameCmd.git_head_sha,
+    newReceipt.git_head_sha,
+    params.dirtyFiles,
+  )
+  const validation = validateLearnedPatternChain({
+    failingReceipt: prevSameCmd,
+    passingReceipt: newReceipt,
+    rawErrorOutput: prevSameCmd.output_excerpt || prevSameCmd.error_sig_normalized || "",
+    changedFiles: diff.files,
+    changedLoc: diff.loc,
+    repairDiffSummary: `${diff.files.length} file(s), ${diff.loc} LOC changed`,
+    failingBranch: params.branch,
+    passingBranch: params.branch,
+  })
+  if (!validation.valid) return null
+
+  const category = inferPatternCategoryFromCommand(params.command)
+  const patternId = mintPatternId(
+    category,
+    sha256Hex(`${params.projectId}:${validation.signature.errorSignatureHash}:${params.command}`).slice(0, 10),
+  )
+  upsertLearnedPattern(db, {
+    pattern_id: patternId,
+    project_id: params.projectId,
+    module_id: null,
+    category,
+    trigger_glob: diff.files.length === 1 ? diff.files[0]! : "**/*",
+    normalized_sig: validation.signature.normalizedSignature,
+    symptom: validation.signature.symptomSummary,
+    root_cause: `Resolved failure on ${params.command} (${validation.signature.errorClass})`,
+    failing_receipt_id: prevSameCmd.receipt_id,
+    repair_diff_summary: validation.repairDiffSummary,
+    repair_commit_sha: newReceipt.git_head_sha !== UNBORN_SHA ? newReceipt.git_head_sha : null,
+    passing_receipt_id: newReceipt.receipt_id,
+    fix_rule: `Check ${diff.files.slice(0, 3).join(", ")} and re-run "${params.command}"`,
+    occurrences: 1,
+    last_seen_at: newReceipt.executed_at,
+  })
+  return patternId
+}
+
+export async function executeRecordTool(
+  ctx: McpToolContext,
+  args: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const repo = typeof args.repo === "string" ? args.repo.trim() : ""
+  if (!repo) throw new ValidationError("hivemind_record requires non-empty repo path", "repo")
+  const kind = typeof args.kind === "string" ? args.kind.trim() : ""
+  if (!VALID_RECORD_KINDS.has(kind)) {
+    throw new ValidationError(`Invalid record kind "${kind}"`, "kind")
+  }
+  const rawPayload = args.payload
+  if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
+    throw new ValidationError("hivemind_record payload must be an object", "payload")
+  }
+  const payload = rawPayload as Record<string, unknown>
+  const workUnitId = typeof args.work_unit_id === "string" && args.work_unit_id.trim() ? args.work_unit_id.trim() : undefined
+  const runIdArg = typeof args.run_id === "string" && args.run_id.trim() ? args.run_id.trim() : undefined
+  const payloadRunId =
+    kind === "checkpoint" && typeof payload.run_id === "string" && payload.run_id.trim()
+      ? payload.run_id.trim()
+      : undefined
+  const effectiveRunId = runIdArg ?? payloadRunId
+  const explicitPortable = args.portable === true
+
+  const identity = inspectRepositoryGitIdentity(repo)
+  const trackedSet = listTrackedSet(identity.canonicalRoot)
+  const liveHead = identity.headSha ?? UNBORN_SHA
+  const now = Date.now()
+  const digestForReceipt = kind === "receipt" ? await computeDirtyTreeDigest(identity.canonicalRoot) : null
+
+  const result = await ctx.runSerialWrite(() => {
+    const existingProj = ctx.db
+      .query("SELECT project_id FROM project WHERE project_id = ?")
+      .get(identity.projectId) as { project_id?: string } | null
+    if (!existingProj?.project_id) {
+      runStageADeterministicScan({ repoRoot: identity.canonicalRoot, db: ctx.db, computeAsyncPatchIds: false })
+      ctx.poller.ensureWatched(identity.canonicalRoot)
+    }
+
+    if (workUnitId && !ctx.db.query("SELECT work_unit_id FROM work_unit WHERE work_unit_id = ?").get(workUnitId)) {
+      throw new ValidationError(`Unknown work_unit_id "${workUnitId}"`, "work_unit_id")
+    }
+    if (effectiveRunId && !ctx.db.query("SELECT run_id FROM execution_run WHERE run_id = ?").get(effectiveRunId)) {
+      throw new ValidationError(`Unknown run_id "${effectiveRunId}"`, "run_id")
+    }
+
+    let mintedId = ""
+    let staleInvalidated = 0
+    let synthesizedPatternId: string | null = null
+
+    runImmediate(ctx.db, () => {
+      if (kind === "decision" || kind === "retro") {
+        const summary = String(payload.summary ?? "").trim()
+        if (!summary) throw new ValidationError(`${kind} record requires non-empty summary`, "summary")
+        const rawTarget = String(payload.target_ref ?? ".").trim() || "."
+        const targetRef = rawTarget === "." ? "." : assertRepoPathValid(identity.canonicalRoot, trackedSet, rawTarget, "target_ref")
+        const rawEvidence = String(payload.evidence_ref ?? "").trim()
+        const evidenceRef = rawEvidence
+          ? /^[0-9a-f]{7,40}$/i.test(rawEvidence)
+            ? assertGitCommitValid(identity.canonicalRoot, rawEvidence, "evidence_ref")
+            : assertRepoPathValid(identity.canonicalRoot, trackedSet, rawEvidence, "evidence_ref")
+          : ""
+        const scope = String(payload.scope ?? "project") as RetrospectiveNoteScope
+        if (!VALID_SCOPES.has(scope)) throw new ValidationError(`Invalid scope "${scope}"`, "scope")
+        const category = String(payload.category ?? (kind === "decision" ? "architecture" : "learning")).trim() || "architecture"
+        const hash12 = sha256Hex(`${identity.projectId}:${kind}:${targetRef}:${summary}`).slice(0, 12)
+        mintedId = kind === "decision" ? mintDecisionId(hash12) : mintRetroId(hash12)
+        upsertRetrospectiveNote(ctx.db, {
+          retro_id: mintedId,
+          project_id: identity.projectId,
+          kind: kind === "decision" ? "decision" : "retrospective",
+          scope,
+          target_ref: targetRef,
+          category,
+          summary,
+          evidence_ref: evidenceRef,
+          status: "active",
+          updated_at: now,
+        })
+      } else if (kind === "checkpoint") {
+        const summaryMd = String(payload.summary_md ?? payload.summary ?? "").trim()
+        if (!summaryMd) throw new ValidationError("checkpoint record requires summary_md or summary", "summary_md")
+        const touchedRaw = Array.isArray(payload.touched_paths) ? payload.touched_paths.map(String) : []
+        const touchedPaths = touchedRaw.map((p, idx) =>
+          assertRepoPathValid(identity.canonicalRoot, trackedSet, p, `touched_paths[${idx}]`),
+        )
+        const epKind = String(payload.kind ?? "checkpoint") as CompactionEpochKind
+        if (!VALID_EPOCH_KINDS.has(epKind)) throw new ValidationError(`Invalid checkpoint kind "${epKind}"`, "kind")
+        const gitHeadSha =
+          typeof payload.git_head_sha === "string" && payload.git_head_sha.trim()
+            ? assertGitCommitValid(identity.canonicalRoot, payload.git_head_sha, "git_head_sha")
+            : liveHead
+
+        let runId = effectiveRunId
+        if (!runId) {
+          const latestRun = ctx.db
+            .query("SELECT run_id FROM execution_run WHERE project_id = ? ORDER BY last_active_at DESC LIMIT 1")
+            .get(identity.projectId) as { run_id?: string } | null
+          if (latestRun?.run_id) {
+            runId = latestRun.run_id
+          } else {
+            runId = mintRunId("mcp", sha256Hex(`${identity.projectId}:mcp:${now}`).slice(0, 12))
+            upsertExecutionRun(ctx.db, {
+              run_id: runId,
+              project_id: identity.projectId,
+              work_unit_id: workUnitId ?? null,
+              root_run_id: runId,
+              parent_run_id: null,
+              supersedes_run_id: null,
+              depth: 0,
+              harness: "mcp",
+              driver: "hivemind-daemon",
+              mode: "headless",
+              role: "lead",
+              model_ref: null,
+              worktree_id: null,
+              title: "MCP checkpoint run",
+              status: "running",
+              native_uri: `mcp://${identity.projectId}/${runId}`,
+              start_head_sha: gitHeadSha,
+              last_head_sha: gitHeadSha,
+              step_count: 1,
+              tok_in: 0,
+              tok_cache_read: 0,
+              tok_out: 0,
+              started_at: now,
+              last_active_at: now,
+            })
+          }
+        }
+        const maxSeq = (
+          ctx.db.query("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM compaction_epoch WHERE run_id = ?").get(runId) as {
+            max_seq?: number
+          } | null
+        )?.max_seq ?? 0
+        const nextSeq = Number(maxSeq) + 1
+        mintedId = mintEpochId(runId, nextSeq)
+        upsertCompactionEpoch(ctx.db, {
+          epoch_id: mintedId,
+          run_id: runId,
+          project_id: identity.projectId,
+          seq: nextSeq,
+          kind: epKind,
+          git_head_sha: gitHeadSha,
+          worktree_tree_sha: typeof payload.worktree_tree_sha === "string" ? payload.worktree_tree_sha : gitHeadSha,
+          summary_md: summaryMd,
+          touched_paths_json: JSON.stringify(touchedPaths),
+          decisions_json: JSON.stringify(Array.isArray(payload.decisions) ? payload.decisions.map(String) : []),
+          open_blockers_json: JSON.stringify(Array.isArray(payload.open_blockers) ? payload.open_blockers.map(String) : []),
+          raw_source_ref: typeof payload.raw_source_ref === "string" ? payload.raw_source_ref : null,
+          created_at: now,
+        })
+      } else if (kind === "pattern") {
+        const category = String(payload.category ?? "pitfall") as LearnedPatternCategory
+        if (!VALID_PATTERN_CATS.has(category)) throw new ValidationError(`Invalid pattern category "${category}"`, "category")
+        const symptom = String(payload.symptom ?? "").trim()
+        const rootCause = String(payload.root_cause ?? "").trim()
+        const fixRule = String(payload.fix_rule ?? "").trim()
+        if (!symptom || !rootCause || !fixRule) {
+          throw new ValidationError("pattern record requires symptom, root_cause, and fix_rule", "payload")
+        }
+        const repairSha =
+          typeof payload.repair_commit_sha === "string" && payload.repair_commit_sha.trim()
+            ? assertGitCommitValid(identity.canonicalRoot, payload.repair_commit_sha, "repair_commit_sha")
+            : null
+        const sig = String(payload.normalized_sig ?? normalizeErrorSignature(symptom).normalizedSignature)
+        mintedId = mintPatternId(category, sha256Hex(`${identity.projectId}:${category}:${sig}:${fixRule}`).slice(0, 10))
+        upsertLearnedPattern(ctx.db, {
+          pattern_id: mintedId,
+          project_id: identity.projectId,
+          module_id: typeof payload.module_id === "string" ? payload.module_id : null,
+          category,
+          trigger_glob: String(payload.trigger_glob ?? "**/*"),
+          normalized_sig: sig,
+          symptom,
+          root_cause: rootCause,
+          failing_receipt_id: typeof payload.failing_receipt_id === "string" ? payload.failing_receipt_id : null,
+          repair_diff_summary: String(payload.repair_diff_summary ?? ""),
+          repair_commit_sha: repairSha,
+          passing_receipt_id: typeof payload.passing_receipt_id === "string" ? payload.passing_receipt_id : null,
+          fix_rule: fixRule,
+          occurrences: typeof payload.occurrences === "number" ? Math.max(1, Math.trunc(payload.occurrences)) : 1,
+          last_seen_at: now,
+        })
+      } else if (kind === "receipt") {
+        const command = String(payload.command ?? "").trim()
+        if (!command) throw new ValidationError("receipt record requires command", "command")
+        const exitCode = typeof payload.exit_code === "number" ? Math.trunc(payload.exit_code) : 0
+        const outcome = String(payload.outcome ?? (exitCode === 0 ? "pass" : "fail")) as ReceiptOutcome
+        if (!VALID_OUTCOMES.has(outcome)) throw new ValidationError(`Invalid receipt outcome "${outcome}"`, "outcome")
+        const gitHeadSha =
+          typeof payload.git_head_sha === "string" && payload.git_head_sha.trim()
+            ? assertGitCommitValid(identity.canonicalRoot, payload.git_head_sha, "git_head_sha")
+            : (digestForReceipt?.headSha ?? liveHead)
+        const coveredRaw = Array.isArray(payload.covered_paths) ? payload.covered_paths.map(String) : []
+        const validatedCovered = coveredRaw.map((p, idx) =>
+          assertRepoPathValid(identity.canonicalRoot, trackedSet, p, `covered_paths[${idx}]`),
+        )
+        const coveredSha = computeCoveredPathsSha256(identity.canonicalRoot, validatedCovered)
+        const dirtyDigest =
+          typeof payload.dirty_tree_digest === "string" && payload.dirty_tree_digest.trim()
+            ? payload.dirty_tree_digest.trim()
+            : digestForReceipt!.dirtyTreeDigest
+        const outputExcerpt = String(payload.output_excerpt ?? "").slice(0, 800)
+        const errorSig =
+          outcome === "pass"
+            ? null
+            : String(payload.error_sig_normalized ?? normalizeErrorSignature(outputExcerpt || command).normalizedSignature)
+
+        const prevSameCmd = ctx.db
+          .query("SELECT * FROM verification_receipt WHERE project_id = ? AND command = ? ORDER BY executed_at DESC LIMIT 1")
+          .get(identity.projectId, command) as VerificationReceiptRecord | null
+
+        staleInvalidated = invalidateStaleReceiptsInTx(
+          ctx.db,
+          identity.canonicalRoot,
+          identity.projectId,
+          gitHeadSha,
+          dirtyDigest,
+          command,
+        )
+
+        mintedId = mintReceiptId(sha256Hex(`${identity.projectId}:${command}:${gitHeadSha}:${dirtyDigest}:${now}`).slice(0, 12))
+        const newReceipt: VerificationReceiptRecord = {
+          receipt_id: mintedId,
+          project_id: identity.projectId,
+          work_unit_id: workUnitId ?? null,
+          run_id: runIdArg ?? null,
+          module_id: typeof payload.module_id === "string" ? payload.module_id : null,
+          command,
+          exit_code: exitCode,
+          outcome,
+          git_head_sha: gitHeadSha,
+          dirty_tree_digest: dirtyDigest,
+          covered_paths_sha256_json: JSON.stringify(coveredSha),
+          duration_ms: typeof payload.duration_ms === "number" ? Math.max(0, Math.trunc(payload.duration_ms)) : 0,
+          error_sig_normalized: errorSig,
+          output_excerpt: outputExcerpt,
+          origin: payload.origin === "hook" || payload.origin === "ci" ? payload.origin : "cli",
+          executed_at: now,
+          is_stale: 0,
+        }
+        upsertVerificationReceipt(ctx.db, newReceipt)
+        synthesizedPatternId = synthesizePatternFromChainInTx(ctx.db, {
+          canonicalRoot: identity.canonicalRoot,
+          projectId: identity.projectId,
+          branch: identity.defaultBranch,
+          command,
+          prevSameCmd,
+          newReceipt,
+          dirtyFiles: digestForReceipt?.dirtyFiles ?? [],
+        })
+      }
+
+      if (kind !== "receipt") {
+        staleInvalidated = invalidateStaleReceiptsInTx(
+          ctx.db,
+          identity.canonicalRoot,
+          identity.projectId,
+          liveHead,
+        )
+      }
+    })
+
+    const views = refreshProjectViewsFromDb(ctx.db, ctx.homeDir, identity.projectId, identity.canonicalRoot, explicitPortable)
+    return {
+      mintedId,
+      staleInvalidated,
+      synthesizedPatternId,
+      portableSynced: views.portableExported,
+      viewsUpdated: views.viewsWritten.length,
+    }
+  })
+
+  ctx.sse.publish("hubUpdated", {
+    projectId: identity.projectId,
+    kind: "record",
+    recordKind: kind,
+    id: result.mintedId,
+  })
+
+  return serializeBoundedPayload(
+    {
+      ok: true,
+      kind,
+      id: result.mintedId,
+      project_id: identity.projectId,
+      portable_synced: result.portableSynced,
+      views_updated: result.viewsUpdated,
+      ...(result.staleInvalidated > 0 ? { stale_invalidated: result.staleInvalidated } : {}),
+      ...(result.synthesizedPatternId ? { synthesized_pattern_id: result.synthesizedPatternId } : {}),
+    },
+    RECORD_TOKEN_CEILING,
+    [],
+  )
+}

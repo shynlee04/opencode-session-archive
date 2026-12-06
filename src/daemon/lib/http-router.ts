@@ -1,0 +1,136 @@
+import { NotAGitRepoError, ValidationError } from "../../core/index.ts"
+import { ForbiddenPrivateStoreError } from "../../observers/index.ts"
+import { queryGraphInspect } from "../../store/readonly.ts"
+import { authorizeDaemonRequest, jsonResponse } from "./auth.ts"
+import { handlePostHook } from "./hook-routes.ts"
+import { executeOrientTool, handleMcpHttpRequest } from "./mcp-server.ts"
+import {
+  PayloadTooLargeError,
+  buildProjectsSummary,
+  handleGetHub,
+  handlePostAutoSplit,
+  handlePostHandoff,
+  handlePostInit,
+  handlePostRun,
+  inspectSetupReadiness,
+  readBoundedBodyText,
+  resolveProjectByIdOrThrow,
+  type DaemonRouterContext,
+} from "./project-routes.ts"
+
+export type { DaemonRouterContext }
+
+export async function routeDaemonHttpRequest(
+  req: Request,
+  ctx: DaemonRouterContext,
+): Promise<Response> {
+  const url = new URL(req.url)
+  const pathname = url.pathname
+
+  try {
+    if (req.method === "GET" && pathname === "/health") {
+      const auth = authorizeDaemonRequest(req, ctx.token, { requireBearer: false })
+      if (!auth.ok) {
+        return jsonResponse(auth.status, { ok: false, error: { code: auth.code, message: auth.message } })
+      }
+      const projects = Number(
+        (ctx.db.query("SELECT COUNT(*) AS cnt FROM project").get() as { cnt?: number } | null)?.cnt ?? 0,
+      )
+      return jsonResponse(200, {
+        ok: true,
+        pid: process.pid,
+        version: ctx.version,
+        projects,
+        uptime_ms: Math.max(0, Date.now() - ctx.startedAt),
+      })
+    }
+
+    const auth = authorizeDaemonRequest(req, ctx.token, { requireBearer: true })
+    if (!auth.ok) {
+      return jsonResponse(auth.status, { ok: false, error: { code: auth.code, message: auth.message } })
+    }
+
+    if (req.method === "POST" && pathname === "/mcp") {
+      const rawBody = await readBoundedBodyText(req)
+      return await handleMcpHttpRequest(rawBody, ctx)
+    }
+
+    if (req.method === "GET" && pathname === "/events") {
+      ctx.setRequestTimeout?.(req, 0)
+      return ctx.sse.subscribe(req.signal)
+    }
+
+    if (req.method === "GET" && pathname === "/api/setup") {
+      return jsonResponse(200, inspectSetupReadiness(ctx.db, ctx))
+    }
+
+    if (req.method === "GET" && pathname === "/api/projects") {
+      return jsonResponse(200, { ok: true, projects: buildProjectsSummary(ctx.db) })
+    }
+
+    const projectActionMatch = /^\/api\/projects\/([^/]+)\/(hub|graph|orient|init|run|handoff|autosplit)$/.exec(pathname)
+    if (projectActionMatch) {
+      const projectId = decodeURIComponent(projectActionMatch[1]!)
+      const action = projectActionMatch[2]!
+      if (req.method === "GET" && action === "hub") return await handleGetHub(ctx, projectId)
+      if (req.method === "GET" && action === "graph") {
+        const project = resolveProjectByIdOrThrow(ctx.db, projectId)
+        const depth: 1 | 2 = url.searchParams.get("depth") === "2" ? 2 : 1
+        const kindsParam = url.searchParams.get("kinds")
+        const limitParam = url.searchParams.get("limit")
+        const parsedLimit = limitParam ? Number.parseInt(limitParam, 10) : 50
+        return jsonResponse(
+          200,
+          queryGraphInspect(ctx.db, {
+            projectId: project.project_id,
+            nodeId: url.searchParams.get("node_id") ?? undefined,
+            query: url.searchParams.get("q") ?? undefined,
+            depth,
+            kinds: kindsParam ? kindsParam.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+            limit: Number.isFinite(parsedLimit) ? parsedLimit : 50,
+          }),
+        )
+      }
+      if (req.method === "GET" && action === "orient") {
+        const project = resolveProjectByIdOrThrow(ctx.db, projectId)
+        const pathsParam = url.searchParams.get("paths")
+        const maxTokParam = url.searchParams.get("max_tokens")
+        const payload = await executeOrientTool(ctx, {
+          repo: project.canonical_root,
+          ...(url.searchParams.get("run_id") ? { run_id: url.searchParams.get("run_id") } : {}),
+          ...(pathsParam ? { paths: pathsParam.split(",").map((s) => s.trim()).filter(Boolean) } : {}),
+          ...(maxTokParam ? { max_tokens: Number.parseInt(maxTokParam, 10) } : {}),
+        })
+        return jsonResponse(200, payload)
+      }
+      if (req.method === "POST" && action === "init") return await handlePostInit(ctx, projectId, req)
+      if (req.method === "POST" && action === "run") return await handlePostRun(ctx, projectId, req)
+      if (req.method === "POST" && action === "handoff") return await handlePostHandoff(ctx, projectId, req)
+      if (req.method === "POST" && action === "autosplit") return await handlePostAutoSplit(ctx, projectId, req)
+    }
+
+    const hookMatch = /^\/hooks\/([^/]+)$/.exec(pathname)
+    if (req.method === "POST" && hookMatch) {
+      return await handlePostHook(ctx, decodeURIComponent(hookMatch[1]!), req, url)
+    }
+
+    return jsonResponse(404, {
+      ok: false,
+      error: { code: "NOT_FOUND", message: `Route not found: ${req.method} ${pathname}` },
+    })
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return jsonResponse(413, { ok: false, error: { code: err.code, message: err.message } })
+    }
+    if (err instanceof ValidationError || err instanceof NotAGitRepoError || err instanceof ForbiddenPrivateStoreError) {
+      return jsonResponse(400, {
+        ok: false,
+        error: { code: err.code, message: err.message },
+      })
+    }
+    return jsonResponse(500, {
+      ok: false,
+      error: { code: "INTERNAL_ERROR", message: err instanceof Error ? err.message : String(err) },
+    })
+  }
+}
