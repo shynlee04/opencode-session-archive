@@ -9,45 +9,54 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: "hivemind_orient",
     description:
-      "Craft cache-safe L0/L1 session warm-up for main sessions (<= 500 tok) or role-scoped subagents (<= 450 tok) with live Git pulse, active workstreams/sessions, pitfalls, and rejections. Auto-bootstraps cold Git repos.",
+      "Get a concise briefing for the current repository or task: live branch and verification status, recent commits, active or related prior sessions, relevant decisions, known pitfalls, and rejected approaches. Automatically indexes unindexed Git repositories.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["repo"],
       properties: {
-        repo: { type: "string", description: "Path inside the target Git repository" },
+        repo: {
+          type: "string",
+          description: "Path or name of the target Git repository (use '.' for the current repository)",
+        },
         mode: {
           type: "string",
           enum: ["main", "subagent"],
-          description: "Warm-up frame mode: 'main' (<= 500 tok) or 'subagent' (<= 450 tok)",
+          description: "Briefing mode: 'main' for a top-level session (<= 500 tokens) or 'subagent' for a focused worker (<= 450 tokens)",
         },
         role: {
           type: "string",
-          description: "Subagent role when mode is 'subagent' (e.g. executor, researcher, reviewer, planner)",
+          description: "Worker role when mode is 'subagent' (for example: executor, researcher, reviewer, planner)",
         },
         prompt_hint: {
           type: "string",
-          description: "Task prompt or query hint used to rank relevant sessions, artifacts, and deliverables",
+          description: "Short description of the current user request or task to rank the most relevant prior sessions and docs",
         },
         scope_paths: {
           type: "array",
           items: { type: "string" },
-          description: "Target repo-relative paths for subagent contract, test, and pitfall scoping",
+          description: "Repository-relative file or directory paths to focus contracts, covering tests, and pitfalls",
         },
         paths: {
           type: "array",
           items: { type: "string" },
-          description: "Optional repo-relative focus paths (alias for scope_paths)",
+          description: "Optional repository-relative focus paths (alias for scope_paths)",
         },
-        run_id: { type: "string", description: "Optional execution run ID for epoch and loop focus" },
-        max_tokens: { type: "number", description: "Optional token cap (max 500 main / 450 subagent)" },
+        run_id: {
+          type: "string",
+          description: "Optional active run ID to narrow session and loop context",
+        },
+        max_tokens: {
+          type: "number",
+          description: "Optional response token cap (maximum 500 for main, 450 for subagent)",
+        },
       },
     },
   },
   {
     name: "hivemind_search",
     description:
-      "Natural-language 4-signal relevance-gated hybrid search (local vector cosine + FTS5 BM25 + graph/tunnel proximity + validity/grounding) across Palace Wings, Rooms, and Halls (<= 800 tok).",
+      "Search past sessions, architectural decisions, specs, commits, code contracts, deliverables, and recorded lessons across one repository or all tracked repositories using plain English or code identifiers (<= 800 tokens).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -55,20 +64,23 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
       properties: {
         query: {
           type: "string",
-          description: "Natural-language or symbol query for hybrid vector, FTS5, and tunnel recall",
+          description: "Plain-English question, error message, or code identifier to search for",
         },
-        repo: { type: "string", description: "Optional path inside a Git repository to scope active Wing" },
+        repo: {
+          type: "string",
+          description: "Optional repository path or name to restrict search to one repo (use '.' for the current repository; omit to search across repos)",
+        },
         repo_path: {
           type: "string",
-          description: "Optional path inside a Git repository to scope active Wing (alias for repo)",
+          description: "Optional repository path to restrict search to one repo (alias for repo)",
         },
         wing_project_id: {
           type: "string",
-          description: "Optional Palace Wing project_id (prj_*) filter",
+          description: "Optional tracked repository ID (prj_*) filter",
         },
         room_id: {
           type: "string",
-          description: "Optional Palace Room (module_id or workstream_id) filter",
+          description: "Optional module ID (mod_*) or workstream ID (ws_*) filter",
         },
         hall: {
           type: "string",
@@ -82,56 +94,85 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
             "commits_trailers",
             "decisions_patterns",
           ],
-          description: "Optional Palace Hall memory class filter",
+          description: "Optional category filter for the type of memory entry to return",
         },
         include_history: {
           type: "boolean",
-          description: "When true, include superseded, invalidated, or contradicted entries (downranked and badged)",
+          description: "When true, also include superseded or invalidated historical entries (badged and downranked)",
         },
-        limit: { type: "number", description: "Maximum number of ranked hits to return (default 10, max 50)" },
-        max_tokens: { type: "number", description: "Optional token cap (max 800)" },
+        limit: {
+          type: "number",
+          description: "Maximum number of results to return (default 10, maximum 50)",
+        },
+        max_tokens: {
+          type: "number",
+          description: "Optional response token cap (maximum 800)",
+        },
       },
     },
   },
   {
     name: "hivemind_traverse",
     description:
-      "Unified deterministic graph and impact traversal across blast radius (mode='impact'), lineage, living artifacts, nested workflow loops, and cross-wing tunnels (<= 800 tok).",
+      "Inspect structured repository dependencies and history: file blast-radius impact (mode='impact'), commit/session lineage, linked specs/tickets, workflow loops, or cross-repository links (<= 800 tokens).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["repo"],
       properties: {
-        repo: { type: "string", description: "Path inside the target Git repository" },
+        repo: {
+          type: "string",
+          description: "Path or name of the target Git repository (use '.' for the current repository)",
+        },
         mode: {
           type: "string",
           enum: ["impact", "lineage", "artifacts", "loops", "tunnels"],
           description:
-            "Traversal mode: 'impact' (co-change, owning modules, tests, receipts, pitfalls), 'lineage', 'artifacts', 'loops', or 'tunnels'",
+            "Inspection mode: 'impact' (owning modules, contracts, callers, co-changed files, covering tests, pitfalls), 'lineage', 'artifacts', 'loops', or 'tunnels' (related links across modules or repos)",
         },
-        node_id: { type: "string", description: "Optional canonical ID to traverse from" },
+        node_id: {
+          type: "string",
+          description: "Optional entity ID (module, artifact, workstream, loop, or run) to traverse from",
+        },
         paths: {
           type: "array",
           items: { type: "string" },
-          description: "Repo-relative paths for blast-radius impact analysis or path scoping",
+          description: "Repository-relative file paths for impact analysis or scoped traversal",
         },
-        query: { type: "string", description: "Optional FTS5 or identifier query" },
-        depth: { type: "number", enum: [1, 2], description: "Traversal hop depth (1 or 2)" },
-        kinds: { type: "array", items: { type: "string" }, description: "Optional entity kind filters" },
-        max_tokens: { type: "number", description: "Optional token cap (max 800)" },
+        query: {
+          type: "string",
+          description: "Optional plain-English or identifier filter to locate starting nodes",
+        },
+        depth: {
+          type: "number",
+          enum: [1, 2],
+          description: "Graph hop depth (1 or 2)",
+        },
+        kinds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional entity kind filters",
+        },
+        max_tokens: {
+          type: "number",
+          description: "Optional response token cap (maximum 800)",
+        },
       },
     },
   },
   {
     name: "hivemind_record",
     description:
-      "Explicit high-trust atomic write for decisions, retros, receipts, learned patterns, checkpoints, workstreams, loop gates, workstream reassignments, and workflow init (<= 300 tok ack).",
+      "Save an explicit architectural decision, retrospective lesson, verification receipt, pitfall pattern, checkpoint, workstream update, loop gate result, workstream reassignment, or workflow setup update (<= 300 tokens).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["repo", "kind", "payload"],
       properties: {
-        repo: { type: "string", description: "Path inside the target Git repository" },
+        repo: {
+          type: "string",
+          description: "Path or name of the target Git repository (use '.' for the current repository)",
+        },
         kind: {
           type: "string",
           enum: [
@@ -146,25 +187,25 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
             "workstream_reassign",
             "workflow_init",
           ],
-          description: "Record type to persist",
+          description: "Type of record to save",
         },
-        workstream_id: { type: "string", description: "Optional existing Workstream ID (ws_*)" },
-        work_unit_id: { type: "string", description: "Optional existing WorkUnit/Workstream ID" },
-        run_id: { type: "string", description: "Optional existing ExecutionRun ID (run_*)" },
-        portable: { type: "boolean", description: "When true, sync scrubbed portable .hivemind/ JSONL views" },
+        workstream_id: { type: "string", description: "Optional existing workstream ID (ws_*)" },
+        work_unit_id: { type: "string", description: "Optional legacy work unit or workstream ID" },
+        run_id: { type: "string", description: "Optional existing run ID (run_*)" },
+        portable: { type: "boolean", description: "When true, export secret-scrubbed team files under .hivemind/" },
         payload: {
           type: "object",
           additionalProperties: true,
           description:
-            "Per-kind payload: " +
+            "Fields by kind: " +
             "decision|retro: { summary, target_ref?, evidence_ref?, scope? ('project'|'module'|'harness'|'loop'), category? }; " +
             "receipt: { command, exit_code?, outcome? ('pass'|'fail'|'timeout'|'cancelled'), git_head_sha?, dirty_tree_digest?, covered_paths?, duration_ms?, error_sig_normalized?, output_excerpt?, origin? ('cli'|'hook'|'ci'), module_id?, run_id? }; " +
             "pattern: { symptom, root_cause, fix_rule, category? ('pitfall'|'build'|'test'|'contract'|'tool_quirk'), trigger_glob?, normalized_sig?, module_id?, failing_receipt_id?, passing_receipt_id?, repair_diff_summary?, repair_commit_sha?, occurrences? }; " +
             "checkpoint: { summary_md|summary, touched_paths?, kind? ('auto'|'manual'|'checkpoint'|'handoff'), git_head_sha?, worktree_tree_sha?, decisions?, open_blockers?, raw_source_ref?, run_id? }; " +
             "workstream|work_unit: { title, slug?, kind?, status?, external_ref?, branch?, base_commit_sha?, latest_commit_sha?, target_modules? }; " +
-            "loop_gate: { workflow_loop_id, gate_status, evidence_ref? }; " +
-            "workstream_reassign: { run_id, to_workstream_id, from_workstream_id? }; " +
-            "workflow_init: { workflow_contract_tier?, target_modules? }",
+            "loop_gate: { workflow_loop_id, gate_status, exit_gate_status?, preflight_gate_status?, evidence_ref? }; " +
+            "workstream_reassign: { run_id, to_workstream_id, from_workstream_id?, workstream_id? }; " +
+            "workflow_init: { workflow_contract_tier?, target_modules?, summary? }",
           properties: {
             summary: { type: "string" },
             summary_md: { type: "string" },
@@ -210,6 +251,10 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
             run_id: { type: "string" },
             workflow_loop_id: { type: "string" },
             gate_status: { type: "string" },
+            exit_gate_status: { type: "string" },
+            preflight_gate_status: { type: "string" },
+            next_recommended_loop_kind: { type: "string" },
+            next_continuation_target: { type: "string" },
             workstream_id: { type: "string" },
             from_workstream_id: { type: "string" },
             to_workstream_id: { type: "string" },

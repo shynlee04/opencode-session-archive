@@ -68,6 +68,45 @@ const EXT_TO_LANG: Readonly<Record<string, string>> = {
   ".cpp": "cpp",
 }
 
+const SOURCE_LOC_EXTS = new Set([
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".rs",
+  ".py",
+  ".pyi",
+  ".go",
+  ".java",
+  ".kt",
+  ".kts",
+  ".sql",
+  ".tf",
+  ".tfvars",
+  ".rb",
+  ".swift",
+  ".php",
+  ".ex",
+  ".exs",
+  ".c",
+  ".h",
+  ".cpp",
+  ".hpp",
+  ".cs",
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".vue",
+  ".svelte",
+  ".css",
+  ".scss",
+  ".html",
+])
+
 export function listTrackedRepoFiles(repoRoot: string): string[] {
   const proc = Bun.spawnSync(["git", "ls-files", "-z"], { cwd: repoRoot, stdout: "pipe", stderr: "pipe" })
   if (proc.exitCode !== 0) {
@@ -195,13 +234,15 @@ export function scanModuleNodes(options: ScanModulesOptions): ScannedModuleNode[
     const dirFiles = filesByModule.get(rootPath) ?? []
 
     const langCounts = new Map<string, number>()
-    let totalBytes = 0
+    let sourceBytes = 0
     for (const rel of dirFiles) {
-      const lang = EXT_TO_LANG[path.posix.extname(rel).toLowerCase()]
+      const ext = path.posix.extname(rel).toLowerCase()
+      const lang = EXT_TO_LANG[ext]
       if (lang) langCounts.set(lang, (langCounts.get(lang) ?? 0) + 1)
+      if (!SOURCE_LOC_EXTS.has(ext)) continue
       try {
         const st = lstatSync(path.join(repoRoot, rel))
-        if (st.isFile()) totalBytes += st.size
+        if (st.isFile()) sourceBytes += st.size
       } catch {
         // intentional: skip missing tracked file during LOC estimation
       }
@@ -244,7 +285,7 @@ export function scanModuleNodes(options: ScanModulesOptions): ScannedModuleNode[
       entrypoints_json: JSON.stringify(parsed.entrypoints),
       test_commands_json: JSON.stringify(parsed.testCommands),
       owner_hint: matchOwnerHint(rootPath, ownerRules),
-      loc_approx: totalBytes > 0 ? Math.max(1, Math.round(totalBytes / 38)) : 0,
+      loc_approx: sourceBytes > 0 ? Math.max(1, Math.round(sourceBytes / 38)) : 0,
       source: "deterministic",
       contract_fingerprint: contractFingerprint,
       updated_commit_sha: options.headSha ?? null,

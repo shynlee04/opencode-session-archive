@@ -6,8 +6,19 @@ import type {
 } from "./types.ts"
 
 export const DEFAULT_VECTOR_RELEVANCE_FLOOR = 0.25
+export const DEFAULT_FALLBACK_VECTOR_RELEVANCE_FLOOR = 0.20
+export const theta_vec_fallback = DEFAULT_FALLBACK_VECTOR_RELEVANCE_FLOOR
+export const FALLBACK_DENSE_EMBED_MODEL = "fallback:local-dense-384"
 export const DEFAULT_TRIGRAM_RELEVANCE_FLOOR = 0.15
 export const DEFAULT_RRF_K = 60
+
+export function resolveVectorRelevanceFloor(embedModel?: string | null): number {
+  const clean = (embedModel ?? "").trim().toLowerCase()
+  if (clean === FALLBACK_DENSE_EMBED_MODEL || clean.startsWith("fallback:")) {
+    return theta_vec_fallback
+  }
+  return DEFAULT_VECTOR_RELEVANCE_FLOOR
+}
 
 export const PALACE_WEIGHT_VECTOR = 1.0
 export const PALACE_WEIGHT_BM25 = 1.0
@@ -57,7 +68,9 @@ export interface FourSignalRrfInput {
   readonly candidates: readonly PalaceRankCandidate[]
   readonly queryText?: string
   readonly activeWingProjectId?: string
+  readonly embedModel?: string | null
   readonly thetaVec?: number
+  readonly thetaVecFallback?: number
   readonly thetaTri?: number
   readonly rrfK?: number
   readonly includeHistory?: boolean
@@ -120,13 +133,16 @@ export function charTrigramSimilarity(a: string, b: string): number {
   return union > 0 ? intersection / union : 0
 }
 
-function isCandidateHistoricalOrContradicted(c: PalaceRankCandidate): boolean {
+function isCandidateExcludedByDefaultHistory(c: PalaceRankCandidate): boolean {
   return (
     c.validTo != null ||
     c.stalenessVerdict === "SUPERSEDED" ||
-    c.stalenessVerdict === "PRECEDENT_INVALIDATED" ||
-    c.factVerdict === "CONTRADICTS_CODE"
+    c.stalenessVerdict === "PRECEDENT_INVALIDATED"
   )
+}
+
+function isCandidateHistoricalOrContradicted(c: PalaceRankCandidate): boolean {
+  return isCandidateExcludedByDefaultHistory(c) || c.factVerdict === "CONTRADICTS_CODE"
 }
 
 function computeValidityGroundingWeight(
@@ -202,7 +218,11 @@ interface GatedCandidate {
 }
 
 export function fusePalaceHybridScores(input: FourSignalRrfInput): readonly RankedPalaceHit[] {
-  const thetaVec = input.thetaVec ?? DEFAULT_VECTOR_RELEVANCE_FLOOR
+  const defaultFloor =
+    input.embedModel && input.embedModel.trim().toLowerCase().startsWith("fallback:")
+      ? (input.thetaVecFallback ?? theta_vec_fallback)
+      : resolveVectorRelevanceFloor(input.embedModel)
+  const thetaVec = input.thetaVec ?? defaultFloor
   const thetaTri = input.thetaTri ?? DEFAULT_TRIGRAM_RELEVANCE_FLOOR
   const rrfK = Math.max(1, Math.trunc(input.rrfK ?? DEFAULT_RRF_K))
   const includeHistory = input.includeHistory === true
@@ -214,7 +234,7 @@ export function fusePalaceHybridScores(input: FourSignalRrfInput): readonly Rank
 
   for (const candidate of input.candidates) {
     const historicalOrContradicted = isCandidateHistoricalOrContradicted(candidate)
-    if (!includeHistory && historicalOrContradicted) {
+    if (!includeHistory && isCandidateExcludedByDefaultHistory(candidate)) {
       continue
     }
 

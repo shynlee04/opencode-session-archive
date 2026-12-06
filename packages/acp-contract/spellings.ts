@@ -14,6 +14,7 @@ export interface FactSpellings {
   readonly lineStart: readonly string[]
   readonly lineEnd: readonly string[]
   readonly output: readonly string[]
+  readonly exitCode?: readonly string[]
   readonly content: readonly string[]
   readonly oldString: readonly string[]
   readonly newString: readonly string[]
@@ -42,7 +43,8 @@ export const STANDARD_SPELLINGS: FactSpellings = {
   path: ["path", "file_path", "filePath"],
   lineStart: ["offset", "start_line", "startLine"],
   lineEnd: ["end_line", "endLine"],
-  output: ["output", "text"],
+  output: ["output", "text", "stdout", "result", "summary", "stderr"],
+  exitCode: ["exitCode", "exit_code", "ExitCode", "code", "statusCode"],
   content: ["content"],
   oldString: ["oldString", "old_string", "OldString"],
   newString: ["newString", "new_string", "NewString"],
@@ -51,20 +53,22 @@ export const STANDARD_SPELLINGS: FactSpellings = {
   url: ["url"],
   mcpServer: ["mcpServer", "mcp_server", "serverName", "server_name"],
   mcpTool: ["mcpTool", "mcp_tool", "toolName", "tool_name"],
-  subagentChildId: ["subagentId", "agentId"],
+  subagentChildId: ["subagentId", "agentId", "childSessionId", "child_session_id", "sessionId", "session_id"],
   recipient: ["recipient"],
   timeout: ["timeout", "timeoutMs", "timeout_ms", "Timeout"],
   background: ["background"],
-  subagentType: ["agent", "typeName"],
+  subagentType: ["agent", "typeName", "subagent_type", "subagentType"],
   description: ["description", "role"],
-  prompt: ["prompt"],
+  prompt: ["prompt", "message", "instruction"],
   model: ["model"],
 }
 
 export const DEVIN_SPELLINGS: FactSpellings = {
   ...STANDARD_SPELLINGS,
-  command: [...STANDARD_SPELLINGS.command, "cmd"],
-  subagentChildId: [...STANDARD_SPELLINGS.subagentChildId, "agent_id"],
+  command: [...STANDARD_SPELLINGS.command, "cmd", "command_line", "shell_command"],
+  output: [...STANDARD_SPELLINGS.output, "combined_output", "combinedOutput"],
+  exitCode: ["exit_code", "exitCode", "return_code", "code"],
+  subagentChildId: [...STANDARD_SPELLINGS.subagentChildId, "agent_id", "subagent_id"],
   subagentChildIdMetaKeys: ["cognition.ai/subagent_id"],
   subagentType: ["profile", ...STANDARD_SPELLINGS.subagentType],
   description: ["title", ...STANDARD_SPELLINGS.description],
@@ -76,6 +80,9 @@ export const DEVIN_SPELLINGS: FactSpellings = {
     read_subagent: "read",
     get_output: "read",
     exec: "shell",
+    bash: "shell",
+    shell: "shell",
+    run_command: "shell",
   },
 }
 
@@ -92,10 +99,15 @@ export const ANTIGRAVITY_SPELLINGS: FactSpellings = {
     "combined_output",
     "CombinedOutput",
     "stdout",
+    "result",
+    "summary",
+    "stderr",
+    "outputText",
     "imagePath",
     "ImagePath",
     "image_path",
   ],
+  exitCode: ["exitCode", "exit_code", "ExitCode", "returnCode", "return_code"],
   content: ["content", "Content", "CodeContent"],
   oldString: [...STANDARD_SPELLINGS.oldString, "Target", "TargetContent"],
   newString: [...STANDARD_SPELLINGS.newString, "Replacement", "ReplacementContent"],
@@ -104,16 +116,16 @@ export const ANTIGRAVITY_SPELLINGS: FactSpellings = {
   url: ["url", "Url", "URL"],
   mcpServer: [...STANDARD_SPELLINGS.mcpServer, "ServerName", "McpServer"],
   mcpTool: [...STANDARD_SPELLINGS.mcpTool, "ToolName", "McpTool"],
-  subagentChildId: ["conversationId", ...STANDARD_SPELLINGS.subagentChildId],
+  subagentChildId: ["conversationId", "conversation_id", "ConversationId", ...STANDARD_SPELLINGS.subagentChildId],
   recipient: ["recipient", "Recipient"],
   timeout: [...STANDARD_SPELLINGS.timeout, "WaitMsBeforeAsync"],
   background: ["background", "IsDaemon"],
-  subagentType: ["agent", "TypeName", "typeName"],
+  subagentType: ["agent", "TypeName", "typeName", "subagent_type"],
   description: ["description", "Description", "Role", "role"],
   prompt: ["prompt", "Prompt"],
   model: ["model", "Model"],
   subagentTools: ["invoke_subagent", "run_workflow", "swarm"],
-  editTools: ["edit_file", "replace_file_content"],
+  editTools: ["edit_file", "replace_file_content", "multi_replace_file_content"],
   toolRoles: {
     read_file: "read",
     view_file: "read",
@@ -122,11 +134,15 @@ export const ANTIGRAVITY_SPELLINGS: FactSpellings = {
     write_to_file: "write",
     edit_file: "edit",
     replace_file_content: "edit",
+    multi_replace_file_content: "edit",
     run_command: "shell",
+    execute_command: "shell",
+    bash: "shell",
     search_web: "webfetch",
     invoke_subagent: "subagent",
     run_workflow: "subagent",
     swarm: "subagent",
+    send_message: "subagent",
   },
 }
 

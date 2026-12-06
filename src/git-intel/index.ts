@@ -101,7 +101,6 @@ export {
 } from "./lib/module-scan.ts"
 
 export {
-  runDeterministicInit,
   runStageADeterministicScan,
   scanModuleNodes,
   validateAndIngestStageBMap,

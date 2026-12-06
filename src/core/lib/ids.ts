@@ -12,8 +12,6 @@ export const CANONICAL_ID_PREFIXES = [
   "retro_",
 ] as const
 
-export const INTERNAL_KEY_PREFIXES = ["wt_", "cb_", "mod_", "doc_"] as const
-
 export const E4_ID_PREFIXES = ["art_", "ws_", "loop_", "turn_", "td_", "ho_", "tag_", "chunk_"] as const
 
 const LEARNED_PATTERN_CATEGORIES: ReadonlySet<string> = new Set<LearnedPatternCategory>([

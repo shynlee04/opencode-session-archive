@@ -13,6 +13,7 @@ import type {
   RepoDocFreshness,
   RepoDocKind,
   RepoDocRecord,
+  RetrospectiveNoteRecord,
   WorkingTreeDeltaRecord,
   WorktreeRecord,
 } from "../../core/index.ts"
@@ -23,6 +24,7 @@ import {
   upsertLivingArtifactsBatch,
   upsertModuleNode,
   upsertProject,
+  upsertRetrospectiveNote,
   upsertWorkingTreeDelta,
   upsertWorktree,
   type WorktreeFileEntryRecord,
@@ -32,6 +34,7 @@ import { computePolyglotCoChange } from "./cochange.ts"
 import { indexCommitHistory } from "./commit-batch.ts"
 import { scanWorkingTreeDeltas } from "./delta-attr.ts"
 import { enumerateWorktrees, inspectRepositoryGitIdentity, type WorktreeDeltaCounts } from "./git-watch.ts"
+import { collectArtifactWorkstreamBindingsFromDb } from "./living-artifact-helpers.ts"
 import { scanLivingArtifacts, type ScanLivingArtifactsOptions } from "./living-artifacts.ts"
 import { listTrackedRepoFiles, scanModuleNodes, type ScanModulesOptions } from "./module-scan.ts"
 import { validateAndIngestStageBMap, type StageBIngestOptions, type StageBIngestResult } from "./stage-b-ingest.ts"
@@ -55,6 +58,7 @@ export interface StageAScanResult {
   readonly docs: readonly RepoDocRecord[]
   readonly livingArtifacts: readonly LivingArtifactRecord[]
   readonly classificationTags: readonly ClassificationTagRecord[]
+  readonly retrospectiveNotes: readonly RetrospectiveNoteRecord[]
   readonly blobCacheHits: number
   readonly blobCacheMisses: number
   readonly worktreeFileEntries: readonly WorktreeFileEntryRecord[]
@@ -162,6 +166,9 @@ export function runStageADeterministicScan(options: StageAScanOptions): StageASc
     nowMs: now,
   })
 
+  const workstreamIdByPath = options.db
+    ? collectArtifactWorkstreamBindingsFromDb(options.db, identity.projectId)
+    : undefined
   const living = scanLivingArtifacts({
     repoRoot: identity.canonicalRoot,
     projectId: identity.projectId,
@@ -169,6 +176,7 @@ export function runStageADeterministicScan(options: StageAScanOptions): StageASc
     trackedFiles,
     headSymbols: atlas.headSymbols,
     headSha: identity.headSha,
+    workstreamIdByPath,
     nowMs: now,
   })
 
@@ -187,6 +195,9 @@ export function runStageADeterministicScan(options: StageAScanOptions): StageASc
         delArt.finalize()
       }
       upsertLivingArtifactsBatch(options.db!, living.artifacts)
+      for (const note of living.retrospectiveNotes) {
+        upsertRetrospectiveNote(options.db!, note)
+      }
       options.db!
         .query("DELETE FROM classification_tag WHERE project_id = ? AND entity_kind = 'living_artifact'")
         .run(project.project_id)
@@ -238,6 +249,7 @@ export function runStageADeterministicScan(options: StageAScanOptions): StageASc
     docs: living.artifacts.map(toCompatRepoDoc),
     livingArtifacts: living.artifacts,
     classificationTags: living.tags,
+    retrospectiveNotes: living.retrospectiveNotes,
     blobCacheHits: atlas.cacheHits,
     blobCacheMisses: atlas.cacheMisses,
     worktreeFileEntries: atlas.fileEntries,
@@ -250,5 +262,3 @@ export function runStageADeterministicScan(options: StageAScanOptions): StageASc
     elapsedMs,
   }
 }
-
-export const runDeterministicInit = runStageADeterministicScan

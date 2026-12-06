@@ -21,14 +21,37 @@ const SANITIZE_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/(?<![A-Z])(?:VERIFIED_)?FRESH(?![A-Z])/g, "verified"],
   [/(?<![A-Z])(?:VERIFIED_)?SLICE(?![A-Z])/g, "partial"],
   [/(?<![A-Z])(?:VERIFIED_)?STALE(?![A-Z])/g, "outdated"],
-  [/(?<![A-Za-z0-9])interface\s+(?=[A-Za-z_{])/g, "type "],
 ]
+
+export type HumanStatusTone = "ok" | "warn" | "error" | "neutral"
+
+function applySanitizePatterns(text: string): string {
+  let cleaned = text
+  for (const [pattern, replacement] of SANITIZE_PATTERNS) {
+    cleaned = cleaned.replace(pattern, replacement)
+  }
+  return cleaned
+}
+
+const STACK_FRAME_LOC_HINT = "(?::\\d+|\\/|\\\\|<anonymous>|native|node:|file:\\/\\/)"
+const STACK_FRAME_INLINE_RE = new RegExp(
+  `\\bat\\s+(?:(?:async|new)\\s+)?[^\\s(]+\\s+\\([^)\\r\\n]*${STACK_FRAME_LOC_HINT}[^)\\r\\n]*\\)`,
+  "g",
+)
+const STACK_FRAME_LINE_RE = new RegExp(
+  `^\\s*at\\s+(?:(?:async|new)\\s+)?[^\\s(]+\\s+\\([^)\\r\\n]*${STACK_FRAME_LOC_HINT}[^)\\r\\n]*\\)\\s*$`,
+)
+const STACK_FRAME_BARE_INLINE_RE = /\bat\s+[^\s]+:\d+:\d+\b/g
+const STACK_FRAME_BARE_LINE_RE = /^\s*at\s+[^\s]+:\d+:\d+\s*$/
 
 function stripStackFrames(text: string): string {
   return text
-    .replace(/\r?\n\s*at\s+[^\r\n]+/g, " ")
-    .replace(/\bat\s+[^\s(]+\s+\([^)]*\)?/g, "")
-    .replace(/\bat\s+[^\s]+:\d+:\d+\b/g, "")
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .filter((line) => !STACK_FRAME_LINE_RE.test(line) && !STACK_FRAME_BARE_LINE_RE.test(line))
+    .join(" ")
+    .replace(STACK_FRAME_INLINE_RE, "")
+    .replace(STACK_FRAME_BARE_INLINE_RE, "")
 }
 
 export function sanitizeHumanText(raw: string | null | undefined, fallback = ""): string {
@@ -38,11 +61,99 @@ export function sanitizeHumanText(raw: string | null | undefined, fallback = "")
     .replace(/\s{2,}/g, " ")
     .trim()
   if (!cleaned) return fallback
-  for (const [pattern, replacement] of SANITIZE_PATTERNS) {
-    cleaned = cleaned.replace(pattern, replacement)
-  }
+  cleaned = applySanitizePatterns(cleaned)
   cleaned = cleaned.replace(/\s{2,}/g, " ").trim()
   return cleaned || fallback
+}
+
+export function sanitizeHumanMarkdown(raw: string | null | undefined, fallback = ""): string {
+  if (!raw) return fallback
+  const lines = raw.replace(/\r\n/g, "\n").split("\n")
+  const out: string[] = []
+  let inFence = false
+
+  for (const rawLine of lines) {
+    const trimmedStart = rawLine.trimStart()
+    if (trimmedStart.startsWith("```") || trimmedStart.startsWith("~~~")) {
+      inFence = !inFence
+      out.push(rawLine.replace(/[ \t]+$/g, ""))
+      continue
+    }
+    if (inFence) {
+      out.push(applySanitizePatterns(rawLine).replace(/[ \t]+$/g, ""))
+      continue
+    }
+    if (STACK_FRAME_LINE_RE.test(rawLine) || STACK_FRAME_BARE_LINE_RE.test(rawLine)) {
+      continue
+    }
+    const lineNoInlineFrames = rawLine
+      .replace(STACK_FRAME_INLINE_RE, "")
+      .replace(STACK_FRAME_BARE_INLINE_RE, "")
+    const sanitized = applySanitizePatterns(lineNoInlineFrames).replace(/[ \t]+$/g, "")
+    out.push(sanitized)
+  }
+
+  const joined = out.join("\n").replace(/\n{3,}/g, "\n\n").trim()
+  return joined || fallback
+}
+
+export function classifyHumanStatusTone(labelOrVerdict: string | null | undefined): HumanStatusTone {
+  const raw = (labelOrVerdict ?? "").trim()
+  if (!raw) return "neutral"
+  const lower = raw.toLowerCase()
+  if (
+    lower.includes("precedent invalidated") ||
+    lower.includes("precedent_invalidated") ||
+    lower.includes("conflict:") ||
+    lower.includes("contradicts code") ||
+    lower.includes("contradicts_code") ||
+    lower.includes("gate_regression") ||
+    lower.includes("artifact_code_contradiction") ||
+    lower.includes("decision_contradiction") ||
+    lower.includes("timed out") ||
+    lower.includes("timeout") ||
+    lower.includes("cancelled") ||
+    lower.includes("canceled") ||
+    /\bfail(?:ed|ure)?\b/.test(lower) ||
+    /\berror\b/.test(lower)
+  ) {
+    return "error"
+  }
+  if (
+    lower.includes("drifted") ||
+    lower.includes("partial_drift") ||
+    lower.includes("behind") ||
+    lower.includes("stale") ||
+    lower.includes("outdated") ||
+    lower.includes("partial pass") ||
+    lower.includes("partial_pass") ||
+    lower.includes("superseded") ||
+    lower.includes("concurrent_writer_overlap") ||
+    lower.includes("ambiguous") ||
+    lower.includes("waiting_human") ||
+    lower.includes("compacting") ||
+    lower.includes("changes_requested") ||
+    lower.includes("reconnecting") ||
+    lower.includes("blocked") ||
+    /\bwarn(?:ing)?\b/.test(lower)
+  ) {
+    return "warn"
+  }
+  if (
+    (lower.includes("up to date") && !lower.includes("not up to date")) ||
+    (/\bverified\b/.test(lower) && !/\b(?:un|not\s+)verified\b/.test(lower)) ||
+    (/\bgrounded\b/.test(lower) && !/\b(?:un|not\s+)grounded\b/.test(lower)) ||
+    lower === "valid" ||
+    lower === "pass" ||
+    lower === "passed" ||
+    lower === "ok" ||
+    lower === "running" ||
+    lower === "completed" ||
+    lower === "idle"
+  ) {
+    return "ok"
+  }
+  return "neutral"
 }
 
 export function sanitizeActionCopy(raw: string | null | undefined, fallback = ""): string {

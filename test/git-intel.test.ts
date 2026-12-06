@@ -13,6 +13,13 @@ import {
 import { tmpdir } from "node:os"
 import path from "node:path"
 import {
+  ANTIGRAVITY_SPELLINGS,
+  DEVIN_SPELLINGS,
+  STANDARD_SPELLINGS,
+  readFirstSafeInt,
+  readFirstString,
+} from "../packages/acp-contract/index.ts"
+import {
   NotAGitRepoError,
   SecretRedactionRefusalError,
   ValidationError,
@@ -1322,7 +1329,7 @@ describe("E42-03 Engine A: Two-Tier ModuleBoundary, Blob-SHA Polyglot Code Atlas
         modules: second.modules,
         db,
         extractor: {
-          version: "e4-lexical-v2",
+          version: "e4-lexical-v3",
           canHandle: (p) => baseExtractor.canHandle(p),
           extract: (inp) => baseExtractor.extract(inp),
         },
@@ -1904,5 +1911,301 @@ describe("E43-02 /atomic-git-commit forensic trailers, 4-tier attribution, patch
     expect(chain[0]!.workstreamId).toBe(wsId)
     expect(chain[0]!.workflowLoopId).toBe(loopId)
     expect(chain[0]!.dirtyDurationMs).toBe(13_000)
+  })
+})
+
+describe("E46-01 Git-Intel Fixes & ACP Spellings (REQ-E4-12, REQ-E4-14)", () => {
+  test("S19: blob-extractors.ts eliminates SQL stopword false positives (a/the/finished/steward) and noisy .agents/expect(received) tokens while keeping real SQL tables", () => {
+    const extractor = createLexicalBlobExtractor()
+
+    const tsWithProseAndSql = [
+      "// Read from the cache and update finished runs migrated into steward",
+      "// Pull a record from a list or join finished rows",
+      'import { helper } from "./.agents/skills/helper.ts"',
+      'const rows = db.query("SELECT id FROM execution_run JOIN workstream ON workstream.workstream_id = execution_run.workstream_id").all()',
+      'db.query("UPDATE living_artifact SET updated_at = 1 WHERE artifact_id = ?").run("art_1")',
+      'db.query("INSERT INTO classification_tag VALUES (?)").run("t")',
+    ].join("\n")
+
+    const tsOut = extractor.extract({ relPath: "src/store/lib/query.ts", content: tsWithProseAndSql })
+    expect(tsOut.contractTokens).toContain("sql_table:execution_run")
+    expect(tsOut.contractTokens).toContain("sql_table:workstream")
+    expect(tsOut.contractTokens).toContain("sql_table:living_artifact")
+    expect(tsOut.contractTokens).toContain("sql_table:classification_tag")
+    expect(tsOut.contractTokens).not.toContain("sql_table:a")
+    expect(tsOut.contractTokens).not.toContain("sql_table:the")
+    expect(tsOut.contractTokens).not.toContain("sql_table:finished")
+    expect(tsOut.contractTokens).not.toContain("sql_table:steward")
+    expect(tsOut.imports.some((imp) => imp.includes(".agents"))).toBe(false)
+
+    // Markdown files containing prose SQL examples must NEVER emit sql_table:* contracts
+    const mdOut = extractor.extract({
+      relPath: "docs/guide.md",
+      content: "# Guide\nSELECT * FROM the table; UPDATE finished SET ok = 1; INSERT INTO steward VALUES (1);\n",
+    })
+    expect(mdOut.contractTokens.filter((t) => t.startsWith("sql_table:"))).toEqual([])
+
+    // Noisy test titles like expect(received) or .agents are filtered out of testTargets
+    const testOut = extractor.extract({
+      relPath: "test/sample.test.ts",
+      content: [
+        'import { x } from "../src/core/index.ts"',
+        'test("expect(received) fails on .agents/skills", () => {})',
+        'test("validates auth token expiry", () => {})',
+      ].join("\n"),
+    })
+    expect(testOut.testTargets).toContain("validates auth token expiry")
+    expect(testOut.testTargets.some((t) => t.includes("expect(received)") || t.includes(".agents"))).toBe(false)
+  })
+
+  test("S17: living-artifacts.ts rejects .agents/**, skills/**, *-FORMAT.md, binds workstream_id, and extracts retrospectiveNotes from living ADR-* & decisions.tsv", () => {
+    const repo = initGitRepo(makeTempDir("hivemind-e46-living-"))
+    const write = (rel: string, content: string) => {
+      const abs = path.join(repo, rel)
+      mkdirSync(path.dirname(abs), { recursive: true })
+      writeFileSync(abs, content, "utf8")
+    }
+
+    write("package.json", JSON.stringify({ name: "living-e46" }))
+    write("src/core/index.ts", "export function runCore() { return 1 }\n")
+    write(".agents/skills/domain-modeling/ADR-FORMAT.md", "---\ntitle: ADR Template\n---\n# ADR-FORMAT\n")
+    write("skills/hivemind-workflow-init/ADR-FORMAT.md", "# Template ADR\n")
+    write(
+      ".planning/architecture/ADR-014-canvas.md",
+      [
+        "---",
+        "id: ADR-014",
+        "kind: adr",
+        "title: Session-Bound Trajectory Canvas",
+        "status: accepted",
+        "---",
+        "# ADR-014: Session-Bound Trajectory Canvas",
+        "",
+        "Replaces retired `src/surfaces/lib/gui/hub-tab.tsx` and `legacyWall()` while using `src/core/index.ts`.",
+      ].join("\n"),
+    )
+    write(
+      ".planning/decisions.tsv",
+      [
+        "id\tdate\tdecision\tstatus",
+        "26\t2026-12-07\tAdopt active-session trajectory canvas and click-to-mention chips\taccepted",
+      ].join("\n"),
+    )
+    runGit(repo, ["add", "."])
+    runGit(repo, ["commit", "-m", "feat: living artifacts e46 fixture"])
+
+    const identity = inspectRepositoryGitIdentity(repo)
+    const modules = scanModuleNodes({ repoRoot: repo, projectId: identity.projectId })
+    const wsId = "ws_canvas_12345678"
+    const res = scanLivingArtifacts({
+      repoRoot: repo,
+      projectId: identity.projectId,
+      modules,
+      workstreamIdByPath: new Map([[".planning/architecture/ADR-014-canvas.md", wsId]]),
+    })
+
+    expect(res.artifacts.some((a) => a.rel_path.includes(".agents/"))).toBe(false)
+    expect(res.artifacts.some((a) => a.rel_path.includes("skills/"))).toBe(false)
+    expect(res.artifacts.some((a) => a.rel_path.includes("-FORMAT.md"))).toBe(false)
+
+    const adr = res.artifacts.find((a) => a.rel_path === ".planning/architecture/ADR-014-canvas.md")!
+    expect(adr).toBeDefined()
+    expect(adr.workstream_id).toBe(wsId)
+    expect(adr.fact_verdict).toBe("PARTIAL_DRIFT")
+    expect(adr.conflict_state).toBe("NONE")
+
+    expect(res.retrospectiveNotes.some((n) => n.kind === "decision" && n.target_ref === ".planning/architecture/ADR-014-canvas.md")).toBe(true)
+    expect(res.retrospectiveNotes.some((n) => n.kind === "decision" && n.target_ref === ".planning/decisions.tsv" && n.summary.includes("trajectory canvas"))).toBe(true)
+  })
+
+  test("S17: commit-batch.ts resolves per-file git_file_event.module_id from each file's own rel_path instead of paths[0]", () => {
+    const repo = initGitRepo(makeTempDir("hivemind-e46-commit-mod-"))
+    const write = (rel: string, content: string) => {
+      const abs = path.join(repo, rel)
+      mkdirSync(path.dirname(abs), { recursive: true })
+      writeFileSync(abs, content, "utf8")
+    }
+    write("package.json", JSON.stringify({ name: "multi-mod" }))
+    write("src/alpha/a.ts", "export const a = 1\n")
+    write("src/beta/b.ts", "export const b = 1\n")
+    runGit(repo, ["add", "."])
+    runGit(repo, ["commit", "-m", "feat: touch alpha and beta modules together"])
+
+    const identity = inspectRepositoryGitIdentity(repo)
+    const modules = scanModuleNodes({ repoRoot: repo, projectId: identity.projectId })
+    const alphaMod = modules.find((m) => m.root_path === "src/alpha")!
+    const betaMod = modules.find((m) => m.root_path === "src/beta")!
+    expect(alphaMod).toBeDefined()
+    expect(betaMod).toBeDefined()
+    expect(alphaMod.module_id).not.toBe(betaMod.module_id)
+
+    const hist = indexCommitHistory({
+      repoRoot: repo,
+      projectId: identity.projectId,
+      modules,
+      computeAsyncPatchIds: false,
+    })
+    const alphaEv = hist.fileEvents.find((e) => e.rel_path === "src/alpha/a.ts")!
+    const betaEv = hist.fileEvents.find((e) => e.rel_path === "src/beta/b.ts")!
+    expect(alphaEv.module_id).toBe(alphaMod.module_id)
+    expect(betaEv.module_id).toBe(betaMod.module_id)
+  })
+
+  test("cochange.ts filters noise paths BEFORE applying the max_files <= 15 commit cap", () => {
+    const repo = initGitRepo(makeTempDir("hivemind-e46-cochange-"))
+    runGit(repo, ["commit", "--allow-empty", "-m", "empty"])
+    const identity = inspectRepositoryGitIdentity(repo)
+
+    const noise20 = Array.from({ length: 20 }, (_, i) => `.audit/report-${i}.md`)
+    const res = computePolyglotCoChange({
+      repoRoot: repo,
+      projectId: identity.projectId,
+      commitsOverride: [
+        { hash: "1".repeat(40), files: ["src/a.ts", "src/b.ts", "STATE.md", "bun.lock", ...noise20] },
+        { hash: "2".repeat(40), files: ["src/a.ts", "src/b.ts", "STATE.md", "bun.lock", ...noise20] },
+      ],
+    })
+    expect(res.commitsSkippedBulk).toBe(0)
+    expect(res.edges).toHaveLength(1)
+    expect(res.edges[0]!.path_a).toBe("src/a.ts")
+    expect(res.edges[0]!.path_b).toBe("src/b.ts")
+    expect(res.edges[0]!.co_commits).toBe(2)
+  })
+
+  test("module-scan.ts computes source-only LOC excluding large binary, markdown, and json assets", () => {
+    const repo = initGitRepo(makeTempDir("hivemind-e46-src-loc-"))
+    const write = (rel: string, content: string | Buffer) => {
+      const abs = path.join(repo, rel)
+      mkdirSync(path.dirname(abs), { recursive: true })
+      writeFileSync(abs, content)
+    }
+    write("package.json", JSON.stringify({ name: "loc-repo" }))
+    write("src/core/index.ts", "export const ok = true\nexport function run() { return ok }\n")
+    write("src/core/huge-asset.png", Buffer.alloc(120_000, 0x41))
+    write("src/core/long-doc.md", "# Doc\n" + "prose ".repeat(15_000))
+    write("src/core/fixture.json", JSON.stringify({ payload: "x".repeat(80_000) }))
+    runGit(repo, ["add", "."])
+    runGit(repo, ["commit", "-m", "chore: source plus non-source assets"])
+
+    const identity = inspectRepositoryGitIdentity(repo)
+    const modules = scanModuleNodes({ repoRoot: repo, projectId: identity.projectId })
+    const coreMod = modules.find((m) => m.root_path === "src/core")!
+    expect(coreMod).toBeDefined()
+    // Source-only LOC reflects only src/core/index.ts (< 50 LOC), never inflated to ~7,500 LOC by png/md/json
+    expect(coreMod.loc_approx).toBeGreaterThan(0)
+    expect(coreMod.loc_approx).toBeLessThan(50)
+  })
+
+  test("packages/acp-contract/spellings.ts completes vendor shell/subagent/output/exitCode spellings while preserving STANDARD_SPELLINGS.command", () => {
+    expect(STANDARD_SPELLINGS.command).toEqual(["command"])
+    expect(readFirstSafeInt({ exit_code: 2 }, STANDARD_SPELLINGS.exitCode ?? [])).toBe(2)
+    expect(readFirstSafeInt({ return_code: 1 }, DEVIN_SPELLINGS.exitCode ?? [])).toBe(1)
+    expect(readFirstSafeInt({ ExitCode: 127 }, ANTIGRAVITY_SPELLINGS.exitCode ?? [])).toBe(127)
+    expect(readFirstString({ shell_command: "bun test" }, DEVIN_SPELLINGS.command)).toBe("bun test")
+    expect(readFirstString({ conversation_id: "conv_123" }, ANTIGRAVITY_SPELLINGS.subagentChildId)).toBe("conv_123")
+    expect(DEVIN_SPELLINGS.toolRoles?.bash).toBe("shell")
+    expect(ANTIGRAVITY_SPELLINGS.toolRoles?.execute_command).toBe("shell")
+  })
+
+  test("Review Round 1 regressions: ADR ## Decision & CI jobs without \\Z truncation, stable decisions.tsv retro_id, multiline/glob-safe SQL & ReDoS guard", () => {
+    const extractor = createLexicalBlobExtractor()
+
+    // 1. Multi-line SQL + "**/*" glob string before SQL + quoted/schema-qualified UPDATE + ReDoS bound
+    const tsSql = [
+      'const glob = "**/*"',
+      "const q = `",
+      "  SELECT",
+      "    workstream_id,",
+      "    title",
+      "  FROM workstream",
+      "  WHERE project_id = ?",
+      "`",
+      'const glob2 = "*/end"',
+      'db.query(`UPDATE "public"."execution_run" SET status = \'idle\'`).run()',
+    ].join("\n")
+    const sqlOut = extractor.extract({ relPath: "src/store/lib/multiline.ts", content: tsSql })
+    expect(sqlOut.contractTokens).toContain("sql_table:workstream")
+    expect(sqlOut.contractTokens).toContain("sql_table:execution_run")
+
+    // ReDoS bound: huge line with SELECT and no FROM completes fast (< 50ms)
+    const hugeLine = `const x = "SELECT ${"col ".repeat(20_000)}"`
+    const t0 = performance.now()
+    extractor.extract({ relPath: "src/store/lib/huge.ts", content: hugeLine })
+    expect(performance.now() - t0).toBeLessThan(50)
+
+    // 2. GitHub workflow jobs: at EOF containing literal 'Z' (e.g. TZ: UTC) must NOT truncate
+    const ciYaml = [
+      "name: CI",
+      "on: [push]",
+      "jobs:",
+      "  build:",
+      "    env:",
+      "      TZ: UTC",
+      "    runs-on: ubuntu-latest",
+      "  verify:",
+      "    runs-on: ubuntu-latest",
+    ].join("\n")
+    const ciOut = extractor.extract({ relPath: ".github/workflows/ci.yml", content: ciYaml })
+    expect(ciOut.contractTokens).toContain("ci_job:build")
+    expect(ciOut.contractTokens).toContain("ci_job:verify")
+
+    // 3. ADR ## Decision at EOF containing 'z'/'Z' must NOT truncate, and editing decisions.tsv wording keeps retro_id stable
+    const repo = initGitRepo(makeTempDir("hivemind-e46-r1-"))
+    const write = (rel: string, content: string) => {
+      const abs = path.join(repo, rel)
+      mkdirSync(path.dirname(abs), { recursive: true })
+      writeFileSync(abs, content, "utf8")
+    }
+    write("package.json", JSON.stringify({ name: "r1-reg" }))
+    write(
+      ".planning/architecture/ADR-020-zero-copy.md",
+      [
+        "---",
+        "id: ADR-020",
+        "kind: adr",
+        "title: Zero Copy Normalization",
+        "status: accepted",
+        "---",
+        "# ADR-020: Zero Copy Normalization",
+        "",
+        "## Decision",
+        "",
+        "Normalize timezone zero-copy snapshots cleanly without truncating at Z.",
+      ].join("\n"),
+    )
+    write(
+      ".planning/decisions.tsv",
+      [
+        "id\tdate\tdecision\tstatus",
+        "42\t2026-12-07\tKeep initial decision wording for row 42\taccepted",
+      ].join("\n"),
+    )
+    runGit(repo, ["add", "."])
+    runGit(repo, ["commit", "-m", "feat: r1 adr and decisions fixture"])
+
+    const identity = inspectRepositoryGitIdentity(repo)
+    const modules = scanModuleNodes({ repoRoot: repo, projectId: identity.projectId })
+    const scan1 = scanLivingArtifacts({ repoRoot: repo, projectId: identity.projectId, modules })
+    const adrNote = scan1.retrospectiveNotes.find((n) => n.target_ref === ".planning/architecture/ADR-020-zero-copy.md")
+    expect(adrNote?.summary).toContain("Normalize timezone zero-copy snapshots cleanly without truncating at Z.")
+
+    const tsvNote1 = scan1.retrospectiveNotes.find((n) => n.target_ref === ".planning/decisions.tsv")!
+    expect(tsvNote1).toBeDefined()
+
+    // Edit summary wording on row 42 -> retro_id MUST remain identical!
+    write(
+      ".planning/decisions.tsv",
+      [
+        "id\tdate\tdecision\tstatus",
+        "42\t2026-12-07\tRefined summary wording for the same row 42 decision\taccepted",
+      ].join("\n"),
+    )
+    runGit(repo, ["add", ".planning/decisions.tsv"])
+    runGit(repo, ["commit", "-m", "docs: refine row 42 summary"])
+
+    const scan2 = scanLivingArtifacts({ repoRoot: repo, projectId: identity.projectId, modules })
+    const tsvNote2 = scan2.retrospectiveNotes.find((n) => n.target_ref === ".planning/decisions.tsv")!
+    expect(tsvNote2.retro_id).toBe(tsvNote1.retro_id)
+    expect(tsvNote2.summary).toContain("Refined summary wording")
   })
 })

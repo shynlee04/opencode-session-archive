@@ -121,11 +121,14 @@ export function validateAndIngestStageBMap(
       const evidenceRef = /^[0-9a-f]{7,40}$/i.test(evRefRaw)
         ? assertGitCommitExists(identity.canonicalRoot, evRefRaw, `decisions[${i}].evidence_ref`)
         : assertRepoPathExists(identity.canonicalRoot, trackedSet, evRefRaw, `decisions[${i}].evidence_ref`)
+      const rawScope = typeof d.scope === "string" ? d.scope.trim() : "project"
+      const scope =
+        rawScope === "module" || rawScope === "harness" || rawScope === "loop" ? rawScope : "project"
       decisionRecords.push({
         retro_id: mintDecisionId(sha256Hex(`${identity.projectId}:${targetRef}:${d.summary}`).slice(0, 12)),
         project_id: identity.projectId,
         kind: "decision",
-        scope: "project",
+        scope,
         target_ref: targetRef,
         category: typeof d.category === "string" && d.category ? d.category : "architecture",
         summary: d.summary.trim(),

@@ -2,7 +2,7 @@ import path from "node:path"
 import { normalizeRepoPath } from "../../core/index.ts"
 import { classifyChangeSector } from "./commit-batch.ts"
 
-export const DEFAULT_BLOB_EXTRACTOR_VERSION = "e4-lexical-v1"
+export const DEFAULT_BLOB_EXTRACTOR_VERSION = "e4-lexical-v2"
 
 export interface BlobExtractionOutput {
   readonly language: string
@@ -22,6 +22,8 @@ export interface BlobExtractor {
 const DOCKERFILE_RE = /(?:^|\/)Dockerfile(?:\.[^/]+)?$/i
 const COMPOSE_RE = /(?:^|\/)docker-compose[^/]*\.ya?ml$/i
 const WORKFLOW_RE = /(?:^|\/)\.github\/workflows\/[^/]+\.ya?ml$/i
+const NOISY_AGENTS_REF_RE = /(?:^|\/)\.agents(?:\/|$)/i
+const NOISY_TEST_TOKEN_RE = /\bexpect\s*\(\s*received\s*\)|(?:^|\/)\.agents(?:\/|$)/i
 
 const EXT_LANGUAGE: Readonly<Record<string, string>> = {
   ".ts": "typescript",
@@ -50,24 +52,30 @@ const EXT_LANGUAGE: Readonly<Record<string, string>> = {
   ".mdx": "markdown",
 }
 
-const SQL_KEYWORD_SKIP = new Set([
-  "SELECT",
-  "WHERE",
-  "SET",
-  "VALUES",
-  "INTO",
-  "FROM",
-  "JOIN",
-  "ON",
-  "AS",
-  "AND",
-  "OR",
-  "NOT",
-  "NULL",
-  "IF",
-  "EXISTS",
-  "TABLE",
-  "DUAL",
+const SQL_CODE_LANGUAGES = new Set([
+  "sql",
+  "typescript",
+  "javascript",
+  "python",
+  "go",
+  "rust",
+  "java",
+  "kotlin",
+])
+
+const SQL_KEYWORD_AND_STOPWORD_SKIP = new Set([
+  "SELECT", "WHERE", "SET", "VALUES", "INTO", "FROM", "JOIN", "ON", "AS", "AND", "OR", "NOT",
+  "NULL", "IF", "EXISTS", "TABLE", "DUAL", "TEMP", "TEMPORARY", "VIRTUAL", "INDEX", "VIEW",
+  "TRIGGER", "PRAGMA", "BEGIN", "COMMIT", "ROLLBACK", "PRIMARY", "FOREIGN", "KEY", "UNIQUE",
+  "CHECK", "DEFAULT", "ORDER", "GROUP", "HAVING", "LIMIT", "OFFSET", "UNION", "EXCEPT",
+  "INTERSECT", "CASE", "WHEN", "THEN", "ELSE", "END", "TRUE", "FALSE", "TEXT", "BLOB",
+  "INTEGER", "REAL", "NUMERIC", "VARCHAR", "CHAR", "BOOLEAN", "JSON", "DATE", "TIME",
+  "TIMESTAMP", "A", "AN", "THE", "THIS", "THAT", "THESE", "THOSE", "ALL", "ANY", "EACH",
+  "EVERY", "SOME", "OTHER", "FINISHED", "STEWARD", "CACHE", "MEMORY", "FILE", "FILES",
+  "DISK", "ENV", "PROPS", "STATE", "DATA", "LOCAL", "REMOTE", "ACTIVE", "CURRENT",
+  "EXISTING", "PREVIOUS", "NEXT", "NEW", "OLD", "FIRST", "LAST", "ONLY", "BOTH", "YOUR",
+  "OUR", "THEIR", "ITS", "WITH", "WITHOUT", "ROW", "ROWS", "ITEM", "ITEMS", "VALUE",
+  "STRING", "NUMBER", "OBJECT", "ARRAY", "MAP", "LIST", "RESULT", "ERROR", "UNKNOWN",
 ])
 
 export function detectBlobLanguage(relPath: string): string {
@@ -87,6 +95,74 @@ function collectMatches(re: RegExp, content: string, out: Set<string>, group = 1
   }
 }
 
+function stripCodeCommentsForSqlScan(content: string, language: string): string {
+  const out: string[] = []
+  const len = content.length
+  let i = 0
+  const isSql = language === "sql"
+  const isPy = language === "python"
+
+  while (i < len) {
+    const ch = content[i]!
+    const next = content[i + 1] ?? ""
+
+    const isRustLifetime = language === "rust" && ch === "'" && next !== "\\" && content[i + 2] !== "'"
+    const isQuote =
+      isSql || isPy ? ch === "'" || ch === '"' : (ch === '"' || ch === "'" || ch === "`") && !isRustLifetime
+    if (isQuote) {
+      const triple = isPy && next === ch && content[i + 2] === ch
+      const delim = triple ? ch + ch + ch : ch
+      const backslashEscapes = !isSql && !(language === "go" && ch === "`")
+      out.push(delim)
+      i += delim.length
+      while (i < len) {
+        const c = content[i]!
+        if (backslashEscapes && c === "\\" && i + 1 < len) {
+          out.push(c, content[i + 1]!)
+          i += 2
+          continue
+        }
+        if (triple ? content.startsWith(delim, i) : c === ch) {
+          out.push(delim)
+          i += delim.length
+          if (isSql && content[i] === ch) {
+            out.push(ch)
+            i += 1
+            continue
+          }
+          break
+        }
+        out.push(c)
+        i += 1
+      }
+      continue
+    }
+
+    if (!isPy && ch === "/" && next === "*") {
+      i += 2
+      while (i < len && !(content[i] === "*" && content[i + 1] === "/")) i += 1
+      if (i < len) i += 2
+      out.push(" ")
+      continue
+    }
+    if ((isSql && ch === "-" && next === "-") || (isPy && ch === "#") || (!isSql && !isPy && ch === "/" && next === "/")) {
+      while (i < len && content[i] !== "\n" && content[i] !== "\r") i += 1
+      out.push(" ")
+      continue
+    }
+    out.push(ch)
+    i += 1
+  }
+  return out.join("")
+}
+
+function isValidSqlTableIdentifier(name: string): boolean {
+  if (!name || name.length < 2) return false
+  if (SQL_KEYWORD_AND_STOPWORD_SKIP.has(name.toUpperCase())) return false
+  if (/^\d/.test(name)) return false
+  return true
+}
+
 function extractTsJs(content: string, exportsSet: Set<string>, importsSet: Set<string>): void {
   collectMatches(/\bexport\s+(?:declare\s+)?(?:async\s+)?(?:function\*?|class|const|let|var|type|interface|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g, content, exportsSet)
   collectMatches(/\bexport\s+default\s+(?:async\s+)?(?:class|function)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g, content, exportsSet)
@@ -98,9 +174,10 @@ function extractTsJs(content: string, exportsSet: Set<string>, importsSet: Set<s
       if (alias && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(alias)) exportsSet.add(alias)
     }
   }
-  collectMatches(/\b(?:import|export)\s+(?:type\s+)?(?:[^"'`\r\n;]*?\s+from\s+)?["']([^"'\r\n]+)["']/g, content, importsSet)
-  collectMatches(/\brequire\s*\(\s*["']([^"'\r\n]+)["']\s*\)/g, content, importsSet)
-  collectMatches(/\bimport\s*\(\s*["']([^"'\r\n]+)["']\s*\)/g, content, importsSet)
+  const addCleanImport = (imp: string) => (NOISY_AGENTS_REF_RE.test(imp) ? "" : imp)
+  collectMatches(/\b(?:import|export)\s+(?:type\s+)?(?:[^"'`\r\n;]*?\s+from\s+)?["']([^"'\r\n]+)["']/g, content, importsSet, 1, addCleanImport)
+  collectMatches(/\brequire\s*\(\s*["']([^"'\r\n]+)["']\s*\)/g, content, importsSet, 1, addCleanImport)
+  collectMatches(/\bimport\s*\(\s*["']([^"'\r\n]+)["']\s*\)/g, content, importsSet, 1, addCleanImport)
 }
 
 function extractPython(content: string, exportsSet: Set<string>, importsSet: Set<string>): void {
@@ -148,18 +225,35 @@ function extractJvm(content: string, exportsSet: Set<string>, importsSet: Set<st
   collectMatches(/^\s*import\s+([A-Za-z0-9_.*]+)/gm, content, importsSet)
 }
 
-function extractSqlAndTokens(content: string, exportsSet: Set<string>, contracts: Set<string>): void {
-  const createRe = /\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:VIRTUAL\s+)?(?:TABLE|VIEW|INDEX|TRIGGER|FUNCTION)\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_."]+)/gi
+function extractSqlAndTokens(content: string, language: string, exportsSet: Set<string>, contracts: Set<string>): void {
+  const cleaned = stripCodeCommentsForSqlScan(content, language)
+  const createRe = /\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+|VIRTUAL\s+)?(?:TABLE|VIEW|INDEX|TRIGGER|FUNCTION)\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_."]+)/gi
   let m: RegExpExecArray | null
-  while ((m = createRe.exec(content)) !== null) {
+  while ((m = createRe.exec(cleaned)) !== null) {
     const clean = m[1]!.replace(/["`]/g, "")
-    if (clean) exportsSet.add(clean)
+    if (clean && language === "sql") exportsSet.add(clean)
   }
-  const tblRe = /\b(?:CREATE\s+(?:VIRTUAL\s+)?TABLE(?:\s+IF\s+NOT\s+EXISTS)?|FROM|JOIN|INTO|UPDATE)\s+([A-Za-z_][A-Za-z0-9_]*)/gi
-  while ((m = tblRe.exec(content)) !== null) {
-    const name = m[1]!
-    if (!SQL_KEYWORD_SKIP.has(name.toUpperCase())) {
-      contracts.add(`sql_table:${name.toLowerCase()}`)
+
+  const addTable = (rawName: string | undefined) => {
+    const clean = (rawName ?? "").replace(/["`]/g, "").split(".").pop()?.trim() ?? ""
+    if (isValidSqlTableIdentifier(clean)) {
+      contracts.add(`sql_table:${clean.toLowerCase()}`)
+    }
+  }
+
+  const patterns: readonly RegExp[] = [
+    /\bCREATE\s+(?:TEMP(?:ORARY)?\s+|VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?((?:["`]?[A-Za-z_][A-Za-z0-9_]*["`]?)(?:\.["`]?[A-Za-z_][A-Za-z0-9_]*["`]?)?)/gi,
+    /\bINSERT\s+(?:OR\s+(?:IGNORE|REPLACE|ABORT|FAIL|ROLLBACK)\s+)?INTO\s+((?:["`]?[A-Za-z_][A-Za-z0-9_]*["`]?)(?:\.["`]?[A-Za-z_][A-Za-z0-9_]*["`]?)?)/gi,
+    /\bDELETE\s+FROM\s+((?:["`]?[A-Za-z_][A-Za-z0-9_]*["`]?)(?:\.["`]?[A-Za-z_][A-Za-z0-9_]*["`]?)?)/gi,
+    /\bUPDATE\s+((?:["`]?[A-Za-z_][A-Za-z0-9_]*["`]?)(?:\.["`]?[A-Za-z_][A-Za-z0-9_]*["`]?)?)\s+SET\b/gi,
+    /\bSELECT\s+[^;'"`]{1,220}?\s+FROM\s+((?:["`]?[A-Za-z_][A-Za-z0-9_]*["`]?)(?:\.["`]?[A-Za-z_][A-Za-z0-9_]*["`]?)?)/gi,
+    /\b(?:(?:INNER|LEFT|RIGHT|FULL|CROSS)(?:\s+OUTER)?\s+)?JOIN\s+((?:["`]?[A-Za-z_][A-Za-z0-9_]*["`]?)(?:\.["`]?[A-Za-z_][A-Za-z0-9_]*["`]?)?)\s+(?:AS\s+[A-Za-z_][A-Za-z0-9_]*\s+)?(?:ON|USING)\b/gi,
+    /\b(?:(?:INNER|LEFT|RIGHT|FULL|CROSS)(?:\s+OUTER)?\s+)?JOIN\s+((?:["`]?[A-Za-z_][A-Za-z0-9_]*["`]?)(?:\.["`]?[A-Za-z_][A-Za-z0-9_]*["`]?)?)\s+[A-Za-z_][A-Za-z0-9_]*\s+ON\b/gi,
+  ]
+
+  for (const re of patterns) {
+    while ((m = re.exec(cleaned)) !== null) {
+      addTable(m[1])
     }
   }
 }
@@ -180,9 +274,15 @@ function extractInfraAndCrossCuttingTokens(relPath: string, content: string, lan
   collectMatches(/\b(?:os\.environ(?:\.get)?|os\.Getenv|env::var|System\.getenv)\s*[[(]\s*["']([A-Z][A-Z0-9_]{1,64})["']/g, content, contracts, 1, (k) => `env:${k}`)
   collectMatches(/\$\{\{\s*secrets\.([A-Z][A-Z0-9_]{1,64})\s*\}\}/g, content, contracts, 1, (k) => `env:${k}`)
 
-  // SQL table refs embedded in any source language
-  if (language === "sql" || /\b(?:CREATE\s+TABLE|SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET)\b/i.test(content)) {
-    extractSqlAndTokens(content, language === "sql" ? exportsSet : new Set<string>(), contracts)
+  // SQL table refs embedded strictly in SQL or supported source code languages (never markdown prose)
+  if (
+    SQL_CODE_LANGUAGES.has(language) &&
+    (language === "sql" ||
+      /\b(?:CREATE\s+(?:TEMP(?:ORARY)?\s+|VIRTUAL\s+)?TABLE|SELECT\s+[^;'"`]{1,220}?\s+FROM|INSERT\s+(?:OR\s+\w+\s+)?INTO|DELETE\s+FROM|UPDATE\s+(?:["`]?[A-Za-z_][A-Za-z0-9_]*["`]?)(?:\.["`]?[A-Za-z_][A-Za-z0-9_]*["`]?)?\s+SET)\b/i.test(
+        content,
+      ))
+  ) {
+    extractSqlAndTokens(content, language, language === "sql" ? exportsSet : new Set<string>(), contracts)
   }
 
   // Docker
@@ -205,7 +305,7 @@ function extractInfraAndCrossCuttingTokens(relPath: string, content: string, lan
 
   // GitHub Workflows / YAML CI
   if (WORKFLOW_RE.test(relPath) || (language === "yaml" && /^\s*jobs:\s*$/m.test(content))) {
-    const jobsMatch = /^jobs:\s*\r?\n([\s\S]*?)(?=^\S|\Z)/m.exec(content)
+    const jobsMatch = /(?:^|\r?\n)jobs:[ \t]*\r?\n([\s\S]*?)(?=\r?\n\S|$)/.exec(content)
     if (jobsMatch) {
       collectMatches(/^ {2}([A-Za-z0-9_-]+):\s*$/gm, jobsMatch[1]!, contracts, 1, (job) => {
         exportsSet.add(job)
@@ -219,11 +319,13 @@ function extractTestTargets(relPath: string, content: string, importsSet: Readon
   if (classifyChangeSector(relPath) !== "test") return []
   const targets = new Set<string>()
   for (const imp of importsSet) {
+    if (NOISY_AGENTS_REF_RE.test(imp)) continue
     if (imp.startsWith(".") || imp.startsWith("src/") || imp.startsWith("packages/") || imp.startsWith("services/")) {
       targets.add(imp)
     }
   }
-  collectMatches(/\b(?:describe|test|it)\s*\(\s*["'`]([^"'`\r\n]{2,100})["'`]/g, content, targets)
+  const cleanTestTitle = (val: string) => (NOISY_TEST_TOKEN_RE.test(val) ? "" : val)
+  collectMatches(/\b(?:describe|test|it)\s*\(\s*["'`]([^"'`\r\n]{2,100})["'`]/g, content, targets, 1, cleanTestTitle)
   collectMatches(/^(?:async\s+)?def\s+(test_[A-Za-z0-9_]+)\s*\(/gm, content, targets)
   collectMatches(/^func\s+(Test[A-Za-z0-9_]+)\s*\(/gm, content, targets)
   return [...targets].slice(0, 50)

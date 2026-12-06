@@ -4,7 +4,6 @@ import {
   NotAGitRepoError,
   mintCommitBatchId,
   normalizeRepoPath,
-  type ChangeSector,
   type GitFileEventRecord,
   type GitFileOp,
   type ModuleNodeRecord,
@@ -23,6 +22,11 @@ import {
   type SupersededCommitInfo,
 } from "./commit-rewrites.ts"
 import {
+  classifyChangeSector,
+  createCommitModuleResolver,
+  resolvePrimarySector,
+} from "./commit-module-map.ts"
+import {
   attributeCommitBatch,
   computeCommitCycleDurationMs,
   parseCommitTrailers,
@@ -38,7 +42,7 @@ import {
 } from "./commit-trailers.ts"
 
 export type { ParsedGitTrailers, SupersededCommitInfo }
-export { computeBatchPatchIds, computeBatchPatchIdsAsync, parseGitTrailers }
+export { classifyChangeSector, computeBatchPatchIds, computeBatchPatchIdsAsync, parseGitTrailers }
 
 export interface IndexCommitHistoryOptions {
   readonly repoRoot: string
@@ -80,26 +84,6 @@ interface ParsedRawCommit {
   readonly summary: string
   readonly body: string
   readonly fileEvents: Array<{ readonly relPath: string; readonly oldPath: string | null; readonly op: GitFileOp; readonly additions: number; readonly deletions: number }>
-}
-
-const GENERATED_RE =
-  /(?:^|\/)(?:dist|build|out|\.next|coverage)\/|(?:\.min\.(?:js|css)|\.generated\.[^/]+|\.pb\.go|_pb2\.py|\.d\.ts)$|(?:^|\/)(?:package-lock\.json|bun\.lockb?|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|poetry\.lock|go\.sum)$/i
-const TEST_RE = /(?:^|\/)(?:__tests__|tests?)\/|\.(?:test|spec)\.[^/]+$|(?:_test\.(?:go|py|rs)|^test_[^/]+\.py|_spec\.rb)$/i
-const INFRA_RE =
-  /^(?:\.github|\.gitlab-ci|\.buildkite|deploy|k8s|helm|terraform)\/|(?:^|\/)(?:Dockerfile[^/]*|docker-compose[^/]*|\.dockerignore|Jenkinsfile|Makefile|CMakeLists\.txt|BUILD\.bazel|WORKSPACE[^/]*)$|^(?:scripts|bin)\//i
-const DOCS_RE = /\.(?:md|mdx|rst|adoc)$/i
-const CONFIG_RE =
-  /\.(?:json|jsonc|ya?ml|toml|ini|conf|cfg)$|(?:^|\/)(?:\.env[^/]*|\.eslintrc[^/]*|\.prettierrc[^/]*|\.gitignore|\.gitattributes|CODEOWNERS|tsconfig[^/]*\.json|pyproject\.toml|Cargo\.toml|go\.mod|package\.json)$/i
-
-export function classifyChangeSector(relPath: string): ChangeSector {
-  const norm = normalizeRepoPath(relPath)
-  if (!norm) return "config"
-  if (GENERATED_RE.test(norm)) return "generated"
-  if (TEST_RE.test(norm)) return "test"
-  if (INFRA_RE.test(norm)) return "infra"
-  if (DOCS_RE.test(norm) || norm.startsWith("docs/") || norm.startsWith(".planning/")) return "docs"
-  if (CONFIG_RE.test(norm)) return "config"
-  return "code"
 }
 
 function parseGitCommitStream(raw: string): ParsedRawCommit[] {
@@ -149,25 +133,6 @@ function parseGitCommitStream(raw: string): ParsedRawCommit[] {
     })
   }
   return commits
-}
-
-function resolvePrimarySector(sectors: readonly ChangeSector[]): ChangeSector {
-  if (sectors.length === 0) return "code"
-  const priority: readonly ChangeSector[] = ["code", "test", "infra", "config", "docs", "generated"]
-  const counts = new Set(sectors)
-  return priority.find((s) => counts.has(s)) ?? sectors[0]!
-}
-
-function matchModuleId(paths: readonly string[], modules: readonly ModuleNodeRecord[]): string | null {
-  if (modules.length === 0 || paths.length === 0) return null
-  const sorted = [...modules].sort((a, b) => b.root_path.length - a.root_path.length)
-  for (const p of paths) {
-    for (const m of sorted) {
-      const root = m.root_path.replace(/\/+$/, "")
-      if (root === "." || p === root || p.startsWith(`${root}/`)) return m.module_id
-    }
-  }
-  return null
 }
 
 function loadDbAttributionContext(db: Database, projectId: string, needModules: boolean) {
@@ -302,23 +267,27 @@ export function indexCommitHistory(options: IndexCommitHistoryOptions): IndexCom
 
   const batches: CommitBatchE4Input[] = []
   const fileEvents: GitFileEventRecord[] = []
+  const moduleResolver = createCommitModuleResolver(modules)
   for (let idx = 0; idx < total; idx += 1) {
     const c = parsed[idx]!, a = attrsByIdx[idx]!
     const paths = c.fileEvents.map((e) => e.relPath)
-    const moduleId = matchModuleId(paths, modules)
     const sectors = c.fileEvents.map((e) => classifyChangeSector(e.relPath))
     const batchId = mintCommitBatchId(sha256Hex(`${projectId}:${c.commitSha}`).slice(0, 12))
     let additions = 0, deletions = 0
     const isBulkCommit = c.fileEvents.length > 500
+    const perFileModuleIds: Array<string | null> = []
     for (const ev of c.fileEvents) {
       additions += ev.additions; deletions += ev.deletions
+      const evModuleId = moduleResolver.resolveFileModuleId(ev.relPath)
+      perFileModuleIds.push(evModuleId)
       if (!isBulkCommit) {
         fileEvents.push({
           project_id: projectId, rel_path: ev.relPath, commit_sha: c.commitSha, op: ev.op, old_path: ev.oldPath,
-          sector: classifyChangeSector(ev.relPath), module_id: moduleId, additions: ev.additions, deletions: ev.deletions, committed_at: c.committedAt,
+          sector: classifyChangeSector(ev.relPath), module_id: evModuleId, additions: ev.additions, deletions: ev.deletions, committed_at: c.committedAt,
         })
       }
     }
+    const moduleId = moduleResolver.resolvePrimaryBatchModuleId(perFileModuleIds)
     const storedPaths = paths.length > 200 ? paths.slice(0, 100) : paths
     batches.push({
       batch_id: batchId, project_id: projectId, work_unit_id: a.workstreamId, workstream_id: a.workstreamId,

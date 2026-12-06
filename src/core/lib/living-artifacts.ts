@@ -1,7 +1,8 @@
 import { normalizeRepoPath } from "./errors.ts"
-import { isExcludedNoisePath } from "./noise.ts"
+import { isExcludedLivingArtifactPath } from "./noise.ts"
 import type {
   AdmittedDocFactVerdict,
+  ArtifactLifecycleStatus,
   ClassificationTagNamespace,
   LivingArtifactFamily,
   TriageRole,
@@ -313,7 +314,7 @@ export function classifyLivingArtifact(
 ): LivingArtifactClassification | null {
   const norm = normalizeRepoPath(relPath)
   if (!norm || norm === ".") return null
-  if (isExcludedNoisePath(norm)) return null
+  if (isExcludedLivingArtifactPath(norm)) return null
   if (NON_LIVING_DIR_RE.test(norm)) return null
 
   const baseLower = basenameOf(norm).toLowerCase()
@@ -410,10 +411,35 @@ function buildHeadPathIndexes(headPaths: ReadonlySet<string> | readonly string[]
   return { files, dirs }
 }
 
+export interface DocFactAnalysisOptions {
+  readonly artifactFamily?: LivingArtifactFamily
+  readonly lifecycleStatus?: ArtifactLifecycleStatus | string | null
+  readonly relPath?: string
+}
+
+const HISTORICAL_STATUS_RE = /^(?:accepted|verified|superseded|archived|deprecated|historical)$/i
+const INLINE_ADR_HISTORICAL_STATUS_RE =
+  /(?:^status:\s*["'`]?(?:accepted|verified|superseded|archived|deprecated|historical)\b["'`]?|\*\*Status[^*]*:\*\*\s*["'`]?(?:accepted|verified|superseded|archived|deprecated|historical)\b["'`]?|^##\s+Status[ \t]*\r?\n+["'`*]*(?:accepted|verified|superseded|archived|deprecated|historical)\b["'`*]*)/im
+const ADR_DOCUMENT_SIGNAL_RE = /(?:^kind:\s*adr\b|^id:\s*ADR-\d+|^#\s+ADR-\d+)/im
+
+function isHistoricalAdrDocument(content: string, options?: DocFactAnalysisOptions): boolean {
+  const statusFromOpts = options?.lifecycleStatus
+    ? options.lifecycleStatus.trim().replace(/^["'`]+|["'`]+$/g, "").trim()
+    : ""
+  const relPathIsAdr = Boolean(options?.relPath && /(?:^|\/)adr-[a-z0-9_-]+\.md$/i.test(options.relPath))
+  const isAdrDoc =
+    options?.artifactFamily === "architecture_decision" || relPathIsAdr || ADR_DOCUMENT_SIGNAL_RE.test(content)
+  if (!isAdrDoc) return false
+  if (statusFromOpts && HISTORICAL_STATUS_RE.test(statusFromOpts)) return true
+  if (INLINE_ADR_HISTORICAL_STATUS_RE.test(content)) return true
+  return false
+}
+
 export function analyzeDocFactVerdict(
   content: string,
   headPaths: ReadonlySet<string> | readonly string[],
   headSymbols?: ReadonlySet<string> | readonly string[],
+  options?: DocFactAnalysisOptions,
 ): DocFactAnalysis {
   const { files, dirs } = buildHeadPathIndexes(headPaths)
   const citedPathSet = new Set<string>()
@@ -467,7 +493,11 @@ export function analyzeDocFactVerdict(
 
   let verdict: AdmittedDocFactVerdict = "GROUNDED"
   if (missing > 0 && total > 0) {
-    verdict = missing === total || missing / total > 0.5 ? "CONTRADICTS_CODE" : "PARTIAL_DRIFT"
+    if (total === 1 || isHistoricalAdrDocument(content, options)) {
+      verdict = "PARTIAL_DRIFT"
+    } else {
+      verdict = missing === total || missing / total > 0.5 ? "CONTRADICTS_CODE" : "PARTIAL_DRIFT"
+    }
   }
 
   return { verdict, citedPaths, missingPaths, citedSymbols, missingSymbols }
@@ -477,8 +507,9 @@ export function gradeDocFactVerdict(
   content: string,
   headPaths: ReadonlySet<string> | readonly string[],
   headSymbols?: ReadonlySet<string> | readonly string[],
+  options?: DocFactAnalysisOptions,
 ): AdmittedDocFactVerdict {
-  return analyzeDocFactVerdict(content, headPaths, headSymbols).verdict
+  return analyzeDocFactVerdict(content, headPaths, headSymbols, options).verdict
 }
 
 function unquoteYamlScalar(raw: string): string {

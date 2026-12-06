@@ -115,10 +115,9 @@ export function computePolyglotCoChange(options: ComputeCoChangeOptions): Comput
     if (seenHashes.has(commit.hash)) continue
     seenHashes.add(commit.hash)
 
-    const rawDistinctCount = new Set(commit.files.map((f) => normalizeRepoPath(f)).filter(Boolean)).size
     const distinctFiles = [...new Set(commit.files.map((f) => normalizeRepoPath(f)).filter(isCochangePathIncluded))].sort()
     if (distinctFiles.length === 0) continue
-    if (rawDistinctCount > maxFilesPerCommit || distinctFiles.length > maxFilesPerCommit) {
+    if (distinctFiles.length > maxFilesPerCommit) {
       commitsSkippedBulk += 1
       continue
     }

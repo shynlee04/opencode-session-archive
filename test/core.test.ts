@@ -85,6 +85,28 @@ import {
   DEFAULT_VECTOR_RELEVANCE_FLOOR,
   charTrigramSimilarity,
   fusePalaceHybridScores,
+  // E46-01 exports
+  buildTrajectoryMentionNote,
+  clampLifecycleSpan,
+  clampValidEpochMs,
+  classifyHumanStatusTone,
+  classifyTestCommandScopeOrNull,
+  computeTrajectoryCanvasLayout,
+  formatTrajectoryEdgeLabel,
+  isExcludedRepoRootPath,
+  isHumanTopLevelSession,
+  normalizeRecordRequest,
+  resolveVectorRelevanceFloor,
+  sanitizeHumanMarkdown,
+  shouldMintWorkstreamForRun,
+  splitShellCommandSegments,
+  stripShellRedirections,
+  theta_vec_fallback,
+  type BlankSessionTrajectoryState,
+  type RecentHumanSessionSummary,
+  type SessionTrajectory,
+  type TrajectoryCanvasGraph,
+  type TrajectoryMentionPayload,
 } from "../src/core/index.ts"
 import { buildMcpStdioServerConfig, runCli } from "../src/cli/index.ts"
 import {
@@ -2228,7 +2250,7 @@ describe("E44-01 src/core/lib/palace-ranker.ts: relevance-gated 4-signal RRF, tr
     expect(hits[0]!.passedRelevanceGate).toBe(true)
   })
 
-  test("applies active-wing 1.05 tie-break, filters CONTRADICTS_CODE/SUPERSEDED/PRECEDENT_INVALIDATED by default, and downranks 0.25-0.40 when includeHistory=true", () => {
+  test("applies active-wing 1.05 tie-break, filters SUPERSEDED/PRECEDENT_INVALIDATED by default while retaining downranked CONTRADICTS_CODE, and includes all when includeHistory=true", () => {
     const activeWing = "prj_active_aaaaaaaa"
     const otherWing = "prj_other_bbbbbbbb"
 
@@ -2288,10 +2310,13 @@ describe("E44-01 src/core/lib/palace-ranker.ts: relevance-gated 4-signal RRF, tr
       candidates: baseCandidates,
       activeWingProjectId: activeWing,
     })
-    expect(defaultHits.map((h) => h.id)).toEqual(["hit_active", "hit_other"])
+    // Active healthy hits outrank downranked CONTRADICTS_CODE; SUPERSEDED & PRECEDENT_INVALIDATED stay hidden by default
+    expect(defaultHits.map((h) => h.id)).toEqual(["hit_active", "hit_other", "hit_contradicts"])
     expect(defaultHits[0]!.validityGroundingWeight).toBeCloseTo(1.05, 5)
     expect(defaultHits[1]!.validityGroundingWeight).toBeCloseTo(1.0, 5)
+    expect(defaultHits[2]!.validityGroundingWeight).toBeCloseTo(0.3, 5)
     expect(defaultHits[0]!.badges).toContain("ACTIVE_WING")
+    expect(defaultHits[2]!.badges).toContain("CONTRADICTS_CODE")
 
     const historyHits = fusePalaceHybridScores({
       candidates: baseCandidates,
@@ -2319,5 +2344,1185 @@ describe("E44-01 src/core/lib/palace-ranker.ts: relevance-gated 4-signal RRF, tr
     expect(precedentHit.validityGroundingWeight).toBeGreaterThanOrEqual(0.25)
     expect(precedentHit.validityGroundingWeight).toBeLessThanOrEqual(0.4)
     expect(precedentHit.badges).toContain("PRECEDENT_INVALIDATED")
+  })
+})
+
+describe("E46-01 Core Trajectory Domain & Record Normalization (REQ-E4-13, REQ-E4-14)", () => {
+  test("S15/S16: buildTrajectoryMentionNote preserves raw newlines, valid ComposerNote fields, and <= 250 tok budget without sanitizeHumanText flattening", () => {
+    const note: TrajectoryMentionPayload = buildTrajectoryMentionNote("hivemind-substrate", {
+      kind: "subagent",
+      id: "td_0123456789ab",
+      title: "Audit Steward auth boundary",
+      sessionId: "ses_host_001",
+      runId: "run_antigravity_0123456789ab",
+      turnSeq: 3,
+      role: "reviewer",
+      harness: "antigravity",
+      modelRef: "gemini-4-neon#xhigh",
+      branch: "main",
+      headSha: "057f190123456789012345678901234567890123",
+      edgeKind: "foreign_bridge",
+      files: ["src/core/lib/trajectory.ts", "src/surfaces/lib/gui/canvas-tab.tsx"],
+      commitShas: ["057f190123456789012345678901234567890123"],
+      summary: "Verified `export interface Foo {}` boundary.\n- Kept zero Node imports\n- Preserved multiline notes",
+    })
+
+    expect(note.type).toBe("note")
+    expect(note.origin).toBe("hivemind-substrate")
+    expect(note.commentID).toBe("hm-mention-subagent-td_0123456789ab")
+    expect(note.comment).toBe("")
+    expect(note.label).toContain("@")
+    expect(note.title).toContain("Audit Steward auth boundary")
+    expect(note.subtitle).toContain("main@057f190")
+    expect(["sessions-stack", "branch", "task", "link"]).toContain(note.icon)
+    // Raw newlines preserved (NEVER flattened by sanitizeHumanText!)
+    expect(note.subject).toContain("\n")
+    expect(note.subject.split("\n").length).toBeGreaterThanOrEqual(4)
+    expect(note.subject).toContain("export interface Foo {}")
+    expect(note.subject).toContain("src/core/lib/trajectory.ts")
+    expect(note.subject).toContain("057f190")
+    expect(estimateTokens(note.subject)).toBeLessThanOrEqual(250)
+
+    // Oversized summary still respects <= 250 tok ceiling while preserving multi-line anchors
+    const hugeNote = buildTrajectoryMentionNote("hivemind-substrate", {
+      kind: "turn",
+      id: "turn_0123456789ab",
+      title: "Refactor control plane",
+      sessionId: "ses_host_002",
+      runId: "run_opencode_0123456789ab",
+      turnSeq: 2,
+      harness: "opencode",
+      branch: "feat/canvas",
+      headSha: "abcdef1234567890123456789012345678901234",
+      files: ["src/core/lib/trajectory.ts"],
+      summary: Array.from({ length: 40 }, (_, i) => `- Bullet ${i}: detailed trajectory rationale line`).join("\n"),
+    })
+    expect(hugeNote.subject).toContain("\n")
+    expect(estimateTokens(hugeNote.subject)).toBeLessThanOrEqual(250)
+  })
+
+  test("S15/S16: computeTrajectoryCanvasLayout produces deterministic layered coordinates, +N collapse counts, expanded subagents, and blank-session canvas", () => {
+    const sampleTrajectory: SessionTrajectory = {
+      projectId: "prj_hivemind_12345678",
+      sessionId: "ses_root_001",
+      runId: "run_opencode_111111111111",
+      opencodeSessionId: "ses_root_001",
+      workstreamId: "ws_canvas_12345678",
+      workstreamTitle: "Trajectory Canvas",
+      assignmentState: "confirmed",
+      candidateWorkstreamIds: ["ws_canvas_12345678"],
+      title: "Build Session Trajectory Canvas",
+      harness: "opencode",
+      modelRef: "claude-opus-4",
+      branch: "main",
+      headSha: "057f190123456789012345678901234567890123",
+      shortSha: "057f190",
+      status: "idle",
+      statusLabel: "Up to date",
+      statusTone: "ok",
+      startedAt: 1_765_000_000_000,
+      endedAt: 1_765_000_120_000,
+      durationMs: 120_000,
+      touchedFiles: ["src/core/lib/trajectory.ts"],
+      commits: [],
+      totalSubagents: 2,
+      turns: [
+        {
+          turnId: "turn_000000000001",
+          runId: "run_opencode_111111111111",
+          turnSeq: 1,
+          startedAt: 1_765_000_000_000,
+          endedAt: 1_765_000_060_000,
+          durationMs: 60_000,
+          pivotKind: "initial",
+          intentClass: "new_capability",
+          promptHeadline: "Design pure trajectory layout",
+          inputPrompt: "Design pure trajectory layout in src/core/lib/trajectory.ts",
+          assistantOutcomeSummary: "Implemented pure SVG layout",
+          agentLabel: "orchestrator",
+          harness: "opencode",
+          loopKind: "implement",
+          loopStatus: "passed",
+          loops: [],
+          commits: [],
+          touchedFiles: ["src/core/lib/trajectory.ts"],
+          counts: { commits: 0, files: 1, subagents: 2 },
+          subagents: [
+            {
+              dispatchId: "td_000000000001",
+              childRunId: "run_opencode_222222222222",
+              parentRunId: "run_opencode_111111111111",
+              turnSeq: 1,
+              role: "researcher",
+              harness: "opencode",
+              modelRef: "gemini-4-neon",
+              title: "Inspect GUI host APIs",
+              status: "completed",
+              inputPrompt: "Read host-apis.d.ts",
+              outputSummary: "Verified ComposerNote",
+              touchedFiles: ["src/surfaces/gui.tsx"],
+              commitShas: [],
+              deliverableCardPath: null,
+              startedAt: 1_765_000_010_000,
+              endedAt: 1_765_000_030_000,
+              durationMs: 20_000,
+            },
+            {
+              dispatchId: "td_000000000002",
+              childRunId: "run_opencode_333333333333",
+              parentRunId: "run_opencode_111111111111",
+              turnSeq: 1,
+              role: "reviewer",
+              harness: "antigravity",
+              modelRef: "gemini-4-neon",
+              title: "Review pure core",
+              status: "completed",
+              inputPrompt: "Verify browser safety",
+              outputSummary: "0 node imports",
+              touchedFiles: ["src/core/lib/trajectory.ts"],
+              commitShas: [],
+              deliverableCardPath: null,
+              startedAt: 1_765_000_035_000,
+              endedAt: 1_765_000_055_000,
+              durationMs: 20_000,
+            },
+          ],
+        },
+      ],
+      relatedRuns: [
+        {
+          runId: "run_antigravity_444444444444",
+          opencodeSessionId: null,
+          title: "Antigravity parallel audit",
+          harness: "antigravity",
+          modelRef: "gemini-4-neon",
+          branch: "main",
+          headSha: "057f190123456789012345678901234567890123",
+          status: "completed",
+          edgeKind: "edited_same_files",
+          edgeLabel: formatTrajectoryEdgeLabel("edited_same_files"),
+          sharedTargets: ["src/core/lib/trajectory.ts"],
+          startedAt: 1_765_000_005_000,
+          endedAt: 1_765_000_050_000,
+          durationMs: 45_000,
+          summary: "Edited trajectory domain types",
+        },
+      ],
+    }
+
+    // Default collapsed: parent session + turn + related cross-harness run; subagents collapsed under turn (+2)
+    const collapsed: TrajectoryCanvasGraph = computeTrajectoryCanvasLayout(sampleTrajectory)
+    const collapsedRepeat = computeTrajectoryCanvasLayout(sampleTrajectory)
+    expect(collapsed).toEqual(collapsedRepeat)
+    expect(collapsed.anchorId).toBe("session:run_opencode_111111111111")
+    expect(collapsed.width).toBeGreaterThan(0)
+    expect(collapsed.height).toBeGreaterThan(0)
+
+    const turnNode = collapsed.nodes.find((n) => n.kind === "turn")!
+    expect(turnNode).toBeDefined()
+    expect(turnNode.collapsed).toBe(true)
+    expect(turnNode.hiddenChildCount).toBe(2)
+    expect(collapsed.nodes.filter((n) => n.kind === "subagent")).toHaveLength(0)
+
+    const relatedEdge = collapsed.edges.find((e) => e.kind === "edited_same_files")!
+    expect(relatedEdge).toBeDefined()
+    expect(relatedEdge.label).toBe("edited same files")
+
+    // Expanding the turn reveals both nested subagents with deterministic non-overlapping coordinates
+    const expanded = computeTrajectoryCanvasLayout(sampleTrajectory, [turnNode.id])
+    const subNodes = expanded.nodes.filter((n) => n.kind === "subagent")
+    expect(subNodes).toHaveLength(2)
+    expect(subNodes[0]!.x).toBeGreaterThan(turnNode.x)
+    expect(subNodes[0]!.y).not.toBe(subNodes[1]!.y)
+    const expandedTurn = expanded.nodes.find((n) => n.id === turnNode.id)!
+    expect(expandedTurn.collapsed).toBe(false)
+    expect(expandedTurn.hiddenChildCount).toBe(0)
+
+    // Blank session mode anchors on repo_root + recent human sessions
+    const recent: RecentHumanSessionSummary[] = [
+      {
+        runId: "run_opencode_999999999999",
+        sessionId: "ses_recent_1",
+        opencodeSessionId: "ses_recent_1",
+        title: "Harden SQLite FTS",
+        harness: "opencode",
+        modelRef: "claude-opus-4",
+        branch: "main",
+        headSha: "057f190123456789012345678901234567890123",
+        moduleScope: "src/store",
+        stage: "implement",
+        workstreamId: "ws_fts_12345678",
+        workstreamTitle: "SQLite FTS",
+        tickets: ["E46-02"],
+        verificationStatus: "Verified @ 057f190",
+        verificationTone: "ok",
+        status: "idle",
+        startedAt: 1_765_000_000_000,
+        endedAt: 1_765_000_090_000,
+        durationMs: 90_000,
+        turnCount: 3,
+        subagentCount: 1,
+        commitCount: 2,
+        summary: "Added composite commit time index",
+        touchedFiles: ["src/store/lib/ddl.ts"],
+      },
+    ]
+    const blankCanvas = computeTrajectoryCanvasLayout(null, [], recent, "hivemind-substrate")
+    const blankState: BlankSessionTrajectoryState = {
+      ok: true,
+      state: "blank",
+      project_id: "prj_hivemind_12345678",
+      session_id: "ses_blank_001",
+      trajectory: null,
+      pulse: {
+        repoName: "hivemind-substrate",
+        branch: "main",
+        headSha: "057f190123456789012345678901234567890123",
+        shortSha: "057f190",
+        verificationLabel: "Verified @ 057f190",
+        verificationTone: "ok",
+        materialDirtyCount: 0,
+        activeRunCount: 0,
+      },
+      recent_sessions: recent,
+      canvas: blankCanvas,
+    }
+    expect(blankState.canvas.nodes.some((n) => n.kind === "repo_root")).toBe(true)
+    expect(blankState.canvas.nodes.some((n) => n.kind === "session" && n.opencodeSessionId === "ses_recent_1")).toBe(true)
+  })
+
+  test("S15/S16: isHumanTopLevelSession filters depth > 0, parent_run_id != null, subagent prompts, 'what next?', and bare UUID titles", () => {
+    expect(isHumanTopLevelSession({ depth: 0, parent_run_id: null, title: "Fix OAuth token refresh flow" })).toBe(true)
+    expect(isHumanTopLevelSession({ depth: 1, parent_run_id: null, title: "Fix OAuth token refresh flow" })).toBe(false)
+    expect(isHumanTopLevelSession({ depth: 0, parent_run_id: "run_opencode_123456789012", title: "Fix OAuth token refresh flow" })).toBe(false)
+    expect(isHumanTopLevelSession({ depth: 0, parent_run_id: null, title: "You are a subagent spawned for another phase" })).toBe(false)
+    expect(isHumanTopLevelSession({ depth: 0, parent_run_id: null, title: "what next?" })).toBe(false)
+    expect(isHumanTopLevelSession({ depth: 0, parent_run_id: null, title: "550e8400-e29b-41d4-a716-446655440000" })).toBe(false)
+    expect(isHumanTopLevelSession({ depth: 0, parent_run_id: null, title: "ses_019abcdef12345" })).toBe(false)
+    expect(isHumanTopLevelSession({ depth: 0, parent_run_id: null, title: "   " })).toBe(false)
+  })
+
+  test("S19: normalizeRecordRequest unifies all 4 drifted hivemind_record fields plus --workstream parity", () => {
+    // 1. decision/retro scope: "loop"
+    const dec = normalizeRecordRequest({
+      repo: ".",
+      kind: "decision",
+      workstream: "ws_alpha_12345678",
+      payload: { summary: "Use deterministic layout", scope: "loop", target_ref: "src/core/lib/trajectory.ts" },
+    })
+    expect(dec.kind).toBe("decision")
+    expect(dec.workstreamId).toBe("ws_alpha_12345678")
+    if (dec.kind === "decision") {
+      expect(dec.scope).toBe("loop")
+    }
+
+    // 2. loop_gate.gate_status + evidence_ref (matches mcp-schemas.ts)
+    const gate = normalizeRecordRequest({
+      repo: ".",
+      kind: "loop_gate",
+      payload: { workflow_loop_id: "loop_0123456789ab", gate_status: "passed", evidence_ref: "rcpt_0123456789ab" },
+    })
+    expect(gate.kind).toBe("loop_gate")
+    if (gate.kind === "loop_gate") {
+      expect(gate.workflowLoopId).toBe("loop_0123456789ab")
+      expect(gate.gateStatus).toBe("passed")
+      expect(gate.evidenceRef).toBe("rcpt_0123456789ab")
+    }
+
+    // 3. workstream_reassign.to_workstream_id + from_workstream_id
+    const reassign = normalizeRecordRequest({
+      repo: ".",
+      kind: "workstream_reassign",
+      payload: {
+        run_id: "run_opencode_0123456789ab",
+        to_workstream_id: "ws_target_12345678",
+        from_workstream_id: "ws_old_87654321",
+      },
+    })
+    expect(reassign.kind).toBe("workstream_reassign")
+    if (reassign.kind === "workstream_reassign") {
+      expect(reassign.runId).toBe("run_opencode_0123456789ab")
+      expect(reassign.toWorkstreamId).toBe("ws_target_12345678")
+      expect(reassign.fromWorkstreamId).toBe("ws_old_87654321")
+    }
+
+    // 4. workflow_init.target_modules
+    const wfInit = normalizeRecordRequest({
+      repo: ".",
+      kind: "workflow_init",
+      payload: { workflow_contract_tier: "1_standardized", target_modules: ["src/core", "src/store", "src/core"] },
+    })
+    expect(wfInit.kind).toBe("workflow_init")
+    if (wfInit.kind === "workflow_init") {
+      expect(wfInit.workflowContractTier).toBe("1_standardized")
+      expect(wfInit.targetModules).toEqual(["src/core", "src/store"])
+    }
+
+    // Rejects invalid scope loudly
+    expect(() =>
+      normalizeRecordRequest({
+        repo: ".",
+        kind: "decision",
+        payload: { summary: "Bad scope", scope: "planet" },
+      }),
+    ).toThrow(ValidationError)
+  })
+})
+
+describe("E46-01 Sanitizer, Noise, Living Artifacts & Palace Ranker Truth (REQ-E4-14)", () => {
+  test("sanitizeHumanText preserves 'interface ', sanitizeHumanMarkdown preserves newlines/code fences while scrubbing leaks, and classifyHumanStatusTone maps combined conflicts to error", () => {
+    expect(sanitizeHumanText("export interface Foo { id: string }")).toBe("export interface Foo { id: string }")
+
+    const mdInput = [
+      "## Trajectory Drift Summary",
+      "",
+      "- Checked ses_abc123456 on [GOD FILE] module",
+      "- Kept `export interface Foo {}` intact",
+      "",
+      "```ts",
+      "export interface Bar {",
+      "  readonly id: string",
+      "}",
+      "```",
+    ].join("\n")
+    const mdOut = sanitizeHumanMarkdown(mdInput)
+    expect(mdOut).toContain("## Trajectory Drift Summary\n")
+    expect(mdOut).toContain("- Checked active session on large module module")
+    expect(mdOut).toContain("```ts\nexport interface Bar {\n  readonly id: string\n}\n```")
+    expect(mdOut).not.toContain("ses_abc123456")
+    expect(mdOut).not.toContain("GOD FILE")
+
+    expect(classifyHumanStatusTone("Precedent invalidated · Conflict: verification gate regression")).toBe("error")
+    expect(classifyHumanStatusTone("Conflict: specification contradicts code")).toBe("error")
+    expect(classifyHumanStatusTone("Contradicts code")).toBe("error")
+    expect(classifyHumanStatusTone("Timed out")).toBe("error")
+    expect(classifyHumanStatusTone("Drifted")).toBe("warn")
+    expect(classifyHumanStatusTone("Stale (new edits/commits)")).toBe("warn")
+    expect(classifyHumanStatusTone("Up to date")).toBe("ok")
+    expect(classifyHumanStatusTone("Verified @ 057f190")).toBe("ok")
+    expect(classifyHumanStatusTone("No receipt")).toBe("neutral")
+  })
+
+  test("S17: noise.ts & living-artifacts.ts exclude .agents/**, skills/**, harness dotfiles, temp dirs, *-FORMAT.md, and stop branding historical ADRs or 1/1 absences CONTRADICTS_CODE", () => {
+    expect(isExcludedNoisePath(".agents/skills/domain-modeling/ADR-FORMAT.md")).toBe(true)
+    expect(isExcludedNoisePath("/private/var/folders/ab/cd/T/desk-gate3/file.ts")).toBe(true)
+
+    expect(isExcludedRepoRootPath("/Users/alice/.agents")).toBe(true)
+    expect(isExcludedRepoRootPath("~/.agents")).toBe(true)
+    expect(isExcludedRepoRootPath("/tmp/hm-test-repo")).toBe(true)
+    expect(isExcludedRepoRootPath("/private/var/folders/xx/yy/T/.desk-gate3-cold.1234")).toBe(true)
+    expect(isExcludedRepoRootPath("/Users/alice/projects/hivemind-substrate")).toBe(false)
+
+    // Skill templates and *-FORMAT.md MUST NEVER be admitted as LivingArtifacts
+    expect(classifyLivingArtifact(".agents/skills/domain-modeling/ADR-FORMAT.md")).toBeNull()
+    expect(classifyLivingArtifact("skills/domain-modeling/ADR-FORMAT.md")).toBeNull()
+    expect(classifyLivingArtifact("skills/hivemind-project-init/SKILL.md")).toBeNull()
+    expect(classifyLivingArtifact("docs/ADR-FORMAT.md")).toBeNull()
+    expect(classifyLivingArtifact(".planning/architecture/SPEC-TEMPLATE.md")).toBeNull()
+    // Real project ADR stays admitted
+    expect(classifyLivingArtifact(".planning/architecture/ADR-014-canvas.md")?.family).toBe("architecture_decision")
+
+    const headPaths = new Set(["src/core/index.ts", "src/store/index.ts"])
+    const headSymbols = new Set(["openControlPlaneStore"])
+
+    // 1/1 absence MUST grade PARTIAL_DRIFT, never CONTRADICTS_CODE
+    expect(gradeDocFactVerdict("Historically referenced `src/legacy/removed.ts`.", headPaths, headSymbols)).toBe(
+      "PARTIAL_DRIFT",
+    )
+
+    // Historical accepted ADR mentioning retired legacy paths (> 50% absent) MUST grade PARTIAL_DRIFT, never CONTRADICTS_CODE
+    const historicalAdr = [
+      "---",
+      "id: ADR-001",
+      "kind: adr",
+      "status: accepted",
+      "---",
+      "# ADR-001: Retire E1 Archive",
+      "",
+      "Replaces `src/legacy/valve.ts`, `src/legacy/repomap.ts`, and `WorkingSetValve()` while keeping `src/core/index.ts`.",
+    ].join("\n")
+    expect(gradeDocFactVerdict(historicalAdr, headPaths, headSymbols)).toBe("PARTIAL_DRIFT")
+  })
+
+  test("S17/S19: palace-ranker exports theta_vec_fallback = 0.20 and retains downranked CONTRADICTS_CODE hits in default search", () => {
+    expect(theta_vec_fallback).toBe(0.2)
+    expect(DEFAULT_VECTOR_RELEVANCE_FLOOR).toBe(0.25)
+    expect(resolveVectorRelevanceFloor("fallback:local-dense-384")).toBe(0.2)
+    expect(resolveVectorRelevanceFloor("onnx:all-MiniLM-L6-v2-int8")).toBe(0.25)
+
+    // Fallback embedder uses theta_vec_fallback = 0.20 (accepts 0.22), while ONNX uses 0.25 (rejects 0.22)
+    const fallbackCandidate = {
+      id: "art_fallback_hit",
+      wingProjectId: "prj_a",
+      hall: "living_artifacts" as const,
+      title: "Architecture rationale",
+      vectorCosine: 0.22,
+      factVerdict: "GROUNDED" as const,
+    }
+    expect(
+      fusePalaceHybridScores({
+        candidates: [fallbackCandidate],
+        embedModel: "fallback:local-dense-384",
+      }).map((h) => h.id),
+    ).toEqual(["art_fallback_hit"])
+    expect(
+      fusePalaceHybridScores({
+        candidates: [fallbackCandidate],
+        embedModel: "onnx:all-MiniLM-L6-v2-int8",
+      }),
+    ).toEqual([])
+
+    // CONTRADICTS_CODE active ADR is NOT hidden from default search; it is downranked & badged cleanly
+    const defaultHits = fusePalaceHybridScores({
+      candidates: [
+        {
+          id: "art_grounded",
+          wingProjectId: "prj_a",
+          hall: "living_artifacts",
+          title: "SQLite WAL policy",
+          vectorCosine: 0.65,
+          bm25Score: 4.0,
+          factVerdict: "GROUNDED",
+          stalenessVerdict: "VALID",
+        },
+        {
+          id: "art_adr_contradicts",
+          wingProjectId: "prj_a",
+          hall: "living_artifacts",
+          title: "SQLite WAL ADR-001",
+          vectorCosine: 0.85,
+          bm25Score: 8.0,
+          factVerdict: "CONTRADICTS_CODE",
+          stalenessVerdict: "VALID",
+        },
+        {
+          id: "art_superseded",
+          wingProjectId: "prj_a",
+          hall: "living_artifacts",
+          title: "SQLite WAL superseded",
+          vectorCosine: 0.9,
+          bm25Score: 9.0,
+          validTo: 1_760_000_000_000,
+          stalenessVerdict: "SUPERSEDED",
+        },
+      ],
+      activeWingProjectId: "prj_a",
+      includeHistory: false,
+    })
+    expect(defaultHits.map((h) => h.id)).toEqual(["art_grounded", "art_adr_contradicts"])
+    expect(defaultHits[1]!.badges).toContain("CONTRADICTS_CODE")
+    expect(defaultHits[1]!.score).toBeLessThan(defaultHits[0]!.score)
+  })
+})
+
+describe("E46-01 Closeout, AutoSplit, Workstream-NS, Plain-NL MCP Schemas & Ecosystem Audit (REQ-E4-14)", () => {
+  test("S18: closeout.ts performs quote-aware splitting, strips redirections, and rejects non-test segments so 'bun run typecheck; echo ok' is never full_gate", () => {
+    expect(classifyTestCommandScope("bun run typecheck; echo ok")).toBe("typecheck")
+    expect(classifyTestCommandScope("bun run lint:boundaries && echo done")).toBe("lint")
+    expect(classifyTestCommandScope("cd /repo && bun test > /private/var/folders/x/g3d.log 2>&1")).toBe("suite_test")
+    expect(classifyTestCommandScope("bun test | tail -n 20")).toBe("suite_test")
+
+    expect(classifyTestCommandScopeOrNull('git commit -m "fix; bun test"')).toBeNull()
+    expect(classifyTestCommandScopeOrNull("echo ok")).toBeNull()
+    expect(classifyTestCommandScopeOrNull("cd /tmp && ls -la")).toBeNull()
+    expect(classifyTestCommandScopeOrNull("bun run typecheck; echo ok")).toBe("typecheck")
+    expect(classifyTestCommandScopeOrNull("bun run typecheck && bun test > /tmp/out.log 2>&1")).toBe("full_gate")
+  })
+
+  test("autosplit.ts excludes English slash pairs (CI/CD, read/write, input/output, pass/fail, and/or) from file-path targets", () => {
+    const proseOnly = evaluateStageBoundaryAutoSplit({
+      goal: "Discuss CI/CD read/write and input/output pass/fail checks and/or UI/UX polish",
+      draftText:
+        "Let's tighten CI/CD read/write caching, verify input/output pass/fail handling and/or client/server sync/async retries.",
+      sessionAndCochangePaths: ["src/core/lib/autosplit.ts"],
+    })
+    expect(proseOnly.verdict).toBe("stay")
+    expect(proseOnly.activeSignals).toEqual([])
+
+    const legacyProseOnly = evaluateAutoSplit({
+      goal: "Discuss CI/CD read/write",
+      draftText: "Review CI/CD, read/write, input/output, pass/fail, and/or yes/no options at https://example.com/a/b",
+      sessionAndCochangePaths: ["src/core/lib/autosplit.ts"],
+    })
+    expect(legacyProseOnly.verdict).toBe("stay")
+    expect(legacyProseOnly.activeSignals).toEqual([])
+
+    // Real repo paths still trigger INTENT_PIVOT when disjoint
+    const realPivot = evaluateStageBoundaryAutoSplit({
+      goal: "Touch billing module",
+      draftText: "Update src/billing/invoice.ts and packages/payments/charge.ts",
+      sessionAndCochangePaths: ["src/core/lib/autosplit.ts"],
+    })
+    expect(realPivot.activeSignals).toContain("INTENT_PIVOT")
+  })
+
+  test("S17: workstream-ns.ts clamps invalid started_at epochs (Jan 1 2001 / future skew) and blocks subagent/noise workstream minting", () => {
+    const now = Date.UTC(2026, 11, 7, 12, 0, 0)
+    // Jan 1, 2001 (978307200000) MUST be clamped to fallback!
+    expect(clampValidEpochMs(978_307_200_000, now - 60_000, now)).toBe(now - 60_000)
+    // Future skew (+30 days) MUST be clamped to fallback!
+    expect(clampValidEpochMs(now + 30 * 86_400_000, now - 10_000, now)).toBe(now - 10_000)
+    // Valid recent epoch passes untouched
+    expect(clampValidEpochMs(now - 3_600_000, now, now)).toBe(now - 3_600_000)
+
+    const span = clampLifecycleSpan({ startedAt: 978_307_200_000, endedAt: now, fallbackMs: now - 30_000, nowMs: now })
+    expect(span.startedAt).toBe(now - 30_000)
+    expect(span.durationMs).toBe(30_000)
+
+    expect(shouldMintWorkstreamForRun({ depth: 0, parentRunId: null, promptText: "Implement canvas pan and zoom" })).toBe(true)
+    expect(shouldMintWorkstreamForRun({ depth: 1, parentRunId: null, promptText: "Implement canvas pan and zoom" })).toBe(false)
+    expect(shouldMintWorkstreamForRun({ depth: 0, parentRunId: null, promptText: "what next?" })).toBe(false)
+
+    // Subagent or noise prompt MUST NOT mint a new workstream
+    const subagentAttempt = assignWorkstreamNamespace({
+      projectSlug: "hivemind-substrate",
+      promptText: "You are a subagent spawned for another phase",
+      stage: "implement",
+      depth: 1,
+      parentRunId: "run_opencode_111111111111",
+      nowMs: now,
+      activeWorkstreams: [],
+    })
+    expect(subagentAttempt.isNewWorkstream).toBe(false)
+    expect(subagentAttempt.workstreamId).toBeNull()
+
+    const noiseAttempt = assignWorkstreamNamespace({
+      projectSlug: "hivemind-substrate",
+      promptText: "what next?",
+      stage: "intake",
+      nowMs: now,
+      activeWorkstreams: [],
+    })
+    expect(noiseAttempt.isNewWorkstream).toBe(false)
+    expect(noiseAttempt.workstreamId).toBeNull()
+  })
+
+  test("S19: mcp-schemas.ts uses plain natural English (zero Palace/Stage/Tier jargon), guides repo='.', locks 4 hivemind_record fields, and emits zero eager/alwaysLoad flags", () => {
+    const bannedJargonRe = /\b(?:Palace\s+(?:Wing|Room|Hall)s?|Stage\s+A\+B|Tier\s+0\s*->\s*Tier\s+1|L0\/L1|4-signal\s+relevance-gated)\b/i
+    for (const def of MCP_TOOL_DEFINITIONS) {
+      expect(def.description).not.toMatch(bannedJargonRe)
+      expect(def._meta).toBeUndefined()
+      expect((def as unknown as Record<string, unknown>).eager).toBeUndefined()
+      const props = (def.inputSchema as { properties?: Record<string, { description?: string }> }).properties ?? {}
+      for (const prop of Object.values(props)) {
+        if (prop.description) {
+          expect(prop.description).not.toMatch(bannedJargonRe)
+        }
+      }
+    }
+    const orientRepoDesc = String(
+      ((MCP_TOOL_DEFINITIONS[0]?.inputSchema as { properties?: Record<string, { description?: string }> })?.properties?.repo?.description) ?? "",
+    )
+    expect(orientRepoDesc).toContain(".")
+
+    const recordDef = MCP_TOOL_DEFINITIONS.find((t) => t.name === "hivemind_record")!
+    const payloadProps = (
+      (recordDef.inputSchema as { properties?: { payload?: { properties?: Record<string, Record<string, unknown>> } } })
+        .properties?.payload?.properties ?? {}
+    )
+    expect(payloadProps.scope?.enum).toEqual(["project", "module", "harness", "loop"])
+    expect(payloadProps.gate_status?.type).toBe("string")
+    expect(payloadProps.to_workstream_id?.type).toBe("string")
+    expect(payloadProps.target_modules?.type).toBe("array")
+  })
+
+  test("S19: ecosystem-audit.ts declares idx_commit_batch_project_time(project_id, committed_at DESC) and removes the false living-artifacts producer claim on retrospective_note", () => {
+    const commitSpec = ECOSYSTEM_QUALIFICATION_REGISTRY.commit_batch
+    expect(commitSpec.classificationIndexes).toContain("idx_commit_batch_project_time(project_id, committed_at DESC)")
+    expect(commitSpec.hierarchyKey).toContain("committed_at DESC")
+
+    const retroSpec = ECOSYSTEM_QUALIFICATION_REGISTRY.retrospective_note
+    expect(retroSpec.producers).not.toContain("git-intel:living-artifacts")
+    expect(retroSpec.producers).toContain("daemon:record-ops")
+    expect(retroSpec.producers).toContain("git-intel:stage-b-ingest")
+  })
+})
+
+describe("E46-01 Consolidated Remediation Regressions (Review Round 1)", () => {
+  test("record-normalize.ts enforces DDL gate enums, object input guard, strict string lists, finite exit_code, enum type checks, and loop_gate target", () => {
+    // Non-object / array input throws ValidationError instead of TypeError
+    expect(() => normalizeRecordRequest(null as unknown as Parameters<typeof normalizeRecordRequest>[0])).toThrow(ValidationError)
+    expect(() => normalizeRecordRequest([] as unknown as Parameters<typeof normalizeRecordRequest>[0])).toThrow(ValidationError)
+
+    // Illegal non-DDL loop_gate statuses MUST throw ValidationError
+    for (const illegalExit of ["superseded", "abandoned"]) {
+      expect(() =>
+        normalizeRecordRequest({
+          repo: ".",
+          kind: "loop_gate",
+          payload: { workflow_loop_id: "loop_1234567890ab", gate_status: illegalExit },
+        }),
+      ).toThrow(ValidationError)
+    }
+    for (const illegalPre of ["not_required", "bypassed"]) {
+      expect(() =>
+        normalizeRecordRequest({
+          repo: ".",
+          kind: "loop_gate",
+          payload: { workflow_loop_id: "loop_1234567890ab", preflight_gate_status: illegalPre },
+        }),
+      ).toThrow(ValidationError)
+    }
+
+    // loop_gate requires at least one target (workflowLoopId || runId || workstreamId)
+    expect(() =>
+      normalizeRecordRequest({
+        repo: ".",
+        kind: "loop_gate",
+        payload: { gate_status: "passed" },
+      }),
+    ).toThrow(ValidationError)
+
+    // loop_gate succeeds with workstream_id or run_id target even without workflow_loop_id
+    const gateByWs = normalizeRecordRequest({
+      repo: ".",
+      kind: "loop_gate",
+      workstream_id: "ws_alpha_12345678",
+      payload: { gate_status: "uat_pending", preflight_gate_status: "waived" },
+    })
+    expect(gateByWs.kind).toBe("loop_gate")
+    if (gateByWs.kind === "loop_gate") {
+      expect(gateByWs.gateStatus).toBe("uat_pending")
+      expect(gateByWs.preflightGateStatus).toBe("waived")
+    }
+
+    // Non-finite or non-number exit_code MUST throw ValidationError (never silently become 0 / "pass")
+    for (const badExit of ["1", Number.NaN, Number.POSITIVE_INFINITY, null, {}]) {
+      expect(() =>
+        normalizeRecordRequest({
+          repo: ".",
+          kind: "receipt",
+          payload: { command: "bun test", exit_code: badExit },
+        }),
+      ).toThrow(ValidationError)
+    }
+
+    // Non-string defined enum fields MUST throw ValidationError
+    expect(() =>
+      normalizeRecordRequest({
+        repo: ".",
+        kind: "decision",
+        payload: { summary: "Valid summary", scope: 123 },
+      }),
+    ).toThrow(ValidationError)
+    expect(() =>
+      normalizeRecordRequest({
+        repo: ".",
+        kind: "loop_gate",
+        payload: { workflow_loop_id: "loop_1234567890ab", gate_status: 42 },
+      }),
+    ).toThrow(ValidationError)
+    expect(() =>
+      normalizeRecordRequest({
+        repo: ".",
+        kind: "loop_gate",
+        payload: { workflow_loop_id: "loop_1234567890ab", exit_gate_status: true },
+      }),
+    ).toThrow(ValidationError)
+    expect(() =>
+      normalizeRecordRequest({
+        repo: ".",
+        kind: "loop_gate",
+        payload: { workflow_loop_id: "loop_1234567890ab", preflight_gate_status: [] },
+      }),
+    ).toThrow(ValidationError)
+    expect(() =>
+      normalizeRecordRequest({
+        repo: ".",
+        kind: "workstream",
+        payload: { title: "Bad status type", status: 99 },
+      }),
+    ).toThrow(ValidationError)
+    expect(() =>
+      normalizeRecordRequest({
+        repo: ".",
+        kind: "workstream",
+        payload: { title: "Bad kind type", kind: {} },
+      }),
+    ).toThrow(ValidationError)
+    expect(() =>
+      normalizeRecordRequest({
+        repo: ".",
+        kind: "receipt",
+        payload: { command: "bun test", outcome: false },
+      }),
+    ).toThrow(ValidationError)
+    expect(() =>
+      normalizeRecordRequest({
+        repo: ".",
+        kind: "receipt",
+        payload: { command: "bun test", receipt_scope: 123 },
+      }),
+    ).toThrow(ValidationError)
+
+    // cleanStringList and outputExcerpt strictly accept strings (never String(obj) or TypeError on Object.create(null))
+    const nullProto = Object.create(null) as unknown
+    const cp = normalizeRecordRequest({
+      repo: ".",
+      kind: "checkpoint",
+      payload: {
+        summary_md: "Checkpoint summary",
+        touched_paths: ["src/a.ts", { bad: 1 }, nullProto, 42, "src/b.ts"],
+      },
+    })
+    expect(cp.kind).toBe("checkpoint")
+    if (cp.kind === "checkpoint") {
+      expect(cp.touchedPaths).toEqual(["src/a.ts", "src/b.ts"])
+    }
+
+    const rcpt = normalizeRecordRequest({
+      repo: ".",
+      kind: "receipt",
+      payload: {
+        command: "bun test",
+        output_excerpt: nullProto,
+      },
+    })
+    expect(rcpt.kind).toBe("receipt")
+    if (rcpt.kind === "receipt") {
+      expect(rcpt.outputExcerpt).toBe("")
+    }
+  })
+
+  test("closeout.ts preserves args after 2>&1, strips attached bare redirections, unwraps balanced outer subshells, protects FOO=$(...), and strips env before hivemind run", () => {
+    // 2>&1 MUST NOT eat the following test target argument
+    expect(stripShellRedirections("bun test 2>&1 test/core.test.ts")).toBe("bun test test/core.test.ts")
+    expect(classifyTestCommandScopeOrNull("bun test 2>&1 test/core.test.ts")).toBe("targeted_test")
+    expect(stripShellRedirections("bun test 2>&- test/core.test.ts")).toBe("bun test test/core.test.ts")
+
+    // Attached bare redirections without preceding space MUST be stripped while digit-prefixed tokens stay intact
+    expect(stripShellRedirections("bun test>/tmp/out.log")).toBe("bun test")
+    expect(classifyTestCommandScopeOrNull("bun test>/tmp/out.log")).toBe("suite_test")
+    expect(classifyTestCommandScopeOrNull("bun test&>/tmp/out.log")).toBe("suite_test")
+    expect(stripShellRedirections("bun test test2>/tmp/out.log")).toBe("bun test test2")
+
+    // Balanced outer subshells unwrap recursively; command substitution FOO=$(...) stays protected
+    expect(splitShellCommandSegments("(cd /repo && bun test)")).toEqual(["cd /repo", "bun test"])
+    expect(classifyTestCommandScopeOrNull("(cd /repo && bun test)")).toBe("suite_test")
+    expect(classifyTestCommandScopeOrNull("(cd /repo && bun run typecheck && bun test) >/tmp/g.log 2>&1")).toBe("full_gate")
+    expect(classifyTestCommandScopeOrNull("FOO=$(cd /repo && bun test)")).toBeNull()
+    expect(classifyTestCommandScopeOrNull("FOO=$(bun test) echo done")).toBeNull()
+
+    // Leading ENV=val before AND after `hivemind run --`
+    expect(classifyTestCommandScopeOrNull("FOO=1 hivemind run -- bun test")).toBe("suite_test")
+    expect(classifyTestCommandScopeOrNull("FOO=1 BAR=2 hivemind run --repo . -- BAZ=3 bun test")).toBe("suite_test")
+  })
+
+  test("noise.ts does not exclude real source files inside /tmp or /private/var/folders repos when canonicalRoot matches", () => {
+    expect(isExcludedNoisePath("/tmp/repo/src/a.ts", "/tmp/repo")).toBe(false)
+    expect(isExcludedNoisePath("/private/var/folders/ab/cd/T/demo-repo/src/index.ts", "/private/var/folders/ab/cd/T/demo-repo")).toBe(false)
+    // Without matching canonicalRoot, system temp paths remain excluded
+    expect(isExcludedNoisePath("/tmp/outside/a.ts", "/Users/alice/my-repo")).toBe(true)
+    expect(isExcludedNoisePath("/tmp/outside/a.ts")).toBe(true)
+    expect(isExcludedNoisePath("/private/var/folders/ab/cd/T/desk-gate3/file.ts")).toBe(true)
+  })
+
+  test("trajectory.ts scrubs secrets, blocks newline/header injection, handles loop & NaN turnSeq, deduplicates canvas nodes, guards counts, and unifies status/human filters", () => {
+    const fakeAnthropic = ["sk-ant-", "api03-AbCdEfGhIjKlMnOpQrStUvWxYz123456"].join("")
+    const secretNote = buildTrajectoryMentionNote("hivemind-substrate\nInjected: bad", {
+      kind: "loop",
+      id: "loop_abc\nEvil: injected",
+      title: `Inspect key ${fakeAnthropic}`,
+      sessionId: "ses_1\r\nFakeSession: x",
+      runId: "   ",
+      turnSeq: Number.NaN,
+      harness: "antigravity\nRole: evil",
+      role: "reviewer\tbad",
+      modelRef: "gemini-4\nInjected: 1",
+      branch: "main\nRelation: spoofed",
+      headSha: "abcdef1234567890\nBad: 1",
+      loopKind: "review_remediate\nFake: 2",
+      files: ["src/core/lib/trajectory.ts\nFiles: /etc/passwd"],
+      commitShas: ["abcdef123456\nCommits: deadbee"],
+      summary: `Auth used Bearer superSecretBearerToken999 and ${fakeAnthropic}`,
+    })
+    expect(secretNote.subject).not.toContain(fakeAnthropic)
+    expect(secretNote.subject).not.toContain("superSecretBearerToken999")
+    expect(secretNote.title).not.toContain(fakeAnthropic)
+    expect(secretNote.label).not.toContain(fakeAnthropic)
+    expect(secretNote.label).not.toContain("NaN")
+    expect(secretNote.subject).not.toContain("#NaN")
+    expect(secretNote.subject).not.toContain("(run )")
+    expect(secretNote.subject).toContain("Loop: loop_abc")
+    expect(secretNote.subject).toContain("review_remediate")
+    // Zero newline injection in commentID, subtitle, or header lines
+    expect(secretNote.commentID).not.toMatch(/[\r\n\t\x00-\x1f\x7f]/)
+    expect(secretNote.subtitle).not.toMatch(/[\r\n\t\x00-\x1f\x7f]/)
+    expect(secretNote.subject).not.toContain("\nRelation: spoofed")
+    expect(secretNote.subject).not.toContain("\nFiles: /etc/passwd")
+    expect(secretNote.subject).not.toContain("\nFakeSession:")
+
+    // inputPrompt and outputSummary fallbacks also scrub secrets cleanly
+    const promptSecretNote = buildTrajectoryMentionNote("hivemind-substrate", {
+      kind: "turn",
+      id: "turn_secret",
+      title: "Check prompt secret",
+      inputPrompt: `Exported Bearer secretPromptToken98765 and ${fakeAnthropic}`,
+    })
+    expect(promptSecretNote.subject).not.toContain("secretPromptToken98765")
+    expect(promptSecretNote.subject).not.toContain(fakeAnthropic)
+
+    const outputSecretNote = buildTrajectoryMentionNote("hivemind-substrate", {
+      kind: "subagent",
+      id: "td_secret",
+      title: "Check output secret",
+      outputSummary: `Returned Bearer secretOutputToken54321`,
+    })
+    expect(outputSecretNote.subject).not.toContain("secretOutputToken54321")
+
+    // isHumanTopLevelSession rejects explicit role: "subagent" and BARE_CONTINUATION_RE phrases
+    expect(isHumanTopLevelSession({ depth: 0, parent_run_id: null, role: "Subagent", title: "Fix OAuth callback" })).toBe(false)
+    expect(isHumanTopLevelSession({ depth: 0, parent_run_id: null, title: "please continue" })).toBe(false)
+    expect(isHumanTopLevelSession({ depth: 0, parent_run_id: null, title: "keep going with this" })).toBe(false)
+
+    // computeTrajectoryCanvasLayout deduplicates relatedRuns by runId while attaching multiple edges,
+    // deduplicates turns/subagents/recent, sanitizes NaN counts, and sets expandable: false on blank cards
+    const dupTrajectory: SessionTrajectory = {
+      projectId: "prj_hivemind_12345678",
+      sessionId: "ses_1",
+      runId: "run_opencode_111111111111",
+      opencodeSessionId: "ses_1",
+      workstreamId: null,
+      workstreamTitle: null,
+      assignmentState: "confirmed",
+      candidateWorkstreamIds: [],
+      title: "Dedup check",
+      harness: "opencode",
+      modelRef: null,
+      branch: "main",
+      headSha: "1111111111111111111111111111111111111111",
+      shortSha: "1111111",
+      status: "compacting",
+      statusLabel: "Compacting",
+      statusTone: "warn",
+      startedAt: 1_765_000_000_000,
+      endedAt: null,
+      durationMs: 0,
+      touchedFiles: [],
+      commits: [],
+      totalSubagents: Number.NaN,
+      turns: [
+        {
+          turnId: "turn_dup",
+          runId: "run_opencode_111111111111",
+          turnSeq: 1,
+          startedAt: 1_765_000_000_000,
+          endedAt: null,
+          durationMs: 0,
+          pivotKind: "initial",
+          intentClass: "bug_fix",
+          promptHeadline: "Turn 1",
+          inputPrompt: "Turn 1",
+          assistantOutcomeSummary: "Done",
+          agentLabel: "executor",
+          harness: "opencode",
+          loopKind: "implement",
+          loopStatus: "changes_requested",
+          loops: [],
+          commits: [],
+          touchedFiles: [],
+          counts: { commits: 0, files: 0, subagents: Number.NaN },
+          subagents: [
+            {
+              dispatchId: "td_dup",
+              childRunId: null,
+              parentRunId: "run_opencode_111111111111",
+              turnSeq: 1,
+              role: "reviewer",
+              harness: "opencode",
+              modelRef: null,
+              title: "Sub 1",
+              status: "completed",
+              inputPrompt: "Check",
+              outputSummary: "Ok",
+              touchedFiles: [],
+              commitShas: [],
+              deliverableCardPath: null,
+              startedAt: 1_765_000_000_000,
+              endedAt: null,
+              durationMs: 0,
+            },
+            {
+              dispatchId: "td_dup",
+              childRunId: null,
+              parentRunId: "run_opencode_111111111111",
+              turnSeq: 1,
+              role: "reviewer",
+              harness: "opencode",
+              modelRef: null,
+              title: "Sub 1 duplicate",
+              status: "completed",
+              inputPrompt: "Check",
+              outputSummary: "Ok",
+              touchedFiles: [],
+              commitShas: [],
+              deliverableCardPath: null,
+              startedAt: 1_765_000_000_000,
+              endedAt: null,
+              durationMs: 0,
+            },
+          ],
+        },
+        {
+          turnId: "turn_dup",
+          runId: "run_opencode_111111111111",
+          turnSeq: 1,
+          startedAt: 1_765_000_000_000,
+          endedAt: null,
+          durationMs: 0,
+          pivotKind: "initial",
+          intentClass: "bug_fix",
+          promptHeadline: "Turn 1 dup",
+          inputPrompt: "Turn 1 dup",
+          assistantOutcomeSummary: "Done",
+          agentLabel: "executor",
+          harness: "opencode",
+          loopKind: "implement",
+          loopStatus: "passed",
+          loops: [],
+          commits: [],
+          touchedFiles: [],
+          counts: { commits: 0, files: 0, subagents: 0 },
+          subagents: [],
+        },
+      ],
+      relatedRuns: [
+        {
+          runId: "run_antigravity_shared",
+          opencodeSessionId: null,
+          title: "Parallel audit",
+          harness: "antigravity",
+          modelRef: null,
+          branch: "main",
+          headSha: null,
+          status: "completed",
+          edgeKind: "edited_same_files",
+          edgeLabel: "edited same files",
+          sharedTargets: ["src/a.ts"],
+          startedAt: 1_765_000_000_000,
+          endedAt: null,
+          durationMs: 0,
+          summary: "Edited files",
+        },
+        {
+          runId: "run_antigravity_shared",
+          opencodeSessionId: null,
+          title: "Parallel audit",
+          harness: "antigravity",
+          modelRef: null,
+          branch: "main",
+          headSha: null,
+          status: "completed",
+          edgeKind: "same_branch",
+          edgeLabel: "same branch",
+          sharedTargets: ["src/b.ts"],
+          startedAt: 1_765_000_000_000,
+          endedAt: null,
+          durationMs: 0,
+          summary: "Same branch",
+        },
+      ],
+    }
+    const graph = computeTrajectoryCanvasLayout(dupTrajectory, ["turn:turn_dup"])
+    const nodeIds = graph.nodes.map((n) => n.id)
+    expect(new Set(nodeIds).size).toBe(nodeIds.length)
+    expect(graph.nodes.filter((n) => n.kind === "turn")).toHaveLength(1)
+    expect(graph.nodes.filter((n) => n.kind === "subagent")).toHaveLength(1)
+    expect(graph.nodes.filter((n) => n.kind === "related_run")).toHaveLength(1)
+    expect(graph.edges.filter((e) => e.toId === "related:run_antigravity_shared")).toHaveLength(2)
+    expect(graph.nodes.find((n) => n.kind === "turn")?.statusTone).toBe("warn")
+
+    const blankGraph = computeTrajectoryCanvasLayout(
+      null,
+      [],
+      [
+        {
+          runId: "run_recent_1",
+          sessionId: "ses_r1",
+          opencodeSessionId: "ses_r1",
+          title: "Recent 1",
+          harness: "opencode",
+          modelRef: null,
+          branch: "main",
+          headSha: null,
+          moduleScope: null,
+          stage: "implement",
+          workstreamId: null,
+          workstreamTitle: null,
+          tickets: [],
+          verificationStatus: "No receipt",
+          verificationTone: "neutral",
+          status: "idle",
+          startedAt: 1_765_000_000_000,
+          endedAt: null,
+          durationMs: 0,
+          turnCount: Number.NaN,
+          subagentCount: -3,
+          commitCount: 0,
+          summary: "Summary",
+          touchedFiles: [],
+        },
+        {
+          runId: "run_recent_1",
+          sessionId: "ses_r1",
+          opencodeSessionId: "ses_r1",
+          title: "Recent 1 duplicate",
+          harness: "opencode",
+          modelRef: null,
+          branch: "main",
+          headSha: null,
+          moduleScope: null,
+          stage: "implement",
+          workstreamId: null,
+          workstreamTitle: null,
+          tickets: [],
+          verificationStatus: "No receipt",
+          verificationTone: "neutral",
+          status: "idle",
+          startedAt: 1_765_000_000_000,
+          endedAt: null,
+          durationMs: 0,
+          turnCount: 4,
+          subagentCount: 2,
+          commitCount: 1,
+          summary: "Summary",
+          touchedFiles: [],
+        },
+      ],
+      "hivemind-substrate",
+    )
+    const blankSessionCards = blankGraph.nodes.filter((n) => n.kind === "session")
+    expect(blankSessionCards).toHaveLength(1)
+    expect(blankSessionCards[0]!.expandable).toBe(false)
+    expect(blankSessionCards[0]!.hiddenChildCount).toBe(0)
+  })
+
+  test("sanitize.ts preserves English prose with parentheticals and never grades 'Unverified' or 'Not up to date' as 'ok'", () => {
+    expect(sanitizeHumanText("Look at auth (OAuth2 PKCE) flow")).toBe("Look at auth (OAuth2 PKCE) flow")
+    expect(sanitizeHumanText("Check behavior at runtime (cold cache)")).toBe("Check behavior at runtime (cold cache)")
+    expect(sanitizeHumanMarkdown("Look at auth (OAuth2 PKCE) flow\nat runtime (cold cache)")).toBe(
+      "Look at auth (OAuth2 PKCE) flow\nat runtime (cold cache)",
+    )
+    // Real stack frames are still stripped cleanly
+    expect(sanitizeHumanMarkdown("Failed check\n    at evalFoo (/Users/alice/app.ts:12:4)")).toBe("Failed check")
+    const strippedInline = sanitizeHumanMarkdown("Failed at runTest (test.ts:10:2) now")
+    expect(strippedInline).not.toContain("runTest")
+    expect(strippedInline).not.toContain("test.ts")
+    expect(strippedInline).toContain("Failed")
+    expect(strippedInline).toContain("now")
+
+    expect(classifyHumanStatusTone("Unverified")).not.toBe("ok")
+    expect(classifyHumanStatusTone("Not verified")).not.toBe("ok")
+    expect(classifyHumanStatusTone("Not up to date")).not.toBe("ok")
+    expect(classifyHumanStatusTone("Verified @ 057f190")).toBe("ok")
+    expect(classifyHumanStatusTone("Up to date")).toBe("ok")
+  })
+
+  test("autosplit.ts ignores HTTP/1.1, TLS/1.3, and red/green/refactor while trimming trailing dots and recognizing Dockerfile/Makefile/docker", () => {
+    const protocolProse = evaluateStageBoundaryAutoSplit({
+      goal: "Discuss HTTP/1.1 and TLS/1.3 with red/green/refactor workflow",
+      draftText: "Keep HTTP/1.1 keep-alive and TLS/1.3 handshake tested via red/green/refactor discipline.",
+      sessionAndCochangePaths: ["src/core/lib/autosplit.ts"],
+    })
+    expect(protocolProse.verdict).toBe("stay")
+    expect(protocolProse.activeSignals).toEqual([])
+
+    // Trailing dot on a matching session path must NOT break overlap matching
+    const sameFileWithPeriod = evaluateStageBoundaryAutoSplit({
+      goal: "Update autosplit",
+      draftText: "Tighten regex in src/core/lib/autosplit.ts.",
+      sessionAndCochangePaths: ["src/core/lib/autosplit.ts"],
+    })
+    expect(sameFileWithPeriod.activeSignals).not.toContain("INTENT_PIVOT")
+
+    // Dockerfile, Makefile, and docker/ paths ARE recognized as real targets
+    const dockerPivot = evaluateStageBoundaryAutoSplit({
+      goal: "Container build",
+      draftText: "Update Dockerfile, Makefile, and docker/prod/api",
+      sessionAndCochangePaths: ["src/core/lib/autosplit.ts"],
+    })
+    expect(dockerPivot.activeSignals).toContain("INTENT_PIVOT")
+  })
+
+  test("workstream-ns.ts avoids Date.now() leak, returns startedAt across all paths, blocks subagent prompts on feature branches, and rejects 'please continue' minting; living-artifacts.ts handles quoted ADR status", () => {
+    const pastNow = Date.UTC(2025, 0, 10, 12, 0, 0)
+    const futureRelativeToPastNow = Date.UTC(2025, 6, 1, 0, 0, 0) // > pastNow + 24h, even though < wall clock 2026!
+
+    const branchMatch = assignWorkstreamNamespace({
+      projectSlug: "hivemind-substrate",
+      promptText: "Implement canvas pan",
+      stage: "implement",
+      branch: "feat/canvas",
+      nowMs: pastNow,
+      startedAt: futureRelativeToPastNow,
+      activeWorkstreams: [
+        {
+          workstreamId: "ws_canvas_11111111",
+          slug: "canvas",
+          title: "Canvas",
+          stage: "implement",
+          lastActiveAt: pastNow - 1_000,
+          branch: "feat/canvas",
+        },
+      ],
+    })
+    expect(branchMatch.matchMethod).toBe("branch_or_ticket")
+    expect(branchMatch.startedAt).toBe(pastNow)
+
+    const ambiguousWithStarted = assignWorkstreamNamespace({
+      projectSlug: "hivemind-substrate",
+      promptText: "continue",
+      stage: "implement",
+      nowMs: pastNow,
+      startedAt: pastNow - 5_000,
+      activeWorkstreams: [
+        {
+          workstreamId: "ws_a_11111111",
+          slug: "alpha",
+          title: "Alpha",
+          stage: "implement",
+          lastActiveAt: pastNow - 1_000,
+        },
+        {
+          workstreamId: "ws_b_22222222",
+          slug: "beta",
+          title: "Beta",
+          stage: "implement",
+          lastActiveAt: pastNow - 2_000,
+        },
+      ],
+    })
+    expect(ambiguousWithStarted.matchMethod).toBe("ambiguous_tie")
+    expect(ambiguousWithStarted.startedAt).toBe(pastNow - 5_000)
+
+    // Subagent prompt MUST NOT mint even on a feature branch
+    const subagentOnBranch = assignWorkstreamNamespace({
+      projectSlug: "hivemind-substrate",
+      promptText: "You are a subagent auditing SQLite locks",
+      stage: "review",
+      branch: "feat/sqlite-audit",
+      nowMs: pastNow,
+      activeWorkstreams: [],
+    })
+    expect(subagentOnBranch.isNewWorkstream).toBe(false)
+    expect(subagentOnBranch.workstreamId).toBeNull()
+    expect(subagentOnBranch.matchMethod).toBe("suppressed_noise")
+
+    // Bare continuation phrases must be rejected by shouldMintWorkstreamForRun
+    expect(shouldMintWorkstreamForRun({ depth: 0, parentRunId: null, promptText: "please continue" })).toBe(false)
+    expect(shouldMintWorkstreamForRun({ depth: 0, parentRunId: null, promptText: "keep going with this" })).toBe(false)
+
+    // Quoted YAML/heading status in historical ADR still grades PARTIAL_DRIFT instead of CONTRADICTS_CODE
+    const quotedAdr = [
+      "---",
+      "id: ADR-002",
+      "kind: adr",
+      'status: "accepted"',
+      "---",
+      "# ADR-002: Quoted Status",
+      "",
+      "Retired `src/old/a.ts` and `src/old/b.ts` while keeping `src/core/index.ts`.",
+    ].join("\n")
+    expect(gradeDocFactVerdict(quotedAdr, new Set(["src/core/index.ts"]))).toBe("PARTIAL_DRIFT")
   })
 })

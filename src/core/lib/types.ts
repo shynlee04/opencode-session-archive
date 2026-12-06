@@ -81,7 +81,7 @@ export interface ReceiptHealth {
 }
 export type LearnedPatternCategory = "pitfall" | "build" | "test" | "contract" | "tool_quirk"
 export type RetrospectiveNoteKind = "decision" | "retrospective"
-export type RetrospectiveNoteScope = "project" | "module" | "harness"
+export type RetrospectiveNoteScope = "project" | "module" | "harness" | "loop"
 export type RetrospectiveNoteStatus = "active" | "promoted" | "superseded" | "obsolete"
 export type AutoSplitVerdict = "stay" | "suggest_split" | "strong_split"
 export type AutoSplitSignalKind =

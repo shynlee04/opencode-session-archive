@@ -1,11 +1,78 @@
 import { normalizeRepoPath } from "./errors.ts"
 import { mintWorkstreamId } from "./ids.ts"
+import { BARE_CONTINUATION_RE, isHumanTopLevelSession, SUBAGENT_PROMPT_PREFIX_RE } from "./trajectory.ts"
 import type { AssignmentState, DevelopmentStage } from "./types.ts"
 
 export const DEFAULT_THETA_JOIN = 0.3
 export const DEFAULT_DELTA_MARGIN = 0.15
+export const MIN_VALID_EPOCH_MS = Date.UTC(2020, 0, 1)
+export const MAX_FUTURE_EPOCH_SKEW_MS = 24 * 60 * 60 * 1000
 const CONTINUATION_24H_MS = 24 * 60 * 60 * 1000
 const HANDOFF_72H_MS = 72 * 60 * 60 * 1000
+
+export function clampValidEpochMs(
+  rawMs: number | null | undefined,
+  fallbackMs: number,
+  nowMs = Date.now(),
+): number {
+  const safeNow =
+    typeof nowMs === "number" && Number.isFinite(nowMs) && nowMs >= MIN_VALID_EPOCH_MS
+      ? Math.trunc(nowMs)
+      : Date.now()
+  const maxAllowed = safeNow + MAX_FUTURE_EPOCH_SKEW_MS
+  const safeFallback =
+    typeof fallbackMs === "number" &&
+    Number.isFinite(fallbackMs) &&
+    fallbackMs >= MIN_VALID_EPOCH_MS &&
+    fallbackMs <= maxAllowed
+      ? Math.trunc(fallbackMs)
+      : safeNow
+  if (typeof rawMs !== "number" || !Number.isFinite(rawMs)) {
+    return safeFallback
+  }
+  const truncated = Math.trunc(rawMs)
+  if (truncated < MIN_VALID_EPOCH_MS || truncated > maxAllowed) {
+    return safeFallback
+  }
+  return truncated
+}
+
+export function clampLifecycleSpan(input: {
+  readonly startedAt?: number | null
+  readonly endedAt?: number | null
+  readonly fallbackMs?: number
+  readonly nowMs?: number
+}): { readonly startedAt: number; readonly endedAt: number | null; readonly durationMs: number } {
+  const now = input.nowMs ?? Date.now()
+  const fallback = input.fallbackMs ?? now
+  const startedAt = clampValidEpochMs(input.startedAt, fallback, now)
+  if (input.endedAt === null || input.endedAt === undefined) {
+    return { startedAt, endedAt: null, durationMs: 0 }
+  }
+  const clampedEnd = clampValidEpochMs(input.endedAt, startedAt, now)
+  const endedAt = Math.max(startedAt, clampedEnd)
+  return {
+    startedAt,
+    endedAt,
+    durationMs: Math.max(0, endedAt - startedAt),
+  }
+}
+
+export function shouldMintWorkstreamForRun(input: {
+  readonly depth?: number | null
+  readonly parentRunId?: string | null
+  readonly promptText?: string | null
+  readonly title?: string | null
+  readonly role?: string | null
+}): boolean {
+  return isHumanTopLevelSession({
+    depth: input.depth,
+    parentRunId: input.parentRunId,
+    role: input.role,
+    title: input.title ?? input.promptText,
+    promptText: input.promptText,
+  })
+}
 
 export const DEFAULT_REPO_STOPWORDS: ReadonlySet<string> = new Set([
   "a",
@@ -72,9 +139,6 @@ export const DEFAULT_REPO_STOPWORDS: ReadonlySet<string> = new Set([
   "work",
 ])
 
-const BARE_CONTINUATION_RE =
-  /^(?:please\s+)?(?:continue|resume|proceed|keep\s+going|go\s+on|next(?:\s+step)?|carry\s+on)(?:\s+with(?:\s+this|\s+that|\s+it)?)?[.!?]*$/i
-
 export interface WorkstreamCandidate {
   readonly workstreamId: string
   readonly slug: string
@@ -93,6 +157,10 @@ export interface WorkstreamAssignInput {
   readonly promptText: string
   readonly stage: DevelopmentStage
   readonly nowMs?: number
+  readonly startedAt?: number | null
+  readonly depth?: number | null
+  readonly parentRunId?: string | null
+  readonly runTitle?: string | null
   readonly activeWorkstreams?: readonly WorkstreamCandidate[]
   readonly explicitWorkstreamId?: string | null
   readonly explicitWorkstreamSlug?: string | null
@@ -115,6 +183,7 @@ export type WorkstreamMatchMethod =
   | "single_active_continue"
   | "hybrid_disambiguated"
   | "ambiguous_tie"
+  | "suppressed_noise"
   | "new_workstream"
 
 export interface NamespaceAssignment {
@@ -130,6 +199,7 @@ export interface NamespaceAssignment {
   readonly matchMethod: WorkstreamMatchMethod
   readonly isNewWorkstream: boolean
   readonly filteredQueryTokens: readonly string[]
+  readonly startedAt?: number
 }
 
 function slugify(raw: string, fallback: string): string {
@@ -220,6 +290,10 @@ export function assignWorkstreamNamespace(input: WorkstreamAssignInput): Namespa
   const filteredQueryTokens = tokenizeFiltered(input.promptText, stopwords)
 
   // Precedence 1: Explicit split / lineage metadata (confidence = 1.0)
+  const clampedStartedAt =
+    input.startedAt !== undefined ? clampValidEpochMs(input.startedAt, nowMs, nowMs) : undefined
+  const startedAtField = clampedStartedAt !== undefined ? { startedAt: clampedStartedAt } : {}
+
   if (input.explicitWorkstreamId && input.explicitWorkstreamId.trim()) {
     const matched = activeWorkstreams.find((w) => w.workstreamId === input.explicitWorkstreamId)
     const wsSlug = slugify(input.explicitWorkstreamSlug ?? matched?.slug ?? "workstream", "workstream")
@@ -236,6 +310,33 @@ export function assignWorkstreamNamespace(input: WorkstreamAssignInput): Namespa
       matchMethod: "explicit_split",
       isNewWorkstream: false,
       filteredQueryTokens,
+      ...startedAtField,
+    }
+  }
+
+  // Guard: subagent runs (depth > 0, parentRunId != null, or subagent prompt preamble) must never mint or hijack workstreams
+  const isSubagentPrompt =
+    SUBAGENT_PROMPT_PREFIX_RE.test(input.promptText.trim()) ||
+    Boolean(input.runTitle && SUBAGENT_PROMPT_PREFIX_RE.test(input.runTitle.trim()))
+  const isChildRun =
+    (typeof input.depth === "number" && Number.isFinite(input.depth) && input.depth > 0) ||
+    Boolean(input.parentRunId && input.parentRunId.trim().length > 0) ||
+    isSubagentPrompt
+  if (isChildRun) {
+    return {
+      canonicalNamespace: formatNamespace(projectSlug, "subagent", stage, nextSeq),
+      projectSlug,
+      workstreamSlug: "subagent",
+      stage,
+      sequence: nextSeq,
+      workstreamId: null,
+      assignmentState: "confirmed",
+      candidateWorkstreamIds: [],
+      confidence: 0,
+      matchMethod: "suppressed_noise",
+      isNewWorkstream: false,
+      filteredQueryTokens,
+      ...startedAtField,
     }
   }
 
@@ -267,6 +368,7 @@ export function assignWorkstreamNamespace(input: WorkstreamAssignInput): Namespa
       matchMethod: "branch_or_ticket",
       isNewWorkstream: false,
       filteredQueryTokens,
+      ...startedAtField,
     }
   }
 
@@ -295,6 +397,7 @@ export function assignWorkstreamNamespace(input: WorkstreamAssignInput): Namespa
         matchMethod: "artifact_handoff",
         isNewWorkstream: false,
         filteredQueryTokens,
+        ...startedAtField,
       }
     }
   }
@@ -326,6 +429,7 @@ export function assignWorkstreamNamespace(input: WorkstreamAssignInput): Namespa
         matchMethod: "single_active_continue",
         isNewWorkstream: false,
         filteredQueryTokens,
+        ...startedAtField,
       }
     }
     if (recent24h.length >= 2) {
@@ -343,6 +447,7 @@ export function assignWorkstreamNamespace(input: WorkstreamAssignInput): Namespa
         matchMethod: "ambiguous_tie",
         isNewWorkstream: false,
         filteredQueryTokens,
+        ...startedAtField,
       }
     }
   }
@@ -407,6 +512,7 @@ export function assignWorkstreamNamespace(input: WorkstreamAssignInput): Namespa
           matchMethod: "ambiguous_tie",
           isNewWorkstream: false,
           filteredQueryTokens,
+          ...startedAtField,
         }
       }
       const wsSlug = slugify(top.ws.slug, "workstream")
@@ -423,11 +529,39 @@ export function assignWorkstreamNamespace(input: WorkstreamAssignInput): Namespa
         matchMethod: "hybrid_disambiguated",
         isNewWorkstream: false,
         filteredQueryTokens,
+        ...startedAtField,
       }
     }
   }
 
-  // Precedence 5: Mint new Workstream
+  // Precedence 5: Mint new Workstream (strictly guarded against subagent/noise prompts)
+  const canMint =
+    !isSubagentPrompt &&
+    (featureBranch !== null ||
+      shouldMintWorkstreamForRun({
+        depth: input.depth,
+        parentRunId: input.parentRunId,
+        promptText: input.promptText,
+        title: input.runTitle,
+      }))
+  if (!canMint) {
+    return {
+      canonicalNamespace: formatNamespace(projectSlug, "unassigned", stage, nextSeq),
+      projectSlug,
+      workstreamSlug: "unassigned",
+      stage,
+      sequence: nextSeq,
+      workstreamId: null,
+      assignmentState: "confirmed",
+      candidateWorkstreamIds: [],
+      confidence: 0,
+      matchMethod: "suppressed_noise",
+      isNewWorkstream: false,
+      filteredQueryTokens,
+      ...startedAtField,
+    }
+  }
+
   const newSlug = deriveNewWorkstreamSlug(filteredQueryTokens, featureBranch, stage)
   const newId = mintWorkstreamId(newSlug, deterministicHex8(`${projectSlug}|${newSlug}|${nowMs}`))
   return {
@@ -443,5 +577,6 @@ export function assignWorkstreamNamespace(input: WorkstreamAssignInput): Namespa
     matchMethod: "new_workstream",
     isNewWorkstream: true,
     filteredQueryTokens,
+    ...startedAtField,
   }
 }

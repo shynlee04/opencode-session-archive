@@ -56,15 +56,156 @@ export interface AutoSplitEvaluation {
   readonly packet: GitContinuityPacket
 }
 
-const EXPLICIT_PATH_TOKEN_RE = /(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+|[A-Za-z0-9_.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|sql|json|md|toml|yaml|yml))/g
+const EXPLICIT_PATH_TOKEN_RE =
+  /(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+|[A-Za-z0-9_.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|sql|json|md|toml|yaml|yml)|\b(?:Dockerfile|Makefile)\b)/g
+const URL_RE = /\bhttps?:\/\/\S+/gi
+const HAS_FILE_EXT_RE = /\.[A-Za-z][A-Za-z0-9]{0,7}$/
+const KNOWN_ROOT_EXTENSIONLESS_FILES = new Set(["dockerfile", "makefile"])
+
+const ENGLISH_SLASH_PAIRS = new Set([
+  "ci/cd",
+  "read/write",
+  "r/w",
+  "input/output",
+  "i/o",
+  "pass/fail",
+  "and/or",
+  "yes/no",
+  "true/false",
+  "on/off",
+  "up/down",
+  "in/out",
+  "left/right",
+  "start/end",
+  "min/max",
+  "get/set",
+  "push/pull",
+  "add/remove",
+  "create/update",
+  "encode/decode",
+  "open/close",
+  "sync/async",
+  "http/https",
+  "tcp/udp",
+  "ui/ux",
+  "ux/ui",
+  "fe/be",
+  "os/arch",
+  "amd64/arm64",
+  "linux/macos",
+  "red/green",
+  "hot/cold",
+  "main/subagent",
+  "human/agent",
+  "parent/child",
+  "before/after",
+  "old/new",
+  "good/bad",
+  "pro/con",
+  "pros/cons",
+  "either/or",
+  "if/else",
+  "try/catch",
+  "key/value",
+  "name/value",
+  "client/server",
+  "request/response",
+  "req/res",
+  "pub/sub",
+  "producer/consumer",
+  "provider/consumer",
+  "owner/maintainer",
+  "native/steward",
+  "local/remote",
+  "global/project",
+  "online/offline",
+  "stdout/stderr",
+  "file/line",
+  "files/commits",
+  "commits/files",
+  "turns/loops",
+  "expand/collapse",
+  "show/hide",
+  "pan/zoom",
+  "allow/deny",
+  "block/allow",
+  "n/a",
+  "w/o",
+  "a/b",
+  "l0/l1",
+  "l1/l2",
+  "l2/l3",
+  "e3/e4",
+  "v1/v2",
+])
+
+const KNOWN_REPO_ROOT_SEGMENTS = new Set([
+  "src",
+  "packages",
+  "package",
+  "test",
+  "tests",
+  "__tests__",
+  "scripts",
+  "bin",
+  "skills",
+  "docs",
+  "doc",
+  "prototype",
+  "apps",
+  "app",
+  "services",
+  "service",
+  "libs",
+  "lib",
+  "pkg",
+  "cmd",
+  "internal",
+  "config",
+  "infra",
+  "deploy",
+  "docker",
+  "db",
+  "migrations",
+  "fixtures",
+  "e2e",
+  "core",
+  "store",
+  "daemon",
+  "cli",
+  "surfaces",
+  "observers",
+  "git-intel",
+  ".planning",
+  ".github",
+])
+
+function isLikelyRepoPathTarget(norm: string): boolean {
+  if (!norm) return false
+  const lower = norm.toLowerCase()
+  if (ENGLISH_SLASH_PAIRS.has(lower)) return false
+  // Pure numeric ratios such as 1/1, 24/7, 3/5
+  if (/^\d+(?:\/\d+)+$/.test(lower)) return false
+  if (!norm.includes("/")) {
+    return HAS_FILE_EXT_RE.test(norm) || KNOWN_ROOT_EXTENSIONLESS_FILES.has(lower)
+  }
+  const parts = norm.split("/").filter(Boolean)
+  if (parts.length < 2) return false
+  const last = parts[parts.length - 1]!
+  if (HAS_FILE_EXT_RE.test(last)) return true
+  // Extensionless multi-segment tokens (2+ segments) require a dot-dir or known repo root segment
+  const firstLower = parts[0]!.toLowerCase()
+  return firstLower.startsWith(".") || KNOWN_REPO_ROOT_SEGMENTS.has(firstLower)
+}
 
 function extractDraftTargets(draftText: string | undefined): string[] {
   if (!draftText) return []
-  const matches = draftText.match(EXPLICIT_PATH_TOKEN_RE) ?? []
+  const scrubbedUrls = draftText.replace(URL_RE, " ")
+  const matches = scrubbedUrls.match(EXPLICIT_PATH_TOKEN_RE) ?? []
   const unique = new Set<string>()
   for (const m of matches) {
-    const norm = normalizeRepoPath(m)
-    if (norm) unique.add(norm)
+    const norm = normalizeRepoPath(m).replace(/[/.]+$/, "")
+    if (norm && isLikelyRepoPathTarget(norm)) unique.add(norm)
   }
   return [...unique]
 }

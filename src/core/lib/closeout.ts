@@ -56,21 +56,217 @@ const GATE_PRIORITY_SCOPES: readonly VerificationScope[] = [
   "targeted_test",
 ]
 
+function unwrapBalancedOuterSubshell(raw: string): string | null {
+  const s = raw.trim()
+  if (s.length < 2 || s[0] !== "(" || s[s.length - 1] !== ")") return null
+  let depth = 0
+  let quote: "'" | '"' | null = null
+  let escaped = false
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i]!
+    if (escaped) { escaped = false; continue }
+    if (ch === "\\" && quote !== "'") { escaped = true; continue }
+    if (quote !== null) { if (ch === quote) quote = null; continue }
+    if (ch === "'" || ch === '"') { quote = ch; continue }
+    if (ch === "(") depth += 1
+    else if (ch === ")") {
+      depth -= 1
+      if ((depth === 0 && i < s.length - 1) || depth < 0) return null
+    }
+  }
+  return depth === 0 && quote === null ? s.slice(1, -1).trim() : null
+}
+
+function stripOneLeadingEnvAssignment(cmd: string): string | null {
+  const prefixMatch = /^(?:env\s+)?[A-Za-z_][A-Za-z0-9_]*=/.exec(cmd)
+  if (!prefixMatch) return null
+  let i = prefixMatch[0].length
+  let quote: "'" | '"' | null = null
+  let escaped = false
+  let subDepth = 0
+  while (i < cmd.length) {
+    const ch = cmd[i]!
+    if (escaped) { escaped = false; i += 1; continue }
+    if (ch === "\\" && quote !== "'") { escaped = true; i += 1; continue }
+    if (quote !== null) { if (ch === quote) quote = null; i += 1; continue }
+    if (ch === "'" || ch === '"') { quote = ch; i += 1; continue }
+    if (ch === "$" && cmd[i + 1] === "(") { subDepth += 1; i += 2; continue }
+    if (ch === "(" && subDepth > 0) { subDepth += 1; i += 1; continue }
+    if (ch === ")" && subDepth > 0) { subDepth -= 1; i += 1; continue }
+    if (subDepth === 0 && /\s/.test(ch)) {
+      const rest = cmd.slice(i).trim()
+      return rest.length > 0 ? rest : null
+    }
+    i += 1
+  }
+  return null
+}
+
 function stripLeadingEnvAndWrappers(rawCmd: string): string {
   let cmd = rawCmd.trim()
-  const hivemindRunMatch = /^hivemind\s+run\b[^]*?--\s+(.+)$/.exec(cmd)
-  if (hivemindRunMatch) {
-    cmd = hivemindRunMatch[1]!.trim()
-  }
-  while (/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+/.test(cmd)) {
-    cmd = cmd.replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+/, "")
+  let prev = ""
+  while (cmd !== prev) {
+    prev = cmd
+    const unwrapped = unwrapBalancedOuterSubshell(cmd)
+    if (unwrapped !== null) {
+      cmd = unwrapped
+      continue
+    }
+    const afterEnv = stripOneLeadingEnvAssignment(cmd)
+    if (afterEnv !== null) {
+      cmd = afterEnv
+      continue
+    }
+    const hivemindRunMatch = /^hivemind\s+run(?:\s+[\s\S]*?)?\s--\s+(.+)$/.exec(cmd)
+    if (hivemindRunMatch) {
+      cmd = hivemindRunMatch[1]!.trim()
+      continue
+    }
+    if (/^(?:time|command|exec)\s+/.test(cmd)) {
+      cmd = cmd.replace(/^(?:time|command|exec)\s+/, "").trim()
+      continue
+    }
   }
   return cmd.trim()
 }
 
-function classifySingleSegmentScope(segment: string): VerificationScope {
-  const cmd = stripLeadingEnvAndWrappers(segment)
-  if (!cmd) return "targeted_test"
+export function splitShellCommandSegments(rawCmd: string, depth = 0): string[] {
+  const segments: string[] = []
+  let current = ""
+  let quote: "'" | '"' | null = null
+  let escaped = false
+  let parenDepth = 0
+
+  const flush = () => {
+    const trimmed = current.trim()
+    current = ""
+    if (!trimmed) return
+    if (depth < 8) {
+      const inner = unwrapBalancedOuterSubshell(trimmed)
+      if (inner !== null) {
+        segments.push(...splitShellCommandSegments(inner, depth + 1))
+        return
+      }
+    }
+    segments.push(trimmed)
+  }
+
+  for (let i = 0; i < rawCmd.length; i += 1) {
+    const ch = rawCmd[i]!
+    const next = rawCmd[i + 1] ?? ""
+
+    if (escaped) {
+      current += ch
+      escaped = false
+      continue
+    }
+    if (ch === "\\" && quote !== "'") {
+      current += ch
+      escaped = true
+      continue
+    }
+    if (quote !== null) {
+      current += ch
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      current += ch
+      continue
+    }
+    if (ch === "(") {
+      parenDepth += 1
+      current += ch
+      continue
+    }
+    if (ch === ")" && parenDepth > 0) {
+      parenDepth -= 1
+      current += ch
+      continue
+    }
+    if (parenDepth === 0) {
+      if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+        flush()
+        i += 1
+        continue
+      }
+      if (ch === ";" || ch === "\n" || ch === "|") {
+        flush()
+        continue
+      }
+    }
+    current += ch
+  }
+  flush()
+  return segments
+}
+
+export function stripShellRedirections(segment: string): string {
+  const out: string[] = []
+  let quote: "'" | '"' | null = null
+  let escaped = false
+  let i = 0
+
+  while (i < segment.length) {
+    const ch = segment[i]!
+    if (escaped) {
+      out.push(ch)
+      escaped = false
+      i += 1
+      continue
+    }
+    if (ch === "\\" && quote !== "'") {
+      out.push(ch)
+      escaped = true
+      i += 1
+      continue
+    }
+    if (quote !== null) {
+      out.push(ch)
+      if (ch === quote) quote = null
+      i += 1
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      out.push(ch)
+      i += 1
+      continue
+    }
+
+    const rest = segment.slice(i)
+    const prevCh = i > 0 ? segment[i - 1]! : " "
+    const canStartDigitFd = i === 0 || /[\s(]/.test(prevCh)
+
+    // Self-contained fd-duplication/close operators (2>&1, 2>&-, >&2, 0<&3, <&-) never consume the next argument
+    const fdDupMatch = /^(?:\d*>&(?:\d+|-)|\d*<&(?:\d+|-))/.exec(rest)
+    if (fdDupMatch && (!/^\d/.test(fdDupMatch[0]) || canStartDigitFd)) {
+      i += fdDupMatch[0].length
+      out.push(" ")
+      continue
+    }
+
+    // Target-taking redirections (>, >>, <, <<, <<<, &>, &>>, 2>, 2>>, etc.)
+    const targetRedirMatch =
+      /^(?:\d*&?>>|\d*&?>|\d*<<<?)\s*(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s()&|;<>]+)?/.exec(rest)
+    if (targetRedirMatch && (!/^\d/.test(targetRedirMatch[0]) || canStartDigitFd)) {
+      i += targetRedirMatch[0].length
+      out.push(" ")
+      continue
+    }
+
+    out.push(ch)
+    i += 1
+  }
+
+  return out.join("").replace(/\s{2,}/g, " ").trim()
+}
+
+function classifySingleSegmentScope(segment: string): VerificationScope | null {
+  const withoutRedirs = stripShellRedirections(segment)
+  const cmd = stripLeadingEnvAndWrappers(withoutRedirs)
+  if (!cmd) return null
   const lower = cmd.toLowerCase()
 
   if (
@@ -82,38 +278,38 @@ function classifySingleSegmentScope(segment: string): VerificationScope {
   }
 
   if (
-    /^(?:tsc|tsgo|pyright|mypy|svelte-check|vue-tsc)\b/.test(lower) ||
-    /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?typecheck(?::[^\s]+)?\b/.test(lower) ||
-    /\bty\s+check\b/.test(lower)
+    /^(?:(?:npx|bunx)\s+)?(?:tsc|tsgo|pyright|mypy|svelte-check|vue-tsc)\b/.test(lower) ||
+    /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?typecheck(?::[^\s]+)?\b/.test(lower) ||
+    /^(?:uv\s+run\s+)?ty\s+check\b/.test(lower)
   ) {
     return "typecheck"
   }
 
   if (
-    /^(?:eslint|biome|oxlint|ruff|flake8|golangci-lint|depcruise|dependency-cruiser)\b/.test(lower) ||
-    /\b(?:cargo\s+clippy|prettier\s+--check)\b/.test(lower) ||
-    /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?lint(?::[^\s]+)?\b/.test(lower)
+    /^(?:(?:npx|bunx)\s+)?(?:eslint|biome|oxlint|ruff|flake8|golangci-lint|depcruise|dependency-cruiser)\b/.test(lower) ||
+    /^(?:cargo\s+clippy|(?:(?:npx|bunx)\s+)?prettier\s+--check)\b/.test(lower) ||
+    /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?lint(?::[^\s]+)?\b/.test(lower)
   ) {
     return "lint"
   }
 
   if (
-    /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build(?::[^\s]+)?\b/.test(lower) ||
-    /^(?:vite\s+build|tsup|esbuild|cargo\s+build|go\s+build|mvn\s+compile|gradle\s+build|make\s+build)\b/.test(lower)
+    /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build(?::[^\s]+)?\b/.test(lower) ||
+    /^(?:(?:npx|bunx)\s+)?(?:vite\s+build|tsup|esbuild|cargo\s+build|go\s+build|mvn\s+compile|gradle\s+build|make\s+build)\b/.test(lower)
   ) {
     return "build"
   }
 
   const tokens = cmd.match(/"[^"]*"|'[^']*'|\S+/g) ?? []
   const isTestInvocation =
-    /^(?:bun|vitest|jest|pytest|mocha|ava)\b/.test(lower) &&
-    (/\btest\b/.test(lower) || /^(?:vitest|jest|pytest|mocha|ava)\b/.test(lower)) ||
-    /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?::[^\s]+)?\b/.test(lower) ||
+    /^(?:(?:npx|bunx)\s+)?(?:vitest|jest|pytest|mocha|ava)\b/.test(lower) ||
+    /^(?:bun)\s+(?:run\s+)?test(?::[^\s]+)?\b/.test(lower) ||
+    /^(?:npm|pnpm|yarn)\s+(?:run\s+)?test(?::[^\s]+)?\b/.test(lower) ||
     /^(?:go|cargo)\s+test\b/.test(lower) ||
     /^node\s+--test\b/.test(lower)
 
   if (!isTestInvocation) {
-    return "targeted_test"
+    return null
   }
 
   const hasFilterFlag =
@@ -143,7 +339,12 @@ function classifySingleSegmentScope(segment: string): VerificationScope {
 
   // Strip leading runner command + optional "run"/"test" subcommand
   let argStart = 1
-  if (nonFlagPositionals[0] && /^(?:npm|pnpm|yarn|bun|go|cargo)$/i.test(nonFlagPositionals[0])) {
+  if (nonFlagPositionals[0] && /^(?:npx|bunx)$/i.test(nonFlagPositionals[0])) {
+    argStart = 2
+    if (nonFlagPositionals[1] && /^vitest$/i.test(nonFlagPositionals[1]) && nonFlagPositionals[2] === "run") {
+      argStart = 3
+    }
+  } else if (nonFlagPositionals[0] && /^(?:npm|pnpm|yarn|bun|go|cargo)$/i.test(nonFlagPositionals[0])) {
     if (nonFlagPositionals[1] === "run") argStart = 3
     else if (nonFlagPositionals[1] === "test") argStart = 2
   } else if (nonFlagPositionals[0] && /^(?:vitest)$/i.test(nonFlagPositionals[0]) && nonFlagPositionals[1] === "run") {
@@ -157,20 +358,33 @@ function classifySingleSegmentScope(segment: string): VerificationScope {
   return "suite_test"
 }
 
-export function classifyTestCommandScope(cmd: string): VerificationScope {
-  const cleaned = stripLeadingEnvAndWrappers(cmd)
-  if (!cleaned) return "targeted_test"
+export function classifyTestCommandScopeOrNull(cmd: string): VerificationScope | null {
+  const trimmed = cmd.trim()
+  if (!trimmed) return null
 
-  const segments = cleaned
-    .split(/\s*(?:&&|\|\||;)\s*/)
-    .map((s) => s.trim())
-    .filter(Boolean)
+  const rawSegments = splitShellCommandSegments(trimmed)
+  if (rawSegments.length === 0) return null
 
-  if (segments.length <= 1) {
-    return classifySingleSegmentScope(cleaned)
+  const segmentScopes: VerificationScope[] = []
+  const queue = [...rawSegments]
+  let guard = 0
+  while (queue.length > 0 && guard < 128) {
+    guard += 1
+    const seg = queue.shift()!
+    const withoutRedirs = stripShellRedirections(seg)
+    const unwrapped = unwrapBalancedOuterSubshell(withoutRedirs)
+    if (unwrapped !== null) {
+      const innerSegs = splitShellCommandSegments(unwrapped)
+      if (innerSegs.length > 0) {
+        queue.push(...innerSegs)
+        continue
+      }
+    }
+    const scope = classifySingleSegmentScope(seg)
+    if (scope !== null) segmentScopes.push(scope)
   }
 
-  const segmentScopes = segments.map(classifySingleSegmentScope)
+  if (segmentScopes.length === 0) return null
   if (segmentScopes.includes("full_gate")) return "full_gate"
 
   const hasTests = segmentScopes.includes("suite_test") || segmentScopes.includes("targeted_test")
@@ -183,7 +397,11 @@ export function classifyTestCommandScope(cmd: string): VerificationScope {
   for (const preferred of ["suite_test", "typecheck", "lint", "build", "targeted_test"] as const) {
     if (segmentScopes.includes(preferred)) return preferred
   }
-  return "targeted_test"
+  return null
+}
+
+export function classifyTestCommandScope(cmd: string): VerificationScope {
+  return classifyTestCommandScopeOrNull(cmd) ?? "targeted_test"
 }
 
 export function computeReceiptFreshness(

@@ -555,14 +555,3 @@ export function aggregateActiveProjectStaleness(
     activeEntityCount,
   }
 }
-
-export function isStalenessFactorName(value: string): value is StalenessFactorName {
-  return (
-    value === "temporal_validity" ||
-    value === "git_ancestry_delta" ||
-    value === "structural_drift" ||
-    value === "precedent_causality" ||
-    value === "hierarchy_propagation" ||
-    value === "concurrent_conflict"
-  )
-}
