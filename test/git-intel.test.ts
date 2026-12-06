@@ -828,3 +828,269 @@ describe("E31-04 opt-in --portable layer & fail-closed scrubbing", () => {
     ).toThrow(SecretRedactionRefusalError)
   })
 })
+
+describe("PLAN-E33-STAB-01 git-intel truth: trailing trailers, FK-safe cold init, async write scheduler, noise-free digest & atomic-rename watcher", () => {
+  test("parses Work-Unit only from trailing Git trailer paragraph and avoids FK crashes on unknown Work-Unit during cold init", () => {
+    const proseOnly = parseGitTrailers(
+      [
+        "Documented Work-Unit: wu_prose_12345678 in the first paragraph.",
+        "",
+        "Work-Unit: wu_middle_87654321",
+        "",
+        "Final paragraph is plain prose so none of the above is a trailer block.",
+      ].join("\n"),
+      "docs: explain trailers",
+    )
+    expect(proseOnly.workUnitRef).toBeNull()
+    expect(proseOnly.trailers).toEqual({})
+
+    const mixedLastPara = parseGitTrailers(
+      "Not a trailer line\nWork-Unit: wu_mixed_12345678",
+      "chore: mixed paragraph",
+    )
+    expect(mixedLastPara.workUnitRef).toBeNull()
+
+    const validTrailer = parseGitTrailers(
+      "Body summary.\n\nWork-Unit: wu_real_12345678\nHarness: opencode",
+      "feat: real trailer",
+    )
+    expect(validTrailer.workUnitRef).toBe("wu_real_12345678")
+    expect(validTrailer.harness).toBe("opencode")
+
+    // Cold init with unknown Work-Unit trailer MUST NOT crash with SQLITE_CONSTRAINT_FOREIGNKEY
+    const repo = initGitRepo(makeTempDir("hivemind-wu-fk-"))
+    commitFile(
+      repo,
+      "src/a.ts",
+      "export const a = 1\n",
+      "feat: carry unknown work unit\n\nWork-Unit: wu_unknown_deadbeef\nHarness: claude",
+    )
+    const dbPath = path.join(makeTempDir("hivemind-wu-fk-db-"), "control-plane.sqlite")
+    const db = openControlPlaneStore(dbPath)
+    try {
+      const scan = runStageADeterministicScan({ repoRoot: repo, db, computeAsyncPatchIds: false })
+      expect(scan.commitBatches).toHaveLength(1)
+      expect(scan.commitBatches[0]!.work_unit_id).toBeNull()
+      expect(JSON.parse(scan.commitBatches[0]!.trailers_json)).toEqual({
+        "Work-Unit": "wu_unknown_deadbeef",
+        Harness: "claude",
+      })
+
+      // Once a real work_unit exists in DB, indexing resolves both ID and slug trailers cleanly
+      const wuId = mintWorkUnitId("my-slice", sha256Hex("my-slice").slice(0, 8))
+      upsertWorkUnit(db, {
+        work_unit_id: wuId,
+        project_id: scan.project.project_id,
+        slug: "my-slice",
+        title: "My Slice",
+        kind: "ticket",
+        external_ref: null,
+        status: "active",
+        branch: "main",
+        base_commit_sha: scan.project.last_head_sha,
+        latest_commit_sha: null,
+        target_modules_json: "[]",
+        updated_at: Date.now(),
+      })
+      commitFile(repo, "src/b.ts", "export const b = 2\n", "feat: resolve by slug\n\nWork-Unit: my-slice")
+      const indexed = indexCommitHistory({
+        repoRoot: repo,
+        projectId: scan.project.project_id,
+        db,
+        computeAsyncPatchIds: false,
+      })
+      const slugBatch = indexed.batches.find((b) => b.summary === "feat: resolve by slug")
+      expect(slugBatch?.work_unit_id).toBe(wuId)
+    } finally {
+      checkpointAndClose(db)
+    }
+  })
+
+  test("routes async patch-id DB updates through scheduleAsyncWrite and preserves Stage B enrichment across Stage A refreshes", async () => {
+    const repo = initGitRepo(makeTempDir("hivemind-sched-"))
+    let headSha = ""
+    for (let i = 1; i <= 5; i += 1) {
+      headSha = commitFile(
+        repo,
+        "src/counter.ts",
+        `export const n = ${i}\n`,
+        `chore: step ${i}`,
+        `2026-12-01T12:00:0${i}Z`,
+      )
+    }
+
+    const dbPath = path.join(makeTempDir("hivemind-sched-db-"), "control-plane.sqlite")
+    const db = openControlPlaneStore(dbPath)
+    try {
+      let scheduledCalls = 0
+      const scheduleAsyncWrite = async (fn: () => void): Promise<void> => {
+        scheduledCalls += 1
+        await Promise.resolve()
+        fn()
+      }
+
+      const scan = runStageADeterministicScan({
+        repoRoot: repo,
+        db,
+        computeAsyncPatchIds: true,
+        scheduleAsyncWrite,
+      })
+      const idx = indexCommitHistory({
+        repoRoot: repo,
+        projectId: scan.project.project_id,
+        db,
+        syncPatchIdLimit: 2,
+        asyncPatchIdLimit: 10,
+        computeAsyncPatchIds: true,
+        scheduleAsyncWrite,
+      })
+      expect(idx.pendingPatchIdPromise).not.toBeNull()
+      await idx.pendingPatchIdPromise
+      expect(scheduledCalls).toBe(1)
+
+      const populated = db
+        .query("SELECT COUNT(*) AS cnt FROM commit_batch WHERE project_id = ? AND patch_id IS NOT NULL")
+        .get(scan.project.project_id) as { cnt: number }
+      expect(populated.cnt).toBe(5)
+
+      // Stage B enrichment survives subsequent Stage A deterministic scan
+      validateAndIngestStageBMap(
+        repo,
+        {
+          base_commit_sha: headSha,
+          modules: [
+            {
+              root_path: ".",
+              name: "Enriched Root",
+              kind: "domain",
+              language_primary: "typescript",
+              entrypoints: ["src/counter.ts"],
+              test_commands: ["bun test"],
+              owner_hint: "@core",
+            },
+          ],
+        },
+        { db },
+      )
+      runStageADeterministicScan({ repoRoot: repo, db, computeAsyncPatchIds: false })
+      const hub = queryHubSnapshot(db, { projectId: scan.project.project_id })
+      expect(hub.project?.init_stage).toBe("B_enriched")
+      expect(hub.modules.find((m) => m.root_path === ".")?.name).toBe("Enriched Root")
+      expect(hub.modules.find((m) => m.root_path === ".")?.source).toBe("agent_enriched")
+    } finally {
+      checkpointAndClose(db)
+    }
+  })
+
+  test("computeDirtyTreeDigest excludes noise files classified by delta-attr (.DS_Store, session-*.md, .local-builds/, .worktree/, *-rollback-*)", async () => {
+    const repo = initGitRepo(makeTempDir("hivemind-digest-noise-"))
+    commitFile(repo, "src/index.ts", "export const ok = true\n", "init")
+
+    const cleanDigest = await computeDirtyTreeDigest(repo)
+
+    writeFileSync(path.join(repo, ".DS_Store"), "mac-finder-noise\n", "utf8")
+    writeFileSync(path.join(repo, "session-export.md"), "# export\n", "utf8")
+    mkdirSync(path.join(repo, ".local-builds"), { recursive: true })
+    writeFileSync(path.join(repo, ".local-builds/bundle.js"), "console.log(1)\n", "utf8")
+    mkdirSync(path.join(repo, ".worktree/lane-1"), { recursive: true })
+    writeFileSync(path.join(repo, ".worktree/lane-1/tmp.ts"), "export const x = 1\n", "utf8")
+    mkdirSync(path.join(repo, "e2-rollback-snap"), { recursive: true })
+    writeFileSync(path.join(repo, "e2-rollback-snap/old.ts"), "export const old = 1\n", "utf8")
+
+    const noisyDigest = await computeDirtyTreeDigest(repo)
+    expect(noisyDigest.dirtyTreeDigest).toBe(cleanDigest.dirtyTreeDigest)
+    expect(noisyDigest.dirtyFiles).toEqual([])
+  })
+
+  test("watchGitRepository watches directories only, ignores lock/objects/FETCH_HEAD, and survives atomic .git/HEAD renames", async () => {
+    const repo = initGitRepo(makeTempDir("hivemind-watch-atomic-"))
+    commitFile(repo, "src/app.ts", "export const v = 1\n", "init")
+
+    const events: GitWatchEvent[] = []
+    const watcher = watchGitRepository(repo, {
+      debounceMs: 100,
+      onChange: (ev) => events.push(ev),
+    })
+
+    try {
+      // Must NEVER watch .git/HEAD or .git/index files directly (all watchedPaths are directories)
+      for (const p of watcher.watchedPaths) {
+        expect(lstatSync(p).isDirectory()).toBe(true)
+        expect(p.endsWith(`${path.sep}HEAD`)).toBe(false)
+        expect(p.endsWith(`${path.sep}index`)).toBe(false)
+      }
+
+      // Noise inside .git (lock files, objects, FETCH_HEAD) must NOT trigger callbacks
+      writeFileSync(path.join(repo, ".git", "FETCH_HEAD"), "dummy\n", "utf8")
+      writeFileSync(path.join(repo, ".git", "index.lock"), "dummy\n", "utf8")
+      rmSync(path.join(repo, ".git", "index.lock"), { force: true })
+      await new Promise((r) => setTimeout(r, 220))
+      expect(events.length).toBe(0)
+
+      // Repeated atomic HEAD renames (branch switch + new branch + commit) keep firing events
+      runGit(repo, ["checkout", "-b", "feat/branch-one"])
+      await new Promise((r) => setTimeout(r, 250))
+      const afterFirstSwitch = events.length
+      expect(afterFirstSwitch).toBeGreaterThanOrEqual(1)
+
+      runGit(repo, ["checkout", "main"])
+      await new Promise((r) => setTimeout(r, 250))
+      expect(events.length).toBeGreaterThan(afterFirstSwitch)
+    } finally {
+      watcher.close()
+    }
+  })
+
+  test("remediation: computeCoveredPathsSha256 blocks symlink escapes/NUL/traversal while allowing src/a..b.ts, and parseGitTrailers handles cherry-pick + continuation lines", () => {
+    const outsideDir = makeTempDir("hivemind-outside-")
+    const outsideSecret = path.join(outsideDir, "secret.txt")
+    writeFileSync(outsideSecret, "TOP_SECRET_OUTSIDE\n", "utf8")
+
+    const repo = initGitRepo(makeTempDir("hivemind-path-safety-"))
+    commitFile(repo, "src/a..b.ts", "export const dotdot = 1\n", "feat: allow double-dot filename")
+    symlinkSync(outsideSecret, path.join(repo, "src/escape-file.ts"))
+    symlinkSync(path.join(outsideDir, "nonexistent-dangling.txt"), path.join(repo, "src/escape-dangling.ts"))
+    symlinkSync(outsideDir, path.join(repo, "escape-dir"))
+    symlinkSync("../hop2", path.join(repo, "src/hop1"))
+    symlinkSync(outsideSecret, path.join(repo, "hop2"))
+
+    // Legitimate filename with ".." inside a segment succeeds
+    const okCovered = computeCoveredPathsSha256(repo, ["src/a..b.ts"])
+    expect(okCovered["src/a..b.ts"]).toBe(sha256Hex("export const dotdot = 1\n"))
+
+    // All traversal, NUL, absolute outside, symlink, dangling-symlink, dir-symlink, and chained-symlink escapes throw ValidationError
+    for (const badPath of [
+      "../secret.txt",
+      "src/../../secret.txt",
+      "src/a.ts\0bad",
+      outsideSecret,
+      "src/escape-file.ts",
+      "src/escape-dangling.ts",
+      "escape-dir/secret.txt",
+      "src/hop1",
+    ]) {
+      expect(() => computeCoveredPathsSha256(repo, [badPath])).toThrow(ValidationError)
+    }
+
+    // parseGitTrailers accepts (cherry picked from commit ...) and indented continuation lines
+    const cherryPicked = parseGitTrailers(
+      [
+        "Backport fix to release branch.",
+        "",
+        "Work-Unit: wu_backport_12345678",
+        "Harness: opencode",
+        "Verified-By: rcpt_abc123",
+        "  (extra continuation note)",
+        "(cherry picked from commit 0123456789abcdef0123456789abcdef01234567)",
+      ].join("\n"),
+      "fix: backport",
+    )
+    expect(cherryPicked.workUnitRef).toBe("wu_backport_12345678")
+    expect(cherryPicked.harness).toBe("opencode")
+    expect(cherryPicked.verifiedBy).toBe("rcpt_abc123 (extra continuation note)")
+
+    // Indented block with no preceding trailer is not parsed as a trailer block
+    const orphanIndent = parseGitTrailers("  indented line\nWork-Unit: wu_ignored_12345678", "chore: code sample")
+    expect(orphanIndent.workUnitRef).toBeNull()
+  })
+})

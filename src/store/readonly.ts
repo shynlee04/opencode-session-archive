@@ -20,6 +20,12 @@ import {
 } from "./lib/queries.ts"
 import { resolveControlPlaneDbPath } from "./lib/wal.ts"
 
+export {
+  evaluateProjectRunsStaleness,
+  type EvaluateProjectRunsStalenessInput,
+  type ProjectRunStaleness,
+} from "./lib/staleness.ts"
+
 export type ReadOnlyControlPlaneSource = Database | string | null | undefined
 
 export type {
@@ -71,11 +77,13 @@ export function openReadOnlyControlPlane(dbPath?: string): Database | null {
     return null
   }
   if (existsSync(`${resolved}-shm`)) {
+    let db: Database | null = null
     try {
-      const db = new Database(resolved, { readonly: true })
+      db = new Database(resolved, { readonly: true })
       db.exec("PRAGMA busy_timeout = 5000")
       return db
     } catch (error) {
+      closeReadOnlyControlPlane(db)
       if (isCantOpenError(error)) {
         return openImmutableReadOnly(resolved)
       }
@@ -97,12 +105,13 @@ function withReadOnlyDb<T>(source: ReadOnlyControlPlaneSource, fn: (db: Database
   }
   if (source === undefined || typeof source === "string") {
     const resolved = resolveControlPlaneDbPath(source)
-    const db = openReadOnlyControlPlane(resolved)
+    let db = openReadOnlyControlPlane(resolved)
     try {
       return fn(db)
     } catch (error) {
       if (db && isTransientImmutableError(error) && existsSync(`${resolved}-shm`)) {
         closeReadOnlyControlPlane(db)
+        db = null
         const retryDb = new Database(resolved, { readonly: true })
         try {
           retryDb.exec("PRAGMA busy_timeout = 5000")
@@ -119,8 +128,8 @@ function withReadOnlyDb<T>(source: ReadOnlyControlPlaneSource, fn: (db: Database
   return fn(source)
 }
 
-export function listTableRowCounts(source?: ReadOnlyControlPlaneSource): TableRowCountsResult {
-  return withReadOnlyDb(source, (db) => listTableRowCountsFromDb(db))
+export function listTableRowCounts(source?: ReadOnlyControlPlaneSource, projectId?: string): TableRowCountsResult {
+  return withReadOnlyDb(source, (db) => listTableRowCountsFromDb(db, projectId))
 }
 
 export function searchFts5(

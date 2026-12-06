@@ -1,12 +1,14 @@
 import { chmodSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import {
+  ValidationError,
   budgetPromptSection,
   estimateTokens,
   formatReceiptBadgeHuman,
   sanitizeHumanText,
   scrubPortableText,
   type CompactionEpochRecord,
+  type ForeignRunLinkRecord,
   type LearnedPatternRecord,
   type ProjectRecord,
   type RetrospectiveNoteRecord,
@@ -28,6 +30,7 @@ export interface MarkdownViewsSnapshot {
     readonly title: string
     readonly last_active_at: number
   }[]
+  readonly foreignRunLinks?: readonly Pick<ForeignRunLinkRecord, "foreign_run_id">[]
   readonly epochs?: readonly CompactionEpochRecord[]
   readonly patterns?: readonly LearnedPatternRecord[]
   readonly decisions?: readonly RetrospectiveNoteRecord[]
@@ -62,6 +65,20 @@ function slugifyFileSegment(raw: string, fallback = "item"): string {
     .slice(0, 40)
     .replace(/-+$/g, "")
   return cleaned || fallback
+}
+
+function resolveWorkUnitFileSlug(wu: Pick<WorkUnitRecord, "slug" | "work_unit_id">): string {
+  return slugifyFileSegment(wu.slug, slugifyFileSegment(wu.work_unit_id, "item"))
+}
+
+function sanitizeEpochFileStem(epochId: string): string {
+  const cleaned = epochId
+    .trim()
+    .replace(/[^A-Za-z0-9_-]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[-_]+|[-_]+$/g, "")
+    .slice(0, 80)
+  return cleaned || `epoch-${sha256Hex(epochId).slice(0, 8)}`
 }
 
 export function resolveProjectViewDirName(project: ProjectRecord): string {
@@ -106,7 +123,13 @@ function renderBudgetedMarkdown(lines: string[], maxTokens: number): string {
 function buildIndexMarkdown(snapshot: MarkdownViewsSnapshot, maxTokens: number): string {
   const { project } = snapshot
   const workUnits = snapshot.workUnits ?? []
-  const runs = snapshot.runs ?? []
+  const foreignRunIds = new Set((snapshot.foreignRunLinks ?? []).map((link) => link.foreign_run_id))
+  const seenRunIds = new Set<string>()
+  const runs = (snapshot.runs ?? []).filter((run) => {
+    if (foreignRunIds.has(run.run_id) || seenRunIds.has(run.run_id)) return false
+    seenRunIds.add(run.run_id)
+    return true
+  })
   const decisions = snapshot.decisions ?? []
   const patterns = snapshot.patterns ?? []
   const receipts = snapshot.receipts ?? []
@@ -125,7 +148,7 @@ function buildIndexMarkdown(snapshot: MarkdownViewsSnapshot, maxTokens: number):
     `## Active Work Units (${workUnits.length})`,
     ...(workUnits.length > 0
       ? workUnits.slice(0, 6).map(
-          (wu) => `- [${wu.status}] ${sanitizeViewText(wu.title)} -> \`work-units/wu_${slugifyFileSegment(wu.slug)}.md\``,
+          (wu) => `- [${wu.status}] ${sanitizeViewText(wu.title)} -> \`work-units/wu_${resolveWorkUnitFileSlug(wu)}.md\``,
         )
       : ["- none"]),
     "",
@@ -193,11 +216,16 @@ export function writeMarkdownViews(
   const requestedCap = options.maxTokensPerView ?? DEFAULT_VIEW_TOKEN_CAP
   const maxTokens = Math.max(80, Math.min(MAX_VIEW_TOKEN_CAP, Math.trunc(requestedCap)))
   const projectDir = path.join(homeDir, "projects", resolveProjectViewDirName(snapshot.project))
+  const resolvedProjectDir = path.resolve(projectDir)
   const filesWritten: string[] = []
   const tokenCounts: Record<string, number> = {}
 
   const recordWrite = (relFile: string, content: string) => {
-    const dst = path.join(projectDir, relFile)
+    const dst = path.resolve(resolvedProjectDir, relFile)
+    const rel = path.relative(resolvedProjectDir, dst)
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new ValidationError(`View file path escapes project view directory: "${relFile}"`, "relFile")
+    }
     writeFileAtomic(dst, content)
     filesWritten.push(dst)
     tokenCounts[relFile] = estimateTokens(content)
@@ -206,12 +234,19 @@ export function writeMarkdownViews(
   recordWrite("00-INDEX.md", buildIndexMarkdown(snapshot, maxTokens))
 
   for (const wu of snapshot.workUnits ?? []) {
-    const wuSlug = slugifyFileSegment(wu.slug, wu.work_unit_id)
+    const wuSlug = resolveWorkUnitFileSlug(wu)
     recordWrite(path.join("work-units", `wu_${wuSlug}.md`), buildWorkUnitMarkdown(wu, maxTokens))
   }
 
+  const usedEpochNames = new Set<string>()
   for (const ep of snapshot.epochs ?? []) {
-    recordWrite(path.join("epochs", `${ep.epoch_id}.md`), buildEpochMarkdown(ep, maxTokens))
+    const baseStem = sanitizeEpochFileStem(ep.epoch_id)
+    let fileName = `${baseStem}.md`
+    if (usedEpochNames.has(fileName)) {
+      fileName = `${baseStem}-${sha256Hex(ep.epoch_id).slice(0, 6)}.md`
+    }
+    usedEpochNames.add(fileName)
+    recordWrite(path.join("epochs", fileName), buildEpochMarkdown(ep, maxTokens))
   }
 
   const usedPatternNames = new Set<string>()

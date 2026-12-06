@@ -41,6 +41,7 @@ export interface StageAScanOptions {
   readonly db?: Database
   readonly maxCommits?: number
   readonly computeAsyncPatchIds?: boolean
+  readonly scheduleAsyncWrite?: (fn: () => void) => Promise<void>
   readonly nowMs?: number
 }
 
@@ -120,6 +121,7 @@ export function runStageADeterministicScan(options: StageAScanOptions): StageASc
     db: options.db,
     maxCommits: options.maxCommits ?? 500,
     computeAsyncPatchIds: options.computeAsyncPatchIds,
+    scheduleAsyncWrite: options.scheduleAsyncWrite,
     modules,
   })
   const cochange = computePolyglotCoChange({

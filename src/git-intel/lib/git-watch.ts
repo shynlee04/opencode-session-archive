@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, realpathSync, watch, type FSWatcher } from "node:fs"
+import { existsSync, lstatSync, readdirSync, realpathSync, watch, type FSWatcher } from "node:fs"
 import path from "node:path"
 import {
   NotAGitRepoError,
@@ -221,52 +221,42 @@ export function enumerateWorktrees(
   return records
 }
 
-function collectPassiveWatchTargets(gitCommonDir: string, gitDir: string): string[] {
-  const candidates = [
-    path.join(gitCommonDir, "HEAD"),
-    path.join(gitCommonDir, "index"),
-    path.join(gitCommonDir, "logs"),
-    path.join(gitCommonDir, "refs"),
-    path.join(gitCommonDir, "worktrees"),
-    path.join(gitDir, "HEAD"),
-    path.join(gitDir, "index"),
-  ]
+const RELEVANT_GIT_META_FILES = new Set([
+  "HEAD",
+  "index",
+  "packed-refs",
+  "MERGE_HEAD",
+  "REBASE_HEAD",
+  "CHERRY_PICK_HEAD",
+  "ORIG_HEAD",
+])
 
-  const addRecursiveDirs = (dir: string, out: Set<string>) => {
-    if (!existsSync(dir)) return
-    out.add(dir)
-    try {
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (entry.isDirectory()) {
-          addRecursiveDirs(path.join(dir, entry.name), out)
-        }
-      }
-    } catch {
-      // intentional: directory may disappear concurrently during branch/worktree deletion
-    }
-  }
-
-  const targets = new Set<string>()
-  for (const target of candidates) {
-    if (!existsSync(target)) continue
-    if (target.endsWith("refs") || target.endsWith("worktrees") || target.endsWith("logs")) {
-      addRecursiveDirs(target, targets)
-    } else {
-      targets.add(target)
-    }
-  }
-  return [...targets].sort()
+function isRelevantGitMetaPath(rawRel: string): boolean {
+  const norm = rawRel.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "")
+  if (!norm || norm.endsWith(".lock") || norm === "FETCH_HEAD") return false
+  if (norm === "objects" || norm.startsWith("objects/")) return false
+  if (RELEVANT_GIT_META_FILES.has(norm)) return true
+  return (
+    norm === "refs" ||
+    norm.startsWith("refs/") ||
+    norm === "logs" ||
+    norm.startsWith("logs/") ||
+    norm === "worktrees" ||
+    norm.startsWith("worktrees/")
+  )
 }
 
 export function watchGitRepository(repoPath: string, options: GitWatchOptions): GitRepositoryWatcher {
   const identity = inspectRepositoryGitIdentity(repoPath)
   const debounceMs = Math.max(25, Math.trunc(options.debounceMs ?? 500))
-  const targets = collectPassiveWatchTargets(identity.gitCommonDir, identity.gitDir)
+  const supportsRecursive = process.platform === "darwin" || process.platform === "win32"
+  const baseRoots =
+    identity.gitDir !== identity.gitCommonDir ? [identity.gitCommonDir, identity.gitDir] : [identity.gitCommonDir]
 
   let closed = false
   let timer: ReturnType<typeof setTimeout> | null = null
   const pendingPaths = new Set<string>()
-  const watchers: FSWatcher[] = []
+  const watchers = new Map<string, FSWatcher>()
 
   const flush = () => {
     timer = null
@@ -287,19 +277,58 @@ export function watchGitRepository(repoPath: string, options: GitWatchOptions): 
     timer = setTimeout(flush, debounceMs)
   }
 
-  for (const target of targets) {
+  const attachDir = (dir: string, rootDir: string, watchOpts: { persistent: false; recursive?: boolean }, dynamicChildren: boolean) => {
+    if (closed || watchers.has(dir) || !existsSync(dir)) return
     try {
-      const watcher = watch(target, { persistent: false }, (_eventType, filename) => {
-        const joined = filename ? path.join(target, String(filename)) : target
-        const rel = path.relative(identity.gitCommonDir, joined) || path.basename(target)
-        schedule(rel)
+      const watcher = watch(dir, watchOpts, (_eventType, filename) => {
+        if (closed) return
+        const relFromDir = filename ? String(filename) : ""
+        const joined = relFromDir ? path.join(dir, relFromDir) : dir
+        const relFromRoot = path.relative(rootDir, joined).replace(/\\/g, "/")
+        if (!watchOpts.recursive && relFromDir) {
+          const isMetaSubdir =
+            dynamicChildren || relFromRoot === "refs" || relFromRoot === "logs" || relFromRoot === "worktrees"
+          if (isMetaSubdir && !watchers.has(joined)) {
+            try {
+              if (lstatSync(joined).isDirectory()) attachSubtree(joined, rootDir)
+            } catch {
+              // intentional: transient git subdir may disappear concurrently during ref/worktree cleanup
+            }
+          }
+        }
+        if (!isRelevantGitMetaPath(relFromRoot)) return
+        const displayRel = path.relative(identity.gitCommonDir, joined).replace(/\\/g, "/") || relFromRoot
+        schedule(displayRel)
       })
       watcher.on("error", (err) => {
         if (!closed) options.onError?.(err)
       })
-      watchers.push(watcher)
+      watchers.set(dir, watcher)
     } catch (err) {
       options.onError?.(err instanceof Error ? err : new Error(String(err)))
+    }
+  }
+
+  const attachSubtree = (dir: string, rootDir: string) => {
+    if (closed || !existsSync(dir)) return
+    attachDir(dir, rootDir, { persistent: false }, true)
+    try {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isDirectory()) attachSubtree(path.join(dir, entry.name), rootDir)
+      }
+    } catch {
+      // intentional: directory may disappear concurrently during branch/worktree deletion
+    }
+  }
+
+  for (const rootDir of baseRoots) {
+    if (supportsRecursive) {
+      attachDir(rootDir, rootDir, { persistent: false, recursive: true }, false)
+    } else {
+      attachDir(rootDir, rootDir, { persistent: false }, false)
+      for (const sub of ["refs", "logs", "worktrees"]) {
+        attachSubtree(path.join(rootDir, sub), rootDir)
+      }
     }
   }
 
@@ -311,19 +340,19 @@ export function watchGitRepository(repoPath: string, options: GitWatchOptions): 
       timer = null
     }
     pendingPaths.clear()
-    for (const watcher of watchers) {
+    for (const watcher of watchers.values()) {
       try {
         watcher.close()
       } catch {
         // intentional: FSWatcher may already be closed during teardown
       }
     }
-    watchers.length = 0
+    watchers.clear()
   }
 
   return {
     canonicalRoot: identity.canonicalRoot,
-    watchedPaths: targets,
+    watchedPaths: [...watchers.keys()].sort(),
     close,
     stop: close,
     isClosed: () => closed,

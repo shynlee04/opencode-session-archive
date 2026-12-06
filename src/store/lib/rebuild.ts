@@ -79,9 +79,78 @@ function joinJsonKeys(rawJson: string): string {
   }
 }
 
+const UPSERT_PROJECT_SQL = `
+INSERT INTO project (project_id, canonical_root, name, git_remote_fp, default_branch, init_stage, last_head_sha, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(project_id) DO UPDATE SET
+  canonical_root = excluded.canonical_root,
+  name = excluded.name,
+  git_remote_fp = excluded.git_remote_fp,
+  default_branch = excluded.default_branch,
+  init_stage = CASE
+    WHEN project.init_stage = 'B_enriched' AND excluded.init_stage = 'A_deterministic' THEN 'B_enriched'
+    ELSE excluded.init_stage
+  END,
+  last_head_sha = excluded.last_head_sha,
+  updated_at = excluded.updated_at
+`
+
+const UPSERT_MODULE_NODE_SQL = `
+INSERT INTO module_node (module_id, project_id, root_path, name, kind, language_primary, manifest_path, entrypoints_json, test_commands_json, owner_hint, loc_approx, source, updated_commit_sha)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(module_id) DO UPDATE SET
+  project_id = excluded.project_id,
+  root_path = excluded.root_path,
+  name = CASE WHEN module_node.source = 'agent_enriched' AND excluded.source = 'deterministic' THEN module_node.name ELSE excluded.name END,
+  kind = CASE WHEN module_node.source = 'agent_enriched' AND excluded.source = 'deterministic' THEN module_node.kind ELSE excluded.kind END,
+  language_primary = CASE WHEN module_node.source = 'agent_enriched' AND excluded.source = 'deterministic' AND module_node.language_primary != 'unknown' THEN module_node.language_primary ELSE excluded.language_primary END,
+  manifest_path = COALESCE(excluded.manifest_path, module_node.manifest_path),
+  entrypoints_json = CASE WHEN module_node.source = 'agent_enriched' AND excluded.source = 'deterministic' THEN module_node.entrypoints_json ELSE excluded.entrypoints_json END,
+  test_commands_json = CASE WHEN module_node.source = 'agent_enriched' AND excluded.source = 'deterministic' THEN module_node.test_commands_json ELSE excluded.test_commands_json END,
+  owner_hint = CASE WHEN module_node.source = 'agent_enriched' AND excluded.source = 'deterministic' THEN module_node.owner_hint ELSE excluded.owner_hint END,
+  loc_approx = excluded.loc_approx,
+  source = CASE WHEN module_node.source = 'agent_enriched' AND excluded.source = 'deterministic' THEN module_node.source ELSE excluded.source END,
+  updated_commit_sha = excluded.updated_commit_sha
+`
+
+const UPSERT_EXECUTION_RUN_SQL = `
+INSERT INTO execution_run (run_id, project_id, work_unit_id, root_run_id, parent_run_id, supersedes_run_id, depth, harness, driver, mode, role, model_ref, worktree_id, title, status, native_uri, start_head_sha, last_head_sha, step_count, tok_in, tok_cache_read, tok_out, started_at, last_active_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(run_id) DO UPDATE SET
+  project_id = excluded.project_id,
+  work_unit_id = excluded.work_unit_id,
+  root_run_id = CASE
+    WHEN excluded.parent_run_id IS NULL AND execution_run.parent_run_id IS NOT NULL THEN execution_run.root_run_id
+    ELSE excluded.root_run_id
+  END,
+  parent_run_id = COALESCE(excluded.parent_run_id, execution_run.parent_run_id),
+  supersedes_run_id = COALESCE(excluded.supersedes_run_id, execution_run.supersedes_run_id),
+  depth = MAX(execution_run.depth, excluded.depth),
+  harness = excluded.harness,
+  driver = excluded.driver,
+  mode = excluded.mode,
+  role = excluded.role,
+  model_ref = excluded.model_ref,
+  worktree_id = excluded.worktree_id,
+  title = excluded.title,
+  status = excluded.status,
+  native_uri = excluded.native_uri,
+  start_head_sha = COALESCE(execution_run.start_head_sha, excluded.start_head_sha),
+  last_head_sha = CASE
+    WHEN excluded.last_active_at > execution_run.last_active_at AND excluded.last_head_sha IS NOT NULL THEN excluded.last_head_sha
+    ELSE COALESCE(execution_run.last_head_sha, excluded.last_head_sha)
+  END,
+  step_count = excluded.step_count,
+  tok_in = excluded.tok_in,
+  tok_cache_read = excluded.tok_cache_read,
+  tok_out = excluded.tok_out,
+  started_at = excluded.started_at,
+  last_active_at = excluded.last_active_at
+`
+
 export function upsertProject(db: Database, r: ProjectRecord): void {
   runImmediate(db, () => {
-    db.query(getUpsertSql("project", ["project_id"])).run(
+    db.query(UPSERT_PROJECT_SQL).run(
       r.project_id, r.canonical_root, r.name, r.git_remote_fp,
       r.default_branch, r.init_stage, r.last_head_sha, r.updated_at,
     )
@@ -99,7 +168,7 @@ export function upsertWorktree(db: Database, r: WorktreeRecord): void {
 
 export function upsertModuleNode(db: Database, r: ModuleNodeRecord): void {
   runImmediate(db, () => {
-    db.query(getUpsertSql("module_node", ["module_id"])).run(
+    db.query(UPSERT_MODULE_NODE_SQL).run(
       r.module_id, r.project_id, r.root_path, r.name, r.kind, r.language_primary, r.manifest_path,
       r.entrypoints_json, r.test_commands_json, r.owner_hint, r.loc_approx, r.source, r.updated_commit_sha,
     )
@@ -133,7 +202,7 @@ export function upsertGraphEdge(db: Database, r: GraphEdgeRecord): void {
 
 export function upsertExecutionRun(db: Database, r: ExecutionRunRecord): void {
   runImmediate(db, () => {
-    db.query(getUpsertSql("execution_run", ["run_id"])).run(
+    db.query(UPSERT_EXECUTION_RUN_SQL).run(
       r.run_id, r.project_id, r.work_unit_id, r.root_run_id, r.parent_run_id, r.supersedes_run_id,
       r.depth, r.harness, r.driver, r.mode, r.role, r.model_ref, r.worktree_id, r.title, r.status, r.native_uri,
       r.start_head_sha, r.last_head_sha, r.step_count, r.tok_in, r.tok_cache_read, r.tok_out,
@@ -480,12 +549,16 @@ function readPortableDecisions(portableDir: string, project: ProjectRecord): Ret
   for (const line of readFileSync(filePath, "utf8").split(/\r?\n/)) {
     const trimmed = line.trim()
     if (!trimmed) continue
-    let parsed: Record<string, unknown>
+    let rawParsed: unknown
     try {
-      parsed = JSON.parse(trimmed) as Record<string, unknown>
+      rawParsed = JSON.parse(trimmed)
     } catch {
       throw new ValidationError(`Invalid JSON line in ${filePath}`, "decisions.jsonl")
     }
+    if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+      throw new ValidationError(`Expected JSON object line in ${filePath}`, "decisions.jsonl")
+    }
+    const parsed = rawParsed as Record<string, unknown>
     const rawId = typeof parsed.retro_id === "string" ? parsed.retro_id : typeof parsed.id === "string" ? parsed.id : ""
     const retroId = rawId.startsWith("dec_") ? rawId : mintDecisionId(sha256Hex(trimmed).slice(0, 12))
     const scope = VALID_SCOPES.has(parsed.scope as RetrospectiveNoteScope)
@@ -496,7 +569,7 @@ function readPortableDecisions(portableDir: string, project: ProjectRecord): Ret
       : "active"
     out.push({
       retro_id: retroId,
-      project_id: typeof parsed.project_id === "string" && parsed.project_id ? parsed.project_id : project.project_id,
+      project_id: project.project_id,
       kind: "decision",
       scope,
       target_ref: typeof parsed.target_ref === "string" ? parsed.target_ref : project.canonical_root,
@@ -517,12 +590,16 @@ function readPortablePatterns(portableDir: string, project: ProjectRecord): Lear
   for (const line of readFileSync(filePath, "utf8").split(/\r?\n/)) {
     const trimmed = line.trim()
     if (!trimmed) continue
-    let parsed: Record<string, unknown>
+    let rawParsed: unknown
     try {
-      parsed = JSON.parse(trimmed) as Record<string, unknown>
+      rawParsed = JSON.parse(trimmed)
     } catch {
       throw new ValidationError(`Invalid JSON line in ${filePath}`, "patterns.jsonl")
     }
+    if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+      throw new ValidationError(`Expected JSON object line in ${filePath}`, "patterns.jsonl")
+    }
+    const parsed = rawParsed as Record<string, unknown>
     const category = VALID_CATEGORIES.has(parsed.category as LearnedPatternCategory)
       ? (parsed.category as LearnedPatternCategory)
       : "pitfall"
@@ -531,7 +608,7 @@ function readPortablePatterns(portableDir: string, project: ProjectRecord): Lear
     const patternId = rawId.startsWith("pat_") ? rawId : mintPatternId(category, sha256Hex(trimmed).slice(0, 10))
     out.push({
       pattern_id: patternId,
-      project_id: typeof parsed.project_id === "string" && parsed.project_id ? parsed.project_id : project.project_id,
+      project_id: project.project_id,
       module_id: typeof parsed.module_id === "string" ? parsed.module_id : null,
       category,
       trigger_glob: typeof parsed.trigger_glob === "string" && parsed.trigger_glob ? parsed.trigger_glob : "**/*",
@@ -558,6 +635,7 @@ function orderRunsTopologically(runs: readonly ExecutionRunRecord[]): ExecutionR
   const visit = (run: ExecutionRunRecord) => {
     if (visited.has(run.run_id) || visiting.has(run.run_id)) return
     visiting.add(run.run_id)
+    if (run.root_run_id && byId.has(run.root_run_id)) visit(byId.get(run.root_run_id)!)
     if (run.parent_run_id && byId.has(run.parent_run_id)) visit(byId.get(run.parent_run_id)!)
     if (run.supersedes_run_id && byId.has(run.supersedes_run_id)) visit(byId.get(run.supersedes_run_id)!)
     visiting.delete(run.run_id)
@@ -575,6 +653,10 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
     : path.join(homeDir, "control-plane.sqlite")
   ensurePrivateParentDir(dbPath)
 
+  if (options.replaceExisting === false && existsSync(dbPath)) {
+    throw new ValidationError(`Control-plane database already exists at ${dbPath}`, "dbPath")
+  }
+
   const projectInputs = [
     ...(options.projects ?? []),
     ...(options.discoverProjects ? options.discoverProjects() : []),
@@ -589,9 +671,23 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
   const viewsWritten: string[] = []
   let rowCounts: TableRowCountsResult
 
+  const cleanupTmpFiles = () => {
+    rmSync(tmpDbPath, { force: true })
+    rmSync(`${tmpDbPath}-wal`, { force: true })
+    rmSync(`${tmpDbPath}-shm`, { force: true })
+  }
+
   const db = openControlPlaneStore(tmpDbPath)
+  let closed = false
   try {
     runImmediate(db, () => {
+      const knownProjects = new Set<string>()
+      const knownWorktrees = new Set<string>()
+      const knownModules = new Set<string>()
+      const knownWorkUnits = new Set<string>()
+      const knownRuns = new Set<string>()
+      const knownReceipts = new Set<string>()
+
       const allRuns: ExecutionRunRecord[] = [...(observerData.runs ?? [])]
       const allForeignLinks: ForeignRunLinkRecord[] = [...(observerData.foreignRunLinks ?? [])]
       const allEpochs: CompactionEpochRecord[] = [...(observerData.compactionEpochs ?? [])]
@@ -602,11 +698,34 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
 
       for (const entry of projectInputs) {
         upsertProject(db, entry.project)
-        for (const wt of entry.worktrees ?? []) upsertWorktree(db, wt)
-        for (const mod of entry.modules ?? []) upsertModuleNode(db, mod)
-        for (const wu of entry.workUnits ?? []) upsertWorkUnit(db, wu)
-        if (entry.docs?.length) upsertRepoDocsBatch(db, entry.docs)
-        if (entry.cochangeEdges?.length) upsertCoChangeEdgesBatch(db, entry.cochangeEdges)
+        knownProjects.add(entry.project.project_id)
+        for (const wt of entry.worktrees ?? []) {
+          if (!knownProjects.has(wt.project_id)) continue
+          upsertWorktree(db, wt)
+          knownWorktrees.add(wt.worktree_id)
+        }
+        for (const mod of entry.modules ?? []) {
+          if (!knownProjects.has(mod.project_id)) continue
+          upsertModuleNode(db, mod)
+          knownModules.add(mod.module_id)
+        }
+        for (const wu of entry.workUnits ?? []) {
+          if (!knownProjects.has(wu.project_id)) continue
+          upsertWorkUnit(db, wu)
+          knownWorkUnits.add(wu.work_unit_id)
+        }
+        if (entry.docs?.length) {
+          upsertRepoDocsBatch(
+            db,
+            entry.docs.filter((d) => knownProjects.has(d.project_id)),
+          )
+        }
+        if (entry.cochangeEdges?.length) {
+          upsertCoChangeEdgesBatch(
+            db,
+            entry.cochangeEdges.filter((e) => knownProjects.has(e.project_id)),
+          )
+        }
 
         allRuns.push(...(entry.runs ?? []))
         allForeignLinks.push(...(entry.foreignRunLinks ?? []))
@@ -624,39 +743,143 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
         allPatterns.push(...(entry.learnedPatterns ?? []), ...portablePatterns)
       }
 
-      for (const run of orderRunsTopologically(allRuns)) upsertExecutionRun(db, run)
-      for (const link of allForeignLinks) upsertForeignRunLink(db, link)
-
-      for (const entry of projectInputs) {
-        if (entry.commitBatches?.length) upsertCommitBatchesBatch(db, entry.commitBatches)
-        if (entry.gitFileEvents?.length) upsertGitFileEventsBatch(db, entry.gitFileEvents)
-        for (const delta of entry.workingTreeDeltas ?? []) upsertWorkingTreeDelta(db, delta)
+      const resolvedRootByRunId = new Map<string, string>()
+      for (const rawRun of orderRunsTopologically(allRuns)) {
+        if (!knownProjects.has(rawRun.project_id)) continue
+        const parentRunId =
+          rawRun.parent_run_id && rawRun.parent_run_id !== rawRun.run_id && knownRuns.has(rawRun.parent_run_id)
+            ? rawRun.parent_run_id
+            : null
+        const supersedesRunId =
+          rawRun.supersedes_run_id &&
+          rawRun.supersedes_run_id !== rawRun.run_id &&
+          knownRuns.has(rawRun.supersedes_run_id)
+            ? rawRun.supersedes_run_id
+            : null
+        const resolvedRootRunId =
+          rawRun.root_run_id && (rawRun.root_run_id === rawRun.run_id || knownRuns.has(rawRun.root_run_id))
+            ? rawRun.root_run_id
+            : parentRunId
+              ? (resolvedRootByRunId.get(parentRunId) ?? parentRunId)
+              : rawRun.run_id
+        const sanitizedRun: ExecutionRunRecord = {
+          ...rawRun,
+          work_unit_id: rawRun.work_unit_id && knownWorkUnits.has(rawRun.work_unit_id) ? rawRun.work_unit_id : null,
+          worktree_id: rawRun.worktree_id && knownWorktrees.has(rawRun.worktree_id) ? rawRun.worktree_id : null,
+          root_run_id: resolvedRootRunId,
+          parent_run_id: parentRunId,
+          supersedes_run_id: supersedesRunId,
+        }
+        upsertExecutionRun(db, sanitizedRun)
+        knownRuns.add(sanitizedRun.run_id)
+        resolvedRootByRunId.set(sanitizedRun.run_id, resolvedRootRunId)
       }
 
-      for (const ep of allEpochs) upsertCompactionEpoch(db, ep)
-      for (const rcpt of allReceipts) upsertVerificationReceipt(db, rcpt)
-      for (const pat of allPatterns) upsertLearnedPattern(db, pat)
-      for (const note of allNotes) upsertRetrospectiveNote(db, note)
+      for (const link of allForeignLinks) {
+        if (!knownRuns.has(link.host_run_id) || !knownRuns.has(link.foreign_run_id)) continue
+        upsertForeignRunLink(db, link)
+      }
+
+      for (const entry of projectInputs) {
+        if (entry.commitBatches?.length) {
+          upsertCommitBatchesBatch(
+            db,
+            entry.commitBatches
+              .filter((b) => knownProjects.has(b.project_id))
+              .map((b) => ({
+                ...b,
+                work_unit_id: b.work_unit_id && knownWorkUnits.has(b.work_unit_id) ? b.work_unit_id : null,
+                module_id: b.module_id && knownModules.has(b.module_id) ? b.module_id : null,
+                attributed_run_id:
+                  b.attributed_run_id && knownRuns.has(b.attributed_run_id) ? b.attributed_run_id : null,
+              })),
+          )
+        }
+        if (entry.gitFileEvents?.length) {
+          upsertGitFileEventsBatch(
+            db,
+            entry.gitFileEvents
+              .filter((ev) => knownProjects.has(ev.project_id))
+              .map((ev) => ({
+                ...ev,
+                module_id: ev.module_id && knownModules.has(ev.module_id) ? ev.module_id : null,
+              })),
+          )
+        }
+        for (const delta of entry.workingTreeDeltas ?? []) {
+          if (!knownWorktrees.has(delta.worktree_id)) continue
+          upsertWorkingTreeDelta(db, {
+            ...delta,
+            module_id: delta.module_id && knownModules.has(delta.module_id) ? delta.module_id : null,
+            attributing_run_id:
+              delta.attributing_run_id && knownRuns.has(delta.attributing_run_id) ? delta.attributing_run_id : null,
+          })
+        }
+      }
+
+      for (const ep of allEpochs) {
+        if (!knownProjects.has(ep.project_id) || !knownRuns.has(ep.run_id)) continue
+        upsertCompactionEpoch(db, ep)
+      }
+      for (const rcpt of allReceipts) {
+        if (!knownProjects.has(rcpt.project_id)) continue
+        upsertVerificationReceipt(db, {
+          ...rcpt,
+          work_unit_id: rcpt.work_unit_id && knownWorkUnits.has(rcpt.work_unit_id) ? rcpt.work_unit_id : null,
+          run_id: rcpt.run_id && knownRuns.has(rcpt.run_id) ? rcpt.run_id : null,
+          module_id: rcpt.module_id && knownModules.has(rcpt.module_id) ? rcpt.module_id : null,
+        })
+        knownReceipts.add(rcpt.receipt_id)
+      }
+      for (const pat of allPatterns) {
+        if (!knownProjects.has(pat.project_id)) continue
+        upsertLearnedPattern(db, {
+          ...pat,
+          module_id: pat.module_id && knownModules.has(pat.module_id) ? pat.module_id : null,
+          failing_receipt_id:
+            pat.failing_receipt_id && knownReceipts.has(pat.failing_receipt_id) ? pat.failing_receipt_id : null,
+          passing_receipt_id:
+            pat.passing_receipt_id && knownReceipts.has(pat.passing_receipt_id) ? pat.passing_receipt_id : null,
+        })
+      }
+      for (const note of allNotes) {
+        if (!knownProjects.has(note.project_id)) continue
+        upsertRetrospectiveNote(db, note)
+      }
       for (const edge of allGraphEdges) upsertGraphEdge(db, edge)
     })
 
     rowCounts = listTableRowCountsFromDb(db)
-  } finally {
-    checkpointAndClose(db)
-  }
-
-  if (options.replaceExisting !== false) {
-    rmSync(dbPath, { force: true })
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+    db.exec("PRAGMA journal_mode = DELETE")
+    db.close(false)
+    closed = true
+    renameSync(tmpDbPath, dbPath)
     rmSync(`${dbPath}-wal`, { force: true })
     rmSync(`${dbPath}-shm`, { force: true })
+    rmSync(`${tmpDbPath}-wal`, { force: true })
+    rmSync(`${tmpDbPath}-shm`, { force: true })
+  } catch (error) {
+    if (!closed) {
+      try {
+        checkpointAndClose(db)
+      } catch {
+        // intentional: close temp DB handle before unlinking partial rebuild artifacts
+        try {
+          db.close(false)
+        } catch {
+          // intentional: handle may already be closed
+        }
+      }
+    }
+    cleanupTmpFiles()
+    throw error
   }
-  renameSync(tmpDbPath, dbPath)
-  rmSync(`${tmpDbPath}-wal`, { force: true })
-  rmSync(`${tmpDbPath}-shm`, { force: true })
 
   if (options.writeViews !== false) {
     const observerRuns = observerData.runs ?? []
     const observerEpochs = observerData.compactionEpochs ?? []
+    const observerLinks = observerData.foreignRunLinks ?? []
     for (const entry of projectInputs) {
       const pid = entry.project.project_id
       const portableDir = entry.portableDir ?? path.join(entry.project.canonical_root, ".hivemind")
@@ -670,6 +893,7 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
         worktrees: entry.worktrees,
         workUnits: entry.workUnits,
         runs: [...(entry.runs ?? []), ...observerRuns.filter((r) => r.project_id === pid)],
+        foreignRunLinks: [...(entry.foreignRunLinks ?? []), ...observerLinks],
         epochs: [...(entry.compactionEpochs ?? []), ...observerEpochs.filter((e) => e.project_id === pid)],
         patterns: [...(entry.learnedPatterns ?? []), ...portablePatterns],
         decisions: allDecisions,

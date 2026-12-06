@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs"
 import type { Database } from "bun:sqlite"
 import {
   normalizeRepoPath,
@@ -140,12 +141,86 @@ function emptyRowCounts(): Record<CanonicalSchemaObject, number> {
   return counts
 }
 
-export function listTableRowCountsFromDb(db: Database | null): TableRowCountsResult {
+const DIRECT_PROJECT_SCOPED_TABLES = new Set<CanonicalSchemaObject>([
+  "project",
+  "worktree",
+  "module_node",
+  "work_unit",
+  "execution_run",
+  "commit_batch",
+  "git_file_event",
+  "repo_doc",
+  "cochange_edge",
+  "compaction_epoch",
+  "verification_receipt",
+  "learned_pattern",
+  "retrospective_note",
+  "hivemind_fts",
+])
+
+export function listTableRowCountsFromDb(db: Database | null, projectId?: string): TableRowCountsResult {
   const tables = emptyRowCounts()
   if (!db) return { exists: false, totalRows: 0, tables }
+  const scopedPid = projectId?.trim() || undefined
   let totalRows = 0
   for (const name of CANONICAL_SCHEMA_OBJECTS) {
-    const row = db.query(`SELECT COUNT(*) AS cnt FROM "${name}"`).get() as { cnt?: number } | null
+    let row: { cnt?: number } | null
+    if (!scopedPid) {
+      row = db.query(`SELECT COUNT(*) AS cnt FROM "${name}"`).get() as { cnt?: number } | null
+    } else if (DIRECT_PROJECT_SCOPED_TABLES.has(name)) {
+      row = db.query(`SELECT COUNT(*) AS cnt FROM "${name}" WHERE project_id = ?`).get(scopedPid) as {
+        cnt?: number
+      } | null
+    } else if (name === "working_tree_delta") {
+      row = db
+        .query(
+          `SELECT COUNT(*) AS cnt FROM working_tree_delta d
+           JOIN worktree w ON w.worktree_id = d.worktree_id
+           WHERE w.project_id = ?`,
+        )
+        .get(scopedPid) as { cnt?: number } | null
+    } else if (name === "foreign_run_link") {
+      row = db
+        .query(
+          `SELECT COUNT(*) AS cnt FROM foreign_run_link fl
+           JOIN execution_run er ON er.run_id = fl.host_run_id
+           WHERE er.project_id = ?`,
+        )
+        .get(scopedPid) as { cnt?: number } | null
+    } else {
+      row = db
+        .query(
+          `WITH project_entities(id) AS (
+             SELECT project_id FROM project WHERE project_id = ?
+             UNION SELECT worktree_id FROM worktree WHERE project_id = ?
+             UNION SELECT module_id FROM module_node WHERE project_id = ?
+             UNION SELECT work_unit_id FROM work_unit WHERE project_id = ?
+             UNION SELECT run_id FROM execution_run WHERE project_id = ?
+             UNION SELECT batch_id FROM commit_batch WHERE project_id = ?
+             UNION SELECT doc_id FROM repo_doc WHERE project_id = ?
+             UNION SELECT epoch_id FROM compaction_epoch WHERE project_id = ?
+             UNION SELECT receipt_id FROM verification_receipt WHERE project_id = ?
+             UNION SELECT pattern_id FROM learned_pattern WHERE project_id = ?
+             UNION SELECT retro_id FROM retrospective_note WHERE project_id = ?
+           )
+           SELECT COUNT(*) AS cnt FROM graph_edge
+           WHERE src_id IN (SELECT id FROM project_entities)
+             AND dst_id IN (SELECT id FROM project_entities)`,
+        )
+        .get(
+          scopedPid,
+          scopedPid,
+          scopedPid,
+          scopedPid,
+          scopedPid,
+          scopedPid,
+          scopedPid,
+          scopedPid,
+          scopedPid,
+          scopedPid,
+          scopedPid,
+        ) as { cnt?: number } | null
+    }
     const cnt = Number(row?.cnt ?? 0)
     tables[name] = cnt
     totalRows += cnt
@@ -154,16 +229,30 @@ export function listTableRowCountsFromDb(db: Database | null): TableRowCountsRes
 }
 
 function resolveProject(db: Database, projectId?: string, canonicalRoot?: string): ProjectRecord | null {
-  if (projectId) {
-    const row = db.query("SELECT * FROM project WHERE project_id = ?").get(projectId) as ProjectRecord | null
+  const trimmedId = projectId?.trim() ?? ""
+  const trimmedRoot = canonicalRoot?.trim() ?? ""
+  if (trimmedId) {
+    const row = db.query("SELECT * FROM project WHERE project_id = ?").get(trimmedId) as ProjectRecord | null
     if (row) return row
   }
-  if (canonicalRoot) {
-    const clean = canonicalRoot.replace(/\/+$/, "") || "/"
+  if (trimmedRoot) {
+    const clean = trimmedRoot.replace(/\/+$/, "") || "/"
     const row = db
       .query("SELECT * FROM project WHERE canonical_root = ? OR canonical_root = ?")
-      .get(canonicalRoot, clean) as ProjectRecord | null
+      .get(trimmedRoot, clean) as ProjectRecord | null
     if (row) return row
+    try {
+      const real = realpathSync(clean).replace(/\/+$/, "") || "/"
+      if (real !== clean && real !== trimmedRoot) {
+        const realRow = db.query("SELECT * FROM project WHERE canonical_root = ?").get(real) as ProjectRecord | null
+        if (realRow) return realRow
+      }
+    } catch {
+      // intentional: non-existent canonicalRoot cannot be realpathed and resolves strictly to null
+    }
+  }
+  if (trimmedId || trimmedRoot) {
+    return null
   }
   return (db.query("SELECT * FROM project ORDER BY updated_at DESC LIMIT 1").get() as ProjectRecord | null) ?? null
 }
@@ -431,7 +520,8 @@ function collectFkNeighbors(
 }
 
 export function queryGraphInspectFromDb(db: Database | null, options: GraphInspectOptions = {}): GraphInspectResult {
-  const tableCounts = listTableRowCountsFromDb(db)
+  const scopedProjectId = options.projectId?.trim() || undefined
+  const tableCounts = listTableRowCountsFromDb(db, scopedProjectId)
   if (!db) return { exists: false, nodes: [], edges: [], ftsHits: [], tableCounts }
 
   const depth: 1 | 2 = options.depth === 2 ? 2 : 1
@@ -439,22 +529,57 @@ export function queryGraphInspectFromDb(db: Database | null, options: GraphInspe
   const ftsHits = options.query
     ? queryFts5(db, {
         query: options.query,
-        projectId: options.projectId,
+        projectId: scopedProjectId,
         kinds: options.kinds as readonly FtsKindFilter[] | undefined,
         limit,
       })
     : []
 
+  const nodeCache = new Map<string, GraphInspectNode | null>()
+  const getNodeInScope = (id: string): GraphInspectNode | null => {
+    if (nodeCache.has(id)) return nodeCache.get(id)!
+    const hydrated = hydrateNodeById(db, id)
+    const inScope =
+      hydrated && (!scopedProjectId || hydrated.projectId === null || hydrated.projectId === scopedProjectId)
+        ? hydrated
+        : null
+    nodeCache.set(id, inScope)
+    return inScope
+  }
+
   const seedIds: string[] = []
   if (options.nodeId) {
-    seedIds.push(options.nodeId)
+    const seedNode = getNodeInScope(options.nodeId)
+    if (seedNode) {
+      seedIds.push(seedNode.id)
+    }
   } else if (ftsHits.length > 0) {
-    for (const hit of ftsHits.slice(0, 10)) seedIds.push(hit.entityId)
-  } else if (options.projectId) {
+    for (const hit of ftsHits.slice(0, 10)) {
+      if (getNodeInScope(hit.entityId)) seedIds.push(hit.entityId)
+    }
+  } else if (!options.query?.trim() && scopedProjectId) {
     const wuRows = db
       .query("SELECT work_unit_id FROM work_unit WHERE project_id = ? ORDER BY updated_at DESC LIMIT 5")
-      .all(options.projectId) as Array<{ work_unit_id: string }>
+      .all(scopedProjectId) as Array<{ work_unit_id: string }>
     for (const row of wuRows) seedIds.push(row.work_unit_id)
+    if (seedIds.length === 0) {
+      const fallbackSqls = [
+        "SELECT run_id AS id FROM execution_run WHERE project_id = ? ORDER BY last_active_at DESC LIMIT 4",
+        "SELECT batch_id AS id FROM commit_batch WHERE project_id = ? AND is_reachable = 1 ORDER BY seq_order DESC LIMIT 4",
+        "SELECT module_id AS id FROM module_node WHERE project_id = ? ORDER BY root_path ASC LIMIT 4",
+        "SELECT receipt_id AS id FROM verification_receipt WHERE project_id = ? ORDER BY executed_at DESC LIMIT 3",
+        "SELECT retro_id AS id FROM retrospective_note WHERE project_id = ? ORDER BY updated_at DESC LIMIT 3",
+      ] as const
+      const maxSeeds = Math.min(limit, 12)
+      for (const sql of fallbackSqls) {
+        const rows = db.query(sql).all(scopedProjectId) as Array<{ id: string }>
+        for (const row of rows) {
+          if (!seedIds.includes(row.id) && seedIds.length < maxSeeds) {
+            seedIds.push(row.id)
+          }
+        }
+      }
+    }
   }
 
   const visitedIds = new Set<string>(seedIds)
@@ -468,6 +593,8 @@ export function queryGraphInspectFromDb(db: Database | null, options: GraphInspe
         .query("SELECT * FROM graph_edge WHERE src_id = ? OR dst_id = ?")
         .all(currentId, currentId) as GraphEdgeRecord[]
       for (const ge of explicitEdges) {
+        const neighborId = ge.src_id === currentId ? ge.dst_id : ge.src_id
+        if (!getNodeInScope(neighborId)) continue
         const key = `${ge.src_id}\0${ge.dst_id}\0${ge.edge_kind}`
         if (!edgeMap.has(key)) {
           edgeMap.set(key, {
@@ -480,13 +607,13 @@ export function queryGraphInspectFromDb(db: Database | null, options: GraphInspe
             evidence_ref: ge.evidence_ref,
           })
         }
-        const neighborId = ge.src_id === currentId ? ge.dst_id : ge.src_id
         if (!visitedIds.has(neighborId) && visitedIds.size < limit) {
           visitedIds.add(neighborId)
           nextFrontier.push(neighborId)
         }
       }
       for (const { neighborId, edge } of collectFkNeighbors(db, currentId)) {
+        if (!getNodeInScope(neighborId)) continue
         const key = `${edge.src_id}\0${edge.dst_id}\0${edge.edge_kind}`
         if (!edgeMap.has(key)) edgeMap.set(key, edge)
         if (!visitedIds.has(neighborId) && visitedIds.size < limit) {
@@ -501,7 +628,7 @@ export function queryGraphInspectFromDb(db: Database | null, options: GraphInspe
   const kindFilter = options.kinds && options.kinds.length > 0 ? new Set(options.kinds) : null
   const nodes: GraphInspectNode[] = []
   for (const id of visitedIds) {
-    const hydrated = hydrateNodeById(db, id)
+    const hydrated = getNodeInScope(id)
     if (!hydrated) continue
     if (
       kindFilter &&
@@ -514,7 +641,10 @@ export function queryGraphInspectFromDb(db: Database | null, options: GraphInspe
     nodes.push(hydrated)
   }
 
-  return { exists: true, nodes: nodes.slice(0, limit), edges: [...edgeMap.values()], ftsHits, tableCounts }
+  const keptNodes = nodes.slice(0, limit)
+  const keptIds = new Set(keptNodes.map((n) => n.id))
+  const keptEdges = [...edgeMap.values()].filter((e) => keptIds.has(e.src_id) && keptIds.has(e.dst_id))
+  return { exists: true, nodes: keptNodes, edges: keptEdges, ftsHits, tableCounts }
 }
 
 function emptyOrient(exists: boolean): OrientDataResult {

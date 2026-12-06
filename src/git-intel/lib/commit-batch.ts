@@ -37,6 +37,7 @@ export interface IndexCommitHistoryOptions {
   readonly syncPatchIdLimit?: number
   readonly asyncPatchIdLimit?: number
   readonly computeAsyncPatchIds?: boolean
+  readonly scheduleAsyncWrite?: (fn: () => void) => Promise<void>
   readonly modules?: readonly ModuleNodeRecord[]
   readonly workUnitSlugToId?: ReadonlyMap<string, string>
 }
@@ -88,11 +89,50 @@ export function classifyChangeSector(relPath: string): ChangeSector {
   return "code"
 }
 
+const TRAILER_LINE_RE = /^([A-Za-z][A-Za-z0-9-]{1,40}):\s+(.+?)\s*$/
+const CHERRY_PICK_LINE_RE = /^\(cherry picked from commit [0-9a-f]{7,40}\)$/i
+const TRAILER_CONTINUATION_RE = /^[ \t]+(\S.*)$/
+
 export function parseGitTrailers(commitBody: string, subject = ""): ParsedGitTrailers {
   const trailers: Record<string, string> = {}
-  for (const line of commitBody.split(/\r?\n/)) {
-    const m = /^([A-Za-z][A-Za-z0-9-]{1,40}):\s+(.+?)\s*$/.exec(line.trim())
-    if (m) trailers[m[1]!] = m[2]!
+  const trimmedEnd = commitBody.trimEnd()
+  if (trimmedEnd.trim().length > 0) {
+    const paragraphs = trimmedEnd.split(/\r?\n[ \t]*\r?\n/)
+    const lastParagraph = paragraphs[paragraphs.length - 1] ?? ""
+    const rawLines = lastParagraph.split(/\r?\n/).filter((line) => line.trim().length > 0)
+    const parsedEntries: Array<{ key: string; value: string }> = []
+    let validTrailerBlock = rawLines.length > 0
+    let lastWasTrailer = false
+
+    for (const rawLine of rawLines) {
+      if (TRAILER_CONTINUATION_RE.test(rawLine)) {
+        if (!lastWasTrailer || parsedEntries.length === 0) {
+          validTrailerBlock = false
+          break
+        }
+        const prev = parsedEntries[parsedEntries.length - 1]!
+        prev.value = `${prev.value} ${rawLine.trim()}`
+        continue
+      }
+      const trimmedLine = rawLine.trim()
+      if (CHERRY_PICK_LINE_RE.test(trimmedLine)) {
+        lastWasTrailer = false
+        continue
+      }
+      const m = TRAILER_LINE_RE.exec(trimmedLine)
+      if (!m) {
+        validTrailerBlock = false
+        break
+      }
+      parsedEntries.push({ key: m[1]!, value: m[2]! })
+      lastWasTrailer = true
+    }
+
+    if (validTrailerBlock && parsedEntries.length > 0) {
+      for (const entry of parsedEntries) {
+        trailers[entry.key] = entry.value
+      }
+    }
   }
   const getCi = (key: string): string | null => {
     const lower = key.toLowerCase()
@@ -222,6 +262,19 @@ export function indexCommitHistory(options: IndexCommitHistoryOptions): IndexCom
   }
   const syncPatchMap = computeBatchPatchIds(repoRoot, syncShas)
 
+  let validWorkUnitIds: Set<string> | null = null
+  const dbSlugToId = new Map<string, string>(options.workUnitSlugToId ?? [])
+  if (db) {
+    validWorkUnitIds = new Set<string>()
+    const wuRows = db
+      .query("SELECT work_unit_id, slug FROM work_unit WHERE project_id = ?")
+      .all(projectId) as Array<{ work_unit_id: string; slug: string }>
+    for (const row of wuRows) {
+      validWorkUnitIds.add(row.work_unit_id)
+      dbSlugToId.set(row.slug, row.work_unit_id)
+    }
+  }
+
   const batches: CommitBatchRecord[] = []
   const fileEvents: GitFileEventRecord[] = []
   const total = parsed.length
@@ -232,11 +285,15 @@ export function indexCommitHistory(options: IndexCommitHistoryOptions): IndexCom
     const paths = c.fileEvents.map((e) => e.relPath)
     const moduleId = matchModuleId(paths, modules)
     const sectors = c.fileEvents.map((e) => classifyChangeSector(e.relPath))
-    const workUnitId = parsedTrailers.workUnitRef
+    const candidateWorkUnitId = parsedTrailers.workUnitRef
       ? parsedTrailers.workUnitRef.startsWith("wu_")
         ? parsedTrailers.workUnitRef
-        : (options.workUnitSlugToId?.get(parsedTrailers.workUnitRef) ?? null)
+        : (dbSlugToId.get(parsedTrailers.workUnitRef) ?? null)
       : null
+    const workUnitId =
+      candidateWorkUnitId && (!validWorkUnitIds || validWorkUnitIds.has(candidateWorkUnitId))
+        ? candidateWorkUnitId
+        : null
     const batchId = mintCommitBatchId(sha256Hex(`${projectId}:${c.commitSha}`).slice(0, 12))
     let additions = 0
     let deletions = 0
@@ -277,16 +334,23 @@ export function indexCommitHistory(options: IndexCommitHistoryOptions): IndexCom
 
   const shouldRunAsync = Boolean(db && options.computeAsyncPatchIds !== false && asyncShas.length > 0)
   const pendingPatchIdPromise = shouldRunAsync
-    ? computeBatchPatchIdsAsync(repoRoot, asyncShas).then((patchMap) => {
+    ? computeBatchPatchIdsAsync(repoRoot, asyncShas).then(async (patchMap) => {
         if (!db || patchMap.size === 0) return 0
-        try {
+        const applyUpdates = () => {
           runImmediate(db, () => {
             const stmt = db.query("UPDATE commit_batch SET patch_id = ? WHERE project_id = ? AND commit_sha = ?")
             for (const [sha, pid] of patchMap) stmt.run(pid, projectId, sha)
           })
+        }
+        try {
+          if (options.scheduleAsyncWrite) {
+            await options.scheduleAsyncWrite(applyUpdates)
+          } else {
+            applyUpdates()
+          }
           return patchMap.size
         } catch {
-          // intentional: store may have closed before background async patch-id update finished
+          // intentional: store may have closed or scheduler aborted before async patch-id update finished
           return 0
         }
       })

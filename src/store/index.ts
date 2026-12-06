@@ -42,6 +42,12 @@ export {
 } from "./lib/views.ts"
 
 export {
+  evaluateProjectRunsStaleness,
+  type EvaluateProjectRunsStalenessInput,
+  type ProjectRunStaleness,
+} from "./lib/staleness.ts"
+
+export {
   rebuildControlPlane,
   replaceWorkingTreeDeltas,
   upsertCoChangeEdge,

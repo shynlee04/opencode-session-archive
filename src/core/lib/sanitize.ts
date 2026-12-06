@@ -14,18 +14,6 @@ const SANITIZE_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/(?<![A-Za-z0-9])interface\s+(?=[A-Za-z_{])/g, "type "],
 ]
 
-export function fitLine(text: string, width: number): string {
-  if (width <= 0) return ""
-  if (text.length <= width) return text
-  if (width === 1) return text.slice(0, 1)
-  return `${text.slice(0, width - 1)}…`
-}
-
-export function padRight(text: string, width: number): string {
-  const fitted = fitLine(text, width)
-  return fitted.length < width ? fitted + " ".repeat(width - fitted.length) : fitted
-}
-
 function stripStackFrames(text: string): string {
   return text
     .replace(/\r?\n\s*at\s+[^\r\n]+/g, " ")

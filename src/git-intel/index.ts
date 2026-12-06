@@ -62,6 +62,8 @@ export {
   type StageBIngestResult,
 } from "./lib/project-scan.ts"
 
+export { assertPathContainedInRepo } from "./lib/path-safety.ts"
+
 export {
   computeCoveredPathsSha256,
   computeDirtyTreeDigest,

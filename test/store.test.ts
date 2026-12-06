@@ -79,6 +79,7 @@ import {
 } from "../src/store/index.ts"
 import {
   closeReadOnlyControlPlane,
+  evaluateProjectRunsStaleness,
   listTableRowCounts,
   openReadOnlyControlPlane,
   queryGraphInspect,
@@ -998,5 +999,587 @@ describe("E31-03 src/store/: out-of-repo 16-table + hivemind_fts WAL store, view
     } finally {
       checkpointAndClose(db)
     }
+  })
+
+  test("Stage A upserts preserve B_enriched project and agent_enriched module fields while updating LOC/head", () => {
+    const dir = makeTempDir()
+    const dbPath = path.join(dir, "control-plane.sqlite")
+    const repoRoot = path.join(dir, "repo")
+    const db = openControlPlaneStore(dbPath)
+    const data = buildSampleDataset(repoRoot)
+    const sha2 = "2".repeat(40)
+
+    try {
+      upsertProject(db, { ...data.project, init_stage: "B_enriched" })
+      upsertModuleNode(db, {
+        ...data.moduleNode,
+        name: "Store Domain (Enriched)",
+        kind: "shared",
+        entrypoints_json: JSON.stringify(["src/store/index.ts"]),
+        test_commands_json: JSON.stringify(["bun test test/store.test.ts --bail"]),
+        owner_hint: "@storage-leads",
+        loc_approx: 500,
+        source: "agent_enriched",
+      })
+
+      // Stage A deterministic refresh MUST NOT downgrade init_stage or wipe Stage B module enrichment
+      upsertProject(db, { ...data.project, init_stage: "A_deterministic", last_head_sha: sha2 })
+      upsertModuleNode(db, {
+        ...data.moduleNode,
+        name: "store-auto",
+        kind: "package",
+        entrypoints_json: JSON.stringify([]),
+        test_commands_json: JSON.stringify([]),
+        owner_hint: null,
+        loc_approx: 640,
+        source: "deterministic",
+        updated_commit_sha: sha2,
+      })
+
+      const hub = queryHubSnapshot(db, { projectId: data.project.project_id })
+      expect(hub.project?.init_stage).toBe("B_enriched")
+      expect(hub.project?.last_head_sha).toBe(sha2)
+      const mod = hub.modules[0]!
+      expect(mod.source).toBe("agent_enriched")
+      expect(mod.name).toBe("Store Domain (Enriched)")
+      expect(mod.kind).toBe("shared")
+      expect(mod.entrypoints_json).toBe(JSON.stringify(["src/store/index.ts"]))
+      expect(mod.test_commands_json).toBe(JSON.stringify(["bun test test/store.test.ts --bail"]))
+      expect(mod.owner_hint).toBe("@storage-leads")
+      expect(mod.loc_approx).toBe(640)
+      expect(mod.updated_commit_sha).toBe(sha2)
+
+      // Subsequent Stage B enrichment updates freely
+      upsertModuleNode(db, {
+        ...data.moduleNode,
+        name: "Store Domain v2",
+        kind: "infra",
+        source: "agent_enriched",
+        loc_approx: 700,
+      })
+      const modAfterB = queryHubSnapshot(db, { projectId: data.project.project_id }).modules[0]!
+      expect(modAfterB.name).toBe("Store Domain v2")
+      expect(modAfterB.kind).toBe("infra")
+    } finally {
+      checkpointAndClose(db)
+    }
+  })
+
+  test("upsertExecutionRun latches start_head_sha and advances last_head_sha only on newer last_active_at", () => {
+    const dir = makeTempDir()
+    const dbPath = path.join(dir, "control-plane.sqlite")
+    const repoRoot = path.join(dir, "repo")
+    const db = openControlPlaneStore(dbPath)
+    const data = buildSampleDataset(repoRoot)
+    const sha1 = "1".repeat(40)
+    const sha2 = "2".repeat(40)
+    const sha3 = "3".repeat(40)
+
+    try {
+      upsertProject(db, data.project)
+      upsertWorktree(db, data.worktree)
+      upsertWorkUnit(db, data.workUnit)
+
+      const baseRun: ExecutionRunRecord = {
+        ...data.runs[0],
+        start_head_sha: sha1,
+        last_head_sha: sha1,
+        last_active_at: 10_000,
+      }
+      upsertExecutionRun(db, baseRun)
+
+      // Re-poll idle run at newer repo HEAD without advancing last_active_at -> neither SHA drifts
+      upsertExecutionRun(db, {
+        ...baseRun,
+        start_head_sha: sha2,
+        last_head_sha: sha2,
+        last_active_at: 10_000,
+      })
+      let row = db
+        .query("SELECT start_head_sha, last_head_sha FROM execution_run WHERE run_id = ?")
+        .get(baseRun.run_id) as { start_head_sha: string | null; last_head_sha: string | null }
+      expect(row.start_head_sha).toBe(sha1)
+      expect(row.last_head_sha).toBe(sha1)
+
+      // New activity at sha3 advances last_head_sha while start_head_sha stays latched to sha1
+      upsertExecutionRun(db, {
+        ...baseRun,
+        start_head_sha: sha3,
+        last_head_sha: sha3,
+        last_active_at: 20_000,
+      })
+      row = db
+        .query("SELECT start_head_sha, last_head_sha FROM execution_run WHERE run_id = ?")
+        .get(baseRun.run_id) as { start_head_sha: string | null; last_head_sha: string | null }
+      expect(row.start_head_sha).toBe(sha1)
+      expect(row.last_head_sha).toBe(sha3)
+
+      // Null last_head_sha on newer poll never wipes existing last_head_sha
+      upsertExecutionRun(db, {
+        ...baseRun,
+        start_head_sha: null,
+        last_head_sha: null,
+        last_active_at: 30_000,
+      })
+      row = db
+        .query("SELECT start_head_sha, last_head_sha FROM execution_run WHERE run_id = ?")
+        .get(baseRun.run_id) as { start_head_sha: string | null; last_head_sha: string | null }
+      expect(row.start_head_sha).toBe(sha1)
+      expect(row.last_head_sha).toBe(sha3)
+    } finally {
+      checkpointAndClose(db)
+    }
+  })
+
+  test("rebuildControlPlane remaps foreign portable FKs, breaks cyclic runs, preserves DB on error, and swaps atomically", () => {
+    const dir = makeTempDir()
+    const homeDir = path.join(dir, ".hivemind")
+    const dbPath = path.join(homeDir, "control-plane.sqlite")
+    const repoRoot = path.join(dir, "repo")
+    const portableDir = path.join(repoRoot, ".hivemind")
+    mkdirSync(portableDir, { recursive: true })
+    const data = buildSampleDataset(repoRoot)
+
+    // Foreign portable records copied from another machine (foreign project_id, missing module/receipts)
+    const foreignDecision = {
+      ...data.notes.find((n) => n.kind === "decision")!,
+      project_id: "prj_other-machine_deadbeef",
+    }
+    const foreignPattern = {
+      ...data.pattern,
+      project_id: "prj_other-machine_deadbeef",
+      module_id: "mod_missing00001",
+      failing_receipt_id: "rcpt_missing00001",
+      passing_receipt_id: "rcpt_missing00002",
+    }
+    writeFileSync(path.join(portableDir, "decisions.jsonl"), `${JSON.stringify(foreignDecision)}\n`, "utf8")
+    writeFileSync(path.join(portableDir, "patterns.jsonl"), `${JSON.stringify(foreignPattern)}\n`, "utf8")
+
+    // Cyclic runs + dangling FKs + dangling foreign_run_link + dangling compaction_epoch
+    const cycA: ExecutionRunRecord = {
+      ...data.runs[0],
+      parent_run_id: data.runs[1].run_id,
+      work_unit_id: "wu_nonexistent_11111111",
+      worktree_id: "wt_nonexistent1",
+    }
+    const cycB: ExecutionRunRecord = {
+      ...data.runs[1],
+      parent_run_id: data.runs[0].run_id,
+      supersedes_run_id: data.runs[1].run_id, // self-cycle
+    }
+
+    const res = rebuildControlPlane({
+      homeDir,
+      dbPath,
+      projects: [
+        {
+          project: data.project,
+          worktrees: [data.worktree],
+          modules: [data.moduleNode],
+          commitBatches: [
+            {
+              ...data.commitBatch,
+              work_unit_id: "wu_missing_99999999",
+              module_id: "mod_missing99999",
+              attributed_run_id: "run_missing_999999999999",
+            },
+          ],
+          workingTreeDeltas: [
+            {
+              ...data.delta,
+              module_id: "mod_missing99999",
+              attributing_run_id: "run_missing_999999999999",
+            },
+          ],
+          portableDir,
+        },
+      ],
+      observerRows: {
+        runs: [cycA, cycB],
+        foreignRunLinks: [
+          { ...data.foreignLink, foreign_run_id: "run_absent_123456789012" },
+          data.foreignLink,
+        ],
+        compactionEpochs: [
+          { ...data.epoch, run_id: "run_absent_123456789012" },
+          data.epoch,
+        ],
+      },
+    })
+
+    expect(res.decisionsRestored).toBe(1)
+    expect(res.patternsRestored).toBe(1)
+    expect(existsSync(`${dbPath}-wal`)).toBe(false)
+    expect(existsSync(`${dbPath}-shm`)).toBe(false)
+
+    const hub = queryHubSnapshot(dbPath, { projectId: data.project.project_id })
+    expect(hub.notes[0]?.project_id).toBe(data.project.project_id)
+    expect(hub.patterns[0]?.project_id).toBe(data.project.project_id)
+    expect(hub.patterns[0]?.module_id).toBeNull()
+    expect(hub.patterns[0]?.failing_receipt_id).toBeNull()
+    expect(hub.patterns[0]?.passing_receipt_id).toBeNull()
+    expect(hub.runs).toHaveLength(2)
+    expect(hub.foreignRunLinks).toHaveLength(1)
+
+    // replaceExisting: false fails BEFORE creating tmp DB
+    const beforeFiles = readdirSync(homeDir).sort()
+    expect(() =>
+      rebuildControlPlane({ homeDir, dbPath, replaceExisting: false, projects: [{ project: data.project }] }),
+    ).toThrow(ValidationError)
+    expect(readdirSync(homeDir).sort()).toEqual(beforeFiles)
+
+    // Mid-build error leaves original DB intact and cleans up tmp DB files
+    writeFileSync(path.join(portableDir, "decisions.jsonl"), "{broken json\n", "utf8")
+    expect(() =>
+      rebuildControlPlane({
+        homeDir,
+        dbPath,
+        projects: [{ project: data.project, portableDir }],
+      }),
+    ).toThrow(ValidationError)
+    expect(existsSync(dbPath)).toBe(true)
+    expect(readdirSync(homeDir).some((f) => f.includes(".rebuild-"))).toBe(false)
+    expect(queryHubSnapshot(dbPath, { projectId: data.project.project_id }).patterns).toHaveLength(1)
+  })
+
+  test("writeMarkdownViews sanitizes epoch_id paths, enforces containment guard, and deduplicates foreign runs", () => {
+    const homeDir = path.join(makeTempDir(), ".hivemind")
+    const data = buildSampleDataset("/tmp/views-security-repo")
+    const traversalEpoch: CompactionEpochRecord = {
+      ...data.epoch,
+      epoch_id: "../../escape/../../pwned",
+    }
+
+    const res = writeMarkdownViews(homeDir, {
+      project: data.project,
+      runs: data.runs, // run1, run2, run3 where run2 is linked as foreign_run_id of run1
+      foreignRunLinks: [data.foreignLink],
+      epochs: [traversalEpoch],
+    })
+
+    // Traversal epoch stayed strictly inside projectDir/epochs/
+    const resolvedProjectDir = path.resolve(res.projectDir)
+    for (const filePath of res.filesWritten) {
+      const rel = path.relative(resolvedProjectDir, path.resolve(filePath))
+      expect(rel.startsWith("..")).toBe(false)
+      expect(path.isAbsolute(rel)).toBe(false)
+    }
+    expect(existsSync(path.join(homeDir, "pwned.md"))).toBe(false)
+
+    // Foreign-linked run2 is excluded from 00-INDEX.md run count (2 instead of 3) and list
+    const indexMd = readFileSync(path.join(res.projectDir, "00-INDEX.md"), "utf8")
+    expect(indexMd).toContain("## Recent Runs (2)")
+    expect(indexMd).not.toContain("Verify FTS5 queries")
+    expect(indexMd).toContain("Build SQLite WAL store")
+    expect(indexMd).toContain("Continuation after split")
+
+    // Escaping target in recordWrite throws ValidationError
+    expect(() =>
+      writeMarkdownViews(homeDir, {
+        project: data.project,
+        patterns: [
+          {
+            ...data.pattern,
+            category: "/../../../escape" as never,
+          },
+        ],
+      }),
+    ).toThrow(ValidationError)
+  })
+
+  test("strict resolveProject, project-scoped queryGraphInspect with empty-work-unit fallback, and evaluateProjectRunsStaleness", () => {
+    const dir = makeTempDir()
+    const dbPath = path.join(dir, "control-plane.sqlite")
+    const db = openControlPlaneStore(dbPath)
+    const repoA = path.join(dir, "repo-a")
+    const repoB = path.join(dir, "repo-b")
+    const dataA = buildSampleDataset(repoA)
+    const dataB = buildSampleDataset(repoB)
+
+    try {
+      // Seed Project A (full dataset) and Project B (NO work_units!)
+      const sha1 = "1".repeat(40)
+      const sha2 = "2".repeat(40)
+      const sha3 = "3".repeat(40)
+      const shaRebased = "4".repeat(40)
+
+      runImmediate(db, () => {
+        upsertProject(db, { ...dataA.project, last_head_sha: sha3 })
+        upsertWorktree(db, dataA.worktree)
+        upsertModuleNode(db, dataA.moduleNode)
+        upsertWorkUnit(db, dataA.workUnit)
+        upsertExecutionRun(db, { ...dataA.runs[0], start_head_sha: sha1, last_head_sha: sha1 })
+        upsertExecutionRun(db, { ...dataA.runs[1], start_head_sha: sha1, last_head_sha: sha1 })
+        upsertExecutionRun(db, {
+          ...dataA.runs[2],
+          supersedes_run_id: dataA.runs[0].run_id,
+          start_head_sha: sha3,
+          last_head_sha: sha3,
+        })
+        const run4: ExecutionRunRecord = {
+          ...dataA.runs[0],
+          run_id: mintRunId("claude", sha256Hex("run-4").slice(0, 12)),
+          root_run_id: mintRunId("claude", sha256Hex("run-4").slice(0, 12)),
+          start_head_sha: shaRebased,
+          last_head_sha: shaRebased,
+          status: "idle",
+        }
+        upsertExecutionRun(db, run4)
+
+        // Commit sequence: sha1 (seq 1) -> sha2 (seq 2, modifies src/a.ts) -> sha3 (seq 3, modifies src/b.ts)
+        // Plus unreachable rebased commit shaRebased
+        upsertCommitBatch(db, { ...dataA.commitBatch, batch_id: mintCommitBatchId(sha256Hex("c1").slice(0, 12)), commit_sha: sha1, seq_order: 1, is_reachable: 1 })
+        upsertCommitBatch(db, { ...dataA.commitBatch, batch_id: mintCommitBatchId(sha256Hex("c2").slice(0, 12)), commit_sha: sha2, seq_order: 2, is_reachable: 1 })
+        upsertCommitBatch(db, { ...dataA.commitBatch, batch_id: mintCommitBatchId(sha256Hex("c3").slice(0, 12)), commit_sha: sha3, seq_order: 3, is_reachable: 1 })
+        upsertCommitBatch(db, {
+          ...dataA.commitBatch,
+          batch_id: mintCommitBatchId(sha256Hex("creb").slice(0, 12)),
+          commit_sha: shaRebased,
+          seq_order: 4,
+          is_reachable: 0,
+          superseded_by_sha: sha3,
+        })
+        upsertGitFileEvent(db, { ...dataA.gitFileEvent, commit_sha: sha2, rel_path: "src/shared.ts" })
+        upsertGitFileEvent(db, { ...dataA.gitFileEvent, commit_sha: sha3, rel_path: "src/other.ts" })
+
+        // Project B: NO work_units, has a distinct run + module + cross-project edge from A's work_unit
+        const runBId = mintRunId("opencode", sha256Hex("repo-b-run-1").slice(0, 12))
+        upsertProject(db, { ...dataB.project, name: "repo-b", updated_at: dataA.project.updated_at + 1000 })
+        upsertWorktree(db, dataB.worktree)
+        upsertModuleNode(db, dataB.moduleNode)
+        upsertExecutionRun(db, { ...dataB.runs[0], run_id: runBId, root_run_id: runBId, work_unit_id: null })
+        upsertGraphEdge(db, {
+          src_id: dataA.workUnit.work_unit_id,
+          dst_id: runBId,
+          edge_kind: "cross_project_leak",
+          weight: 1,
+          confidence: 1,
+          evidence_ref: null,
+          updated_at: Date.now(),
+        })
+      })
+
+      const runBId = mintRunId("opencode", sha256Hex("repo-b-run-1").slice(0, 12))
+
+      // 1. Strict resolveProject: missing projectId or canonicalRoot MUST return null/empty (never repo-b!)
+      expect(queryOrientData(db, { projectId: "prj_does-not-exist_00000000" }).project).toBeNull()
+      expect(queryOrientData(db, { canonicalRoot: "/nonexistent/path" }).project).toBeNull()
+      expect(queryHubSnapshot(db, { projectId: "prj_does-not-exist_00000000" }).project).toBeNull()
+      expect(queryImpactData(db, { canonicalRoot: "/nonexistent/path", paths: ["src/a.ts"] }).project).toBeNull()
+      // When BOTH omitted, fallback to most recently updated project (repo-b) still works
+      expect(queryOrientData(db).project?.project_id).toBe(dataB.project.project_id)
+
+      // 2. Project-scoped queryGraphInspect: rejects cross-project nodeId & filters cross-project neighbors/edges & scopes tableCounts
+      const crossInspect = queryGraphInspect(db, {
+        projectId: dataA.project.project_id,
+        nodeId: runBId,
+      })
+      expect(crossInspect.nodes).toEqual([])
+      expect(crossInspect.edges).toEqual([])
+      expect(crossInspect.tableCounts.tables.project).toBe(1)
+      expect(crossInspect.tableCounts.tables.execution_run).toBe(4)
+
+      const scopedA = queryGraphInspect(db, {
+        projectId: dataA.project.project_id,
+        nodeId: dataA.workUnit.work_unit_id,
+        depth: 2,
+      })
+      expect(scopedA.nodes.some((n) => n.projectId === dataB.project.project_id)).toBe(false)
+      expect(scopedA.edges.some((e) => e.edge_kind === "cross_project_leak")).toBe(false)
+
+      // Project B has 0 work_units -> default view falls back to recent runs/modules
+      const defaultB = queryGraphInspect(db, { projectId: dataB.project.project_id })
+      expect(defaultB.nodes.length).toBeGreaterThanOrEqual(2)
+      expect(defaultB.nodes.some((n) => n.id === runBId)).toBe(true)
+      expect(defaultB.nodes.some((n) => n.id === dataB.moduleNode.module_id)).toBe(true)
+      expect(defaultB.tableCounts.tables.execution_run).toBe(1)
+
+      // 3. Shared evaluateProjectRunsStaleness
+      const runsA = db
+        .query("SELECT * FROM execution_run WHERE project_id = ?")
+        .all(dataA.project.project_id) as ExecutionRunRecord[]
+      const epochsA: CompactionEpochRecord[] = [
+        {
+          ...dataA.epoch,
+          run_id: dataA.runs[1].run_id,
+          epoch_id: mintEpochId(dataA.runs[1].run_id, 1),
+          touched_paths_json: JSON.stringify(["src/untouched.ts"]),
+        },
+        {
+          ...dataA.epoch,
+          run_id: dataA.runs[1].run_id,
+          epoch_id: mintEpochId(dataA.runs[1].run_id, 2),
+          seq: 2,
+          touched_paths_json: JSON.stringify(["src/shared.ts", "src/clean.ts"]),
+        },
+        {
+          ...dataA.epoch,
+          run_id: dataA.runs[2].run_id,
+          epoch_id: mintEpochId(dataA.runs[2].run_id, 1),
+          touched_paths_json: JSON.stringify(["src/noise-only.ts"]),
+        },
+      ]
+      const deltasA: WorkingTreeDeltaRecord[] = [
+        {
+          ...dataA.delta,
+          rel_path: "src/noise-only.ts",
+          materiality: "noise",
+          attributing_run_id: null,
+        },
+      ]
+      const stalenessMap = evaluateProjectRunsStaleness(db, {
+        projectId: dataA.project.project_id,
+        currentHeadSha: sha3,
+        runs: runsA,
+        epochs: epochsA,
+        deltas: deltasA,
+      })
+
+      // run1 is superseded by run3 via supersedes_run_id
+      expect(stalenessMap.get(dataA.runs[0].run_id)?.verdict).toBe("SUPERSEDED")
+      // run2 anchored at sha1 (2 newer commits: sha2, sha3), touched src/shared.ts in epoch #2 -> PARTIAL_DRIFT
+      const run2Stale = stalenessMap.get(dataA.runs[1].run_id)!
+      expect(run2Stale.verdict).toBe("PARTIAL_DRIFT")
+      expect(run2Stale.newerCommits).toBe(2)
+      expect(run2Stale.anchorHeadSha).toBe(sha1)
+      expect(run2Stale.touchedFilesChanged).toEqual(["src/shared.ts"])
+      // run3 anchored at sha3, only a NOISE delta touches src/noise-only.ts -> VALID (noise ignored!)
+      const run3Stale = stalenessMap.get(dataA.runs[2].run_id)!
+      expect(run3Stale.verdict).toBe("VALID")
+      expect(run3Stale.newerCommits).toBe(0)
+      // run4 anchored at unreachable/superseded commit shaRebased -> SUPERSEDED
+      const run4Id = mintRunId("claude", sha256Hex("run-4").slice(0, 12))
+      expect(stalenessMap.get(run4Id)?.verdict).toBe("SUPERSEDED")
+    } finally {
+      checkpointAndClose(db)
+    }
+  })
+
+  test("remediation: upsertExecutionRun preserves lineage, queryGraphInspect returns [] on 0-hit query, rebuild rejects non-object JSONL & remaps dangling root_run_id, and views sanitize wu fallback", () => {
+    const dir = makeTempDir()
+    const homeDir = path.join(dir, ".hivemind")
+    const dbPath = path.join(homeDir, "control-plane.sqlite")
+    const repoRoot = path.join(dir, "repo")
+    const portableDir = path.join(repoRoot, ".hivemind")
+    mkdirSync(portableDir, { recursive: true })
+    const data = buildSampleDataset(repoRoot)
+
+    const db = openControlPlaneStore(dbPath)
+    try {
+      upsertProject(db, data.project)
+      upsertWorktree(db, data.worktree)
+      upsertWorkUnit(db, data.workUnit)
+      upsertExecutionRun(db, data.runs[0])
+      const childRun: ExecutionRunRecord = {
+        ...data.runs[1],
+        root_run_id: data.runs[0].run_id,
+        parent_run_id: data.runs[0].run_id,
+        supersedes_run_id: data.runs[0].run_id,
+        depth: 2,
+      }
+      upsertExecutionRun(db, childRun)
+
+      // Incremental upsert lacking parent/supersedes lineage must preserve prior lineage & depth
+      upsertExecutionRun(db, {
+        ...childRun,
+        root_run_id: childRun.run_id,
+        parent_run_id: null,
+        supersedes_run_id: null,
+        depth: 0,
+        status: "completed",
+        last_active_at: childRun.last_active_at + 1000,
+      })
+      const persisted = db
+        .query("SELECT root_run_id, parent_run_id, supersedes_run_id, depth, status FROM execution_run WHERE run_id = ?")
+        .get(childRun.run_id) as {
+          root_run_id: string
+          parent_run_id: string | null
+          supersedes_run_id: string | null
+          depth: number
+          status: string
+        }
+      expect(persisted.root_run_id).toBe(data.runs[0].run_id)
+      expect(persisted.parent_run_id).toBe(data.runs[0].run_id)
+      expect(persisted.supersedes_run_id).toBe(data.runs[0].run_id)
+      expect(persisted.depth).toBe(2)
+      expect(persisted.status).toBe("completed")
+
+      // Explicit 0-hit search must return nodes: [] instead of fallback project seeds
+      const zeroHit = queryGraphInspect(db, {
+        projectId: data.project.project_id,
+        query: "definitely_no_matching_token_xyzzy_987654",
+      })
+      expect(zeroHit.ftsHits).toEqual([])
+      expect(zeroHit.nodes).toEqual([])
+      expect(zeroHit.edges).toEqual([])
+    } finally {
+      checkpointAndClose(db)
+    }
+
+    // rebuildControlPlane rejects non-object JSONL lines (null, array, primitive) with ValidationError
+    for (const badLine of ["null\n", "[]\n", "42\n", '"plain"\n']) {
+      writeFileSync(path.join(portableDir, "decisions.jsonl"), badLine, "utf8")
+      expect(() =>
+        rebuildControlPlane({ homeDir, dbPath, projects: [{ project: data.project, portableDir }] }),
+      ).toThrow(ValidationError)
+    }
+    rmSync(path.join(portableDir, "decisions.jsonl"), { force: true })
+
+    for (const badLine of ["null\n", "[]\n", "true\n"]) {
+      writeFileSync(path.join(portableDir, "patterns.jsonl"), badLine, "utf8")
+      expect(() =>
+        rebuildControlPlane({ homeDir, dbPath, projects: [{ project: data.project, portableDir }] }),
+      ).toThrow(ValidationError)
+    }
+    rmSync(path.join(portableDir, "patterns.jsonl"), { force: true })
+
+    // rebuildControlPlane remaps dangling root_run_id when the root run was dropped (e.g. unknown project)
+    const droppedRootId = mintRunId("opencode", sha256Hex("dropped-root").slice(0, 12))
+    const droppedRoot: ExecutionRunRecord = {
+      ...data.runs[0],
+      run_id: droppedRootId,
+      root_run_id: droppedRootId,
+      project_id: "prj_dropped_00000000",
+    }
+    const survivingChild: ExecutionRunRecord = {
+      ...data.runs[1],
+      root_run_id: droppedRootId,
+      parent_run_id: droppedRootId,
+      depth: 1,
+    }
+    const survivingGrandchild: ExecutionRunRecord = {
+      ...data.runs[2],
+      root_run_id: droppedRootId,
+      parent_run_id: survivingChild.run_id,
+      depth: 2,
+    }
+    rebuildControlPlane({
+      homeDir,
+      dbPath,
+      projects: [{ project: data.project, worktrees: [data.worktree] }],
+      observerRows: { runs: [droppedRoot, survivingGrandchild, survivingChild] },
+    })
+    const rebuiltHub = queryHubSnapshot(dbPath, { projectId: data.project.project_id })
+    const childAfter = rebuiltHub.runs.find((r) => r.run_id === survivingChild.run_id)!
+    const grandchildAfter = rebuiltHub.runs.find((r) => r.run_id === survivingGrandchild.run_id)!
+    expect(childAfter.parent_run_id).toBeNull()
+    expect(childAfter.root_run_id).toBe(survivingChild.run_id)
+    expect(grandchildAfter.parent_run_id).toBe(survivingChild.run_id)
+    expect(grandchildAfter.root_run_id).toBe(survivingChild.run_id)
+
+    // writeMarkdownViews sanitizes wu.work_unit_id fallback consistently in 00-INDEX.md and file writes
+    const evilWu: WorkUnitRecord = {
+      ...data.workUnit,
+      slug: "!!!",
+      work_unit_id: "../../escape_wu_id",
+    }
+    const views = writeMarkdownViews(homeDir, {
+      project: data.project,
+      workUnits: [evilWu],
+    })
+    const indexMd = readFileSync(path.join(views.projectDir, "00-INDEX.md"), "utf8")
+    const expectedSlug = "escape-wu-id"
+    expect(indexMd).toContain(`work-units/wu_${expectedSlug}.md`)
+    expect(existsSync(path.join(views.projectDir, "work-units", `wu_${expectedSlug}.md`))).toBe(true)
   })
 })

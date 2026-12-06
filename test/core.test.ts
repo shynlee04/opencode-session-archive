@@ -4,6 +4,7 @@ import path from "node:path"
 import {
   type AutoSplitEvaluation,
   CANONICAL_ID_PREFIXES,
+  MCP_TOOL_DEFINITIONS,
   NotAGitRepoError,
   SchemaDriftError,
   SecretRedactionRefusalError,
@@ -521,6 +522,169 @@ describe("E31-02 scrubPortableText & scrubPortableRecord: fail-closed secret & P
     )
     expect(() => scrubPortableText(["API_KEY", "super_secret_token_value"].join("="))).toThrow(SecretRedactionRefusalError)
     expect(() => scrubPortableRecord({ summary: fakeAws })).toThrow(SecretRedactionRefusalError)
+  })
+
+  test("redacts AWS Secret Access Keys, Base64 '/' and '==' padded secrets while preserving real repository paths", () => {
+    const awsSecret = ["wJalrXUtnFEMI", "K7MDENG", "bPxRfiCYEXAMPLEKEY"].join("/")
+    const base64Padded = ["wJalrXUtnFEMI", "K7MDENG", "bPxRfiCYz9AbCdEfGhIj=="].join("/")
+    const text = [
+      `note: inspect src/core/lib/scrubber.ts and packages/acp-contract/registry-types.ts`,
+      `pkg: node_modules/@opencode/plugin/dist/index.js`,
+      `leaked_aws=${awsSecret}`,
+      `standalone ${awsSecret}`,
+      `leaked_b64=${base64Padded}`,
+    ].join("\n")
+
+    const scrubbed = scrubPortableText(text)
+    expect(scrubbed).toContain("src/core/lib/scrubber.ts")
+    expect(scrubbed).toContain("packages/acp-contract/registry-types.ts")
+    expect(scrubbed).toContain("node_modules/@opencode/plugin/dist/index.js")
+    expect(scrubbed).not.toContain(awsSecret)
+    expect(scrubbed).not.toContain("bPxRfiCYEXAMPLEKEY")
+    expect(scrubbed).not.toContain(base64Padded)
+    expect(scrubbed).not.toContain("==")
+    expect(scrubbed).toContain("leaked_aws=[REDACTED:HIGH_ENTROPY]")
+    expect(scrubbed).toContain("standalone [REDACTED:HIGH_ENTROPY]")
+    expect(scrubbed).toContain("leaked_b64=[REDACTED:HIGH_ENTROPY]")
+  })
+
+  test("redacts 32-hex and 64-hex secrets via hex entropy threshold while exempting 40-hex Git SHAs and all checksum fields", () => {
+    const hex64Secret = "a3f9c2e1b4d80765f1a2c3d4e5f607891a2b3c4d5e6f708192a3b4c5d6e7f809"
+    const hex32Secret = "9f86d081884c7d659a2feaa0c55ad015"
+    const gitSha40 = "e00d212abcdef0123456789abcdef0123456789a"
+    const expectedChecksum = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+    const text = [
+      `webhook_hmac=${hex64Secret}`,
+      `legacy_md5=${hex32Secret}`,
+      `commit=${gitSha40}`,
+      `{"expected_sha256": "${expectedChecksum}", "repair_commit_sha": "${expectedChecksum}", "note": "kept"}`,
+    ].join("\n")
+
+    const scrubbed = scrubPortableText(text)
+    expect(scrubbed).not.toContain(hex64Secret)
+    expect(scrubbed).not.toContain(hex32Secret)
+    expect(scrubbed).toContain(gitSha40)
+    expect(scrubbed).toContain(expectedChecksum)
+    expect(scrubbed).toContain("webhook_hmac=[REDACTED:HIGH_ENTROPY]")
+    expect(scrubbed).toContain("legacy_md5=[REDACTED:HIGH_ENTROPY]")
+  })
+
+  test("redacts JSON-quoted and camelCase secret keys while keeping valid JSON and fail-closed scrubPortableRecord fields", () => {
+    const rawJson = JSON.stringify({
+      note: "keep this context",
+      api_key: "plain-snake-secret",
+      apiKey: "plain-camel-secret",
+      privateKey: "plain-private-material",
+      password: "plain-user-pass",
+      Authorization: "Bearer inlineBearerSecret12345",
+      max_tokens: 600,
+      tokenEstimate: 120,
+      token_budget: 800,
+      token_count: 42,
+      tok_in: 100,
+      tok_out: 50,
+      author_name: "Alice Builder",
+    })
+
+    const scrubbedJson = scrubPortableText(rawJson)
+    const parsed = JSON.parse(scrubbedJson) as Record<string, unknown>
+    expect(parsed.note).toBe("keep this context")
+    expect(parsed.api_key).toBe("[REDACTED:ENV_SECRET]")
+    expect(parsed.apiKey).toBe("[REDACTED:ENV_SECRET]")
+    expect(parsed.privateKey).toBe("[REDACTED:ENV_SECRET]")
+    expect(parsed.password).toBe("[REDACTED:ENV_SECRET]")
+    expect(parsed.Authorization).toBe("[REDACTED:AUTH_HEADER]")
+    expect(parsed.max_tokens).toBe(600)
+    expect(parsed.tokenEstimate).toBe(120)
+    expect(parsed.token_budget).toBe(800)
+    expect(parsed.token_count).toBe(42)
+    expect(parsed.tok_in).toBe(100)
+    expect(parsed.tok_out).toBe(50)
+    expect(parsed.author_name).toBe("Alice Builder")
+
+    // Secret-only JSON payloads must still fail closed with SecretRedactionRefusalError
+    expect(() => scrubPortableText(JSON.stringify({ apiKey: "only-a-secret" }))).toThrow(
+      SecretRedactionRefusalError,
+    )
+    expect(() => scrubPortableText(JSON.stringify({ Authorization: "Bearer onlySecret99" }))).toThrow(
+      SecretRedactionRefusalError,
+    )
+
+    // scrubPortableRecord redacts sensitive field names fail-closed without touching benign telemetry fields
+    const scrubbedRec = scrubPortableRecord({
+      summary: "Keep architecture decision",
+      apiKey: "low-entropy-secret",
+      privateKey: "short-priv",
+      password: "pw",
+      token_budget: "800",
+      token_count: "42",
+      tokenEstimate: "120",
+      max_tokens: "600",
+      tok_in: "100",
+      tok_out: "50",
+      author_name: "Alice Builder",
+    })
+    expect(scrubbedRec.apiKey).toBe("[REDACTED:ENV_SECRET]")
+    expect(scrubbedRec.privateKey).toBe("[REDACTED:ENV_SECRET]")
+    expect(scrubbedRec.password).toBe("[REDACTED:ENV_SECRET]")
+    expect(scrubbedRec.token_budget).toBe("800")
+    expect(scrubbedRec.token_count).toBe("42")
+    expect(scrubbedRec.tokenEstimate).toBe("120")
+    expect(scrubbedRec.max_tokens).toBe("600")
+    expect(scrubbedRec.tok_in).toBe("100")
+    expect(scrubbedRec.tok_out).toBe("50")
+    expect(scrubbedRec.author_name).toBe("Alice Builder")
+  })
+
+  test("does not allow [REDACTED:...] prefix spoofing to bypass secret redaction", () => {
+    const spoofed = [
+      `note: keep context`,
+      `API_KEY=[REDACTED:FAKE]super_real_secret_value`,
+      `"password": "[REDACTED:FAKE]my_real_password"`,
+      `Authorization: [REDACTED:FAKE]real_auth_token_123`,
+      `SECRET_KEEP=[REDACTED:ENV_SECRET]`,
+    ].join("\n")
+
+    const scrubbed = scrubPortableText(spoofed)
+    expect(scrubbed).not.toContain("super_real_secret_value")
+    expect(scrubbed).not.toContain("my_real_password")
+    expect(scrubbed).not.toContain("real_auth_token_123")
+    expect(scrubbed).toContain("API_KEY=[REDACTED:ENV_SECRET]")
+    expect(scrubbed).toContain('"password": "[REDACTED:ENV_SECRET]"')
+    expect(scrubbed).toContain("Authorization: [REDACTED:AUTH_HEADER]")
+    expect(scrubbed).toContain("SECRET_KEEP=[REDACTED:ENV_SECRET]")
+
+    const rec = scrubPortableRecord({
+      summary: "Keep architecture note",
+      apiKey: "[REDACTED:FAKE]actual_secret_suffix",
+      password: "[REDACTED:ENV_SECRET]",
+    })
+    expect(rec.apiKey).toBe("[REDACTED:ENV_SECRET]")
+    expect(rec.password).toBe("[REDACTED:ENV_SECRET]")
+  })
+})
+
+describe("PLAN-E33-STAB-01 core cleanup & shared browser-safe MCP_TOOL_DEFINITIONS", () => {
+  test("removes unused TUI fitLine/padRight exports and exposes all 4 MCP tool schemas including work_unit", async () => {
+    const coreExports = (await import("../src/core/index.ts")) as Record<string, unknown>
+    expect(coreExports.fitLine).toBeUndefined()
+    expect(coreExports.padRight).toBeUndefined()
+
+    expect(MCP_TOOL_DEFINITIONS.map((t) => t.name)).toEqual([
+      "hivemind_orient",
+      "hivemind_traverse",
+      "hivemind_impact",
+      "hivemind_record",
+    ])
+    const orientDef = MCP_TOOL_DEFINITIONS.find((t) => t.name === "hivemind_orient")
+    expect(orientDef?._meta).toEqual({ "antigravity/alwaysLoad": true })
+
+    const recordDef = MCP_TOOL_DEFINITIONS.find((t) => t.name === "hivemind_record")
+    const recordProps = (recordDef?.inputSchema as { properties?: Record<string, Record<string, unknown>> })?.properties
+    expect(recordProps?.kind?.enum).toEqual(["checkpoint", "decision", "pattern", "receipt", "retro", "work_unit"])
+    expect(typeof recordProps?.payload?.description).toBe("string")
+    expect(String(recordProps?.payload?.description)).toContain("work_unit")
   })
 })
 

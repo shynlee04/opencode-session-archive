@@ -2,6 +2,8 @@ import { lstatSync, readFileSync, readlinkSync } from "node:fs"
 import path from "node:path"
 import { NotAGitRepoError, normalizeRepoPath } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
+import { classifyDeltaMateriality } from "./delta-attr.ts"
+import { assertPathContainedInRepo } from "./path-safety.ts"
 
 export interface DirtyTreeDigestOptions {
   readonly includeUntracked?: boolean
@@ -26,7 +28,11 @@ export interface DirtyTreeDigestResult {
 const DEFAULT_EXCLUDED_PREFIXES = [".hivemind/", ".planning/", ".git/"] as const
 const UNBORN_SHA = "0".repeat(40)
 
-function isExcludedDigestPath(relPath: string, extraPrefixes: readonly string[]): boolean {
+function isExcludedDigestPath(
+  relPath: string,
+  porcelainStatus: string,
+  extraPrefixes: readonly string[],
+): boolean {
   if (!relPath) return true
   for (const prefix of DEFAULT_EXCLUDED_PREFIXES) {
     const bare = prefix.slice(0, -1)
@@ -37,7 +43,7 @@ function isExcludedDigestPath(relPath: string, extraPrefixes: readonly string[])
     if (!norm) continue
     if (relPath === norm || relPath.startsWith(`${norm}/`)) return true
   }
-  return false
+  return classifyDeltaMateriality(relPath, porcelainStatus).isNoise
 }
 
 async function spawnPipeUtf8(cwd: string, args: readonly string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
@@ -113,7 +119,7 @@ export async function computeDirtyTreeDigest(
   }
 
   const filtered = parsePorcelainZStatus(statusRes.stdout)
-    .filter((entry) => !isExcludedDigestPath(entry.relPath, extraPrefixes))
+    .filter((entry) => !isExcludedDigestPath(entry.relPath, entry.status, extraPrefixes))
     .sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : a.status.localeCompare(b.status)))
 
   const dirtyFiles: DirtyFileDigestEntry[] = []
@@ -148,7 +154,13 @@ export function computeCoveredPathsSha256(
   paths: readonly string[],
 ): Record<string, string> {
   const out: Record<string, string> = {}
-  const uniquePaths = [...new Set(paths.map((p) => normalizeRepoPath(p, repoRoot)).filter(Boolean))].sort()
+  const uniquePaths = [
+    ...new Set(
+      paths
+        .filter((p) => typeof p === "string" && p.trim().length > 0)
+        .map((p) => assertPathContainedInRepo(repoRoot, p, "covered_paths")),
+    ),
+  ].sort()
   for (const relPath of uniquePaths) {
     const abs = path.join(repoRoot, relPath)
     try {
