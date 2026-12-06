@@ -15,11 +15,10 @@
       "DOM",
       "DOM.Iterable"
     ],
-    "types": [
-      "bun-types"
-    ]
+    "types": []
   },
   "include": [
+    "src/surfaces/gui*.ts",
     "src/surfaces/gui*.tsx",
     "src/surfaces/lib/gui",
     "src/core/index.ts",

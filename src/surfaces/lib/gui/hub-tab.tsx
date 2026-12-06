@@ -84,7 +84,69 @@ function pillToneForVerdict(verdict: StalenessVerdict): "success" | "warning" | 
   }
 }
 
+const RUN_STATUS_LABELS: Readonly<Record<string, string>> = {
+  running: "Running",
+  waiting_human: "Needs approval",
+  compacting: "Compacting",
+  idle: "Idle",
+  completed: "Completed",
+  failed: "Failed",
+  aborted: "Stopped",
+  cancelled: "Stopped",
+  stale_snapshot: "Outdated snapshot",
+}
+
+function formatRunStatusHuman(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return "Unknown"
+  const normalized = trimmed.toLowerCase()
+  const mapped = RUN_STATUS_LABELS[normalized]
+  if (mapped) return mapped
+  if (/^[a-z0-9]+(?:_[a-z0-9]+)+$/.test(normalized)) {
+    return normalized
+      .split("_")
+      .map((part, idx) => (idx === 0 ? `${part.slice(0, 1).toUpperCase()}${part.slice(1)}` : part))
+      .join(" ")
+  }
+  return sanitizeHumanText(trimmed, "Unknown")
+}
+
+const CLOSEOUT_REASON_LABELS: Readonly<Record<string, string>> = {
+  verified: "Verification receipt matches the current repository state.",
+  no_receipt: "No verification receipt recorded yet.",
+  stale_receipt: "Latest verification receipt is outdated.",
+  nonzero_exit: "Latest verification command exited with an error.",
+  non_pass_outcome: "Latest verification run did not pass.",
+  stale_head_sha: "New commits landed after the latest verification run.",
+  stale_dirty_tree_digest: "Working tree changed after the latest verification run.",
+  tampered_test_files: "Covered test files changed after the latest verification run.",
+}
+
+function formatCloseoutGateHuman(gate: Record<string, unknown> | null | undefined): string {
+  if (!gate || !isRecord(gate)) return ""
+  const rawDetails = readStr(gate, "details").trim()
+  if (rawDetails && !/\bis_stale=/.test(rawDetails) && !/\b[a-z]+(?:_[a-z]+)+\b/.test(rawDetails)) {
+    return sanitizeHumanText(rawDetails)
+  }
+  const rawReason = readStr(gate, "reason").trim()
+  if (!rawReason) return rawDetails ? sanitizeHumanText(rawDetails) : ""
+  const mapped = CLOSEOUT_REASON_LABELS[rawReason]
+  if (mapped) return mapped
+  if (/^[a-z0-9]+(?:_[a-z0-9]+)+$/.test(rawReason)) {
+    return "Verification status requires a fresh run."
+  }
+  return sanitizeHumanText(rawReason)
+}
+
 function computePlainReceiptBadge(hub: HubResponse): string {
+  const gate = hub.closeout_gate
+  if (gate && isRecord(gate) && gate.verified === false && hub.latest_receipt) {
+    return "Outdated"
+  }
+  const rawBadge = hub.receipt_badge.trim()
+  if (rawBadge === "Outdated" || rawBadge === "STALE") {
+    return formatReceiptBadgeHuman("STALE")
+  }
   const latest = hub.latest_receipt
   if (latest && isRecord(latest)) {
     const exitCode = readNum(latest, "exit_code")
@@ -102,9 +164,7 @@ function computePlainReceiptBadge(hub: HubResponse): string {
       git_head_sha: gitHeadSha,
     })
   }
-  const rawBadge = hub.receipt_badge.trim()
   if (rawBadge === "PASS") return formatReceiptBadgeHuman("PASS")
-  if (rawBadge === "STALE") return formatReceiptBadgeHuman("STALE")
   if (rawBadge === "NO_RECEIPT" || !rawBadge) return formatReceiptBadgeHuman("NO_RECEIPT")
   return sanitizeHumanText(rawBadge, "No receipt")
 }
@@ -158,9 +218,7 @@ export function HubTab(props: HubTabProps) {
   })
 
   const closeoutReason = createMemo(() => {
-    const gate = props.hub?.closeout_gate
-    if (!gate || !isRecord(gate)) return ""
-    return sanitizeHumanText(readStr(gate, "reason"))
+    return formatCloseoutGateHuman(props.hub?.closeout_gate)
   })
 
   const deduplicatedRuns = createMemo<readonly NormalizedRunRow[]>(() => {
@@ -195,7 +253,7 @@ export function HubTab(props: HubTabProps) {
           role: roleRaw ? sanitizeHumanText(roleRaw) : "",
           mode: modeRaw ? sanitizeHumanText(modeRaw) : "",
           modelRef: modelRaw ? sanitizeHumanText(modelRaw) : "Model unset",
-          status: statusRaw ? sanitizeHumanText(statusRaw) : "unknown",
+          status: formatRunStatusHuman(statusRaw),
           lastActiveAt: readNum(r, "last_active_at"),
           freshnessPill,
           freshnessTone: pillToneForVerdict(verdict),
@@ -432,7 +490,7 @@ export function HubTab(props: HubTabProps) {
         </Show>
         <Show when={noiseDeltas().length > 0}>
           <details class="hm-noise-disclosure" data-testid="hub-noise-disclosure">
-            <summary>Workspace noise ({noiseDeltas().length}) — excluded from material changes</summary>
+            <summary>Untracked noise ({noiseDeltas().length}) — excluded from material changes</summary>
             <For each={noiseDeltas().slice(0, 15)}>
               {(noise) => <div class="hm-mono">{sanitizeHumanText(readStr(noise, "rel_path"))}</div>}
             </For>

@@ -58,8 +58,14 @@ function resolveProjectReceiptBadge(
   proj: Record<string, unknown>,
   hubFallbackReceipt?: Record<string, unknown> | null,
   hubFallbackBadge?: string,
+  hubCloseoutGate?: Record<string, unknown> | null,
 ): string {
   const latest = isRecord(proj.latest_receipt) ? proj.latest_receipt : hubFallbackReceipt
+  if (hubCloseoutGate && isRecord(hubCloseoutGate) && hubCloseoutGate.verified === false && latest) {
+    return "Outdated"
+  }
+  const raw = (readStr(proj, "receipt_badge") || hubFallbackBadge || "").trim()
+  if (raw === "Outdated" || raw === "STALE") return formatReceiptBadgeHuman("STALE")
   if (latest && isRecord(latest)) {
     const rawOutcome = readStr(latest, "outcome")
     const outcome =
@@ -73,9 +79,7 @@ function resolveProjectReceiptBadge(
       git_head_sha: readStr(latest, "git_head_sha"),
     })
   }
-  const raw = (readStr(proj, "receipt_badge") || hubFallbackBadge || "").trim()
   if (raw === "PASS") return formatReceiptBadgeHuman("PASS", readStr(proj, "head_sha") || readStr(proj, "last_head_sha"))
-  if (raw === "STALE") return formatReceiptBadgeHuman("STALE")
   if (raw === "NO_RECEIPT" || !raw) return formatReceiptBadgeHuman("NO_RECEIPT")
   return sanitizeHumanText(raw, "No receipt")
 }
@@ -83,8 +87,11 @@ function resolveProjectReceiptBadge(
 function resolveProjectFreshness(
   proj: Record<string, unknown>,
   projectRuns: readonly Record<string, unknown>[],
+  activeRunsCount: number,
 ): string {
-  const rawVerdict = parseStalenessVerdict(readStr(proj, "staleness_verdict"))
+  const rawVerdict =
+    parseStalenessVerdict(readStr(proj, "worst_staleness_verdict")) ??
+    parseStalenessVerdict(readStr(proj, "staleness_verdict"))
   if (rawVerdict) return formatFreshnessPillHuman(rawVerdict)
   const rawPill = readStr(proj, "freshness_pill").trim()
   if (rawPill) return sanitizeHumanText(rawPill)
@@ -96,7 +103,13 @@ function resolveProjectFreshness(
     const runPill = readStr(topRun, "freshness_pill").trim()
     if (runPill) return sanitizeHumanText(runPill)
   }
-  return formatFreshnessPillHuman("VALID")
+  if (projectRuns.length === 0 && activeRunsCount === 0) {
+    return "No runs"
+  }
+  if (activeRunsCount > 0) {
+    return "Active"
+  }
+  return "Idle"
 }
 
 function pickDefaultServerId(ctx: Context): string | null {
@@ -181,8 +194,9 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
           p,
           isActiveHubProj ? latest?.latest_receipt : undefined,
           isActiveHubProj ? latest?.receipt_badge : undefined,
+          isActiveHubProj ? latest?.closeout_gate : undefined,
         ),
-        freshnessPill: resolveProjectFreshness(p, matchingRuns),
+        freshnessPill: resolveProjectFreshness(p, matchingRuns, activeRunsCount),
         initStage: readStr(p, "init_stage") === "B_enriched" ? "Stage B enriched" : "Stage A deterministic",
       }
     })
@@ -255,7 +269,7 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
   return (
     <props.ctx.ui.Dialog
       title="Hivemind Multi-Project Control Center"
-      description="Cross-repository trajectories, verification receipts, and workspace handoffs."
+      description="Cross-repository trajectories, verification receipts, and worktree handoffs."
       size="x-large"
       footer={
         <div class="hm-quick-actions">
@@ -267,7 +281,7 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
                 disabled={busyAction()}
                 onClick={() => void pickAndInitFolder()}
               >
-                Add Workspace Folder
+                Add Repository Folder
               </props.ctx.ui.Button>
             </span>
           </Show>
@@ -345,7 +359,7 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
             fallback={
               <div class="hm-card">
                 <div class="hm-muted">
-                  No repositories registered yet. Use Add Workspace Folder or run `hivemind init`.
+                  No repositories registered yet. Use Add Repository Folder or run `hivemind init`.
                 </div>
               </div>
             }

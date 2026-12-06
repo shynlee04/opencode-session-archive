@@ -2,7 +2,8 @@
 // Imports ONLY src/core/index.ts, src/daemon/client.ts, and statement-level `import type` from `@opencode/*`.
 
 import type { Plugin } from "@opencode/plugin"
-import { ValidationError, estimateTokens } from "../core/index.ts"
+import { MCP_TOOL_DEFINITIONS, ValidationError, estimateTokens } from "../core/index.ts"
+import { callMcpTool } from "../daemon/client.ts"
 import {
   STEWARD_OWNED_PROVIDERS,
   applyCompactionYieldGuard,
@@ -79,6 +80,19 @@ function resolveProjectRootFromContext(ctx: Plugin.Context): string {
   return loc.worktree || loc.directory || loc.project?.canonical || process.cwd()
 }
 
+function cloneSchemaWithOptionalRepo(schema: Record<string, unknown>): Record<string, unknown> {
+  const cloned: Record<string, unknown> = { ...schema }
+  if (Array.isArray(schema.required)) {
+    const remaining = schema.required.filter((field): field is string => typeof field === "string" && field !== "repo")
+    if (remaining.length > 0) {
+      cloned.required = remaining
+    } else {
+      delete cloned.required
+    }
+  }
+  return cloned
+}
+
 export function createPlugin(): Plugin.Plugin {
   return {
     id: "hivemind-substrate",
@@ -94,8 +108,41 @@ export function createPlugin(): Plugin.Plugin {
         homeDir,
       })
 
-      return () => {
+      let toolRegistration: { readonly dispose: () => Promise<void> } | undefined
+      if (typeof ctx.tool?.transform === "function") {
+        toolRegistration = await ctx.tool.transform((editor) => {
+          for (const def of MCP_TOOL_DEFINITIONS) {
+            editor.add({
+              name: def.name,
+              description: def.description,
+              input: cloneSchemaWithOptionalRepo(def.inputSchema) as Parameters<typeof editor.add>[0]["input"],
+              options: { codemode: false },
+              execute: async (input, toolCtx) => {
+                const rawArgs =
+                  input && typeof input === "object" && !Array.isArray(input)
+                    ? { ...(input as Record<string, unknown>) }
+                    : {}
+                if (typeof rawArgs.repo !== "string" || rawArgs.repo.trim().length === 0) {
+                  rawArgs.repo = projectRoot
+                }
+                const result = await callMcpTool<Record<string, unknown>>(def.name, rawArgs, {
+                  homeDir,
+                  autoStart: true,
+                  signal: toolCtx?.signal,
+                })
+                return {
+                  content: JSON.stringify(result),
+                  metadata: { tool: def.name, repo: String(rawArgs.repo) },
+                }
+              },
+            })
+          }
+        })
+      }
+
+      return async () => {
         stopLifecycle()
+        await toolRegistration?.dispose()
       }
     },
   }

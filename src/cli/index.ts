@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 import { readFileSync } from "node:fs"
 import path from "node:path"
-import { runDaemonCommand, runHookCommand } from "./lib/commands-daemon.ts"
+import { runDaemonCommand } from "./lib/commands-daemon.ts"
+import { runHookCommand } from "./lib/commands-hook.ts"
 import { runInitCommand, runIngestMapCommand, runRebuildCommand } from "./lib/commands-init.ts"
 import { runImpactCommand, runOrientCommand, runTraverseCommand } from "./lib/commands-query.ts"
 import { runRecordCommand, runVerifyCommand } from "./lib/commands-record.ts"
@@ -58,7 +59,7 @@ export async function runCli(
       case "init":
         return await runInitCommand(args, options.hivemindHome)
       case "rebuild":
-        return await runRebuildCommand(args, options.hivemindHome)
+        return await runRebuildCommand(args, options.hivemindHome, options.homeDir)
       case "ingest-map":
         return await runIngestMapCommand(args, options.stdinText, options.hivemindHome)
       case "orient":

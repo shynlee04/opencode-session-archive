@@ -41,9 +41,65 @@ function readNum(obj: Record<string, unknown>, key: string): number {
   return typeof v === "number" && Number.isFinite(v) ? v : 0
 }
 
-function readStrArray(obj: Record<string, unknown>, key: string): string[] {
+function readJsonStrArray(obj: Record<string, unknown>, key: string): string[] {
   const v = obj[key]
-  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []
+  if (Array.isArray(v)) {
+    return v.filter((x): x is string => typeof x === "string")
+  }
+  if (typeof v === "string" && v.trim().length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(v)
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : []
+    } catch {
+      // intentional: malformed JSON array field falls back to empty array
+      return []
+    }
+  }
+  return []
+}
+
+function matchesSessionUri(uri: string, sessionId: string): boolean {
+  if (!uri || !sessionId) return false
+  return uri === sessionId || uri === `opencode://session/${sessionId}` || uri.endsWith(`/${sessionId}`)
+}
+
+function matchesRunSession(rec: Record<string, unknown>, sessionId: string): boolean {
+  if (!sessionId) return false
+  if (readStr(rec, "native_ref") === sessionId) return true
+  return (
+    matchesSessionUri(readStr(rec, "native_uri"), sessionId) ||
+    matchesSessionUri(readStr(rec, "source_uri"), sessionId)
+  )
+}
+
+function resolveStewardHarnessFromLinks(
+  runId: string,
+  baseHarness: string,
+  nestedLinks: readonly Record<string, unknown>[],
+  hubLinks: readonly Record<string, unknown>[],
+  runById: ReadonlyMap<string, Record<string, unknown>>,
+): string {
+  const normalizedBase = baseHarness.trim().toLowerCase()
+  if (normalizedBase && normalizedBase !== "opencode") return baseHarness
+  for (const fl of nestedLinks) {
+    const h = readStr(fl, "harness") || (isRecord(fl.foreign_run) ? readStr(fl.foreign_run, "harness") : "")
+    if (h && h.toLowerCase() !== "opencode") return h
+  }
+  for (const link of hubLinks) {
+    const hostId = readStr(link, "host_run_id")
+    const foreignId = readStr(link, "foreign_run_id")
+    if (hostId === runId) {
+      const foreignRun = foreignId ? runById.get(foreignId) : undefined
+      const h = readStr(link, "harness") || (foreignRun ? readStr(foreignRun, "harness") : "")
+      if (h && h.toLowerCase() !== "opencode") return h
+    }
+    if (foreignId === runId) {
+      const hostRun = hostId ? runById.get(hostId) : undefined
+      const h = (hostRun ? readStr(hostRun, "harness") : "") || readStr(link, "harness")
+      if (h && h.toLowerCase() !== "opencode") return h
+    }
+  }
+  return baseHarness
 }
 
 function resolveMatchedRun(hub: HubResponse | undefined, sessionId: string, metadata: unknown): MatchedRunInfo {
@@ -64,20 +120,29 @@ function resolveMatchedRun(hub: HubResponse | undefined, sessionId: string, meta
     }
   }
 
+  const runById = new Map<string, Record<string, unknown>>()
   for (const r of hub.runs) {
-    const uri = readStr(r, "native_uri")
+    const id = readStr(r, "run_id")
+    if (id) runById.set(id, r)
+  }
+
+  for (const r of hub.runs) {
     const runId = readStr(r, "run_id")
     const foreignLinks = Array.isArray(r.foreign_links) ? r.foreign_links.filter(isRecord) : []
-    const matchedUri = uri.includes(sessionId)
+    const matchedDirect = matchesRunSession(r, sessionId)
     const matchedForeign = foreignLinks.some((fl) => {
+      if (matchesRunSession(fl, sessionId)) return true
       const fr = isRecord(fl.foreign_run) ? fl.foreign_run : null
-      return fr ? readStr(fr, "native_uri").includes(sessionId) : false
+      return fr ? matchesRunSession(fr, sessionId) : false
     })
-    if (matchedUri || matchedForeign) {
+    if (matchedDirect || matchedForeign) {
       const staleness = isRecord(r.staleness) ? r.staleness : null
+      const harness =
+        resolveStewardHarnessFromLinks(runId, readStr(r, "harness"), foreignLinks, hub.foreign_run_links, runById) ||
+        metaHarness
       return {
         runId: runId || null,
-        harness: readStr(r, "harness") || metaHarness,
+        harness,
         driver: readStr(r, "driver"),
         role: readStr(r, "role"),
         modelRef: readStr(r, "model_ref"),
@@ -98,17 +163,62 @@ function resolveMatchedRun(hub: HubResponse | undefined, sessionId: string, meta
   }
 }
 
+function isFailedStatusRecord(rec: Record<string, unknown>): boolean {
+  if (rec.error !== undefined && rec.error !== null && rec.error !== false) return true
+  const status = readStr(rec, "status").toLowerCase()
+  return status === "error" || status === "failed"
+}
+
 function isCompactionMessage(msg: unknown): boolean {
   if (!isRecord(msg)) return false
-  if (readStr(msg, "role") === "compaction" || readStr(msg, "type") === "compaction") return true
   const info = isRecord(msg.info) ? msg.info : null
-  return info ? readStr(info, "role") === "compaction" || readStr(info, "type") === "compaction" : false
+  const isCompaction =
+    readStr(msg, "role") === "compaction" ||
+    readStr(msg, "type") === "compaction" ||
+    (info !== null && (readStr(info, "role") === "compaction" || readStr(info, "type") === "compaction"))
+  if (!isCompaction) return false
+  if (isFailedStatusRecord(msg)) return false
+  if (info && isFailedStatusRecord(info)) return false
+  return true
+}
+
+function readToolCallStatus(part: Record<string, unknown>): "error" | "completed" | null {
+  const partType = readStr(part, "type").toLowerCase()
+  const partRole = readStr(part, "role").toLowerCase()
+  if (partType !== "tool" && partType !== "tool-invocation" && partRole !== "tool") return null
+  const stateObj = isRecord(part.state) ? part.state : null
+  const status = (stateObj ? readStr(stateObj, "status") : readStr(part, "status")).toLowerCase()
+  if (status === "error" || status === "failed") return "error"
+  if (status === "completed" || status === "success" || status === "ok") return "completed"
+  return null
+}
+
+function countConsecutiveFailingToolLoops(messages: readonly unknown[]): number {
+  let trailingFailures = 0
+  const applyPart = (part: unknown): void => {
+    if (!isRecord(part)) return
+    const st = readToolCallStatus(part)
+    if (st === "error") trailingFailures += 1
+    else if (st === "completed") trailingFailures = 0
+  }
+  for (const m of messages) {
+    if (!isRecord(m)) continue
+    applyPart(m)
+    if (Array.isArray(m.content)) {
+      for (const item of m.content) applyPart(item)
+    }
+    if (Array.isArray(m.parts)) {
+      for (const item of m.parts) applyPart(item)
+    }
+  }
+  return trailingFailures
 }
 
 function readSessionContext(props: ComposerPillProps): {
   readonly contextLimit: number | undefined
   readonly liveTokens: number
   readonly compactionEpochs: number
+  readonly consecutiveFailingToolLoops: number
   readonly agent: string | undefined
   readonly metadata: unknown
 } {
@@ -137,6 +247,7 @@ function readSessionContext(props: ComposerPillProps): {
   }
 
   let compactionEpochs = 0
+  let consecutiveFailingToolLoops = 0
   try {
     const messages = data.session.message.list(sessionId)
     for (const m of messages) {
@@ -144,6 +255,7 @@ function readSessionContext(props: ComposerPillProps): {
         compactionEpochs += 1
       }
     }
+    consecutiveFailingToolLoops = countConsecutiveFailingToolLoops(messages)
   } catch {
     // intentional: message list may not be loaded yet
   }
@@ -164,7 +276,7 @@ function readSessionContext(props: ComposerPillProps): {
     }
   }
 
-  return { contextLimit, liveTokens, compactionEpochs, agent, metadata }
+  return { contextLimit, liveTokens, compactionEpochs, consecutiveFailingToolLoops, agent, metadata }
 }
 
 function evaluateSessionSplit(
@@ -186,7 +298,7 @@ function evaluateSessionSplit(
   const headSha = projectRec ? readStr(projectRec, "last_head_sha") || null : null
 
   const deltaPaths = (hub?.material_deltas ?? []).map((d) => readStr(d, "rel_path")).filter(Boolean)
-  const commitPaths = (hub?.commit_batches ?? []).flatMap((c) => readStrArray(c, "paths_json"))
+  const commitPaths = (hub?.commit_batches ?? []).flatMap((c) => readJsonStrArray(c, "paths_json"))
   const recentCommits = (hub?.commit_batches ?? [])
     .slice(0, 3)
     .map((c) => `${readStr(c, "commit_sha").slice(0, 8)} ${readStr(c, "summary")}`.trim())
@@ -213,6 +325,7 @@ function evaluateSessionSplit(
     compactionEpochs: sCtx.compactionEpochs,
     liveTokens: sCtx.liveTokens,
     activeModelContextLimit: sCtx.contextLimit,
+    consecutiveFailingToolLoops: sCtx.consecutiveFailingToolLoops,
     draftText,
     sessionAndCochangePaths: [...deltaPaths, ...commitPaths],
     recentCommits,

@@ -4,13 +4,17 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import path from "node:path"
 import ts from "typescript"
+import { OpenCode } from "@opencode/client"
 import type { Plugin } from "@opencode/plugin"
+import { MCP_TOOL_DEFINITIONS } from "../src/core/index.ts"
 import { buildMcpStdioServerConfig, runCli } from "../src/cli/index.ts"
 import {
   discoverDaemon,
@@ -24,6 +28,7 @@ import plugin, {
   createOnboardingPublisher,
   createPlugin,
   estimateTokens,
+  extractPromptTaskHints,
   shouldYieldCompaction,
 } from "../src/surfaces/opencode.ts"
 
@@ -74,11 +79,24 @@ function createMockOpenCodeContext(options: {
   readonly projectRoot: string
   readonly hivemindHome?: string
   readonly sessionProviders?: Readonly<Record<string, string>>
+  readonly customSessionGet?: (input: unknown) => Promise<unknown>
 }) {
   const sessionHooks = new Map<string, (event: any) => Promise<void> | void>()
   const instructionPuts: Array<{ sessionID: string; key: string; value: string }> = []
   const bufferedEvents: any[] = []
   const pendingResolvers: Array<(res: IteratorResult<any>) => void> = []
+  const sessionGetCalls: unknown[] = []
+  const registeredTools = new Map<
+    string,
+    {
+      name: string
+      description: string
+      input: Record<string, unknown>
+      options?: Record<string, unknown>
+      execute: (input: unknown, context: { signal: AbortSignal }) => Promise<{ content?: unknown; metadata?: unknown }>
+    }
+  >()
+  let toolTransformDisposed = false
 
   const emitEvent = async (event: any) => {
     const resolver = pendingResolvers.shift()
@@ -93,17 +111,42 @@ function createMockOpenCodeContext(options: {
   const ctx = {
     options: options.hivemindHome ? { hivemindHome: options.hivemindHome } : {},
     location: { project: { canonical: options.projectRoot }, worktree: options.projectRoot },
+    tool: {
+      transform: async (fn: (editor: { add: (tool: any) => void }) => void) => {
+        fn({
+          add(tool: any) {
+            registeredTools.set(tool.name, tool)
+          },
+        })
+        return {
+          dispose: async () => {
+            toolTransformDisposed = true
+            registeredTools.clear()
+          },
+        }
+      },
+    },
     session: {
       hook: async (name: string, fn: (event: any) => Promise<void> | void) => {
         sessionHooks.set(name, fn)
         return { dispose: async () => {} }
       },
-      get: async (sessionID: string) => ({
-        id: sessionID,
-        ...(options.sessionProviders?.[sessionID]
-          ? { model: { providerID: options.sessionProviders[sessionID] } }
-          : {}),
-      }),
+      get: async (input: unknown) => {
+        sessionGetCalls.push(input)
+        if (options.customSessionGet) {
+          return await options.customSessionGet(input)
+        }
+        if (typeof input !== "object" || input === null || typeof (input as { sessionID?: unknown }).sessionID !== "string") {
+          throw new TypeError(`session.get requires { sessionID: string }, received ${typeof input}`)
+        }
+        const sessionID = (input as { sessionID: string }).sessionID
+        return {
+          id: sessionID,
+          ...(options.sessionProviders?.[sessionID]
+            ? { model: { providerID: options.sessionProviders[sessionID] } }
+            : {}),
+        }
+      },
       instructions: {
         entry: {
           put: async (entry: { sessionID: string; key: string; value: string }) => {
@@ -139,7 +182,15 @@ function createMockOpenCodeContext(options: {
     },
   }
 
-  return { ctx: ctx as unknown as Plugin.Context, sessionHooks, instructionPuts, emitEvent }
+  return {
+    ctx: ctx as unknown as Plugin.Context,
+    sessionHooks,
+    instructionPuts,
+    emitEvent,
+    sessionGetCalls,
+    registeredTools,
+    isToolTransformDisposed: () => toolTransformDisposed,
+  }
 }
 
 afterEach(async () => {
@@ -156,7 +207,7 @@ afterEach(async () => {
 })
 
 describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon routing", () => {
-  test("1. src/surfaces/opencode.ts & lib/opencode/* maintain narrow deps, zero valve/skeleton, and all 7 STEWARD_OWNED_PROVIDERS", () => {
+  test("1. src/surfaces/opencode.ts & lib/opencode/* maintain narrow deps, zero regex ticket extraction, and exact 10 STEWARD_OWNED_PROVIDERS", () => {
     const files = [
       "src/surfaces/opencode.ts",
       "src/surfaces/lib/opencode/hooks.ts",
@@ -167,6 +218,9 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       expect(content).not.toContain("bun:sqlite")
       expect(content).not.toContain("WorkingSetValve")
       expect(content).not.toContain("JIT_SKELETON_MARKER")
+      expect(content).not.toContain("TICKET_ID_HINT_RE")
+      expect(content).not.toContain("SLICE_HINT_RE")
+      expect(content).not.toContain("activeTicketId")
       expect(content).not.toContain("daemon/index")
       expect(content).not.toContain("lib/gui")
       expect(content).not.toContain("gui.tsx")
@@ -193,20 +247,43 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
     expect([...STEWARD_OWNED_PROVIDERS].sort()).toEqual([
       "antigravity",
       "antigravity-native",
+      "claude",
       "claude-acp",
+      "claude-native",
       "cursor",
+      "cursor-native",
       "devin",
       "devin-native",
-      "github-copilot",
+      "github-copilot-acp",
     ])
+    expect(STEWARD_OWNED_PROVIDERS.has("github-copilot")).toBe(false)
     expect(plugin.id).toBe("hivemind-substrate")
     expect(typeof createPlugin).toBe("function")
   })
 
-  test("2. opencode surface: zero event.messages/system[0] mutation, skips all 7 Steward providers, yields compaction, and publishes deduped <= 300 tok Hop-0", async () => {
+  test("2. opencode surface: zero event.messages/system[0] mutation, exact { sessionID } EndpointSessionGet, skips 10 Steward providers (not github-copilot), no regex ticket hints, and registers 4 hivemind_* tools", async () => {
     const { repoDir } = createTempGitRepo()
     const hivemindHome = makeTempDir("hm-oc-home-")
     trackedDaemonHomes.push(hivemindHome)
+
+    // Polyglot focusPaths extraction from structured prompt files & text without regex ticket extraction
+    const polyglotHints = extractPromptTaskHints(
+      {
+        text: "Fix E32-03 with SHA-256 and ACP-V2-01 in cmd/server/main.go and internal/auth/token.rs (ignore https://example.com/a/b.html)",
+        files: [
+          { uri: `file://${repoDir}/src/calc.ts`, name: "src/calc.ts" },
+          { uri: "pkg/worker/job.py" },
+        ],
+      },
+      repoDir,
+    )
+    expect("activeTicketId" in polyglotHints).toBe(false)
+    expect("activeSlice" in polyglotHints).toBe(false)
+    expect(polyglotHints.focusPaths).toContain("src/calc.ts")
+    expect(polyglotHints.focusPaths).toContain("pkg/worker/job.py")
+    expect(polyglotHints.focusPaths).toContain("cmd/server/main.go")
+    expect(polyglotHints.focusPaths).toContain("internal/auth/token.rs")
+    expect(polyglotHints.focusPaths.some((p) => p.includes("example.com"))).toBe(false)
 
     // Stopped daemon degrades gracefully without throwing
     const offlineMock = createMockOpenCodeContext({
@@ -214,6 +291,7 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       hivemindHome,
       sessionProviders: {
         ses_native: "anthropic",
+        ses_copilot_firstparty: "github-copilot",
         "ses_steward_antigravity-native": "antigravity-native",
       },
     })
@@ -222,6 +300,33 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       const contextHook = offlineMock.sessionHooks.get("context")!
       const promptHook = offlineMock.sessionHooks.get("prompt")!
       const compactionHook = offlineMock.sessionHooks.get("compaction")!
+
+      // All 4 hivemind_* tools registered via ctx.tool.transform with codemode: false
+      expect([...offlineMock.registeredTools.keys()]).toEqual([
+        "hivemind_orient",
+        "hivemind_traverse",
+        "hivemind_impact",
+        "hivemind_record",
+      ])
+      for (const tool of offlineMock.registeredTools.values()) {
+        expect(tool.options?.codemode).toBe(false)
+        expect(tool.input.type).toBe("object")
+        const props = tool.input.properties as Record<string, unknown> | undefined
+        expect(props?.repo).toBeDefined()
+        const req = tool.input.required as readonly string[] | undefined
+        if (tool.name === "hivemind_orient" || tool.name === "hivemind_traverse") {
+          expect(req).toBeUndefined()
+          expect("required" in tool.input).toBe(false)
+        } else if (tool.name === "hivemind_impact") {
+          expect(req).toEqual(["paths"])
+        } else if (tool.name === "hivemind_record") {
+          expect(req).toEqual(["kind", "payload"])
+        }
+      }
+      // Original MCP_TOOL_DEFINITIONS MUST remain unmutated (daemon /mcp still requires "repo")
+      for (const def of MCP_TOOL_DEFINITIONS) {
+        expect(def.inputSchema.required).toContain("repo")
+      }
 
       const baseMessages = [
         { id: "m1", type: "user", content: [{ type: "text", text: "Hello" }] },
@@ -238,16 +343,24 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       expect(JSON.stringify(ctxEvent.messages)).toBe(beforeMsgs)
       expect(ctxEvent.system).toEqual(["IMMUTABLE_PREFIX"])
 
-      // Prompt triggers offline Hop-0 <= 300 tok without crashing
-      await promptHook({ sessionID: "ses_native", prompt: "Implement E32-03 in src/calc.ts" })
+      // Prompt triggers offline Hop-0 <= 300 tok without regex-synthesized Ticket= lines
+      await promptHook({ sessionID: "ses_native", prompt: "Implement E32-03 with SHA-256 and ACP-V2-01 in src/calc.ts" })
       expect(offlineMock.instructionPuts.length).toBe(1)
       expect(offlineMock.instructionPuts[0]!.key).toBe(SUBSTRATE_ONBOARDING_ENTRY_KEY)
       expect(estimateTokens(offlineMock.instructionPuts[0]!.value)).toBeLessThanOrEqual(MAX_HOP0_TOKENS)
-      expect(offlineMock.instructionPuts[0]!.value).toContain("E32-03")
+      expect(offlineMock.instructionPuts[0]!.value).not.toContain("Ticket=")
+      expect(offlineMock.instructionPuts[0]!.value).not.toContain("E32-03")
+      expect(offlineMock.instructionPuts[0]!.value).not.toContain("SHA-256")
+      expect(offlineMock.instructionPuts[0]!.value).not.toContain("ACP-V2-01")
 
       // Duplicate idle transition is deduplicated (no extra put)
       await offlineMock.emitEvent({ type: "session.idle", properties: { sessionID: "ses_native" } })
       expect(offlineMock.instructionPuts.length).toBe(1)
+
+      // First-party OpenCode "github-copilot" is NOT skipped by Steward guard
+      await promptHook({ sessionID: "ses_copilot_firstparty", prompt: "Check src/calc.ts" })
+      expect(offlineMock.instructionPuts.length).toBe(2)
+      expect(offlineMock.sessionGetCalls).toContainEqual({ sessionID: "ses_copilot_firstparty" })
 
       // Compaction yields when event.result !== undefined
       expect(shouldYieldCompaction({ result: { summary: "done" }, system: ["SYS0"] })).toEqual({
@@ -264,15 +377,16 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       expect(existingResultEvent.system).toEqual(["SYS0"])
       expect(JSON.stringify(existingResultEvent.messages)).toBe(beforeMsgs)
 
-      // Compaction yields via session.get Steward lookup even without prior context/prompt hooks
+      // Compaction yields via session.get({ sessionID }) Steward lookup even without prior context/prompt hooks
       const uncachedStewardComp = {
         sessionID: "ses_steward_antigravity-native",
         system: ["STEWARD_UNCACHED_SYS0"],
       }
-      await offlineMock.sessionHooks.get("compaction")!(uncachedStewardComp)
+      await compactionHook(uncachedStewardComp)
       expect(uncachedStewardComp.system).toEqual(["STEWARD_UNCACHED_SYS0"])
+      expect(offlineMock.sessionGetCalls).toContainEqual({ sessionID: "ses_steward_antigravity-native" })
 
-      // All 7 STEWARD_OWNED_PROVIDERS are skipped on prompt, idle, and compaction
+      // All 10 STEWARD_OWNED_PROVIDERS (including github-copilot-acp) are skipped on prompt, idle, and compaction
       for (const providerID of STEWARD_OWNED_PROVIDERS) {
         const sid = `ses_${providerID}`
         await promptHook({ sessionID: sid, model: { providerID }, prompt: "Continue work" })
@@ -294,13 +408,51 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
         expect(stewardComp.system).toEqual(["STEWARD_SYS0"])
         expect(JSON.stringify(stewardComp.messages)).toBe(beforeMsgs)
       }
-      // Still only the 1 put from ses_native!
-      expect(offlineMock.instructionPuts.length).toBe(1)
+      // Still only the 2 puts from ses_native + ses_copilot_firstparty!
+      expect(offlineMock.instructionPuts.length).toBe(2)
     } finally {
       await stopOffline?.()
     }
+    expect(offlineMock.isToolTransformDisposed()).toBe(true)
 
-    // Now start live daemon + record a decision & pitfall -> live Hop-0 pulls daemon orient data
+    // Real @opencode/client@2.4.4 EndpointSessionGet compatibility test
+    const requestedSessionUrls: string[] = []
+    const realClient = OpenCode.make({
+      baseUrl: "http://127.0.0.1:4096",
+      fetch: (async (input: RequestInfo | URL) => {
+        const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+        requestedSessionUrls.push(urlStr)
+        return Response.json({
+          data: {
+            id: "ses_real_steward_1",
+            projectID: "prj_test",
+            title: "Steward session",
+            version: "2.4.4",
+            model: { id: "gemini-4-neon", providerID: "antigravity-native" },
+            cost: 0,
+            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+            time: { created: Date.now(), updated: Date.now() },
+            location: { directory: repoDir },
+          },
+        })
+      }) as typeof globalThis.fetch,
+    })
+    const realClientMock = createMockOpenCodeContext({
+      projectRoot: repoDir,
+      hivemindHome,
+      customSessionGet: (arg) => realClient.session.get(arg as Parameters<typeof realClient.session.get>[0]),
+    })
+    const stopRealClient = await plugin.setup(realClientMock.ctx)
+    try {
+      const compEvt = { sessionID: "ses_real_steward_1", system: ["REAL_CLIENT_SYS0"] }
+      await realClientMock.sessionHooks.get("compaction")!(compEvt)
+      expect(requestedSessionUrls).toEqual(["http://127.0.0.1:4096/api/session/ses_real_steward_1"])
+      expect(compEvt.system).toEqual(["REAL_CLIENT_SYS0"])
+    } finally {
+      await stopRealClient?.()
+    }
+
+    // Now start live daemon + record a decision & pitfall -> live Hop-0 pulls daemon orient data & registered tools execute against daemon
     const started = await runCli(["daemon", "start", "--json"], { hivemindHome })
     expect(started.exitCode).toBe(0)
     await runCli(["init", "--repo", repoDir, "--json"], { hivemindHome })
@@ -336,19 +488,32 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       expect(hop0).toContain(path.basename(repoDir))
       expect(hop0).toContain("Keep calculator pure")
 
-      // Native compaction appends to tail without mutating system[0] or messages
+      // Execute registered hivemind_orient tool through ctx.tool.transform (with explicit repo AND omitted repo fallback)
+      const orientTool = liveMock.registeredTools.get("hivemind_orient")!
+      const toolResult = await orientTool.execute({ repo: repoDir }, { signal: new AbortController().signal })
+      const parsedToolOut = JSON.parse(String(toolResult.content)) as { ok: boolean; repo: string }
+      expect(parsedToolOut.ok).toBe(true)
+      expect(parsedToolOut.repo).toBe(path.basename(repoDir))
+
+      const defaultRepoResult = await orientTool.execute({}, { signal: new AbortController().signal })
+      const parsedDefaultOut = JSON.parse(String(defaultRepoResult.content)) as { ok: boolean; repo: string }
+      expect(parsedDefaultOut.ok).toBe(true)
+      expect(parsedDefaultOut.repo).toBe(path.basename(repoDir))
+      expect((defaultRepoResult.metadata as { repo?: string } | undefined)?.repo).toBe(repoDir)
+
+      // Native compaction appends to tail of system without mutating system[0] or messages
       const nativeComp = {
         sessionID: "ses_live",
         providerID: "openai",
-        system: ["IMMUTABLE_SYS_0"],
-        context: [] as string[],
+        system: ["IMMUTABLE_SYS_0"] as Array<string | { type: "text"; text: string }>,
         messages: [{ id: "u1", type: "user", content: "hi" }],
       }
       await liveMock.sessionHooks.get("compaction")!(nativeComp)
       expect(nativeComp.system[0]).toBe("IMMUTABLE_SYS_0")
       expect(nativeComp.system.length).toBe(2)
-      expect(nativeComp.context.length).toBe(1)
-      expect(estimateTokens(nativeComp.context[0]!)).toBeLessThanOrEqual(1200)
+      const appended = nativeComp.system[1] as { type: "text"; text: string }
+      expect(appended.type).toBe("text")
+      expect(estimateTokens(appended.text)).toBeLessThanOrEqual(1200)
     } finally {
       await stopLive?.()
     }
@@ -368,8 +533,40 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
 
   test("3. hivemind mcp-stdio omits 'type' for claude-agent-acp, auto-starts stopped daemon, and serves initialize/ping/tools/list/tools/call", async () => {
     const entry = buildMcpStdioServerConfig()
-    expect(entry).toEqual({ command: "hivemind", args: ["mcp-stdio"] })
+    expect(path.isAbsolute(entry.command)).toBe(true)
+    expect(entry.args.slice(-1)).toEqual(["mcp-stdio"])
     expect("type" in entry).toBe(false)
+    expect(entry.env?.PATH).toContain(path.join(process.env.HOME?.trim() || homedir(), ".bun", "bin"))
+    expect(entry.env?.PATH).toContain("/usr/bin")
+
+    // Regression B1: compiled-Bun process.execPath (e.g. ~/.opencode/bin/opencode) or symlink bun -> opencode
+    // MUST NEVER be emitted as the launchd bun binary!
+    const fakeBunHome = makeTempDir("hm-stdio-fakebun-")
+    const fakeBunBin = path.join(fakeBunHome, ".bun", "bin", "bun")
+    const fakeOpencodeBin = path.join(fakeBunHome, ".opencode", "bin", "opencode")
+    const fakeSymlinkBun = path.join(fakeBunHome, "symlink-dir", "bun")
+    mkdirSync(path.dirname(fakeBunBin), { recursive: true })
+    mkdirSync(path.dirname(fakeOpencodeBin), { recursive: true })
+    mkdirSync(path.dirname(fakeSymlinkBun), { recursive: true })
+    writeFileSync(fakeBunBin, "#!/bin/sh\n", "utf8")
+    writeFileSync(fakeOpencodeBin, "#!/bin/sh\n", "utf8")
+    symlinkSync(fakeOpencodeBin, fakeSymlinkBun)
+
+    const origExecPathDesc = Object.getOwnPropertyDescriptor(process, "execPath")
+    try {
+      Object.defineProperty(process, "execPath", { value: fakeOpencodeBin, configurable: true, writable: true })
+      const cfgFromCompiled = buildMcpStdioServerConfig({ homeDir: fakeBunHome })
+      expect(cfgFromCompiled.command).toBe(realpathSync(fakeBunBin))
+      expect(cfgFromCompiled.command).not.toBe(realpathSync(fakeOpencodeBin))
+
+      Object.defineProperty(process, "execPath", { value: fakeSymlinkBun, configurable: true, writable: true })
+      const cfgFromSymlink = buildMcpStdioServerConfig({ homeDir: fakeBunHome })
+      expect(cfgFromSymlink.command).toBe(realpathSync(fakeBunBin))
+    } finally {
+      if (origExecPathDesc) {
+        Object.defineProperty(process, "execPath", origExecPathDesc)
+      }
+    }
 
     const hivemindHome = makeTempDir("hm-stdio-home-")
     trackedDaemonHomes.push(hivemindHome)
@@ -559,7 +756,10 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       sub.close()
     }
 
-    // ingest-map coordinates single-writer WAL while daemon is live and restarts daemon cleanly
+    // ingest-map routes through live daemon POST /api/projects/:id/ingest-map without restarting daemon
+    const beforeIngestDaemon = await discoverDaemon({ homeDir: hivemindHome })
+    expect(beforeIngestDaemon).not.toBeNull()
+    const beforeIngestPid = beforeIngestDaemon!.pid
     const ingestRes = await runCli(["ingest-map", "--repo", repoDir, "--stdin", "--json"], {
       hivemindHome,
       stdinText: JSON.stringify({
@@ -577,9 +777,12 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       }),
     })
     expect(ingestRes.exitCode).toBe(0)
-    expect(JSON.parse(ingestRes.stdout).daemon_restarted).toBe(true)
+    const ingestJson = JSON.parse(ingestRes.stdout) as { via_daemon: boolean; daemon_restarted: boolean }
+    expect(ingestJson.via_daemon).toBe(true)
+    expect(ingestJson.daemon_restarted).toBe(false)
     const afterIngestDaemon = await discoverDaemon({ homeDir: hivemindHome })
     expect(afterIngestDaemon).not.toBeNull()
+    expect(afterIngestDaemon!.pid).toBe(beforeIngestPid)
 
     // rebuild quiesces live daemon via daemon.lock, replaces SQLite, restores portable decisions, and restarts daemon
     const prevPid = afterIngestDaemon!.pid
@@ -598,7 +801,8 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
     expect(restartedDaemon).not.toBeNull()
     expect(restartedDaemon!.pid).not.toBe(prevPid)
     const hub = queryHubSnapshot(path.join(hivemindHome, "control-plane.sqlite"), { canonicalRoot: repoDir })
-    expect(hub.project?.init_stage).toBe("A_deterministic")
+    expect(hub.project?.init_stage).toBe("B_enriched")
+    expect(hub.modules.some((m) => m.name === "calc-domain" && m.source === "agent_enriched")).toBe(true)
     expect(hub.notes.some((n) => n.kind === "decision" && n.summary.includes("live daemon"))).toBe(true)
 
     // daemon stop cleans up daemon.lock & daemon.json
@@ -673,25 +877,60 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
     expect(firstJson.opencode_untouched).toBe(true)
     expect(readFileSync(opencodePath, "utf8")).toBe(sentinelOpencode)
 
+    const seededPaths = new Set([
+      path.join(fakeHome, ".gemini", "config", "mcp_config.json"),
+      path.join(fakeHome, ".gemini", "config", "hooks.json"),
+      path.join(fakeHome, ".cursor", "mcp.json"),
+      path.join(fakeHome, ".claude.json"),
+      path.join(fakeHome, ".claude", "settings.json"),
+      path.join(fakeHome, ".codex", "config.toml"),
+    ])
+    const newlyInstalledPaths = new Set([
+      path.join(fakeHome, ".cursor", "hooks.json"),
+      path.join(fakeHome, ".config", "devin", "mcp_config.json"),
+    ])
+
+    expect(new Set(firstJson.targets.map((t) => t.path))).toEqual(
+      new Set([...seededPaths, ...newlyInstalledPaths]),
+    )
     for (const target of firstJson.targets) {
-      expect(target.action).toBe("updated")
-      expect(target.backup_path).toBe(`${target.path}.bak`)
-      expect(existsSync(target.backup_path!)).toBe(true)
+      if (seededPaths.has(target.path)) {
+        expect(target.action).toBe("updated")
+        expect(target.backup_path).toBe(`${target.path}.bak`)
+        expect(existsSync(target.backup_path!)).toBe(true)
+      } else {
+        expect(newlyInstalledPaths.has(target.path)).toBe(true)
+        expect(target.action).toBe("installed")
+        expect(target.backup_path).toBeUndefined()
+        expect(existsSync(target.path)).toBe(true)
+      }
     }
 
-    // Verify merged contents preserve existing config + omit "type" on stdio entries
+    // Verify merged contents preserve existing config + launchd-safe stdio entries without "type"
     const geminiMcp = JSON.parse(readFileSync(path.join(fakeHome, ".gemini", "config", "mcp_config.json"), "utf8"))
     expect(geminiMcp.mcpServers.context7).toBeDefined()
-    expect(geminiMcp.mcpServers.hivemind.command).toBe("hivemind")
+    expect(path.isAbsolute(geminiMcp.mcpServers.hivemind.command)).toBe(true)
+    expect(geminiMcp.mcpServers.hivemind.args.slice(-1)).toEqual(["mcp-stdio"])
+    expect(geminiMcp.mcpServers.hivemind.env?.PATH).toContain(path.join(fakeHome, ".bun", "bin"))
+    expect(geminiMcp.mcpServers.hivemind.env?.PATH).toContain("/usr/bin")
     expect("type" in geminiMcp.mcpServers.hivemind).toBe(false)
 
     const geminiHooks = JSON.parse(readFileSync(path.join(fakeHome, ".gemini", "config", "hooks.json"), "utf8"))
     expect(geminiHooks["opencode-references-discovery"].SessionStart.length).toBe(1)
-    expect(geminiHooks["hivemind-substrate"].SessionStart[0].command).toContain("hivemind")
+    expect(geminiHooks["hivemind-substrate"].SessionStart[0].command).toContain("hook antigravity")
 
     const cursorMcp = JSON.parse(readFileSync(path.join(fakeHome, ".cursor", "mcp.json"), "utf8"))
     expect(cursorMcp.mcpServers.existing).toBeDefined()
+    expect(path.isAbsolute(cursorMcp.mcpServers.hivemind.command)).toBe(true)
     expect("type" in cursorMcp.mcpServers.hivemind).toBe(false)
+
+    const cursorHooks = JSON.parse(readFileSync(path.join(fakeHome, ".cursor", "hooks.json"), "utf8"))
+    expect(cursorHooks.hooks.afterFileEdit[0].command).toContain("hook cursor")
+
+    const devinMcp = JSON.parse(readFileSync(path.join(fakeHome, ".config", "devin", "mcp_config.json"), "utf8"))
+    expect(path.isAbsolute(devinMcp.mcpServers.hivemind.command)).toBe(true)
+    expect(devinMcp.mcpServers.hivemind.args.slice(-1)).toEqual(["mcp-stdio"])
+    expect("type" in devinMcp.mcpServers.hivemind).toBe(false)
 
     const claudeJson = JSON.parse(readFileSync(path.join(fakeHome, ".claude.json"), "utf8"))
     expect(claudeJson.numStartups).toBe(5)
@@ -707,14 +946,20 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
     expect(codexToml).toContain("# Codex user config")
     expect(codexToml).toContain("[mcp_servers.other]")
     expect(codexToml).toContain("[mcp_servers.hivemind]")
-    expect(codexToml).toContain('args = ["mcp-stdio"]')
+    expect(codexToml).toContain('"mcp-stdio"]')
+    expect(codexToml).toContain("env = { PATH = ")
     expect(codexToml).not.toContain('type = "stdio"')
 
-    // Second run is strictly idempotent
+    // Second run is strictly idempotent and marks all targets up_to_date
     const secondSetup = await runCli(["setup", "--global", "--json"], { homeDir: fakeHome })
     expect(secondSetup.exitCode).toBe(0)
-    const secondJson = JSON.parse(secondSetup.stdout) as { targets: Array<{ action: string }> }
-    expect(secondJson.targets.every((t) => t.action === "unchanged")).toBe(true)
+    const secondJson = JSON.parse(secondSetup.stdout) as {
+      opencode_untouched: boolean
+      targets: Array<{ action: string; up_to_date: boolean }>
+    }
+    expect(secondJson.opencode_untouched).toBe(true)
+    expect(secondJson.targets.every((t) => t.action === "unchanged" && t.up_to_date === true)).toBe(true)
+    expect(readFileSync(opencodePath, "utf8")).toBe(sentinelOpencode)
 
     // --harnesses opencode without --include-opencode fails loudly
     const opencodeBlocked = await runCli(["setup", "--global", "--harnesses", "opencode", "--json"], {
@@ -793,7 +1038,9 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
     const mergedMl = readFileSync(mlTomlPath, "utf8")
     expect(mergedMl).toContain('matrix = [\n  ["a", "b"],\n]')
     expect(mergedMl).toContain('[mcp_servers.other]\ncommand = "other-mcp"\nargs = [\n  "serve",\n  "--stdio",\n]')
-    expect(mergedMl).toContain('[mcp_servers.hivemind]\ncommand = "hivemind"\nargs = ["mcp-stdio"]\nstartup_timeout_sec = 30')
+    expect(mergedMl).toContain('[mcp_servers.hivemind]\ncommand = "')
+    expect(mergedMl).toContain('"mcp-stdio"]\nenv = { PATH = ')
+    expect(mergedMl).toContain("\nstartup_timeout_sec = 30")
     expect(mergedMl).not.toContain("old-arg-1")
     expect(mergedMl).not.toContain("old-arg-2")
     expect(mergedMl).not.toContain('type = "stdio"')

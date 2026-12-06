@@ -1,12 +1,16 @@
+import { existsSync } from "node:fs"
 import path from "node:path"
 import {
   ValidationError,
-  evaluateStalenessVerdict,
   formatFreshnessPillHuman,
   formatReceiptBadgeHuman,
   sanitizeHumanText,
 } from "../../core/index.ts"
-import { inspectRepositoryGitIdentity, runStageADeterministicScan } from "../../git-intel/index.ts"
+import {
+  computeDirtyTreeDigest,
+  inspectRepositoryGitIdentity,
+  runStageADeterministicScan,
+} from "../../git-intel/index.ts"
 import {
   checkpointAndClose,
   openControlPlaneStore,
@@ -14,6 +18,7 @@ import {
 } from "../../store/index.ts"
 import {
   closeReadOnlyControlPlane,
+  evaluateProjectRunsStaleness,
   openReadOnlyControlPlane,
   queryGraphInspect,
   queryImpactData,
@@ -129,15 +134,37 @@ export async function runOrientCommand(args: ParsedCliArgs, homeDirInput?: strin
   const bootstrapped = ensureRepoBootstrappedIfCold(identity.canonicalRoot, identity.projectId, homeDir)
 
   const dbPath = path.join(homeDir, "control-plane.sqlite")
-  const data = queryOrientData(dbPath, {
-    projectId: identity.projectId,
-    canonicalRoot: identity.canonicalRoot,
-    runId: args.runId,
-    paths: args.paths,
-  })
+  const roDb = openReadOnlyControlPlane(dbPath)
+  let data: ReturnType<typeof queryOrientData>
+  let stalenessMap = new Map<string, ReturnType<typeof evaluateProjectRunsStaleness> extends Map<string, infer V> ? V : never>()
+  let liveHead = identity.headSha
+  let deduplicatedRuns: ReturnType<typeof queryOrientData>["recentRuns"] = []
+  try {
+    data = queryOrientData(roDb, {
+      projectId: identity.projectId,
+      canonicalRoot: identity.canonicalRoot,
+      runId: args.runId,
+      paths: args.paths,
+    })
+    const linkedForeignIds = new Set(data.foreignRunLinks.map((fl) => fl.foreign_run_id))
+    deduplicatedRuns = data.recentRuns.filter((r) => !linkedForeignIds.has(r.run_id))
+    if (roDb) {
+      stalenessMap = evaluateProjectRunsStaleness(roDb, {
+        projectId: identity.projectId,
+        currentHeadSha: liveHead,
+        runs: deduplicatedRuns.slice(0, 5),
+        epochs: data.recentEpochs,
+        deltas: data.deltas,
+      })
+    }
+  } finally {
+    closeReadOnlyControlPlane(roDb)
+  }
 
-  const liveHead = identity.headSha
-  const distinctHarnesses = [...new Set(data.recentRuns.map((r) => r.harness))]
+  const activeRuns = deduplicatedRuns.filter(
+    (r) => r.status === "running" || r.status === "waiting_human" || r.status === "compacting",
+  )
+  const distinctHarnesses = [...new Set(activeRuns.map((r) => r.harness))]
   const siblingOverlapAlert =
     distinctHarnesses.length > 1
       ? `Multiple active harnesses observed: ${distinctHarnesses.join(", ")}`
@@ -155,22 +182,15 @@ export async function runOrientCommand(args: ParsedCliArgs, homeDirInput?: strin
     harness: cb.attributed_harness,
     summary: sanitizeHumanText(cb.summary).slice(0, 80),
   }))
-  const recentRuns = data.recentRuns.slice(0, 5).map((r) => {
-    const epoch = data.recentEpochs.find((e) => e.run_id === r.run_id)
-    const touched = epoch ? safeParseArray(epoch.touched_paths_json) : []
-    const staleness = evaluateStalenessVerdict({
-      anchorHeadSha: r.last_head_sha,
-      currentHeadSha: liveHead,
-      touchedPaths: touched,
-      externallyChangedPaths: data.deltas.map((d) => d.rel_path),
-      superseded: r.status === "stale_snapshot",
-    })
+  const recentRuns = deduplicatedRuns.slice(0, 5).map((r) => {
+    const staleness = stalenessMap.get(r.run_id)
+    const verdict = staleness?.verdict ?? "VALID"
     return {
       run_id: r.run_id,
       harness: r.harness,
       status: r.status,
-      verdict: staleness.verdict,
-      freshness: formatFreshnessPillHuman(staleness.verdict),
+      verdict,
+      freshness: formatFreshnessPillHuman(verdict),
     }
   })
   const activePatterns = data.activePatterns.slice(0, 4).map((p) => ({
@@ -183,6 +203,32 @@ export async function runOrientCommand(args: ParsedCliArgs, homeDirInput?: strin
     summary: sanitizeHumanText(d.summary).slice(0, 90),
   }))
   const latestReceipt = data.recentReceipts[0] ?? null
+  let effectiveReceipt = latestReceipt
+  if (
+    latestReceipt &&
+    latestReceipt.is_stale === 0 &&
+    latestReceipt.exit_code === 0 &&
+    latestReceipt.outcome === "pass"
+  ) {
+    let drifted = Boolean(liveHead && latestReceipt.git_head_sha !== liveHead)
+    if (!drifted && existsSync(identity.canonicalRoot)) {
+      try {
+        const liveDigest = await computeDirtyTreeDigest(identity.canonicalRoot, { includeUntracked: true })
+        if (liveDigest.headSha) liveHead = liveDigest.headSha
+        if (
+          (liveDigest.headSha && latestReceipt.git_head_sha !== liveDigest.headSha) ||
+          liveDigest.dirtyTreeDigest !== latestReceipt.dirty_tree_digest
+        ) {
+          drifted = true
+        }
+      } catch {
+        // intentional: unreadable repo checkout falls back to stored receipt state
+      }
+    }
+    if (drifted) {
+      effectiveReceipt = { ...latestReceipt, is_stale: 1 }
+    }
+  }
   const worktreeSummary = data.worktrees.slice(0, 3).map((wt) => ({
     branch: wt.branch,
     material_dirty: wt.material_dirty_count,
@@ -196,7 +242,7 @@ export async function runOrientCommand(args: ParsedCliArgs, homeDirInput?: strin
     repo: identity.name,
     branch: identity.defaultBranch,
     head_sha: liveHead ? liveHead.slice(0, 12) : null,
-    receipt: formatReceiptBadgeHuman(latestReceipt),
+    receipt: formatReceiptBadgeHuman(effectiveReceipt),
     ...(siblingOverlapAlert ? { sibling_overlap_alert: siblingOverlapAlert } : {}),
     worktrees: worktreeSummary,
     active_work_units: activeWorkUnits,
@@ -228,7 +274,7 @@ export async function runOrientCommand(args: ParsedCliArgs, homeDirInput?: strin
 
   const lines = [
     `Orient: ${identity.name} (${identity.projectId}) | branch=${identity.defaultBranch} | HEAD=${liveHead?.slice(0, 12) ?? "unborn"} | bootstrapped=${bootstrapped}`,
-    `Verification: ${formatReceiptBadgeHuman(latestReceipt)} | Modules: ${data.modules.length} | Docs: ${data.docs.length} | Deltas: ${data.deltas.length}`,
+    `Verification: ${formatReceiptBadgeHuman(effectiveReceipt)} | Modules: ${data.modules.length} | Docs: ${data.docs.length} | Deltas: ${data.deltas.length}`,
     ...(siblingOverlapAlert ? [`Alert: ${siblingOverlapAlert}`] : []),
     ...activeWorkUnits.map((wu) => `WU [${wu.status}] ${wu.id}: ${wu.title}`),
     ...recentCommits.map((c) => `Commit ${c.sha} [${c.sector}/${c.harness}]: ${c.summary}`),
@@ -383,7 +429,7 @@ export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: strin
       `Impact (${res.project_id ?? identity.projectId}): targets=${(res.target_paths ?? targetPaths).join(", ")}`,
       ...(res.affected_modules ?? []).map((m) => `Module ${m.name} (${m.root_path}) tests=${m.test_commands.join("; ") || "none"}`),
       ...(res.cochange_neighbors ?? []).map((c) => `Co-change: ${c.source} <-> ${c.neighbor} (${c.co_commits} commits, p=${c.probability})`),
-      ...(res.receipts ?? []).map((r) => `Receipt ${r.receipt_id}: ${r.command} [${r.is_stale === 1 ? "STALE" : r.outcome}]`),
+      ...(res.receipts ?? []).map((r) => `Receipt ${r.receipt_id}: ${r.command} [${r.is_stale === 1 ? "Outdated" : r.outcome}]`),
       ...(res.matching_patterns ?? []).map((p) => `Pattern ${p.pattern_id} (${p.category}): ${p.fix_rule}`),
       ...(res.linked_docs ?? []).map((d) => `Doc ${d.rel_path} [${d.kind}/${d.freshness}]`),
     ]
@@ -410,12 +456,42 @@ export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: strin
     root_path: m.root_path,
     test_commands: safeParseArray(m.test_commands_json),
   }))
-  const receipts = impact.receipts.slice(0, 6).map((r) => ({
-    receipt_id: r.receipt_id,
-    command: r.command,
-    outcome: r.outcome,
-    is_stale: r.is_stale,
-  }))
+  const slicedReceipts = impact.receipts.slice(0, 6)
+  let liveHead = identity.headSha
+  let liveDirtyDigest: string | null = null
+  const needsLiveDigestCheck = slicedReceipts.some(
+    (r) =>
+      r.is_stale === 0 &&
+      r.exit_code === 0 &&
+      r.outcome === "pass" &&
+      (!liveHead || r.git_head_sha === liveHead),
+  )
+  if (needsLiveDigestCheck && existsSync(identity.canonicalRoot)) {
+    try {
+      const liveDigest = await computeDirtyTreeDigest(identity.canonicalRoot, { includeUntracked: true })
+      if (liveDigest.headSha) liveHead = liveDigest.headSha
+      liveDirtyDigest = liveDigest.dirtyTreeDigest
+    } catch {
+      // intentional: unreadable repo checkout falls back to stored receipt state
+    }
+  }
+  const receipts = slicedReceipts.map((r) => {
+    let effectiveStale: 0 | 1 = r.is_stale
+    if (effectiveStale === 0 && r.exit_code === 0 && r.outcome === "pass") {
+      if (
+        (liveHead && r.git_head_sha !== liveHead) ||
+        (liveDirtyDigest !== null && r.dirty_tree_digest !== liveDirtyDigest)
+      ) {
+        effectiveStale = 1
+      }
+    }
+    return {
+      receipt_id: r.receipt_id,
+      command: r.command,
+      outcome: r.outcome,
+      is_stale: effectiveStale,
+    }
+  })
   const matchingPatterns = impact.matchingPatterns.slice(0, 6).map((p) => ({
     pattern_id: p.pattern_id,
     category: p.category,
@@ -456,7 +532,7 @@ export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: strin
     `Impact (${identity.projectId}): targets=${impact.targetPaths.join(", ")}`,
     ...affectedModules.map((m) => `Module ${m.name} (${m.root_path}) tests=${m.test_commands.join("; ") || "none"}`),
     ...cochangeNeighbors.map((c) => `Co-change: ${c.source} <-> ${c.neighbor} (${c.co_commits} commits, p=${c.probability})`),
-    ...receipts.map((r) => `Receipt ${r.receipt_id}: ${r.command} [${r.is_stale === 1 ? "STALE" : r.outcome}]`),
+    ...receipts.map((r) => `Receipt ${r.receipt_id}: ${r.command} [${r.is_stale === 1 ? "Outdated" : r.outcome}]`),
     ...matchingPatterns.map((p) => `Pattern ${p.pattern_id} (${p.category}): ${p.fix_rule}`),
     ...linkedDocs.map((d) => `Doc ${d.rel_path} [${d.kind}/${d.freshness}]`),
   ]

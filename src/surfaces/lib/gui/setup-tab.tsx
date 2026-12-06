@@ -111,9 +111,17 @@ export function SetupTab(props: SetupTabProps) {
       const rawId = readStr(entry, "id") || readStr(entry, "harness_id") || "unknown"
       const rawName = readStr(entry, "name") || rawId
       const rawIntegrity =
-        readStr(entry, "integrity") || readStr(entry, "integrity_verdict") || "unpinned-upstream"
-      const quarantined = readBool(entry, "quarantined") || Boolean(readStr(entry, "quarantine_reason"))
-      const reason = readStr(entry, "quarantine_reason")
+        readStr(entry, "integrityVerdict") ||
+        readStr(entry, "integrity_verdict") ||
+        readStr(entry, "integrity") ||
+        "unpinned-upstream"
+      const quarantineObj = isRecord(entry.quarantine) ? entry.quarantine : null
+      const reason =
+        (quarantineObj ? readStr(quarantineObj, "reason") : "") ||
+        readStr(entry, "quarantine_reason") ||
+        readStr(entry, "quarantineReason")
+      const quarantined =
+        readBool(entry, "isQuarantined") || readBool(entry, "quarantined") || Boolean(reason)
       return {
         id: sanitizeHumanText(rawId, "unknown"),
         name: sanitizeHumanText(rawName, rawId),
@@ -155,7 +163,7 @@ export function SetupTab(props: SetupTabProps) {
     const server = props.server
     const directory = targetDirectory().trim()
     if (!server || !directory) {
-      setActionError("No connected OpenCode server or workspace directory available.")
+      setActionError("No connected OpenCode server or repository directory available.")
       return
     }
     setStageBBusy(true)

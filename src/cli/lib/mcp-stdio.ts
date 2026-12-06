@@ -1,3 +1,6 @@
+import { realpathSync, statSync } from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import {
   discoverDaemon,
   ensureDaemonRunning,
@@ -7,24 +10,119 @@ import { resolveHivemindHome } from "../../store/index.ts"
 import type { ParsedCliArgs } from "./parse.ts"
 import type { CliCommandOutcome } from "./render.ts"
 
+export interface LaunchdLauncherInfo {
+  readonly bunBin: string
+  readonly cliEntry: string
+  readonly pathEnv: string
+}
+
 export interface McpStdioEntryConfig {
   readonly command: string
   readonly args: readonly string[]
+  readonly env?: Readonly<Record<string, string>>
   readonly tools?: Readonly<Record<string, { readonly eager?: boolean }>>
+}
+
+const BUN_BINARY_BASENAME_RE = /^bun(?:\.exe)?$/i
+
+function safeRealpathOrSame(target: string): string {
+  try {
+    return realpathSync(target)
+  } catch {
+    // intentional: missing or unresolvable symlink keeps logical absolute path
+    return target
+  }
+}
+
+function isRegularFile(target: string): boolean {
+  try {
+    return statSync(target).isFile()
+  } catch {
+    // intentional: missing or inaccessible candidate path is treated as absent
+    return false
+  }
+}
+
+export function isBunBinaryPath(candidate: string): boolean {
+  const trimmed = candidate.trim()
+  if (!trimmed || !isRegularFile(trimmed)) return false
+  if (!BUN_BINARY_BASENAME_RE.test(path.basename(trimmed))) return false
+  const resolved = safeRealpathOrSame(trimmed)
+  return BUN_BINARY_BASENAME_RE.test(path.basename(resolved))
+}
+
+export function resolveLaunchdBunCommand(userHome: string): string {
+  const homeBun = path.join(userHome, ".bun", "bin", "bun")
+  const whichBun = typeof Bun.which === "function" ? Bun.which("bun") : null
+  const trustedCandidates = [homeBun, "/opt/homebrew/bin/bun", "/usr/local/bin/bun"]
+  const rawBun =
+    (typeof process.versions.bun === "string" && isBunBinaryPath(process.execPath) ? process.execPath : null) ??
+    trustedCandidates.find((candidate) => isRegularFile(candidate)) ??
+    (whichBun && isRegularFile(whichBun) ? whichBun : null) ??
+    homeBun
+  return safeRealpathOrSame(rawBun)
+}
+
+export function resolveLaunchdLauncher(homeDirOverride?: string): LaunchdLauncherInfo {
+  const userHome = homeDirOverride?.trim() || process.env.HOME?.trim() || os.homedir()
+  const bunBin = resolveLaunchdBunCommand(userHome)
+
+  const cliSourceCandidate = path.resolve(import.meta.dir, "../index.ts")
+  const whichHivemind = typeof Bun.which === "function" ? Bun.which("hivemind") : null
+  const rawCli = isRegularFile(cliSourceCandidate)
+    ? cliSourceCandidate
+    : (whichHivemind && isRegularFile(whichHivemind) ? whichHivemind : cliSourceCandidate)
+  const cliEntry = safeRealpathOrSame(rawCli)
+
+  const pathParts: string[] = []
+  const seen = new Set<string>()
+  const addDir = (dir: string) => {
+    const clean = dir.trim()
+    if (!clean || seen.has(clean)) return
+    seen.add(clean)
+    pathParts.push(clean)
+  }
+  addDir(path.dirname(bunBin))
+  addDir(path.join(userHome, ".bun", "bin"))
+  addDir("/opt/homebrew/bin")
+  addDir("/usr/local/bin")
+  addDir("/usr/bin")
+  addDir("/bin")
+  addDir("/usr/sbin")
+  addDir("/sbin")
+
+  return {
+    bunBin,
+    cliEntry,
+    pathEnv: pathParts.join(path.delimiter),
+  }
 }
 
 export function buildMcpStdioServerConfig(options: {
   readonly command?: string
   readonly hivemindHome?: string
+  readonly homeDir?: string
   readonly eagerOrient?: boolean
+  readonly includeEnv?: boolean
 } = {}): McpStdioEntryConfig {
-  const args = options.hivemindHome
+  const tailArgs = options.hivemindHome
     ? ["mcp-stdio", "--hivemind-home", options.hivemindHome]
     : ["mcp-stdio"]
+
   // Omit "type" on stdio entries for claude-agent-acp compatibility
+  if (options.command?.trim()) {
+    return {
+      command: options.command.trim(),
+      args: tailArgs,
+      ...(options.eagerOrient ? { tools: { hivemind_orient: { eager: true } } } : {}),
+    }
+  }
+
+  const launcher = resolveLaunchdLauncher(options.homeDir)
   return {
-    command: options.command?.trim() || "hivemind",
-    args,
+    command: launcher.bunBin,
+    args: ["run", launcher.cliEntry, ...tailArgs],
+    ...(options.includeEnv !== false ? { env: { PATH: launcher.pathEnv } } : {}),
     ...(options.eagerOrient ? { tools: { hivemind_orient: { eager: true } } } : {}),
   }
 }

@@ -4,10 +4,10 @@ import { StoreLockError, ValidationError } from "../../core/index.ts"
 import {
   discoverDaemon,
   ensureDaemonRunning,
-  fetchDaemonApi,
   type DaemonConnectionInfo,
 } from "../../daemon/client.ts"
 import {
+  isHivemindDaemonProcess,
   isPidAlive,
   probeDaemonHealth,
   readDaemonDescriptor,
@@ -16,8 +16,6 @@ import {
 import { resolveHivemindHome } from "../../store/index.ts"
 import type { ParsedCliArgs } from "./parse.ts"
 import type { CliCommandOutcome } from "./render.ts"
-
-const VALID_HOOK_HARNESSES = new Set(["claude", "cursor", "codex"])
 
 export interface QuiesceDaemonResult {
   readonly wasRunning: boolean
@@ -45,6 +43,29 @@ function unlinkSafe(filePath: string): void {
   }
 }
 
+function unlinkStaleDaemonFilesIfOwned(homeDir: string, expectedPid: number): void {
+  const lockPath = path.join(homeDir, "daemon.lock")
+  const descPath = path.join(homeDir, "daemon.json")
+
+  const currentLockPid = readLockPid(lockPath)
+  const currentDesc = readDaemonDescriptor(homeDir)
+
+  // Never unlink daemon.lock or daemon.json if another starter freshly claimed them with a different PID.
+  if (currentLockPid !== null && currentLockPid !== expectedPid) {
+    return
+  }
+  if (currentDesc && currentDesc.pid !== expectedPid) {
+    return
+  }
+
+  if (currentDesc && currentDesc.pid === expectedPid) {
+    unlinkSafe(descPath)
+  }
+  if (currentLockPid === expectedPid) {
+    unlinkSafe(lockPath)
+  }
+}
+
 export async function quiesceLiveDaemon(
   homeDirInput?: string,
   timeoutMs = 5000,
@@ -53,7 +74,7 @@ export async function quiesceLiveDaemon(
   const lockPath = path.join(homeDir, "daemon.lock")
   const descPath = path.join(homeDir, "daemon.json")
 
-  const live = await discoverDaemon({ homeDir, timeoutMs: 120 })
+  const live = await discoverDaemon({ homeDir, timeoutMs: 1000 })
   const descriptor = readDaemonDescriptor(homeDir)
   const lockPid = readLockPid(lockPath)
   const pid = live?.pid ?? descriptor?.pid ?? lockPid
@@ -63,8 +84,7 @@ export async function quiesceLiveDaemon(
   }
 
   if (!isPidAlive(pid)) {
-    unlinkSafe(descPath)
-    unlinkSafe(lockPath)
+    unlinkStaleDaemonFilesIfOwned(homeDir, pid)
     return { wasRunning: false }
   }
 
@@ -72,12 +92,17 @@ export async function quiesceLiveDaemon(
     throw new StoreLockError("Cannot quiesce daemon running in current process", lockPath)
   }
 
+  // Never signal an unverified / OS-recycled PID when /health probe failed
+  if (!live && !isHivemindDaemonProcess(pid)) {
+    unlinkStaleDaemonFilesIfOwned(homeDir, pid)
+    return { wasRunning: false }
+  }
+
   try {
     process.kill(pid, "SIGTERM")
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ESRCH") {
-      unlinkSafe(descPath)
-      unlinkSafe(lockPath)
+      unlinkStaleDaemonFilesIfOwned(homeDir, pid)
       return { wasRunning: false }
     }
     throw err
@@ -88,17 +113,15 @@ export async function quiesceLiveDaemon(
     const alive = isPidAlive(pid)
     if (!alive && !existsSync(lockPath) && !existsSync(descPath)) {
       return {
-        wasRunning: Boolean(live),
+        wasRunning: true,
         stoppedPid: pid,
         port: live?.port ?? descriptor?.port,
       }
     }
     if (!alive) {
-      // Child exited; clean up any leftover lock/descriptor if needed
-      unlinkSafe(descPath)
-      unlinkSafe(lockPath)
+      unlinkStaleDaemonFilesIfOwned(homeDir, pid)
       return {
-        wasRunning: Boolean(live),
+        wasRunning: true,
         stoppedPid: pid,
         port: live?.port ?? descriptor?.port,
       }
@@ -114,7 +137,7 @@ export async function startDaemonDetached(
   options: { readonly port?: number; readonly host?: string; readonly timeoutMs?: number } = {},
 ): Promise<{ readonly action: "already_running" | "started"; readonly info: DaemonConnectionInfo }> {
   const homeDir = resolveHivemindHome(homeDirInput)
-  const existing = await discoverDaemon({ homeDir, timeoutMs: 120 })
+  const existing = await discoverDaemon({ homeDir, timeoutMs: 1000 })
   if (existing) {
     return { action: "already_running", info: existing }
   }
@@ -166,7 +189,7 @@ export async function runDaemonCommand(
 
   if (action === "status") {
     const descriptor = readDaemonDescriptor(homeDir)
-    const health = descriptor && isPidAlive(descriptor.pid) ? await probeDaemonHealth(descriptor, 120) : null
+    const health = descriptor && isPidAlive(descriptor.pid) ? await probeDaemonHealth(descriptor, 1000) : null
     const running = Boolean(health && descriptor)
     const out = {
       ok: true,
@@ -199,7 +222,7 @@ export async function runDaemonCommand(
         homeDir,
         host: args.host,
         port: args.port,
-        installSignalHandlers: true,
+        installSignalHandlers: false,
       })
       if (args.json) {
         process.stdout.write(
@@ -207,10 +230,15 @@ export async function runDaemonCommand(
         )
       }
       await new Promise<void>((resolve) => {
-        const done = () => resolve()
+        const done = () => {
+          process.off("SIGTERM", done)
+          process.off("SIGINT", done)
+          resolve()
+        }
         process.once("SIGTERM", done)
         process.once("SIGINT", done)
       })
+      await handle.stop()
       return { exitCode: 0, stdout: "", stderr: "" }
     }
 
@@ -235,7 +263,6 @@ export async function runDaemonCommand(
     }
   }
 
-  // action === "stop"
   const quiesced = await quiesceLiveDaemon(homeDir)
   const out = {
     ok: true,
@@ -252,62 +279,6 @@ export async function runDaemonCommand(
     stdout: quiesced.stoppedPid
       ? `Stopped Hivemind daemon (pid=${quiesced.stoppedPid})\n`
       : `Hivemind daemon was not running (home=${homeDir})\n`,
-    stderr: "",
-  }
-}
-
-export async function runHookCommand(
-  args: ParsedCliArgs,
-  stdinText: string | undefined,
-  homeDirInput?: string,
-): Promise<CliCommandOutcome> {
-  const harness = args.positionals[0]?.trim().toLowerCase() ?? ""
-  if (!VALID_HOOK_HARNESSES.has(harness)) {
-    throw new ValidationError(
-      `hook requires harness <claude|cursor|codex> (got "${harness}")`,
-      "harness",
-    )
-  }
-
-  const rawText = stdinText !== undefined ? stdinText : await new Response(Bun.stdin.stream()).text()
-  if (!rawText.trim()) {
-    throw new ValidationError(`hook ${harness} requires JSON payload on stdin`, "stdin")
-  }
-
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(rawText)
-  } catch (err) {
-    throw new ValidationError(
-      `Invalid ${harness} hook JSON: ${err instanceof Error ? err.message : String(err)}`,
-      "stdin",
-    )
-  }
-  if (!parsed || typeof parsed !== "object") {
-    throw new ValidationError(`hook ${harness} payload must be a JSON object or event array`, "stdin")
-  }
-
-  const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
-  await startDaemonDetached(homeDir)
-  const repoParam = args.repo && args.repo !== "." ? `?repo=${encodeURIComponent(path.resolve(args.repo))}` : ""
-  const res = await fetchDaemonApi<{
-    ok: boolean
-    harness: string
-    project_id: string | null
-    runs_updated: number
-    deltas_updated: number
-  }>(`/hooks/${harness}${repoParam}`, {
-    homeDir,
-    method: "POST",
-    body: parsed,
-  })
-
-  if (args.json) {
-    return { exitCode: 0, stdout: `${JSON.stringify(res)}\n`, stderr: "" }
-  }
-  return {
-    exitCode: 0,
-    stdout: `Hook ${harness}: project=${res.project_id ?? "unmatched"}, runs_updated=${res.runs_updated}, deltas_updated=${res.deltas_updated}\n`,
     stderr: "",
   }
 }

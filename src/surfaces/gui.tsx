@@ -199,7 +199,7 @@ function ControlCenterPanelBody(props: {
 
   const branchHeadLabel = createMemo(() => {
     const proj = hubState.latest?.project
-    if (!proj || !isRecord(proj)) return sanitizeHumanText(props.panelProps.session.directory, "workspace")
+    if (!proj || !isRecord(proj)) return sanitizeHumanText(props.panelProps.session.directory, "repository")
     const branch = readStr(proj, "default_branch") || "HEAD"
     const sha = readStr(proj, "last_head_sha").slice(0, 7)
     return sha ? `${sanitizeHumanText(branch)}@${sha}` : sanitizeHumanText(branch)
@@ -548,7 +548,17 @@ export default Plugin.define({
             <div class="hm-quick-actions">
               <Show when={desktopAvailable && (!st() || st()?.status === "stopped" || st()?.status === "error")}>
                 <span data-testid="window-bottom-start-daemon">
-                  <ctx.ui.Button variant="contrast" size="small" onClick={() => { if (ipc) void ipc.startDaemon() }}>
+                  <ctx.ui.Button
+                    variant="contrast"
+                    size="small"
+                    onClick={() => {
+                      if (!ipc) return
+                      void ipc.startDaemon().then(
+                        () => bumpRefresh(),
+                        () => bumpRefresh(),
+                      )
+                    }}
+                  >
                     Start Daemon
                   </ctx.ui.Button>
                 </span>

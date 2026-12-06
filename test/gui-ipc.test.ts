@@ -2,76 +2,38 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { pathToFileURL } from "node:url"
-import type { Cleanup, Ipc, IpcProvider, IpcSpec, MainContext } from "@opencode/plugin/gui/main"
+import type { Cleanup, IpcProvider, IpcSpec, MainContext } from "@opencode/plugin/gui/main"
 import { Schema } from "effect"
 import ts from "typescript"
+import {
+  DaemonIpc,
+  createDaemonMainBridge,
+  type DaemonBridgeState,
+  type DaemonMainBridgeDeps,
+  type HubUpdatedEvent,
+} from "../src/surfaces/gui-bridge.ts"
 import { checkBoundaries, countLoc, extractModuleReferences } from "./boundaries.test.ts"
 
-interface TestDaemonBridgeState {
-  readonly status: "running" | "stopped" | "reconnecting" | "error"
-  readonly repoCount: number
-  readonly runningCount: number
-  readonly attentionCount: number
-  readonly daemonPort: number | null
-  readonly lastError: string | null
-  readonly updatedAt: number
-}
-
-interface TestHubUpdatedEvent {
-  readonly projectId?: string | null
-  readonly kind: string
-  readonly ts: number
-}
-
-interface TestBridgeDeps {
-  readonly fs?: {
-    existsSync(targetPath: string): boolean
-    readFileSync(targetPath: string, encoding: "utf8"): string
-  }
-  readonly os?: { homedir(): string }
-  readonly childProcess?: {
-    spawn(
-      command: string,
-      args: readonly string[],
-      options: { detached?: boolean; stdio?: "ignore"; env?: Record<string, string | undefined> },
-    ): { unref(): void; on?(event: "error", listener: (error: Error) => void): void }
-  }
-  readonly versions?: Readonly<Record<string, string | undefined>>
-  readonly execPath?: string
-  readonly cwd?: string
-}
-
-interface TestBridgeOptions {
-  readonly homeDir?: string
-  readonly startTimeoutMs?: number
-  readonly reconnectDelayMs?: number
-  readonly maxReconnectDelayMs?: number
-  readonly deps?: TestBridgeDeps
-}
-
-interface TestDaemonIpc extends Ipc<IpcSpec> {
-  readonly spec: IpcSpec & {
-    readonly state: Schema.Codec<unknown, unknown>
-    readonly events: { readonly hubUpdated: Schema.Codec<unknown, unknown> }
-    readonly methods: {
-      readonly getSetupReadiness: { readonly input: Schema.Codec<unknown, unknown> }
-    }
-  }
-}
-
 interface TestBridgeImpl {
-  state(window: number): TestDaemonBridgeState
+  state(window: number): DaemonBridgeState
   getHub(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{
     ok: boolean
     daemonStatus: string
     projects: Array<Record<string, unknown>>
     project?: { project_id?: string } | null
   }>
-  queryGraph(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; nodes: unknown[]; tableCounts: { totalRows: number } }>
+  queryGraph(
+    input: unknown,
+    caller: { window: number; signal: AbortSignal },
+  ): Promise<{
+    ok: boolean
+    nodes: unknown[]
+    ftsHits: Array<{ entityId: string; rank: number }>
+    tableCounts: { totalRows: number }
+  }>
   runStageAInit(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; project_id?: string }>
   evaluateAutoSplit(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; verdict: string; activeSignals: string[] }>
-  startDaemon(input: undefined, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; status: string; port: number | null; pid: number | null }>
+  startDaemon(input: undefined, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; status: string; port: number | null; pid: number | null; error?: string | null }>
   getSetupReadiness(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; daemonStatus: string; projects_count: number; project?: { project_id?: string } | null; harnesses: Array<{ wired: boolean }> }>
   runImpactedTests(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; actionKind: string; receipt?: { receipt_id?: string } | null }>
   stageHandoffPacket(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; successor_run_id?: string | null }>
@@ -79,20 +41,6 @@ interface TestBridgeImpl {
 }
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..")
-const guiLibDir = path.join(REPO_ROOT, "src", "surfaces", "lib", "gui")
-const { DaemonIpc } = (await import(pathToFileURL(path.join(guiLibDir, "ipc-contract.ts")).href)) as {
-  DaemonIpc: TestDaemonIpc
-}
-const { createDaemonMainBridge } = (await import(pathToFileURL(path.join(guiLibDir, "main-bridge.ts")).href)) as {
-  createDaemonMainBridge: (
-    ctx: MainContext,
-    options?: TestBridgeOptions,
-  ) => {
-    provider: IpcProvider<IpcSpec>
-    getState(): TestDaemonBridgeState
-    dispose(): void
-  }
-}
 const tempHomes: string[] = []
 const activeServers: Array<{ stop(closeActiveConnections?: boolean): void }> = []
 
@@ -123,16 +71,16 @@ function writeDaemonFiles(homeDir: string, port: number, token: string, pid = pr
 interface FakeMainHarness {
   readonly ctx: MainContext
   readonly cleanups: Array<Cleanup>
-  readonly events: TestHubUpdatedEvent[]
-  readonly stateChanges: TestDaemonBridgeState[]
+  readonly events: HubUpdatedEvent[]
+  readonly stateChanges: DaemonBridgeState[]
   getImpl(): TestBridgeImpl
   isDisposed(): boolean
 }
 
 function createFakeMainContext(): FakeMainHarness {
   const cleanups: Array<Cleanup> = []
-  const events: TestHubUpdatedEvent[] = []
-  const stateChanges: TestDaemonBridgeState[] = []
+  const events: HubUpdatedEvent[] = []
+  const stateChanges: DaemonBridgeState[] = []
   let capturedImpl: TestBridgeImpl | null = null
   let disposed = false
 
@@ -152,7 +100,7 @@ function createFakeMainContext(): FakeMainHarness {
         },
         emit(name: string, data: unknown) {
           if (!disposed && name === "hubUpdated") {
-            events.push(data as TestHubUpdatedEvent)
+            events.push(data as HubUpdatedEvent)
           }
         },
         dispose() {
@@ -223,7 +171,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       daemonPort: 41234,
       lastError: null,
       updatedAt: 1700000000000,
-    }) as TestDaemonBridgeState
+    }) as DaemonBridgeState
     expect(decodedState.status).toBe("running")
     expect(decodedState.daemonPort).toBe(41234)
     expect(() =>
@@ -243,7 +191,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       projectId: "prj_demo_12345678",
       kind: "receipt",
       ts: 1700000000001,
-    }) as TestHubUpdatedEvent
+    }) as HubUpdatedEvent
     expect(decodedEvent.kind).toBe("receipt")
 
     // Verify getHub and getSetupReadiness accept optional/string/object/undefined inputs
@@ -255,26 +203,28 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     expect(Schema.decodeUnknownSync(refCodec)({})).toEqual({})
   })
 
-  test("ipc-contract.ts and main-bridge.ts enforce zero effect/* subpaths, zero top-level node:*, zero dynamic import(), zero any/casts", () => {
+  test("ipc-contract.ts, launcher.ts, main-bridge.ts, and gui-bridge.ts enforce zero effect/* subpaths, zero top-level node:*, zero dynamic import(), zero any/casts", () => {
     const contractRel = "src/surfaces/lib/gui/ipc-contract.ts"
+    const launcherRel = "src/surfaces/lib/gui/launcher.ts"
+    const mappersRel = "src/surfaces/lib/gui/response-mappers.ts"
     const bridgeRel = "src/surfaces/lib/gui/main-bridge.ts"
-    const contractSrc = readFileSync(path.join(REPO_ROOT, contractRel), "utf8")
-    const bridgeSrc = readFileSync(path.join(REPO_ROOT, bridgeRel), "utf8")
+    const entryRel = "src/surfaces/gui-bridge.ts"
+    const filesToCheck = [contractRel, launcherRel, mappersRel, bridgeRel, entryRel].map((relPath) => ({
+      relPath,
+      content: readFileSync(path.join(REPO_ROOT, relPath), "utf8"),
+    }))
 
-    expect(countLoc(contractSrc)).toBeLessThan(1000)
-    expect(countLoc(bridgeSrc)).toBeLessThan(1000)
+    expect(countLoc(filesToCheck.find((f) => f.relPath === bridgeRel)!.content)).toBeLessThan(800)
 
-    for (const [relPath, content] of [
-      [contractRel, contractSrc],
-      [bridgeRel, bridgeSrc],
-    ] as const) {
+    for (const { relPath, content } of filesToCheck) {
+      expect(countLoc(content)).toBeLessThan(1000)
       const refs = extractModuleReferences(relPath, content)
       expect(refs.some((r) => r.specifier.startsWith("effect/"))).toBe(false)
       expect(refs.some((r) => r.kind === "dynamic-import")).toBe(false)
       expect(refs.some((r) => r.kind === "import" && r.specifier.startsWith("node:"))).toBe(false)
       expect(refs.some((r) => r.specifier === "bun:sqlite" || r.specifier.startsWith("@opentui/"))).toBe(false)
 
-      // Also check AST for zero TypeScript `any` keywords or `as` type assertions
+      // Zero TypeScript `any` keywords or `as` type assertions
       const sf = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
       let hasAny = false
       let hasAsCast = false
@@ -288,20 +238,29 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       expect(hasAsCast).toBe(false)
     }
 
-    // Verify all require("node:*") calls in main-bridge.ts occur strictly inside function bodies
-    const bridgeRefs = extractModuleReferences(bridgeRel, bridgeSrc)
-    const nodeRequires = bridgeRefs.filter((r) => r.kind === "require" && r.specifier.startsWith("node:"))
-    expect(nodeRequires.length).toBe(4)
-    for (const reqRef of nodeRequires) {
-      expect(reqRef.line).toBeGreaterThan(200)
+    // Verify all require("node:*") calls in main-bridge.ts occur strictly inside function bodies (never top-level)
+    const bridgeSrc = filesToCheck.find((f) => f.relPath === bridgeRel)!.content
+    const bridgeSf = ts.createSourceFile(bridgeRel, bridgeSrc, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+    const lazyNodeSpecs: string[] = []
+    const walkRequires = (node: ts.Node, inFn: boolean) => {
+      const nextInFn = inFn || ts.isFunctionLike(node)
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "require" &&
+        node.arguments[0] &&
+        ts.isStringLiteralLike(node.arguments[0]) &&
+        node.arguments[0].text.startsWith("node:")
+      ) {
+        expect(inFn).toBe(true)
+        lazyNodeSpecs.push(node.arguments[0].text)
+      }
+      ts.forEachChild(node, (child) => walkRequires(child, nextInFn))
     }
+    walkRequires(bridgeSf, false)
+    expect(lazyNodeSpecs.sort()).toEqual(["node:child_process", "node:fs", "node:os", "node:path"])
 
-    expect(
-      checkBoundaries([
-        { relPath: contractRel, content: contractSrc },
-        { relPath: bridgeRel, content: bridgeSrc },
-      ]),
-    ).toEqual([])
+    expect(checkBoundaries(filesToCheck)).toEqual([])
   })
 
   test("SSE stream connects with Bearer auth, fans out hubUpdated events, and recovers from 401 + port rotation", async () => {
@@ -514,7 +473,17 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
             exists: true,
             nodes: [{ id: "wu_1", kind: "work_unit", projectId, title: "Demo", summary: "active", paths: ["src/a.ts"] }],
             edges: [],
-            ftsHits: [],
+            ftsHits: [
+              {
+                entityId: "wu_1",
+                entityKind: "work_unit",
+                projectId,
+                title: "Demo",
+                body: "active work unit",
+                paths: "src/a.ts",
+                score: -2.75,
+              },
+            ],
             tableCounts: { exists: true, totalRows: 1, tables: { work_unit: 1 } },
           })
         }
@@ -589,8 +558,19 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     activeServers.push(daemonServer)
     daemonPort = daemonServer.port!
 
-    const spawnCalls: Array<{ cmd: string; args: readonly string[]; detached?: boolean; homeEnv?: string; unrefCalled: boolean }> = []
-    const deps: TestBridgeDeps = {
+    const spawnCalls: Array<{ cmd: string; args: readonly string[]; detached?: boolean; homeEnv?: string; pathEnv?: string; unrefCalled: boolean }> = []
+    const customBin = path.join(homeDir, "bin", "hivemind")
+    const deps: DaemonMainBridgeDeps = {
+      env: { HIVEMIND_BIN: customBin, PATH: "/usr/bin:/bin" },
+      fs: {
+        existsSync(targetPath) {
+          if (targetPath === customBin) return true
+          return existsSync(targetPath)
+        },
+        readFileSync(targetPath, enc) {
+          return readFileSync(targetPath, enc)
+        },
+      },
       childProcess: {
         spawn(cmd, args, opts) {
           const rec = {
@@ -598,6 +578,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
             args,
             detached: opts.detached,
             homeEnv: opts.env?.HIVEMIND_HOME,
+            pathEnv: opts.env?.PATH,
             unrefCalled: false,
           }
           spawnCalls.push(rec)
@@ -645,18 +626,12 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       pid: process.pid,
     })
     expect(spawnCalls.length).toBe(1)
-    expect(spawnCalls[0]!.cmd).toBe(process.execPath)
-    expect(spawnCalls[0]!.args).toEqual([
-      "run",
-      path.resolve(REPO_ROOT, "src", "cli", "index.ts"),
-      "daemon",
-      "start",
-      "--home",
-      homeDir,
-    ])
+    expect(spawnCalls[0]!.cmd).toBe(customBin)
+    expect(spawnCalls[0]!.args).toEqual(["daemon", "start", "--home", homeDir])
     expect(spawnCalls[0]!.detached).toBe(true)
     expect(spawnCalls[0]!.unrefCalled).toBe(true)
     expect(spawnCalls[0]!.homeEnv).toBe(homeDir)
+    expect(spawnCalls[0]!.pathEnv).toContain("/opt/homebrew/bin")
 
     // 3. Remaining 8 methods online
     const hub = await impl.getHub({ projectId }, caller)
@@ -672,6 +647,8 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     const graph = await impl.queryGraph({ projectId, query: "Demo", depth: 2 }, caller)
     expect(graph.ok).toBe(true)
     expect(graph.nodes.length).toBe(1)
+    expect(graph.ftsHits.length).toBe(1)
+    expect(graph.ftsHits[0]?.rank).toBe(-2.75)
     expect(graph.tableCounts.totalRows).toBe(1)
 
     const init = await impl.runStageAInit({ repoPath: "/tmp/demo", portable: false }, caller)
@@ -715,12 +692,13 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     bridge.dispose()
   })
 
-  test("startDaemon never spawns Electron execPath when process.versions.bun is absent and falls back cleanly", async () => {
+  test("startDaemon eliminates CWD hijack, honors HIVEMIND_BIN & launchd minimal PATH with bun+realpath script execution, and fast-fails on exit 127", async () => {
     const electronExecPath = "/Applications/OpenCode.app/Contents/MacOS/OpenCode"
-    const devCliPath = path.resolve(REPO_ROOT, "src", "cli", "index.ts")
     const fakeUserHome = makeTempHome()
     const bunBinPath = path.join(fakeUserHome, ".bun", "bin", "bun")
     const hivemindBinPath = path.join(fakeUserHome, ".bun", "bin", "hivemind")
+    const realCliScript = "/opt/hivemind/src/cli/index.ts"
+    const envBinPath = "/custom/opt/hivemind-cli"
 
     const healthServer = Bun.serve({
       hostname: "127.0.0.1",
@@ -736,36 +714,49 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     const port = healthServer.port!
 
     const runScenario = async (opts: {
-      readonly hasDevCli: boolean
+      readonly envBin?: string
       readonly hasBunBin: boolean
       readonly hasHivemindBin: boolean
+      readonly hivemindRealPath?: string
+      readonly spawnCommand?: readonly string[]
     }) => {
       const homeDir = makeTempHome()
-      const calls: Array<{ cmd: string; args: readonly string[] }> = []
+      const calls: Array<{ cmd: string; args: readonly string[]; pathEnv: string | undefined }> = []
       const fake = createFakeMainContext()
       const bridge = createDaemonMainBridge(fake.ctx, {
         homeDir,
         startTimeoutMs: 1500,
+        ...(opts.spawnCommand ? { spawnCommand: opts.spawnCommand } : {}),
         deps: {
           versions: { electron: "35.0.0", node: "22.0.0" },
           execPath: electronExecPath,
-          cwd: REPO_ROOT,
+          env: {
+            PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+            ...(opts.envBin ? { HIVEMIND_BIN: opts.envBin } : {}),
+          },
           os: { homedir: () => fakeUserHome },
           fs: {
             existsSync(targetPath) {
-              if (targetPath === devCliPath) return opts.hasDevCli
+              if (opts.envBin && targetPath === opts.envBin) return true
               if (targetPath === bunBinPath) return opts.hasBunBin
               if (targetPath === hivemindBinPath) return opts.hasHivemindBin
-              return existsSync(targetPath)
+              if (targetPath.startsWith(homeDir)) return existsSync(targetPath)
+              return false
             },
             readFileSync(targetPath, enc) {
               return readFileSync(targetPath, enc)
             },
+            realpathSync(targetPath) {
+              if (opts.hivemindRealPath && (targetPath === hivemindBinPath || targetPath === opts.envBin)) {
+                return opts.hivemindRealPath
+              }
+              return targetPath
+            },
           },
           childProcess: {
-            spawn(cmd, args) {
-              calls.push({ cmd, args })
-              writeDaemonFiles(homeDir, port, "electron-fallback-token")
+            spawn(cmd, args, spawnOpts) {
+              calls.push({ cmd, args, pathEnv: spawnOpts.env?.PATH })
+              writeDaemonFiles(homeDir, port, "electron-launchd-token")
               return { unref() {} }
             },
           },
@@ -777,27 +768,250 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       expect(res.ok).toBe(true)
       expect(calls.length).toBe(1)
       expect(calls[0]!.cmd).not.toBe(electronExecPath)
+      // NEVER hijacks <cwd>/src/cli/index.ts
+      expect(calls[0]!.args).not.toContain(path.resolve(REPO_ROOT, "src", "cli", "index.ts"))
+      // Always merges augmented launchd-safe PATH
+      expect(calls[0]!.pathEnv).toContain(path.join(fakeUserHome, ".bun", "bin"))
+      expect(calls[0]!.pathEnv).toContain("/opt/homebrew/bin")
+      expect(calls[0]!.pathEnv).toContain("/usr/bin")
       return { homeDir, call: calls[0]! }
     }
 
-    // Case 1: devCli present + ~/.bun/bin/bun present
-    const c1 = await runScenario({ hasDevCli: true, hasBunBin: true, hasHivemindBin: false })
-    expect(c1.call.cmd).toBe(bunBinPath)
-    expect(c1.call.args).toEqual(["run", devCliPath, "daemon", "start", "--home", c1.homeDir])
+    // Precedence 1: Explicit options.spawnCommand overrides HIVEMIND_BIN and system bins
+    const c0 = await runScenario({
+      spawnCommand: ["/usr/local/bin/custom-runner", "start-now"],
+      envBin: envBinPath,
+      hasBunBin: true,
+      hasHivemindBin: true,
+    })
+    expect(c0.call.cmd).toBe("/usr/local/bin/custom-runner")
+    expect(c0.call.args).toEqual(["start-now"])
 
-    // Case 2: devCli present + ~/.bun/bin/bun absent -> "bun"
-    const c2 = await runScenario({ hasDevCli: true, hasBunBin: false, hasHivemindBin: false })
-    expect(c2.call.cmd).toBe("bun")
-    expect(c2.call.args).toEqual(["run", devCliPath, "daemon", "start", "--home", c2.homeDir])
+    // Precedence 2: HIVEMIND_BIN pointing to native binary
+    const c1 = await runScenario({
+      envBin: envBinPath,
+      hasBunBin: true,
+      hasHivemindBin: true,
+    })
+    expect(c1.call.cmd).toBe(envBinPath)
+    expect(c1.call.args).toEqual(["daemon", "start", "--home", c1.homeDir])
 
-    // Case 3: devCli absent + ~/.bun/bin/hivemind present
-    const c3 = await runScenario({ hasDevCli: false, hasBunBin: false, hasHivemindBin: true })
+    // Precedence 3 (launchd minimal PATH): ~/.bun/bin/hivemind symlink -> .ts script + ~/.bun/bin/bun present -> spawns bun directly!
+    const c2 = await runScenario({
+      hasBunBin: true,
+      hasHivemindBin: true,
+      hivemindRealPath: realCliScript,
+    })
+    expect(c2.call.cmd).toBe(bunBinPath)
+    expect(c2.call.args).toEqual(["run", realCliScript, "daemon", "start", "--home", c2.homeDir])
+
+    // Precedence 3b: ~/.bun/bin/hivemind present, no bun binary -> invokes hivemind directly with augmented PATH
+    const c3 = await runScenario({
+      hasBunBin: false,
+      hasHivemindBin: true,
+    })
     expect(c3.call.cmd).toBe(hivemindBinPath)
     expect(c3.call.args).toEqual(["daemon", "start", "--home", c3.homeDir])
 
-    // Case 4: devCli absent + ~/.bun/bin/hivemind absent -> "hivemind"
-    const c4 = await runScenario({ hasDevCli: false, hasBunBin: false, hasHivemindBin: false })
+    // Precedence 4: fallback to "hivemind" (never CWD!)
+    const c4 = await runScenario({
+      hasBunBin: false,
+      hasHivemindBin: false,
+    })
     expect(c4.call.cmd).toBe("hivemind")
     expect(c4.call.args).toEqual(["daemon", "start", "--home", c4.homeDir])
+
+    // Regression B1: compiled-Bun binary (/Users/MAC/.opencode/bin/opencode) sets process.versions.bun
+    // and MUST NEVER be mistaken for `bun`; symlink `bun -> opencode` is also rejected; directories named
+    // `hivemind` or `bun` MUST NOT match when statSync().isFile() is false!
+    const compiledOpencodePath = "/Users/MAC/.opencode/bin/opencode"
+    const dirShadowHivemind = "/opt/shadow-dir/hivemind"
+    const dirShadowBun = "/opt/shadow-dir/bun"
+    const runBunCheck = async (opts: {
+      readonly execPath: string
+      readonly execRealPath?: string
+      readonly extraPathPrefix?: string
+      readonly envBin?: string
+    }) => {
+      const homeDir = makeTempHome()
+      const calls: Array<{ cmd: string; args: readonly string[] }> = []
+      const fake = createFakeMainContext()
+      const bridge = createDaemonMainBridge(fake.ctx, {
+        homeDir,
+        startTimeoutMs: 1500,
+        deps: {
+          versions: { bun: "1.3.11", node: "22.0.0" },
+          execPath: opts.execPath,
+          env: {
+            PATH: opts.extraPathPrefix ? `${opts.extraPathPrefix}:/usr/bin:/bin` : "/usr/bin:/bin",
+            ...(opts.envBin ? { HIVEMIND_BIN: opts.envBin } : {}),
+          },
+          os: { homedir: () => fakeUserHome },
+          fs: {
+            existsSync(targetPath) {
+              if (targetPath === opts.execPath) return true
+              if (targetPath === dirShadowHivemind || targetPath === dirShadowBun) return true
+              if (targetPath === bunBinPath || targetPath === hivemindBinPath) return true
+              if (targetPath.startsWith(homeDir)) return existsSync(targetPath)
+              return false
+            },
+            statSync(targetPath) {
+              if (targetPath === dirShadowHivemind || targetPath === dirShadowBun) {
+                return { isFile: () => false }
+              }
+              if (targetPath === opts.execPath || targetPath === bunBinPath || targetPath === hivemindBinPath) {
+                return { isFile: () => true }
+              }
+              throw new Error(`ENOENT: ${targetPath}`)
+            },
+            readFileSync(targetPath, enc) {
+              return readFileSync(targetPath, enc)
+            },
+            realpathSync(targetPath) {
+              if (targetPath === hivemindBinPath) return realCliScript
+              if (opts.execRealPath && targetPath === opts.execPath) return opts.execRealPath
+              return targetPath
+            },
+          },
+          childProcess: {
+            spawn(cmd, args) {
+              calls.push({ cmd, args })
+              writeDaemonFiles(homeDir, port, "compiled-bun-token")
+              return { unref() {} }
+            },
+          },
+        },
+      })
+      const res = await fake.getImpl().startDaemon(undefined, { window: 1, signal: new AbortController().signal })
+      bridge.dispose()
+      expect(res.ok).toBe(true)
+      expect(calls.length).toBe(1)
+      return { homeDir, call: calls[0]! }
+    }
+
+    const compiledCase = await runBunCheck({ execPath: compiledOpencodePath })
+    expect(compiledCase.call.cmd).toBe(bunBinPath)
+    expect(compiledCase.call.cmd).not.toBe(compiledOpencodePath)
+    expect(compiledCase.call.args).toEqual(["run", realCliScript, "daemon", "start", "--home", compiledCase.homeDir])
+
+    const symlinkToOpencodeCase = await runBunCheck({
+      execPath: "/tmp/misleading/bun",
+      execRealPath: compiledOpencodePath,
+    })
+    expect(symlinkToOpencodeCase.call.cmd).toBe(bunBinPath)
+
+    const dirEnvBinCase = await runBunCheck({
+      execPath: compiledOpencodePath,
+      envBin: dirShadowHivemind,
+      extraPathPrefix: "/opt/shadow-dir",
+    })
+    expect(dirEnvBinCase.call.cmd).toBe(bunBinPath)
+    expect(dirEnvBinCase.call.cmd).not.toBe(dirShadowHivemind)
+    expect(dirEnvBinCase.call.cmd).not.toBe(dirShadowBun)
+    expect(dirEnvBinCase.call.args).toEqual(["run", realCliScript, "daemon", "start", "--home", dirEnvBinCase.homeDir])
+
+    // Fast-fail on child exit 127 (must not hang for 5,000 ms)
+    const crashHome = makeTempHome()
+    const fakeCrash = createFakeMainContext()
+    const crashBridge = createDaemonMainBridge(fakeCrash.ctx, {
+      homeDir: crashHome,
+      startTimeoutMs: 5000,
+      deps: {
+        env: { PATH: "/usr/bin:/bin" },
+        os: { homedir: () => fakeUserHome },
+        fs: {
+          existsSync: () => false,
+          readFileSync: (p, e) => readFileSync(p, e),
+        },
+        childProcess: {
+          spawn() {
+            let exitHandler: ((code: number | null, signal: string | null) => void) | undefined
+            setTimeout(() => exitHandler?.(127, null), 10)
+            return {
+              unref() {},
+              on(ev: string, listener: (...args: any[]) => void) {
+                if (ev === "exit") exitHandler = listener
+              },
+            }
+          },
+        },
+      },
+    })
+    const tStart = performance.now()
+    const crashRes = await fakeCrash.getImpl().startDaemon(undefined, { window: 1, signal: new AbortController().signal })
+    const elapsedCrashMs = performance.now() - tStart
+    crashBridge.dispose()
+    expect(crashRes.ok).toBe(false)
+    expect(crashRes.status).toBe("error")
+    expect(crashRes.error).toContain("127")
+    expect(elapsedCrashMs).toBeLessThan(1000)
+  })
+
+  test("refreshCounts treats optional Stage B (A_deterministic) as clean attentionCount=0 and flags dirty, Outdated, or Failed", async () => {
+    const homeDir = makeTempHome()
+    let mode: "clean_stage_a" | "mixed" = "clean_stage_a"
+    const stageServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/health") {
+          return Response.json({ ok: true, pid: process.pid, version: "test", projects: 4, uptime_ms: 10 })
+        }
+        if (url.pathname === "/api/projects") {
+          if (mode === "clean_stage_a") {
+            return Response.json({
+              ok: true,
+              projects: [
+                { project_id: "prj_clean_stage_a", active_runs_count: 1, material_dirty_count: 0, init_stage: "A_deterministic", receipt_badge: "No receipt" },
+              ],
+            })
+          }
+          return Response.json({
+            ok: true,
+            projects: [
+              { project_id: "prj_clean_stage_a", active_runs_count: 1, material_dirty_count: 0, init_stage: "A_deterministic", receipt_badge: "No receipt" },
+              { project_id: "prj_dirty", active_runs_count: 0, material_dirty_count: 2, init_stage: "B_enriched", receipt_badge: "Verified @ abc1234" },
+              { project_id: "prj_outdated", active_runs_count: 0, material_dirty_count: 0, init_stage: "A_deterministic", receipt_badge: "Outdated" },
+              { project_id: "prj_failed", active_runs_count: 0, material_dirty_count: 0, init_stage: "B_enriched", receipt_badge: "Failed" },
+            ],
+          })
+        }
+        if (url.pathname === "/events") {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode(": connected\n\n"))
+              },
+            }),
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          )
+        }
+        return new Response("Not found", { status: 404 })
+      },
+    })
+    activeServers.push(stageServer)
+    writeDaemonFiles(homeDir, stageServer.port!, "stage-token")
+
+    const fake1 = createFakeMainContext()
+    const bridge1 = createDaemonMainBridge(fake1.ctx, { homeDir, reconnectDelayMs: 30, maxReconnectDelayMs: 60 })
+    try {
+      await waitFor(() => bridge1.getState().repoCount === 1)
+      expect(bridge1.getState().attentionCount).toBe(0)
+    } finally {
+      bridge1.dispose()
+    }
+
+    mode = "mixed"
+    const fake2 = createFakeMainContext()
+    const bridge2 = createDaemonMainBridge(fake2.ctx, { homeDir, reconnectDelayMs: 30, maxReconnectDelayMs: 60 })
+    try {
+      await waitFor(() => bridge2.getState().repoCount === 4)
+      expect(bridge2.getState().runningCount).toBe(1)
+      // Only prj_dirty, prj_outdated, prj_failed count toward attention (NOT prj_clean_stage_a!)
+      expect(bridge2.getState().attentionCount).toBe(3)
+    } finally {
+      bridge2.dispose()
+    }
   })
 })

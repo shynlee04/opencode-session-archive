@@ -27,6 +27,7 @@ export interface ParsedCliArgs {
   readonly global: boolean
   readonly projectDir?: string
   readonly check: boolean
+  readonly onlyRepo: boolean
   readonly harnesses: readonly string[]
   readonly includeOpencode: boolean
   readonly foreground: boolean
@@ -110,6 +111,7 @@ const BOOLEAN_FLAGS = new Set<string>([
   "--stdin",
   "--global",
   "--check",
+  "--only-repo",
   "--include-opencode",
   "--foreground",
   "--help",
@@ -140,6 +142,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       stdin: false,
       global: false,
       check: false,
+      onlyRepo: false,
       harnesses: [],
       includeOpencode: false,
       foreground: false,
@@ -233,6 +236,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       stdin: false,
       global: false,
       check: false,
+      onlyRepo: false,
       harnesses: [],
       includeOpencode: false,
       foreground: false,
@@ -309,6 +313,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     global: bools.has("--global"),
     projectDir: getLast("--project"),
     check: bools.has("--check"),
+    onlyRepo: bools.has("--only-repo"),
     harnesses: getAllCsv("--harnesses"),
     includeOpencode: bools.has("--include-opencode"),
     foreground: bools.has("--foreground"),
@@ -339,26 +344,121 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   }
 }
 
+const SUBCOMMAND_HELP: Readonly<Record<string, string>> = {
+  init: [
+    "Usage: hivemind init [--repo <path>] [--portable] [--home <dir>] [--json]",
+    "",
+    "Run deterministic Stage A Git/module/doc indexing into ~/.hivemind/control-plane.sqlite.",
+    "Routes through the live daemon when running; writes zero repo files unless --portable is set.",
+  ].join("\n"),
+  rebuild: [
+    "Usage: hivemind rebuild [--repo <path>] [--only-repo] [--home <dir>] [--json]",
+    "",
+    "Atomically rebuild ~/.hivemind/control-plane.sqlite from Git history, portable .hivemind/ views,",
+    "and read-only host observers (OpenCode, Antigravity, T3 Code). Preserves all registered projects",
+    "unless --only-repo is specified.",
+  ].join("\n"),
+  "ingest-map": [
+    "Usage: hivemind ingest-map [--repo <path>] (--stdin | --payload <json>) [--portable] [--home <dir>] [--json]",
+    "",
+    "Validate and ingest Stage B agent-enriched architecture map JSON against live Git paths/SHAs.",
+    "Routes via POST /api/projects/by-path/ingest-map without restarting the live daemon.",
+  ].join("\n"),
+  orient: [
+    "Usage: hivemind orient [--repo <path>] [--run-id <id>] [--paths <p1,p2>] [--max-tokens <n>] [--home <dir>] [--json]",
+    "",
+    "Return <= 600 tok live Repo/Git orientation, WorkUnits, runs with StalenessVerdicts, receipts, and pitfalls.",
+  ].join("\n"),
+  traverse: [
+    "Usage: hivemind traverse [--repo <path>] [--node-id <id>] [--query <q>] [--depth <1|2>] [--kinds <k1,k2>] [--max-tokens <n>] [--json]",
+    "",
+    "Traverse 1-2 hops across the trajectory graph and FTS5 recall index (<= 800 tok).",
+  ].join("\n"),
+  impact: [
+    "Usage: hivemind impact [--repo <path>] --paths <p1,p2> [--max-tokens <n>] [--json]",
+    "",
+    "Inspect polyglot co-change neighbors, affected modules/test commands, receipts, and pitfalls (<= 600 tok).",
+  ].join("\n"),
+  record: [
+    "Usage: hivemind record [--repo <path>] --kind <checkpoint|decision|pattern|receipt|retro|work_unit> [--payload <json> | --stdin] [--json]",
+    "",
+    "Git-validated atomic record write (<= 300 tok ack).",
+    "Convenience flags: --work-unit-id <wu_*> --run-id <run_*> --summary <text> --target <path>",
+    "  --evidence <sha|path> --scope <project|module|harness> --category <name> --command <cmd>",
+    "  --exit-code <n> --outcome <pass|fail|timeout|cancelled> --output <text> --covered <p1,p2> --portable",
+    "Payload shapes:",
+    "  checkpoint : { summary_md|summary, touched_paths?, kind?, git_head_sha?, decisions?, open_blockers?, run_id? }",
+    "  decision   : { summary, target_ref?, evidence_ref?, scope?, category? }",
+    "  retro      : { summary, target_ref?, evidence_ref?, scope?, category? }",
+    "  pattern    : { symptom, root_cause, fix_rule, category?, trigger_glob?, module_id?, failing_receipt_id?, passing_receipt_id? }",
+    "  receipt    : { command, exit_code?, outcome?, covered_paths?, git_head_sha?, dirty_tree_digest?, output_excerpt?, run_id?, module_id? }",
+    "  work_unit  : { title|goal_summary, slug?, kind?, status?, branch|branch_name?, external_ref?, target_modules? }",
+  ].join("\n"),
+  run: [
+    "Usage: hivemind run [--repo <path>] [--work-unit-id <id>] [--run-id <id>] [--covered <p1,p2>] [--json] -- <cmd...>",
+    "",
+    "Run a verification command, mint a VerificationReceipt bound to HEAD + dirty tree digest,",
+    "invalidate stale receipts, and synthesize bounded LearnedPatterns on fail->pass chains.",
+  ].join("\n"),
+  daemon: [
+    "Usage: hivemind daemon <start|stop|status> [--foreground] [--host 127.0.0.1] [--port <n>] [--home <dir>] [--json]",
+    "",
+    "Manage the single-instance loopback control-plane HTTP/MCP/SSE daemon.",
+  ].join("\n"),
+  hook: [
+    "Usage: hivemind hook <antigravity|claude|cursor|codex> [--repo <path>] [--home <dir>] [--json]",
+    "",
+    "Ingest harness lifecycle hook payloads from stdin (antigravity/gemini emits SessionStart injectSteps JSON;",
+    "claude/cursor emit {} by default or diagnostic JSON with --json).",
+  ].join("\n"),
+  setup: [
+    "Usage: hivemind setup [--global | --project <dir>] [--harnesses <gemini,cursor,claude,codex,devin,opencode>] [--include-opencode] [--check] [--json]",
+    "",
+    "Wire launchd-safe MCP stdio servers and hooks into standalone harness configs with .bak backups.",
+    "OpenCode config is protected by default; pass --include-opencode explicitly to wire hivemind-substrate.",
+  ].join("\n"),
+  "setup-skills": [
+    "Usage: hivemind setup-skills [--global | --project <dir>] [--check] [--json]",
+    "",
+    "Install or verify the bundled hivemind-project-init SKILL.md.",
+  ].join("\n"),
+  "mcp-stdio": [
+    "Usage: hivemind mcp-stdio [--hivemind-home <dir> | --home <dir>]",
+    "",
+    "Run the JSON-RPC 2.0 MCP stdio bridge (auto-starts the loopback daemon when stopped).",
+  ].join("\n"),
+}
+
 export function renderHelpText(topic?: string): string {
-  if (topic) {
-    return `Hivemind Substrate CLI — topic: ${topic}\nRun "hivemind --help" for full Wave 1 command reference.\n`
+  const cleanTopic = topic?.trim().toLowerCase()
+  if (cleanTopic && SUBCOMMAND_HELP[cleanTopic]) {
+    return `${SUBCOMMAND_HELP[cleanTopic]}\n`
+  }
+  if (cleanTopic) {
+    return `Hivemind Substrate CLI — unknown topic "${cleanTopic}". Run "hivemind --help" for command reference.\n`
   }
   return [
     "hivemind — Repo/Git-first multi-project Trajectory Control Plane",
     "",
-    "Wave 1–2 Commands:",
-    "  hivemind init --repo <path> [--portable] [--json]",
-    "  hivemind rebuild [--repo <path>] [--json]",
-    "  hivemind ingest-map --repo <path> --stdin [--json]",
-    "  hivemind orient [--repo <path>] [--run-id <id>] [--paths <p1,p2>] [--max-tokens <n>] [--json]",
+    "Commands:",
+    "  hivemind init [--repo <path>] [--portable] [--home <dir>] [--json]",
+    "  hivemind rebuild [--repo <path>] [--only-repo] [--home <dir>] [--json]",
+    "  hivemind ingest-map [--repo <path>] (--stdin | --payload <json>) [--portable] [--home <dir>] [--json]",
+    "  hivemind orient [--repo <path>] [--run-id <id>] [--paths <p1,p2>] [--max-tokens <n>] [--home <dir>] [--json]",
     "  hivemind traverse [--repo <path>] [--node-id <id> | --query <q>] [--depth <1|2>] [--kinds <k1,k2>] [--max-tokens <n>] [--json]",
     "  hivemind impact [--repo <path>] --paths <p1,p2> [--max-tokens <n>] [--json]",
-    "  hivemind record [--repo <path>] --kind <checkpoint|decision|pattern|receipt|retro> [--payload <json> | --stdin] [--json]",
-    "  hivemind run [--repo <path>] [--work-unit-id <id>] [--covered <p1,p2>] [--json] -- <cmd...>",
+    "  hivemind record [--repo <path>] --kind <checkpoint|decision|pattern|receipt|retro|work_unit> [--payload <json> | --stdin] [--json]",
+    "  hivemind run [--repo <path>] [--work-unit-id <id>] [--run-id <id>] [--covered <p1,p2>] [--json] -- <cmd...>",
+    "  hivemind daemon <start|stop|status> [--foreground] [--port <n>] [--home <dir>] [--json]",
+    "  hivemind hook <antigravity|claude|cursor|codex> [--repo <path>] [--home <dir>] [--json]",
+    "  hivemind setup [--global | --project <dir>] [--harnesses <h1,h2>] [--include-opencode] [--check] [--json]",
     "  hivemind setup-skills [--global | --project <dir>] [--check] [--json]",
-    "  hivemind mcp-stdio [--hivemind-home <dir>]",
-    "  hivemind daemon <start|stop|status> [--hivemind-home <dir>] [--port <n>] [--json]",
-    "  hivemind hook <claude|cursor|codex> [--repo <path>] [--json]",
-    "  hivemind setup [--global | --project <dir>] [--harnesses <h1,h2>] [--check] [--json]",
+    "  hivemind mcp-stdio [--hivemind-home <dir> | --home <dir>]",
+    "",
+    "Global Flags:",
+    "  --home <dir>, --hivemind-home <dir>  Override ~/.hivemind storage directory",
+    "  --json                               Emit machine-readable JSON output",
+    "  --help, -h                           Show general or per-subcommand help (e.g. hivemind record --help)",
+    "  --version, -v                        Print hivemind-substrate package version",
   ].join("\n") + "\n"
 }

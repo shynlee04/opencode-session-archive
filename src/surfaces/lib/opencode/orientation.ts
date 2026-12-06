@@ -36,8 +36,6 @@ export interface PublishOnboardingEntryResult {
 }
 
 export interface PromptTaskHints {
-  readonly activeTicketId?: string
-  readonly activeSlice?: string
   readonly focusPaths: readonly string[]
 }
 
@@ -56,10 +54,8 @@ export interface DaemonOrientSummary {
   readonly active_decisions?: ReadonlyArray<{ readonly id: string; readonly summary: string }>
 }
 
-const TICKET_ID_HINT_RE = /(?<![A-Za-z0-9_-])([A-Z][A-Z0-9]{0,7}(?:-[A-Z][A-Z0-9]{0,7})?-\d{2,})(?![A-Za-z0-9_-])/gi
-const EXCLUDED_TICKET_PREFIXES = new Set(["REQ", "ADR", "SPEC", "VS", "DEC", "US", "HTTP"])
-const SLICE_HINT_RE = /\b(VS-\d+|E\d+\.\d+)\b/i
-const FILE_PATH_HINT_RE = /\b((?:src|packages|test|scripts|skills|docs)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})\b/g
+const FILE_PATH_HINT_RE =
+  /(?<![A-Za-z0-9_.:/-])((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})(?![A-Za-z0-9_./-])/g
 
 export function boundOnboardingValue(
   value: string,
@@ -136,36 +132,85 @@ function readPromptText(prompt: unknown): string {
   return ""
 }
 
-export function extractPromptTaskHints(prompt: unknown): PromptTaskHints {
-  const text = readPromptText(prompt)
-  if (!text) return { focusPaths: [] }
-
-  let activeTicketId: string | undefined
-  for (const match of text.matchAll(TICKET_ID_HINT_RE)) {
-    const candidate = match[1]!.toUpperCase()
-    const prefix = candidate.split("-", 1)[0]!
-    if (EXCLUDED_TICKET_PREFIXES.has(prefix)) continue
-    activeTicketId = candidate
-    break
+function normalizeAttachmentPath(raw: string, projectRoot?: string): string | null {
+  let candidate = raw.trim()
+  if (!candidate) return null
+  if (candidate.startsWith("file://")) {
+    try {
+      candidate = decodeURIComponent(candidate.slice("file://".length))
+    } catch {
+      // intentional: malformed percent-encoding falls back to raw file URI suffix
+      candidate = candidate.slice("file://".length)
+    }
   }
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) return null
+  const normalizedRoot = projectRoot?.trim().replace(/\\/g, "/").replace(/\/+$/, "")
+  const slashCandidate = candidate.replace(/\\/g, "/")
+  if (normalizedRoot && slashCandidate.startsWith(`${normalizedRoot}/`)) {
+    candidate = slashCandidate.slice(normalizedRoot.length + 1)
+  } else if (slashCandidate.startsWith("/")) {
+    return null
+  }
+  const norm = normalizeRepoPath(candidate)
+  if (!norm || norm.startsWith("../") || norm === "..") return null
+  return norm
+}
 
-  const sliceMatch = SLICE_HINT_RE.exec(text)
+function collectStructuredFileAttachments(prompt: unknown, out: string[], projectRoot?: string): void {
+  if (!prompt || typeof prompt !== "object") return
+  if (Array.isArray(prompt)) {
+    for (const item of prompt) collectStructuredFileAttachments(item, out, projectRoot)
+    return
+  }
+  const obj = prompt as Record<string, unknown>
+  if (Array.isArray(obj.files)) {
+    for (const file of obj.files) {
+      if (!file || typeof file !== "object") continue
+      const f = file as Record<string, unknown>
+      const source = f.source && typeof f.source === "object" ? (f.source as Record<string, unknown>) : null
+      const candidates = [
+        typeof f.uri === "string" ? f.uri : "",
+        source?.type === "uri" && typeof source.uri === "string" ? source.uri : "",
+        typeof f.name === "string" ? f.name : "",
+      ]
+      for (const raw of candidates) {
+        const norm = normalizeAttachmentPath(raw, projectRoot)
+        if (norm) {
+          out.push(norm)
+          break
+        }
+      }
+    }
+  }
+  if (Array.isArray(obj.parts)) collectStructuredFileAttachments(obj.parts, out, projectRoot)
+  if (Array.isArray(obj.content)) collectStructuredFileAttachments(obj.content, out, projectRoot)
+}
+
+export function extractPromptTaskHints(prompt: unknown, projectRoot?: string): PromptTaskHints {
   const focusPaths: string[] = []
   const seenPaths = new Set<string>()
-  for (const match of text.matchAll(FILE_PATH_HINT_RE)) {
-    const norm = normalizeRepoPath(match[1]!)
-    if (norm && !seenPaths.has(norm)) {
-      seenPaths.add(norm)
-      focusPaths.push(norm)
+  const pushPath = (raw: string | null): void => {
+    if (!raw || seenPaths.has(raw) || focusPaths.length >= 6) return
+    seenPaths.add(raw)
+    focusPaths.push(raw)
+  }
+
+  const structured: string[] = []
+  collectStructuredFileAttachments(prompt, structured, projectRoot)
+  for (const p of structured) pushPath(p)
+
+  const text = readPromptText(prompt)
+  if (text && focusPaths.length < 6) {
+    for (const match of text.matchAll(FILE_PATH_HINT_RE)) {
+      const norm = normalizeRepoPath(match[1]!)
+      if (norm && !norm.startsWith("../") && norm !== "..") {
+        pushPath(norm)
+      }
       if (focusPaths.length >= 6) break
     }
   }
 
-  return {
-    ...(activeTicketId ? { activeTicketId } : {}),
-    ...(sliceMatch ? { activeSlice: sliceMatch[1]!.toUpperCase() } : {}),
-    focusPaths,
-  }
+  return { focusPaths }
 }
 
 export function buildHop0OrientationMarkdown(params: {
@@ -185,13 +230,6 @@ export function buildHop0OrientationMarkdown(params: {
     const branch = sanitizeHumanText(params.orient.branch || "HEAD")
     const head = params.orient.head_sha ? params.orient.head_sha.slice(0, 12) : "unborn"
     lines.push(`## Hivemind Orient · \`${repoLabel}\` (${branch} @ ${head})`)
-    if (params.hints?.activeTicketId || params.hints?.activeSlice) {
-      const scope = [
-        ...(params.hints.activeTicketId ? [`Ticket=${params.hints.activeTicketId}`] : []),
-        ...(params.hints.activeSlice ? [`Slice=${params.hints.activeSlice}`] : []),
-      ].join(" · ")
-      lines.push(`- Focus: ${scope}`)
-    }
     if (params.orient.receipt) {
       lines.push(`- Receipt: ${sanitizeHumanText(params.orient.receipt)}`)
     }
@@ -212,13 +250,6 @@ export function buildHop0OrientationMarkdown(params: {
     }
   } else {
     lines.push(`## Hivemind Orient · \`${repoLabel}\` (daemon offline)`)
-    if (params.hints?.activeTicketId || params.hints?.activeSlice) {
-      const scope = [
-        ...(params.hints.activeTicketId ? [`Ticket=${params.hints.activeTicketId}`] : []),
-        ...(params.hints.activeSlice ? [`Slice=${params.hints.activeSlice}`] : []),
-      ].join(" · ")
-      lines.push(`- Focus: ${scope}`)
-    }
   }
   lines.push("- Tools: `hivemind_orient`, `hivemind_traverse`, `hivemind_impact`, `hivemind_record`")
 

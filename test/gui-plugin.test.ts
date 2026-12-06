@@ -1881,7 +1881,8 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     expect(runCards[0]!.getAttribute("data-testid")).toBe("hub-run-card-run_antigravity_111111111111")
     // Material delta count is 1; noise (2 files) collapsed separately
     expect(hubText).toContain("Material edits (1)")
-    expect(hubText).toContain("Workspace noise (2)")
+    expect(hubText).toContain("Untracked noise (2)")
+    expect(hubText.toLowerCase()).not.toContain("workspace noise")
     // Zero banned telemetry strings or fabricated Lead · Working / OpenCode defaults
     assertZeroBannedHumanStrings(hubText, "1:Hub view")
 
@@ -2331,5 +2332,508 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     clickElement(doc, queryByTestId(dialogRoot, "dialog-open-draft-prj_ses_demo_12345678")!)
     expect(host.openedDrafts.length).toBe(1)
     expect(host.openedDrafts[0]!.directory).toBe(rawPath)
+  })
+
+  test("Wave 2B wire parity: SetupTab camelCase ACP fields, HubTab closeout_gate Outdated + human details, Dialog per-project freshness & zero GLOSSARY Avoid terms, bottom-strip Start Daemon refresh", async () => {
+    const { plugin, solid, solidWeb, doc } = await loadGuiPluginInSandbox()
+
+    let hubGetCount = 0
+    const host = createFakeHost(solid, {
+      desktop: true,
+      mountedSession: true,
+      initialBridgeState: {
+        status: "stopped",
+        repoCount: 0,
+        runningCount: 0,
+        attentionCount: 0,
+        daemonPort: null,
+        lastError: null,
+        updatedAt: 1000,
+      },
+      hubHandler: async () => {
+        hubGetCount += 1
+        return makeDefaultHub({
+          projects: [
+            {
+              project_id: "prj_alpha_12345678",
+              name: "alpha-repo",
+              canonical_root: "/repos/alpha-repo",
+              default_branch: "main",
+              head_sha: "abc1234deadbeef",
+              init_stage: "B_enriched",
+              active_runs_count: 1,
+              worst_staleness_verdict: "VALID",
+              receipt_badge: "Outdated",
+            },
+            {
+              project_id: "prj_beta_22222222",
+              name: "beta-repo",
+              canonical_root: "/repos/beta-repo",
+              default_branch: "main",
+              head_sha: "def5678deadbeef",
+              init_stage: "A_deterministic",
+              active_runs_count: 1,
+              worst_staleness_verdict: "PARTIAL_DRIFT",
+              receipt_badge: "No receipt",
+            },
+            {
+              project_id: "prj_gamma_33333333",
+              name: "gamma-repo",
+              canonical_root: "/repos/gamma-repo",
+              default_branch: "main",
+              head_sha: "999aaaa00001111",
+              init_stage: "A_deterministic",
+              active_runs_count: 0,
+              worst_staleness_verdict: null,
+              receipt_badge: "No receipt",
+            },
+          ],
+          project: {
+            project_id: "prj_alpha_12345678",
+            name: "alpha-repo",
+            canonical_root: "/repos/alpha-repo",
+            default_branch: "main",
+            last_head_sha: "abc1234deadbeef",
+            init_stage: "B_enriched",
+          },
+          worktrees: [
+            {
+              worktree_id: "wt_main",
+              project_id: "prj_alpha_12345678",
+              path: "/repos/alpha-repo",
+              branch: "main",
+              head_sha: "abc1234deadbeef",
+              material_dirty_count: 1,
+              noise_dirty_count: 2,
+            },
+          ],
+          latest_receipt: {
+            receipt_id: "rcpt_dirty_1",
+            command: "bun test",
+            exit_code: 0,
+            outcome: "pass",
+            git_head_sha: "abc1234deadbeef",
+            is_stale: 0,
+          },
+          receipt_badge: "Verified @ abc1234",
+          closeout_gate: {
+            ok: false,
+            verified: false,
+            reason: "stale_dirty_tree_digest",
+            details: "Working tree changed after the latest verification run.",
+          },
+        })
+      },
+      setupHandler: async () => ({
+        ok: true,
+        daemonStatus: "running",
+        daemon: { ok: true, pid: 100, host: "127.0.0.1", port: 45123 },
+        projects_count: 3,
+        project: { project_id: "prj_alpha_12345678", init_stage: "B_enriched", canonical_root: "/repos/alpha-repo" },
+        harnesses: [{ harness: "opencode", config_path: "/tmp/opencode.json", exists: true, wired: true }],
+        acp_registry: {
+          available: true,
+          entry_count: 2,
+          quarantined_count: 1,
+          v1_verified_count: 1,
+          entries: [
+            {
+              id: "antigravity-acp",
+              name: "Google Antigravity",
+              integrityVerdict: "sha256-verified",
+              isQuarantined: false,
+              quarantine: null,
+            },
+            {
+              id: "vtcode",
+              name: "VT Code",
+              integrityVerdict: "unpinned-upstream",
+              isQuarantined: true,
+              quarantine: { harnessId: "vtcode", reason: "Missing windows builds" },
+            },
+          ],
+        },
+      }),
+    })
+
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      plugin.setup!(host.ctx)
+    })
+    await flushMicrotasks()
+
+    // 1. Bottom strip Start Daemon triggers bumpRefresh() so hub re-fetches
+    const bottomSlot = host.getRegistrations("slot").find((s) => (s as { at: string }).at === "window.bottom") as {
+      render: (input: Record<string, never>) => MiniNode
+    }
+    const bottomRoot = new MiniElement("div")
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      solidWeb.render(() => bottomSlot.render({}) as unknown as import("solid-js").JSX.Element, bottomRoot as unknown as Element)
+    })
+    const callsBeforeStart = hubGetCount
+    clickElement(doc, queryByTestId(bottomRoot, "window-bottom-start-daemon")!)
+    await flushMicrotasks()
+    expect(hubGetCount).toBeGreaterThan(callsBeforeStart)
+
+    // 2. HubTab renders Outdated (NEVER Verified @ ...) when closeout_gate.verified === false and hides raw snake_case enum
+    const panel = host.getRegistrations("panel")[0] as {
+      id: string
+      list: (input: { session: typeof host.sessionObj; screen: typeof host.screenObj; open: string[] }) => Array<{ id: string }>
+      render: (props: { tab: { id: string }; session: typeof host.sessionObj; screen: typeof host.screenObj }) => MiniNode
+    }
+    const tab = panel.list({ session: host.sessionObj, screen: host.screenObj, open: [panel.id] })[0]!
+    const panelRoot = new MiniElement("div")
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      solidWeb.render(
+        () => panel.render({ tab, session: host.sessionObj, screen: host.screenObj }) as unknown as import("solid-js").JSX.Element,
+        panelRoot as unknown as Element,
+      )
+    })
+    await flushMicrotasks()
+
+    const badgeText = collectText(queryByTestId(panelRoot, "hub-receipt-badge")!)
+    expect(badgeText).toBe("Outdated")
+    const hubText = collectText(panelRoot)
+    expect(hubText).not.toContain("stale_dirty_tree_digest")
+    expect(hubText).not.toContain("no_receipt")
+    expect(hubText).toContain("Working tree changed after the latest verification run.")
+    expect(hubText).not.toContain("Workspace noise")
+    expect(hubText).toContain("Untracked noise")
+
+    // 3. SetupTab reads camelCase ResolvedHarnessEntry fields (integrityVerdict, isQuarantined, quarantine.reason)
+    clickElement(doc, queryByTestId(panelRoot, "tab-btn-setup")!)
+    await flushMicrotasks()
+    const setupText = collectText(panelRoot)
+    expect(setupText).toContain("Google Antigravity")
+    expect(setupText).toContain("sha256-verified")
+    expect(setupText).toContain("VT Code")
+    expect(setupText).toContain("Quarantined Harness")
+    expect(setupText).toContain("Missing windows builds")
+
+    // 4. Dialog renders per-project worst_staleness_verdict ("Drifted"), "No runs" for null/0-run projects, and zero GLOSSARY Avoid terms
+    const titlebarFn = host.getRegistrations("titlebar-item")[0] as () => { run?: () => void } | undefined
+    titlebarFn()?.run?.()
+    const dialogRoot = new MiniElement("div")
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      solidWeb.render(
+        () => host.openedDialogs[0]!.render({ close: () => {} }) as unknown as import("solid-js").JSX.Element,
+        dialogRoot as unknown as Element,
+      )
+    })
+    await flushMicrotasks()
+
+    const dialogText = collectText(dialogRoot)
+    expect(dialogText).toContain("worktree handoffs")
+    expect(dialogText).toContain("Add Repository Folder")
+    expect(dialogText.toLowerCase()).not.toContain("workspace")
+    expect(dialogText).not.toContain("Cockpit")
+    const betaRowText = collectText(queryByTestId(dialogRoot, "dialog-project-prj_beta_22222222")!)
+    expect(betaRowText).toContain("Drifted")
+    const gammaRowText = collectText(queryByTestId(dialogRoot, "dialog-project-prj_gamma_33333333")!)
+    expect(gammaRowText).toContain("No runs")
+    expect(gammaRowText).not.toContain("Up to date")
+  })
+
+  test("Wave 2B ComposerPill: parses JSON paths_json for TOPIC_SWITCH, counts consecutiveFailingToolLoops, ignores failed compactions, and resolves Steward binding with exact sessionId suffix", async () => {
+    const { plugin, solid, solidWeb } = await loadGuiPluginInSandbox()
+
+    // 1. JSON string paths_json prevents false TOPIC_SWITCH on matching path, while unrelated path triggers TOPIC_SWITCH
+    const topicHost = createFakeHost(solid, {
+      desktop: true,
+      mountedSession: true,
+      initialDraftText: "Edit src/alpha/core.ts to refine handler",
+      sessionMessages: [],
+      hubHandler: async () =>
+        makeDefaultHub({
+          runs: [],
+          material_deltas: [],
+          commit_batches: [
+            {
+              batch_id: "cb_json_1",
+              commit_sha: "abc1234deadbeef",
+              sector: "code",
+              summary: "feat: alpha core",
+              paths_json: JSON.stringify(["src/alpha/core.ts"]),
+            },
+          ],
+        }),
+    })
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      plugin.setup!(topicHost.ctx)
+    })
+    await flushMicrotasks()
+    const topicPill = topicHost.getRegistrations("composer-pill")[0] as {
+      show: (input: { session: typeof topicHost.sessionObj; screen: typeof topicHost.screenObj }) => { label: string; tone?: string; title?: string } | undefined
+      menu: (input: { session: typeof topicHost.sessionObj; screen: typeof topicHost.screenObj; close: () => void }) => MiniNode
+    }
+    // Same module/path as commit_batches.paths_json -> stay (no false TOPIC_SWITCH!)
+    expect(topicPill.show({ session: topicHost.sessionObj, screen: topicHost.screenObj })).toBeUndefined()
+    // Unrelated path -> TOPIC_SWITCH suggests split
+    topicHost.setDraftText("Rewrite docs/deployment/guide.md for kubernetes")
+    const switched = topicPill.show({ session: topicHost.sessionObj, screen: topicHost.screenObj })
+    expect(switched).toBeDefined()
+    expect(switched!.tone).toBe("warning")
+
+    // 2. Failed compaction messages MUST be excluded from compactionEpochs, while 4 consecutive failing tool calls trigger WINDOW_FATIGUE
+    const loopHost = createFakeHost(solid, {
+      desktop: true,
+      mountedSession: true,
+      initialDraftText: "Continue current task",
+      sessionMessages: [
+        { type: "compaction", status: "failed", error: { type: "provider", message: "timeout" } },
+        { type: "compaction", status: "error", error: { message: "aborted" } },
+        { role: "compaction", info: { role: "compaction", error: "failed" } },
+      ],
+      hubHandler: async () => makeDefaultHub({ runs: [] }),
+    })
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      plugin.setup!(loopHost.ctx)
+    })
+    await flushMicrotasks()
+    const failedCompPill = loopHost.getRegistrations("composer-pill")[0] as typeof topicPill
+    // 3 failed compactions -> 0 valid compactions -> stay!
+    expect(failedCompPill.show({ session: loopHost.sessionObj, screen: loopHost.screenObj })).toBeUndefined()
+
+    const failingToolsHost = createFakeHost(solid, {
+      desktop: true,
+      mountedSession: true,
+      initialDraftText: "Retry build",
+      sessionMessages: [
+        {
+          type: "assistant",
+          content: [
+            { type: "tool", id: "t0", name: "bash", state: { status: "completed" } },
+            { type: "tool", id: "t1", name: "bash", state: { status: "error" } },
+            { type: "tool", id: "t2", name: "bash", state: { status: "error" } },
+          ],
+        },
+        {
+          type: "assistant",
+          content: [
+            { type: "tool", id: "t3", name: "bash", state: { status: "error" } },
+            { type: "tool", id: "t4", name: "bash", state: { status: "error" } },
+          ],
+        },
+      ],
+      hubHandler: async () => makeDefaultHub({ runs: [] }),
+    })
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      plugin.setup!(failingToolsHost.ctx)
+    })
+    await flushMicrotasks()
+    const failingToolsPill = failingToolsHost.getRegistrations("composer-pill")[0] as typeof topicPill
+    const loopShown = failingToolsPill.show({ session: failingToolsHost.sessionObj, screen: failingToolsHost.screenObj })
+    expect(loopShown).toBeDefined()
+    expect(loopShown!.tone).toBe("danger")
+    expect(loopShown!.label).toContain("failing tool loops")
+
+    // 3. Exact sessionId suffix match (ses_active_1 MUST NOT match ses_active_10) + Steward fallback via foreign_run_links when metadata.steward is absent
+    const stewardHost = createFakeHost(solid, {
+      desktop: true,
+      mountedSession: true,
+      initialDraftText: "Continue Steward task",
+      sessionMessages: [
+        { type: "compaction", status: "completed" },
+        { type: "compaction", status: "completed" },
+      ],
+      hubHandler: async () =>
+        makeDefaultHub({
+          runs: [
+            {
+              run_id: "run_wrong_prefix",
+              project_id: "prj_alpha_12345678",
+              harness: "wrong-harness",
+              native_uri: "opencode://session/ses_active_10",
+              last_active_at: 9000,
+              staleness: { verdict: "SUPERSEDED", newerCommits: 99, externalOverlapRatio: 1 },
+            },
+            {
+              run_id: "run_steward_host",
+              project_id: "prj_alpha_12345678",
+              harness: "opencode",
+              driver: "opencode",
+              native_uri: "opencode://session/ses_active_1",
+              last_active_at: 5000,
+              staleness: { verdict: "VALID", newerCommits: 0, externalOverlapRatio: 0 },
+            },
+            {
+              run_id: "run_steward_devin",
+              project_id: "prj_alpha_12345678",
+              harness: "devin",
+              driver: "steward-acp",
+              native_uri: "devin://conv/dv_42",
+              last_active_at: 5100,
+              staleness: { verdict: "VALID", newerCommits: 0, externalOverlapRatio: 0 },
+            },
+          ],
+          foreign_run_links: [
+            {
+              host_run_id: "run_steward_host",
+              foreign_run_id: "run_steward_devin",
+              harness: "devin",
+              link_kind: "steward_bridge",
+            },
+          ],
+        }),
+    })
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      plugin.setup!(stewardHost.ctx)
+    })
+    await flushMicrotasks()
+    const stewardPill = stewardHost.getRegistrations("composer-pill")[0] as typeof topicPill
+    const stewardShown = stewardPill.show({ session: stewardHost.sessionObj, screen: stewardHost.screenObj })
+    expect(stewardShown).toBeDefined()
+    expect(stewardShown!.title).toContain("devin")
+    expect(stewardShown!.title).not.toContain("wrong-harness")
+
+    const stewardMenuRoot = new MiniElement("div")
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      solidWeb.render(
+        () =>
+          stewardPill.menu({
+            session: stewardHost.sessionObj,
+            screen: stewardHost.screenObj,
+            close: () => {},
+          }) as unknown as import("solid-js").JSX.Element,
+        stewardMenuRoot as unknown as Element,
+      )
+    })
+    await flushMicrotasks()
+    const stewardMenuText = collectText(stewardMenuRoot)
+    expect(stewardMenuText).toContain("devin")
+    expect(stewardMenuText).not.toContain("wrong-harness")
+  })
+
+  test("Remediation B GUI polish: HubTab human run statuses & 2-word snake_case closeout guard, Dialog Active freshness for active_runs_count > 0", async () => {
+    const { plugin, solid, solidWeb } = await loadGuiPluginInSandbox()
+
+    const host = createFakeHost(solid, {
+      desktop: true,
+      mountedSession: true,
+      hubHandler: async () =>
+        makeDefaultHub({
+          projects: [
+            {
+              project_id: "prj_alpha_12345678",
+              name: "alpha-repo",
+              canonical_root: "/repos/alpha-repo",
+              default_branch: "main",
+              head_sha: "abc1234deadbeef",
+              init_stage: "B_enriched",
+              active_runs_count: 1,
+              worst_staleness_verdict: "VALID",
+              receipt_badge: "No receipt",
+            },
+            {
+              project_id: "prj_active_nonfocus",
+              name: "active-nonfocus",
+              canonical_root: "/repos/active-nonfocus",
+              default_branch: "main",
+              head_sha: "111222333444555",
+              init_stage: "A_deterministic",
+              active_runs_count: 2,
+              worst_staleness_verdict: null,
+              receipt_badge: "No receipt",
+            },
+            {
+              project_id: "prj_empty_nonfocus",
+              name: "empty-nonfocus",
+              canonical_root: "/repos/empty-nonfocus",
+              default_branch: "main",
+              head_sha: "666777888999000",
+              init_stage: "A_deterministic",
+              active_runs_count: 0,
+              worst_staleness_verdict: null,
+              receipt_badge: "No receipt",
+            },
+          ],
+          runs: [
+            { run_id: "run_1", project_id: "prj_alpha_12345678", harness: "opencode", status: "running", last_active_at: 8000 },
+            { run_id: "run_2", project_id: "prj_alpha_12345678", harness: "devin", status: "waiting_human", last_active_at: 7000 },
+            { run_id: "run_3", project_id: "prj_alpha_12345678", harness: "antigravity", status: "compacting", last_active_at: 6000 },
+            { run_id: "run_4", project_id: "prj_alpha_12345678", harness: "cursor", status: "idle", last_active_at: 5000 },
+            { run_id: "run_5", project_id: "prj_alpha_12345678", harness: "claude", status: "completed", last_active_at: 4000 },
+            { run_id: "run_6", project_id: "prj_alpha_12345678", harness: "codex", status: "failed", last_active_at: 3000 },
+            { run_id: "run_7", project_id: "prj_alpha_12345678", harness: "t3code", status: "aborted", last_active_at: 2000 },
+            { run_id: "run_8", project_id: "prj_alpha_12345678", harness: "opencode", status: "stale_snapshot", last_active_at: 1000 },
+          ],
+          foreign_run_links: [],
+          latest_receipt: null,
+          receipt_badge: "No receipt",
+          closeout_gate: {
+            ok: false,
+            verified: false,
+            reason: "no_receipt",
+            details: "Failed check: no_receipt found for HEAD",
+          },
+        }),
+    })
+
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      plugin.setup!(host.ctx)
+    })
+    await flushMicrotasks()
+
+    const panel = host.getRegistrations("panel")[0] as {
+      id: string
+      list: (input: { session: typeof host.sessionObj; screen: typeof host.screenObj; open: string[] }) => Array<{ id: string }>
+      render: (props: { tab: { id: string }; session: typeof host.sessionObj; screen: typeof host.screenObj }) => MiniNode
+    }
+    const tab = panel.list({ session: host.sessionObj, screen: host.screenObj, open: [panel.id] })[0]!
+    const panelRoot = new MiniElement("div")
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      solidWeb.render(
+        () => panel.render({ tab, session: host.sessionObj, screen: host.screenObj }) as unknown as import("solid-js").JSX.Element,
+        panelRoot as unknown as Element,
+      )
+    })
+    await flushMicrotasks()
+
+    const hubText = collectText(panelRoot)
+    expect(hubText).toContain("Status: Running")
+    expect(hubText).toContain("Status: Needs approval")
+    expect(hubText).toContain("Status: Compacting")
+    expect(hubText).toContain("Status: Idle")
+    expect(hubText).toContain("Status: Completed")
+    expect(hubText).toContain("Status: Failed")
+    expect(hubText).toContain("Status: Stopped")
+    expect(hubText).toContain("Status: Outdated snapshot")
+    expect(hubText).not.toContain("waiting_human")
+    expect(hubText).not.toContain("stale_snapshot")
+    // 2-word snake_case guard on closeout_gate.details must catch "no_receipt" and show human copy
+    expect(hubText).not.toContain("no_receipt")
+    expect(hubText).toContain("No verification receipt recorded yet.")
+
+    // Dialog freshness: non-focused project with active_runs_count > 0 and null verdict shows "Active", never "No runs"
+    const titlebarFn = host.getRegistrations("titlebar-item")[0] as () => { run?: () => void } | undefined
+    titlebarFn()?.run?.()
+    const dialogRoot = new MiniElement("div")
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      solidWeb.render(
+        () => host.openedDialogs[0]!.render({ close: () => {} }) as unknown as import("solid-js").JSX.Element,
+        dialogRoot as unknown as Element,
+      )
+    })
+    await flushMicrotasks()
+
+    const activeRowText = collectText(queryByTestId(dialogRoot, "dialog-project-prj_active_nonfocus")!)
+    expect(activeRowText).toContain("Active")
+    expect(activeRowText).toContain("2 running")
+    expect(activeRowText).not.toContain("No runs")
+
+    const emptyRowText = collectText(queryByTestId(dialogRoot, "dialog-project-prj_empty_nonfocus")!)
+    expect(emptyRowText).toContain("No runs")
+    expect(emptyRowText).not.toContain("Active")
   })
 })

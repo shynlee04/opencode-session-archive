@@ -36,6 +36,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { createRequire } from "node:module"
+import { homedir } from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -687,7 +688,13 @@ function cmdCheck(checkout, root, configPath) {
     if (!path.isAbsolute(spec) && !spec.startsWith(".") && !spec.startsWith("~")) {
       return { plugin: raw, status: "unrelated" }
     }
-    return classify(raw, path.resolve(cfgDirReal, spec))
+    const expanded =
+      spec === "~"
+        ? homedir()
+        : spec.startsWith("~/")
+          ? path.join(homedir(), spec.slice(2))
+          : spec
+    return classify(raw, path.resolve(cfgDirReal, expanded))
   })
 
   function classify(raw, abs) {

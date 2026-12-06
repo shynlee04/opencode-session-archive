@@ -1,24 +1,42 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { applyEdits, modify, parse as parseJsonc, type ParseError } from "jsonc-parser"
 import { ValidationError } from "../../core/index.ts"
-import { buildMcpStdioServerConfig } from "./mcp-stdio.ts"
+import {
+  buildMcpStdioServerConfig,
+  resolveLaunchdLauncher,
+  type LaunchdLauncherInfo,
+} from "./mcp-stdio.ts"
 import type { ParsedCliArgs } from "./parse.ts"
 import type { CliCommandOutcome } from "./render.ts"
 
 const BUNDLED_SKILL_REL = "../../../skills/hivemind-project-init/SKILL.md"
-const STANDALONE_HARNESSES = ["gemini", "cursor", "claude", "codex"] as const
+const STANDALONE_HARNESSES = ["gemini", "cursor", "claude", "codex", "devin"] as const
 type StandaloneHarness = (typeof STANDALONE_HARNESSES)[number]
+type SetupHarness = StandaloneHarness | "opencode"
 
 export interface SetupTargetResult {
   readonly harness: string
-  readonly kind: "mcp" | "hooks" | "opencode"
+  readonly kind: "mcp" | "hooks" | "opencode" | "rules"
   readonly path: string
   readonly action: "installed" | "updated" | "unchanged" | "check"
   readonly exists: boolean
   readonly up_to_date: boolean
   readonly backup_path?: string
 }
+
+const CURSOR_RULE_MDC = `---
+description: Hivemind Substrate control-plane orientation, blast-radius analysis, and Git-anchored recording
+alwaysApply: true
+---
+
+# Hivemind Substrate Control Plane
+
+- Call \`hivemind_orient\` at task start to inspect live Git HEAD, active WorkUnits, sibling runs, and pitfalls.
+- Call \`hivemind_impact\` before editing shared modules to check co-change neighbors and module test commands.
+- Call \`hivemind_record\` to persist verified checkpoints, architectural decisions, learned patterns, receipts, and work units.
+`
 
 function resolveBundledSkillPath(): string {
   const candidate = path.resolve(import.meta.dir, BUNDLED_SKILL_REL)
@@ -128,7 +146,17 @@ function parseJsonObjectStrict(raw: string | null, filePath: string): Record<str
   return parsed as Record<string, unknown>
 }
 
-function mergeMcpServersJson(raw: string | null, filePath: string, eagerOrient: boolean): string {
+function formatHookShellCommand(launcher: LaunchdLauncherInfo, subcommand: string): string {
+  const quote = (s: string) => `"${s.replace(/(["\\$`])/g, "\\$1")}"`
+  return `${quote(launcher.bunBin)} run ${quote(launcher.cliEntry)} ${subcommand}`
+}
+
+function mergeMcpServersJson(
+  raw: string | null,
+  filePath: string,
+  eagerOrient: boolean,
+  homeDir: string,
+): string {
   const root = parseJsonObjectStrict(raw, filePath)
   const prevServers =
     root.mcpServers !== undefined
@@ -139,7 +167,7 @@ function mergeMcpServersJson(raw: string | null, filePath: string, eagerOrient: 
           return root.mcpServers as Record<string, unknown>
         })()
       : {}
-  const entry = buildMcpStdioServerConfig({ eagerOrient })
+  const entry = buildMcpStdioServerConfig({ eagerOrient, homeDir })
   const next = {
     ...root,
     mcpServers: {
@@ -160,44 +188,15 @@ function containsHivemindHookCommand(entry: unknown, needle: string): boolean {
   return false
 }
 
-function mergeGeminiHooksJson(raw: string | null, filePath: string): string {
+function mergeGeminiHooksJson(raw: string | null, filePath: string, launcher: LaunchdLauncherInfo): string {
   const root = parseJsonObjectStrict(raw, filePath)
   const hookEntry = {
     type: "command",
-    command: "hivemind orient --json",
+    command: formatHookShellCommand(launcher, "hook antigravity"),
     timeout: 5,
   }
 
-  if (Array.isArray(root.SessionStart)) {
-    const existing = root.SessionStart as unknown[]
-    const filtered = existing.filter((item) => !containsHivemindHookCommand(item, "hivemind"))
-    const next = {
-      ...root,
-      SessionStart: [...filtered, hookEntry],
-    }
-    return `${JSON.stringify(next, null, 2)}\n`
-  }
-
-  if (root.hooks !== undefined) {
-    if (!root.hooks || typeof root.hooks !== "object" || Array.isArray(root.hooks)) {
-      throw new ValidationError(`Expected hooks object in ${filePath}`, filePath)
-    }
-    const hooksObj = root.hooks as Record<string, unknown>
-    const prevStart = hooksObj.SessionStart === undefined ? [] : hooksObj.SessionStart
-    if (!Array.isArray(prevStart)) {
-      throw new ValidationError(`Expected hooks.SessionStart array in ${filePath}`, filePath)
-    }
-    const filtered = prevStart.filter((item) => !containsHivemindHookCommand(item, "hivemind"))
-    const next = {
-      ...root,
-      hooks: {
-        ...hooksObj,
-        SessionStart: [...filtered, hookEntry],
-      },
-    }
-    return `${JSON.stringify(next, null, 2)}\n`
-  }
-
+  // Always write under the named top-level "hivemind-substrate" group per Antigravity hooks.json contract
   const next = {
     ...root,
     "hivemind-substrate": {
@@ -207,7 +206,7 @@ function mergeGeminiHooksJson(raw: string | null, filePath: string): string {
   return `${JSON.stringify(next, null, 2)}\n`
 }
 
-function mergeClaudeSettingsJson(raw: string | null, filePath: string): string {
+function mergeClaudeSettingsJson(raw: string | null, filePath: string, launcher: LaunchdLauncherInfo): string {
   const root = parseJsonObjectStrict(raw, filePath)
   const prevHooks =
     root.hooks === undefined
@@ -228,15 +227,16 @@ function mergeClaudeSettingsJson(raw: string | null, filePath: string): string {
     return val as unknown[]
   }
 
-  const postToolPrev = ensureEventArray("PostToolUse").filter((e) => !containsHivemindHookCommand(e, "hivemind hook claude"))
-  const stopPrev = ensureEventArray("Stop").filter((e) => !containsHivemindHookCommand(e, "hivemind hook claude"))
+  const hookCommand = formatHookShellCommand(launcher, "hook claude")
+  const postToolPrev = ensureEventArray("PostToolUse").filter((e) => !containsHivemindHookCommand(e, "hook claude"))
+  const stopPrev = ensureEventArray("Stop").filter((e) => !containsHivemindHookCommand(e, "hook claude"))
 
   const postEntry = {
     matcher: "Edit|MultiEdit|Write|Bash",
-    hooks: [{ type: "command", command: "hivemind hook claude" }],
+    hooks: [{ type: "command", command: hookCommand }],
   }
   const stopEntry = {
-    hooks: [{ type: "command", command: "hivemind hook claude" }],
+    hooks: [{ type: "command", command: hookCommand }],
   }
 
   const next = {
@@ -250,7 +250,7 @@ function mergeClaudeSettingsJson(raw: string | null, filePath: string): string {
   return `${JSON.stringify(next, null, 2)}\n`
 }
 
-function mergeCursorHooksJson(raw: string | null, filePath: string): string {
+function mergeCursorHooksJson(raw: string | null, filePath: string, launcher: LaunchdLauncherInfo): string {
   const root = parseJsonObjectStrict(raw, filePath)
   const prevHooks =
     root.hooks === undefined
@@ -262,13 +262,14 @@ function mergeCursorHooksJson(raw: string | null, filePath: string): string {
           return root.hooks as Record<string, unknown>
         })()
 
+  const hookCommand = formatHookShellCommand(launcher, "hook cursor")
   const mergeArr = (eventKey: string): unknown[] => {
     const val = prevHooks[eventKey]
     if (val !== undefined && !Array.isArray(val)) {
       throw new ValidationError(`Expected hooks.${eventKey} array in ${filePath}`, filePath)
     }
-    const base = (Array.isArray(val) ? val : []).filter((e) => !containsHivemindHookCommand(e, "hivemind hook cursor"))
-    return [...base, { command: "hivemind hook cursor" }]
+    const base = (Array.isArray(val) ? val : []).filter((e) => !containsHivemindHookCommand(e, "hook cursor"))
+    return [...base, { command: hookCommand }]
   }
 
   const next = {
@@ -282,6 +283,48 @@ function mergeCursorHooksJson(raw: string | null, filePath: string): string {
     },
   }
   return `${JSON.stringify(next, null, 2)}\n`
+}
+
+function matchesSubstratePluginEntry(entry: unknown): boolean {
+  const spec =
+    typeof entry === "string"
+      ? entry
+      : entry && typeof entry === "object" && typeof (entry as { package?: unknown }).package === "string"
+        ? (entry as { package: string }).package
+        : ""
+  if (!spec.trim()) return false
+  const withoutNpm = spec.startsWith("npm:") ? spec.slice(4) : spec
+  const atIdx = withoutNpm.indexOf("@")
+  const bare = atIdx > 0 ? withoutNpm.slice(0, atIdx) : withoutNpm
+  if (bare === "hivemind-substrate") return true
+  return /(?:^|[/\\])hivemind-substrate(?:$|[/\\@])/i.test(withoutNpm)
+}
+
+function mergeOpenCodeConfigJsonc(raw: string | null, filePath: string): string {
+  const entry = { package: "hivemind-substrate" }
+  if (raw === null || raw.trim().length === 0) {
+    return `${JSON.stringify({ $schema: "https://opencode.ai/config.json", plugins: [entry] }, null, 2)}\n`
+  }
+
+  const errors: ParseError[] = []
+  const parsed = parseJsonc(raw, errors, { allowTrailingComma: true }) as unknown
+  if (errors.length > 0 || !parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ValidationError(`Refusing to overwrite malformed OpenCode JSON/JSONC in ${filePath}`, filePath)
+  }
+  const obj = parsed as Record<string, unknown>
+  if (obj.plugins !== undefined && !Array.isArray(obj.plugins)) {
+    throw new ValidationError(`Expected plugins array in ${filePath}`, filePath)
+  }
+  const plugins = Array.isArray(obj.plugins) ? obj.plugins : []
+  if (plugins.some((item) => matchesSubstratePluginEntry(item))) {
+    return raw
+  }
+
+  const edits = modify(raw, ["plugins", plugins.length], entry, {
+    formattingOptions: { tabSize: 2, insertSpaces: true },
+  })
+  const merged = applyEdits(raw, edits)
+  return merged.endsWith("\n") ? merged : `${merged}\n`
 }
 
 function countTomlLineBracketDelta(
@@ -351,8 +394,14 @@ function countTomlLineBracketDelta(
   return { stripped }
 }
 
-function validateAndMergeCodexToml(raw: string | null, filePath: string): string {
-  const desiredSection = ['[mcp_servers.hivemind]', 'command = "hivemind"', 'args = ["mcp-stdio"]'].join("\n")
+function validateAndMergeCodexToml(raw: string | null, filePath: string, launcher: LaunchdLauncherInfo): string {
+  const desiredLines = [
+    "[mcp_servers.hivemind]",
+    `command = ${JSON.stringify(launcher.bunBin)}`,
+    `args = ["run", ${JSON.stringify(launcher.cliEntry)}, "mcp-stdio"]`,
+    `env = { PATH = ${JSON.stringify(launcher.pathEnv)} }`,
+  ]
+  const desiredSection = desiredLines.join("\n")
   if (raw === null || raw.trim().length === 0) {
     return `${desiredSection}\n`
   }
@@ -427,7 +476,7 @@ function validateAndMergeCodexToml(raw: string | null, filePath: string): string
       continue
     }
     const t = stripped.trim()
-    if (startDepth === 0 && /^(?:command|args|type)\s*=/.test(t)) {
+    if (startDepth === 0 && /^(?:command|args|type|env)\s*=/.test(t)) {
       if (bodyState.bracketDepth > 0 || bodyState.inMultilineDouble || bodyState.inMultilineSingle) {
         skippingMultiline = true
       }
@@ -436,22 +485,23 @@ function validateAndMergeCodexToml(raw: string | null, filePath: string): string
     keptExtraLines.push(l)
   }
 
-  const replacement = [
-    "[mcp_servers.hivemind]",
-    'command = "hivemind"',
-    'args = ["mcp-stdio"]',
-    ...keptExtraLines,
-  ]
+  const replacement = [...desiredLines, ...keptExtraLines]
   const merged = [...lines.slice(0, sectionStart), ...replacement, ...lines.slice(sectionEnd)].join("\n")
   return merged.endsWith("\n") ? merged : `${merged}\n`
 }
 
-function normalizeSelectedHarnesses(args: ParsedCliArgs): StandaloneHarness[] {
+function normalizeSelectedHarnesses(args: ParsedCliArgs): {
+  readonly harnesses: SetupHarness[]
+  readonly explicitDevin: boolean
+} {
   if (args.harnesses.length === 0) {
-    return [...STANDALONE_HARNESSES]
+    const list: SetupHarness[] = [...STANDALONE_HARNESSES]
+    if (args.includeOpencode) list.push("opencode")
+    return { harnesses: list, explicitDevin: false }
   }
-  const selected: StandaloneHarness[] = []
-  const seen = new Set<StandaloneHarness>()
+  const selected: SetupHarness[] = []
+  const seen = new Set<SetupHarness>()
+  let explicitDevin = false
   for (const raw of args.harnesses) {
     const norm = raw.trim().toLowerCase()
     const mapped: string =
@@ -467,26 +517,34 @@ function normalizeSelectedHarnesses(args: ParsedCliArgs): StandaloneHarness[] {
           "--include-opencode",
         )
       }
+      if (!seen.has("opencode")) {
+        seen.add("opencode")
+        selected.push("opencode")
+      }
       continue
     }
     if (!STANDALONE_HARNESSES.includes(mapped as StandaloneHarness)) {
       throw new ValidationError(
-        `Unknown harness "${raw}" (supported: gemini, cursor, claude, codex)`,
+        `Unknown harness "${raw}" (supported: gemini, cursor, claude, codex, devin, opencode)`,
         "--harnesses",
       )
     }
     const h = mapped as StandaloneHarness
+    if (h === "devin") explicitDevin = true
     if (!seen.has(h)) {
       seen.add(h)
       selected.push(h)
     }
   }
-  return selected
+  if (args.includeOpencode && !seen.has("opencode")) {
+    selected.push("opencode")
+  }
+  return { harnesses: selected, explicitDevin }
 }
 
 interface PlannedSetupWrite {
   readonly harness: string
-  readonly kind: "mcp" | "hooks" | "opencode"
+  readonly kind: "mcp" | "hooks" | "opencode" | "rules"
   readonly path: string
   readonly exists: boolean
   readonly prevRaw: string | null
@@ -507,11 +565,12 @@ export function runSetupCommand(args: ParsedCliArgs, homeDirOverride?: string): 
   const homeDir = homeDirOverride?.trim() || process.env.HOME?.trim() || os.homedir()
   const scope = args.global ? "global" : "project"
   const projectRoot = path.resolve(args.projectDir ?? ".")
-  const harnesses = normalizeSelectedHarnesses(args)
+  const launcher = resolveLaunchdLauncher(homeDir)
+  const { harnesses, explicitDevin } = normalizeSelectedHarnesses(args)
 
   const targetSpecs: Array<{
-    readonly harness: StandaloneHarness
-    readonly kind: "mcp" | "hooks"
+    readonly harness: SetupHarness
+    readonly kind: "mcp" | "hooks" | "opencode" | "rules"
     readonly targetPath: string
     readonly transform: (raw: string | null, filePath: string) => string
   }> = []
@@ -525,25 +584,26 @@ export function runSetupCommand(args: ParsedCliArgs, homeDirOverride?: string): 
         ? path.join(homeDir, ".gemini", "config", "hooks.json")
         : path.join(projectRoot, ".agents", "hooks.json")
       targetSpecs.push(
-        { harness, kind: "mcp", targetPath: mcpPath, transform: (r, p) => mergeMcpServersJson(r, p, true) },
-        { harness, kind: "hooks", targetPath: hooksPath, transform: mergeGeminiHooksJson },
+        { harness, kind: "mcp", targetPath: mcpPath, transform: (r, p) => mergeMcpServersJson(r, p, true, homeDir) },
+        { harness, kind: "hooks", targetPath: hooksPath, transform: (r, p) => mergeGeminiHooksJson(r, p, launcher) },
       )
     } else if (harness === "cursor") {
       const mcpPath = args.global
         ? path.join(homeDir, ".cursor", "mcp.json")
         : path.join(projectRoot, ".cursor", "mcp.json")
-      targetSpecs.push({
-        harness,
-        kind: "mcp",
-        targetPath: mcpPath,
-        transform: (r, p) => mergeMcpServersJson(r, p, false),
-      })
+      const hooksPath = args.global
+        ? path.join(homeDir, ".cursor", "hooks.json")
+        : path.join(projectRoot, ".cursor", "hooks.json")
+      targetSpecs.push(
+        { harness, kind: "mcp", targetPath: mcpPath, transform: (r, p) => mergeMcpServersJson(r, p, false, homeDir) },
+        { harness, kind: "hooks", targetPath: hooksPath, transform: (r, p) => mergeCursorHooksJson(r, p, launcher) },
+      )
       if (!args.global) {
         targetSpecs.push({
           harness,
-          kind: "hooks",
-          targetPath: path.join(projectRoot, ".cursor", "hooks.json"),
-          transform: mergeCursorHooksJson,
+          kind: "rules",
+          targetPath: path.join(projectRoot, ".cursor", "rules", "hivemind.mdc"),
+          transform: () => CURSOR_RULE_MDC,
         })
       }
     } else if (harness === "claude") {
@@ -554,8 +614,8 @@ export function runSetupCommand(args: ParsedCliArgs, homeDirOverride?: string): 
         ? path.join(homeDir, ".claude", "settings.json")
         : path.join(projectRoot, ".claude", "settings.json")
       targetSpecs.push(
-        { harness, kind: "mcp", targetPath: mcpPath, transform: (r, p) => mergeMcpServersJson(r, p, false) },
-        { harness, kind: "hooks", targetPath: settingsPath, transform: mergeClaudeSettingsJson },
+        { harness, kind: "mcp", targetPath: mcpPath, transform: (r, p) => mergeMcpServersJson(r, p, false, homeDir) },
+        { harness, kind: "hooks", targetPath: settingsPath, transform: (r, p) => mergeClaudeSettingsJson(r, p, launcher) },
       )
     } else if (harness === "codex") {
       const tomlPath = args.global
@@ -565,7 +625,34 @@ export function runSetupCommand(args: ParsedCliArgs, homeDirOverride?: string): 
         harness,
         kind: "mcp",
         targetPath: tomlPath,
-        transform: validateAndMergeCodexToml,
+        transform: (r, p) => validateAndMergeCodexToml(r, p, launcher),
+      })
+    } else if (harness === "devin") {
+      if (args.global) {
+        targetSpecs.push({
+          harness,
+          kind: "mcp",
+          targetPath: path.join(homeDir, ".config", "devin", "mcp_config.json"),
+          transform: (r, p) => mergeMcpServersJson(r, p, false, homeDir),
+        })
+      } else if (explicitDevin) {
+        targetSpecs.push({
+          harness,
+          kind: "mcp",
+          targetPath: path.join(projectRoot, ".devin", "mcp_config.json"),
+          transform: (r, p) => mergeMcpServersJson(r, p, false, homeDir),
+        })
+      }
+    } else if (harness === "opencode") {
+      const baseDir = args.global ? path.join(homeDir, ".config", "opencode") : projectRoot
+      const jsoncPath = path.join(baseDir, "opencode.jsonc")
+      const jsonPath = path.join(baseDir, "opencode.json")
+      const ocTarget = existsSync(jsoncPath) ? jsoncPath : jsonPath
+      targetSpecs.push({
+        harness,
+        kind: "opencode",
+        targetPath: ocTarget,
+        transform: mergeOpenCodeConfigJsonc,
       })
     }
   }

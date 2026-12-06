@@ -517,4 +517,601 @@ describe("E31-05 Wave 1 CLI & bundled skill", () => {
     closeReadOnlyControlPlane(roDb)
     expect(runGit(OPENCODE_V2_REF, ["status", "--porcelain"])).toBe("")
   }, 15_000)
+
+  test("Wave 2A: ingest-map routes through live daemon without restart, and rebuild preserves multi-project entries + runs host observers", async () => {
+    const hivemindHome = makeTempDir("hm-w2a-cli-home-")
+    const fakeUserHome = makeTempDir("hm-w2a-user-home-")
+    const repoA = initGitRepo(makeTempDir("hm-w2a-repo-a-"))
+    const repoB = initGitRepo(makeTempDir("hm-w2a-repo-b-"))
+    const shaA = commitFile(repoA, "src/a.ts", "export const a = 1\n", "feat: a")
+    commitFile(repoB, "src/b.ts", "export const b = 2\n", "feat: b")
+
+    // Seed isolated T3 statev2.sqlite under fakeUserHome/.t3/userdata/statev2.sqlite for rebuild observer restoration
+    const { Database } = await import("bun:sqlite")
+    const t3Dir = path.join(fakeUserHome, ".t3", "userdata")
+    mkdirSync(t3Dir, { recursive: true })
+    const t3Db = new Database(path.join(t3Dir, "statev2.sqlite"))
+    t3Db.exec(`
+      CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT, default_model TEXT, scripts_json TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+      CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, model TEXT, runtime_mode TEXT, branch TEXT, worktree_path TEXT, latest_turn_id TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+      CREATE TABLE projection_thread_sessions (thread_id TEXT PRIMARY KEY, status TEXT, provider_name TEXT, runtime_mode TEXT, active_turn_id TEXT, last_error TEXT, updated_at TEXT);
+      CREATE TABLE projection_turns (turn_id TEXT PRIMARY KEY, thread_id TEXT, turn_index INTEGER, status TEXT, started_at TEXT, completed_at TEXT);
+      CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, turn_id TEXT, role TEXT, text TEXT, created_at TEXT, updated_at TEXT);
+      CREATE TABLE projection_thread_activities (activity_id TEXT PRIMARY KEY, thread_id TEXT, turn_id TEXT, tone TEXT, kind TEXT, summary TEXT, payload_json TEXT, sequence INTEGER, created_at TEXT);
+      CREATE TABLE orchestration_events (sequence INTEGER PRIMARY KEY, event_id TEXT, aggregate_kind TEXT, aggregate_id TEXT, type TEXT, occurred_at TEXT, command_id TEXT, causation_event_id TEXT, correlation_id TEXT, metadata_json TEXT, payload_json TEXT);
+    `)
+    const nowIso = new Date().toISOString()
+    t3Db.query("INSERT INTO projection_projects VALUES (?, ?, ?, ?, ?, ?, ?, NULL)").run(
+      "t3_pa", "repo-a", repoA, "claude", "[]", nowIso, nowIso,
+    )
+    t3Db.query("INSERT INTO projection_threads VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)").run(
+      "t3_tha", "t3_pa", "Rebuild Observer Thread", "claude", "interactive", "main", repoA, nowIso, nowIso,
+    )
+    t3Db.query("INSERT INTO projection_thread_sessions VALUES (?, ?, ?, ?, NULL, NULL, ?)").run(
+      "t3_tha", "idle", "claude", "interactive", nowIso,
+    )
+    t3Db.close(false)
+
+    const { discoverDaemon } = await import("../src/daemon/client.ts")
+
+    const started = await runCli(["daemon", "start", "--json"], { hivemindHome })
+    expect(started.exitCode).toBe(0)
+    const beforeDaemon = await discoverDaemon({ homeDir: hivemindHome })
+    expect(beforeDaemon).not.toBeNull()
+    const daemonPid = beforeDaemon!.pid
+
+    try {
+      expect((await runCli(["init", "--repo", repoA, "--json"], { hivemindHome })).exitCode).toBe(0)
+      expect((await runCli(["init", "--repo", repoB, "--json"], { hivemindHome })).exitCode).toBe(0)
+
+      // ingest-map routes via live daemon WITHOUT killing/restarting daemon
+      const ingestRes = await runCli(["ingest-map", "--repo", repoA, "--stdin", "--json"], {
+        hivemindHome,
+        stdinText: JSON.stringify({
+          base_commit_sha: shaA,
+          modules: [{ root_path: "src", name: "a-mod", entrypoints: ["src/a.ts"] }],
+        }),
+      })
+      expect(ingestRes.exitCode).toBe(0)
+      const ingestJson = JSON.parse(ingestRes.stdout) as {
+        via_daemon?: boolean
+        daemon_restarted?: boolean
+        init_stage?: string
+      }
+      expect(ingestJson.via_daemon).toBe(true)
+      expect(ingestJson.daemon_restarted).toBe(false)
+      const afterIngestDaemon = await discoverDaemon({ homeDir: hivemindHome })
+      expect(afterIngestDaemon?.pid).toBe(daemonPid)
+
+      // rebuild --repo repoA preserves repoB AND restores T3 observer run!
+      const rebuildRes = await runCli(["rebuild", "--repo", repoA, "--json"], {
+        hivemindHome,
+        homeDir: fakeUserHome,
+      })
+      expect(rebuildRes.exitCode).toBe(0)
+      const rebuildJson = JSON.parse(rebuildRes.stdout) as { projects_rebuilt: number }
+      expect(rebuildJson.projects_rebuilt).toBe(2)
+
+      const dbPath = path.join(hivemindHome, "control-plane.sqlite")
+      const hubA = queryHubSnapshot(dbPath, { canonicalRoot: repoA })
+      const hubB = queryHubSnapshot(dbPath, { canonicalRoot: repoB })
+      expect(hubA.project).not.toBeNull()
+      expect(hubB.project).not.toBeNull()
+      expect(hubA.runs.some((r) => r.harness === "t3code")).toBe(true)
+    } finally {
+      await runCli(["daemon", "stop", "--json"], { hivemindHome })
+    }
+  })
+
+  test("Wave 2A: offline record receipt digest parity + invalidation + pattern synthesis + work_unit, and human Outdated text in impact/orient", async () => {
+    const hivemindHome = makeTempDir("hm-w2a-rec-home-")
+    const repo = initGitRepo(makeTempDir("hm-w2a-rec-repo-"))
+    commitFile(repo, "package.json", JSON.stringify({ name: "rec-app", scripts: { test: "bun test" } }), "chore: pkg")
+    commitFile(repo, "src/lib.ts", "export const v = 1\n", "feat: lib")
+    await runCli(["init", "--repo", repo, "--json"], { hivemindHome })
+
+    // Offline record kind: work_unit
+    const wuRes = await runCli(
+      [
+        "record",
+        "--repo",
+        repo,
+        "--kind",
+        "work_unit",
+        "--payload",
+        JSON.stringify({ slug: "offline-wu", title: "Offline Work Unit", kind: "ticket", status: "active" }),
+        "--json",
+      ],
+      { hivemindHome },
+    )
+    expect(wuRes.exitCode).toBe(0)
+    const wuId = (JSON.parse(wuRes.stdout) as { id: string }).id
+    expect(wuId).toMatch(/^wu_offline-wu_[0-9a-f]{8}$/)
+
+    // Offline record failing receipt -> edit file -> offline record passing receipt => real computeDirtyTreeDigest + invalidation + pattern synthesis!
+    const { computeDirtyTreeDigest } = await import("../src/git-intel/index.ts")
+    const failRec = await runCli(
+      [
+        "record",
+        "--repo",
+        repo,
+        "--kind",
+        "receipt",
+        "--work-unit-id",
+        wuId,
+        "--payload",
+        JSON.stringify({
+          command: "bun test",
+          exit_code: 1,
+          outcome: "fail",
+          output_excerpt: "AssertionError: expected 2 got 1",
+          covered_paths: ["src/lib.ts"],
+        }),
+        "--json",
+      ],
+      { hivemindHome },
+    )
+    expect(failRec.exitCode).toBe(0)
+    const failId = (JSON.parse(failRec.stdout) as { id: string }).id
+
+    writeFileSync(path.join(repo, "src/lib.ts"), "export const v = 2\n", "utf8")
+    const expectedDigest = (await computeDirtyTreeDigest(repo, { includeUntracked: true })).dirtyTreeDigest
+    const passRec = await runCli(
+      [
+        "record",
+        "--repo",
+        repo,
+        "--kind",
+        "receipt",
+        "--work-unit-id",
+        wuId,
+        "--payload",
+        JSON.stringify({
+          command: "bun test",
+          exit_code: 0,
+          outcome: "pass",
+          covered_paths: ["src/lib.ts"],
+        }),
+        "--json",
+      ],
+      { hivemindHome },
+    )
+    expect(passRec.exitCode).toBe(0)
+    const passJson = JSON.parse(passRec.stdout) as { id: string; synthesized_pattern_id?: string | null }
+    expect(passJson.synthesized_pattern_id).toMatch(/^pat_/)
+
+    const dbPath = path.join(hivemindHome, "control-plane.sqlite")
+    const hub = queryHubSnapshot(dbPath, { canonicalRoot: repo })
+    const passRow = hub.receipts.find((r) => r.receipt_id === passJson.id)!
+    const failRow = hub.receipts.find((r) => r.receipt_id === failId)!
+    expect(passRow.dirty_tree_digest).toBe(expectedDigest)
+    expect(failRow.is_stale).toBe(1)
+
+    // Dirty tree again -> offline orient reports "Outdated" and impact never leaks "[STALE]"
+    writeFileSync(path.join(repo, "src/lib.ts"), "export const v = 3\n", "utf8")
+    const orientAfterDirty = await runCli(["orient", "--repo", repo, "--json"], { hivemindHome })
+    expect(orientAfterDirty.exitCode).toBe(0)
+    expect((JSON.parse(orientAfterDirty.stdout) as { receipt: string }).receipt).toBe("Outdated")
+
+    const impactText = await runCli(["impact", "--repo", repo, "--paths", "src/lib.ts"], { hivemindHome })
+    expect(impactText.exitCode).toBe(0)
+    expect(impactText.stdout).not.toContain("[STALE]")
+  })
+
+  test("Wave 2A: Antigravity/Claude/Cursor hook stdout contracts, foreground SIGTERM, and launchd-safe setup + --include-opencode + help", async () => {
+    const hivemindHome = makeTempDir("hm-w2a-hook-home-")
+    const fakeHome = makeTempDir("hm-w2a-setup-home-")
+    const projectDir = makeTempDir("hm-w2a-setup-proj-")
+    const nonGitDir = makeTempDir("hm-w2a-nongit-")
+    const repo = initGitRepo(makeTempDir("hm-w2a-hook-repo-"))
+    commitFile(repo, "src/main.ts", "export const x = 1\n", "feat: main")
+    await runCli(["init", "--repo", repo, "--json"], { hivemindHome })
+
+    // Antigravity hook on non-Git cwd fails soft with {} and exit 0
+    const agyNonGit = await runCli(["hook", "antigravity"], {
+      hivemindHome,
+      stdinText: JSON.stringify({ conversationId: "conv-1", workspacePaths: [nonGitDir] }),
+    })
+    expect(agyNonGit.exitCode).toBe(0)
+    expect(JSON.parse(agyNonGit.stdout)).toEqual({})
+
+    // Antigravity hook on valid Git repo injects <hivemind_orient> systemMessage and exits 0
+    const agyGit = await runCli(["hook", "antigravity"], {
+      hivemindHome,
+      stdinText: JSON.stringify({ conversationId: "conv-2", workspacePaths: [nonGitDir, repo] }),
+    })
+    expect(agyGit.exitCode).toBe(0)
+    const agyParsed = JSON.parse(agyGit.stdout) as {
+      injectSteps: Array<{ systemMessage: { systemMessage: string } }>
+    }
+    expect(agyParsed.injectSteps.length).toBe(1)
+    expect(agyParsed.injectSteps[0]!.systemMessage.systemMessage).toContain("<hivemind_orient>")
+    expect(agyParsed.injectSteps[0]!.systemMessage.systemMessage).toContain(path.basename(repo))
+
+    // Claude & Cursor hooks emit {} by default (without --json) and fail soft on non-Git cwd
+    const claudeDefault = await runCli(["hook", "claude"], {
+      hivemindHome,
+      stdinText: JSON.stringify({ hook_event_name: "Stop", session_id: "c1", cwd: nonGitDir }),
+    })
+    expect(claudeDefault.exitCode).toBe(0)
+    expect(claudeDefault.stdout).toBe("{}\n")
+
+    const cursorDefault = await runCli(["hook", "cursor"], {
+      hivemindHome,
+      stdinText: JSON.stringify({ hook_event_name: "stop", conversation_id: "cur1", workspace_roots: [nonGitDir] }),
+    })
+    expect(cursorDefault.exitCode).toBe(0)
+    expect(cursorDefault.stdout).toBe("{}\n")
+
+    // Setup --global emits launchd-safe absolute bun + cli + env.PATH, Antigravity named group hook, Cursor global hooks, and Devin MCP
+    mkdirSync(path.join(fakeHome, ".gemini", "config"), { recursive: true })
+    writeFileSync(
+      path.join(fakeHome, ".gemini", "config", "hooks.json"),
+      JSON.stringify({ hooks: { SessionStart: [{ type: "command", command: "echo other" }] } }, null, 2),
+    )
+    const globalSetup = await runCli(["setup", "--global", "--json"], { homeDir: fakeHome })
+    expect(globalSetup.exitCode).toBe(0)
+
+    const agyMcp = JSON.parse(readFileSync(path.join(fakeHome, ".gemini", "config", "mcp_config.json"), "utf8"))
+    expect(path.isAbsolute(agyMcp.mcpServers.hivemind.command)).toBe(true)
+    expect(agyMcp.mcpServers.hivemind.args[0]).toBe("run")
+    expect(path.isAbsolute(agyMcp.mcpServers.hivemind.args[1])).toBe(true)
+    expect(agyMcp.mcpServers.hivemind.args[2]).toBe("mcp-stdio")
+    expect(agyMcp.mcpServers.hivemind.env?.PATH).toContain("/opt/homebrew/bin")
+    expect("type" in agyMcp.mcpServers.hivemind).toBe(false)
+
+    const agyHooks = JSON.parse(readFileSync(path.join(fakeHome, ".gemini", "config", "hooks.json"), "utf8"))
+    expect(agyHooks["hivemind-substrate"]?.SessionStart?.[0]?.command).toContain("hook antigravity")
+
+    expect(existsSync(path.join(fakeHome, ".cursor", "hooks.json"))).toBe(true)
+    expect(existsSync(path.join(fakeHome, ".config", "devin", "mcp_config.json"))).toBe(true)
+
+    // Setup --project creates .cursor/rules/hivemind.mdc and --include-opencode actually wires opencode.json with .bak
+    writeFileSync(path.join(projectDir, "opencode.json"), '{\n  "plugins": []\n}\n', "utf8")
+    const projSetup = await runCli(["setup", "--project", projectDir, "--include-opencode", "--json"], {
+      homeDir: fakeHome,
+    })
+    expect(projSetup.exitCode).toBe(0)
+    expect(existsSync(path.join(projectDir, ".cursor", "rules", "hivemind.mdc"))).toBe(true)
+    expect(existsSync(path.join(projectDir, "opencode.json.bak"))).toBe(true)
+    const wiredOc = JSON.parse(readFileSync(path.join(projectDir, "opencode.json"), "utf8")) as {
+      plugins: Array<{ package?: string }>
+    }
+    expect(wiredOc.plugins.some((p) => p.package === "hivemind-substrate")).toBe(true)
+
+    // Help text removes Wave 1 labels and supports rich per-subcommand help
+    const helpRes = await runCli(["--help"])
+    expect(helpRes.stdout).not.toContain("Wave 1")
+    expect(helpRes.stdout).toContain("work_unit")
+    expect(helpRes.stdout).toContain("antigravity")
+    const recordHelp = await runCli(["record", "--help"])
+    expect(recordHelp.stdout).not.toContain("Wave 1")
+    expect(recordHelp.stdout).toContain("work_unit")
+
+    // Foreground daemon SIGTERM shuts down cleanly and removes daemon.lock & daemon.json
+    const fgHome = makeTempDir("hm-w2a-fg-home-")
+    const fgProc = Bun.spawn([CLI_ENTRY, "daemon", "start", "--foreground", "--home", fgHome, "--port", "0"], {
+      cwd: REPO_ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    const { discoverDaemon } = await import("../src/daemon/client.ts")
+    let fgConn: Awaited<ReturnType<typeof discoverDaemon>> = null
+    const dl = Date.now() + 5000
+    while (Date.now() < dl) {
+      fgConn = await discoverDaemon({ homeDir: fgHome, timeoutMs: 200 })
+      if (fgConn) break
+      await Bun.sleep(40)
+    }
+    expect(fgConn).not.toBeNull()
+    fgProc.kill("SIGTERM")
+    const fgCode = await fgProc.exited
+    expect(fgCode).toBe(0)
+    expect(existsSync(path.join(fgHome, "daemon.lock"))).toBe(false)
+    expect(existsSync(path.join(fgHome, "daemon.json"))).toBe(false)
+
+    // daemon stop NEVER kills an unrelated/recycled live PID written into a stale daemon.lock
+    const recycledHome = makeTempDir("hm-w2a-recycled-")
+    const sleeper = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" })
+    try {
+      writeFileSync(path.join(recycledHome, "daemon.lock"), `${sleeper.pid} ${Date.now() - 60_000} deadbeef\n`)
+      const stopRecycled = await runCli(["daemon", "stop", "--json"], { hivemindHome: recycledHome })
+      expect(stopRecycled.exitCode).toBe(0)
+      expect((JSON.parse(stopRecycled.stdout) as { stopped: boolean }).stopped).toBe(false)
+      // Verify the unrelated sleep process is still alive (not killed!)
+      let stillAlive = false
+      try {
+        process.kill(sleeper.pid, 0)
+        stillAlive = true
+      } catch {
+        stillAlive = false
+      }
+      expect(stillAlive).toBe(true)
+      expect(existsSync(path.join(recycledHome, "daemon.lock"))).toBe(false)
+    } finally {
+      try {
+        sleeper.kill("SIGKILL")
+      } catch {
+        // intentional: cleanup test sleeper subprocess
+      }
+    }
+  })
+
+  test("Wave 2A: bin/install.mjs supports --project=<dir>, opencode.jsonc, atomic .bak, rejects flag value; local-build.mjs expands ~/", () => {
+    const projDir = makeTempDir("hm-install-proj-")
+    const jsoncPath = path.join(projDir, "opencode.jsonc")
+    writeFileSync(jsoncPath, '// comment preserved\n{\n  "plugins": [],\n}\n', "utf8")
+
+    const installBin = path.join(REPO_ROOT, "bin/install.mjs")
+    // Flag-looking value after --project is rejected with exit 1
+    const badInstall = Bun.spawnSync(["node", installBin, "--project", "--check"], { stdout: "pipe", stderr: "pipe" })
+    expect(badInstall.exitCode).toBe(1)
+
+    // --project=<dir> detects existing opencode.jsonc and creates .bak backup
+    const goodInstall = Bun.spawnSync(["node", installBin, `--project=${projDir}`], { stdout: "pipe", stderr: "pipe" })
+    expect(goodInstall.exitCode).toBe(0)
+    expect(existsSync(`${jsoncPath}.bak`)).toBe(true)
+    const updatedJsonc = readFileSync(jsoncPath, "utf8")
+    expect(updatedJsonc).toContain("// comment preserved")
+    expect(updatedJsonc).toContain("hivemind-substrate")
+
+    // scripts/local-build.mjs expands ~/ before path.resolve
+    const fakeHome = makeTempDir("hm-lb-home-")
+    const cfgPath = path.join(fakeHome, "opencode.json")
+    const relFromHome = path.relative(fakeHome, REPO_ROOT)
+    // Only test ~ expansion when a symlink inside fakeHome points to REPO_ROOT
+    const linkedCheckout = path.join(fakeHome, "checkout-link")
+    const { symlinkSync } = require("node:fs") as typeof import("node:fs")
+    symlinkSync(REPO_ROOT, linkedCheckout)
+    writeFileSync(cfgPath, JSON.stringify({ plugins: ["~/checkout-link"] }, null, 2), "utf8")
+    expect(relFromHome.length).toBeGreaterThan(0)
+    const lbCheck = Bun.spawnSync(
+      ["node", path.join(REPO_ROOT, "scripts/local-build.mjs"), "check", "--checkout", REPO_ROOT, "--config", cfgPath],
+      { env: { ...process.env, HOME: fakeHome }, stdout: "pipe", stderr: "pipe" },
+    )
+    const lbOut = JSON.parse(lbCheck.stdout.toString("utf8")) as {
+      entries: Array<{ status: string }>
+    }
+    expect(lbOut.entries[0]?.status).toBe("source")
+  })
+
+  test("Remediation B regressions: offline hook/impact dirty-tree invalidation, offline receipt scrubbing, Stage B rebuild preservation, lock PID check, and install.mjs hardening", async () => {
+    const hivemindHome = makeTempDir("hm-remb-home-")
+    const repo = initGitRepo(makeTempDir("hm-remb-repo-"))
+    commitFile(repo, "package.json", JSON.stringify({ name: "remb-app", scripts: { test: "bun test" } }), "chore: pkg")
+    const headSha = commitFile(repo, "src/app.ts", "export const ok = true\n", "feat: app")
+    await runCli(["init", "--repo", repo, "--json"], { hivemindHome })
+
+    // 1. Offline Antigravity hook + offline impact live dirty-tree receipt invalidation
+    const passReceipt = await runCli(
+      [
+        "record",
+        "--repo",
+        repo,
+        "--kind",
+        "receipt",
+        "--payload",
+        JSON.stringify({ command: "bun test", exit_code: 0, outcome: "pass", covered_paths: ["src/app.ts"] }),
+        "--json",
+      ],
+      { hivemindHome },
+    )
+    expect(passReceipt.exitCode).toBe(0)
+    const passReceiptId = (JSON.parse(passReceipt.stdout) as { id: string }).id
+
+    const cleanHook = await runCli(["hook", "antigravity"], {
+      hivemindHome,
+      stdinText: JSON.stringify({ conversationId: "c-clean", workspacePaths: [repo] }),
+    })
+    expect(cleanHook.exitCode).toBe(0)
+    const cleanHookMsg = (JSON.parse(cleanHook.stdout) as { injectSteps: Array<{ systemMessage: { systemMessage: string } }> })
+      .injectSteps[0]!.systemMessage.systemMessage
+    expect(cleanHookMsg).toContain(`Verification: Verified @ ${headSha.slice(0, 7)}`)
+
+    const cleanImpactJson = await runCli(["impact", "--repo", repo, "--paths", "src/app.ts", "--json"], { hivemindHome })
+    expect(cleanImpactJson.exitCode).toBe(0)
+    const cleanReceipts = (JSON.parse(cleanImpactJson.stdout) as { receipts: Array<{ receipt_id: string; is_stale: number }> }).receipts
+    expect(cleanReceipts.find((r) => r.receipt_id === passReceiptId)?.is_stale).toBe(0)
+
+    // Dirty src/app.ts at the SAME HEAD SHA -> BOTH offline hook antigravity AND offline impact MUST report Outdated / is_stale: 1
+    writeFileSync(path.join(repo, "src/app.ts"), "export const ok = false\n", "utf8")
+
+    const dirtyHook = await runCli(["hook", "antigravity"], {
+      hivemindHome,
+      stdinText: JSON.stringify({ conversationId: "c-dirty", workspacePaths: [repo] }),
+    })
+    expect(dirtyHook.exitCode).toBe(0)
+    const dirtyHookMsg = (JSON.parse(dirtyHook.stdout) as { injectSteps: Array<{ systemMessage: { systemMessage: string } }> })
+      .injectSteps[0]!.systemMessage.systemMessage
+    expect(dirtyHookMsg).toContain("Verification: Outdated")
+    expect(dirtyHookMsg).not.toContain("Verified @")
+
+    const dirtyImpactJson = await runCli(["impact", "--repo", repo, "--paths", "src/app.ts", "--json"], { hivemindHome })
+    expect(dirtyImpactJson.exitCode).toBe(0)
+    const dirtyReceipts = (JSON.parse(dirtyImpactJson.stdout) as { receipts: Array<{ receipt_id: string; is_stale: number }> }).receipts
+    expect(dirtyReceipts.find((r) => r.receipt_id === passReceiptId)?.is_stale).toBe(1)
+
+    const dirtyImpactText = await runCli(["impact", "--repo", repo, "--paths", "src/app.ts"], { hivemindHome })
+    expect(dirtyImpactText.exitCode).toBe(0)
+    expect(dirtyImpactText.stdout).toContain("[Outdated]")
+    expect(dirtyImpactText.stdout).not.toContain("[pass]")
+
+    // 2. Offline record --kind receipt AND offline run MUST scrub secrets before persisting to SQLite/FTS/LearnedPattern
+    const secretApiKey = ["sk", "live", "SuperSecretReceiptKey98765"].join("-")
+    const secretGhTok = ["ghp", "AbCdEfGhIjKlMnOpQrStUvWxYz123456"].join("_")
+    const secretRec = await runCli(
+      [
+        "record",
+        "--repo",
+        repo,
+        "--kind",
+        "receipt",
+        "--payload",
+        JSON.stringify({
+          command: "bun test",
+          exit_code: 1,
+          outcome: "fail",
+          output_excerpt: `AuthError: failed using ${secretApiKey} in test`,
+          error_sig_normalized: `autherror: failed using ${secretGhTok}`,
+          covered_paths: ["src/app.ts"],
+        }),
+        "--json",
+      ],
+      { hivemindHome },
+    )
+    expect(secretRec.exitCode).toBe(0)
+    const secretRecId = (JSON.parse(secretRec.stdout) as { id: string }).id
+
+    const dbPath = path.join(hivemindHome, "control-plane.sqlite")
+    const hubAfterSecretRec = queryHubSnapshot(dbPath, { canonicalRoot: repo })
+    const savedSecretRec = hubAfterSecretRec.receipts.find((r) => r.receipt_id === secretRecId)!
+    expect(savedSecretRec.output_excerpt).not.toContain(secretApiKey)
+    expect(savedSecretRec.output_excerpt).toContain("[REDACTED:")
+    expect(savedSecretRec.error_sig_normalized).not.toContain(secretGhTok)
+    expect(savedSecretRec.error_sig_normalized).toContain("[REDACTED:")
+
+    // Offline `hivemind run` fail -> bounded fix -> pass synthesizes LearnedPattern with ZERO secrets in receipt, FTS, or pattern
+    const secretRunTok = ["sk", "proj", "OfflineRunSecretToken1234567890"].join("-")
+    const probeScript = path.join(repo, "probe.ts")
+    writeFileSync(
+      probeScript,
+      `if (!process.env.PASS_PROBE) { console.error("AuthError: rejected ${secretRunTok}"); process.exit(1) }\n`,
+      "utf8",
+    )
+    const failRunRes = await runCli(["run", "--repo", repo, "--json", "--", "bun", "run", "probe.ts"], { hivemindHome })
+    expect(failRunRes.exitCode).toBe(1)
+    const failRunJson = JSON.parse(failRunRes.stdout) as { receipt_id: string; error_sig_normalized: string | null }
+    expect(failRunJson.error_sig_normalized ?? "").not.toContain(secretRunTok)
+
+    writeFileSync(probeScript, 'console.log("ok")\n', "utf8")
+    const passRunRes = await runCli(["run", "--repo", repo, "--json", "--", "bun", "run", "probe.ts"], { hivemindHome })
+    expect(passRunRes.exitCode).toBe(0)
+    const passRunJson = JSON.parse(passRunRes.stdout) as { synthesized_pattern_id: string | null }
+    expect(passRunJson.synthesized_pattern_id).toMatch(/^pat_/)
+
+    const roDb = openReadOnlyControlPlane(dbPath)!
+    try {
+      const ftsHits = roDb
+        .query("SELECT entity_id, title, body FROM hivemind_fts WHERE body LIKE ? OR title LIKE ?")
+        .all(`%${secretRunTok}%`, `%${secretRunTok}%`)
+      expect(ftsHits.length).toBe(0)
+      const ftsHitsApi = roDb
+        .query("SELECT entity_id, title, body FROM hivemind_fts WHERE body LIKE ? OR body LIKE ?")
+        .all(`%${secretApiKey}%`, `%${secretGhTok}%`)
+      expect(ftsHitsApi.length).toBe(0)
+    } finally {
+      closeReadOnlyControlPlane(roDb)
+    }
+    const hubAfterRun = queryHubSnapshot(dbPath, { canonicalRoot: repo })
+    const failRunRow = hubAfterRun.receipts.find((r) => r.receipt_id === failRunJson.receipt_id)!
+    expect(failRunRow.output_excerpt).not.toContain(secretRunTok)
+    expect(failRunRow.error_sig_normalized ?? "").not.toContain(secretRunTok)
+    const synthPat = hubAfterRun.patterns.find((p) => p.pattern_id === passRunJson.synthesized_pattern_id)!
+    expect(synthPat.symptom).not.toContain(secretRunTok)
+    expect(synthPat.normalized_sig).not.toContain(secretRunTok)
+    expect(synthPat.root_cause).not.toContain(secretRunTok)
+    expect(synthPat.fix_rule).not.toContain(secretRunTok)
+
+    // 3. Rebuild against a readable Stage B DB preserves B_enriched + agent_enriched modules
+    const ingestStageB = await runCli(["ingest-map", "--repo", repo, "--stdin", "--json"], {
+      hivemindHome,
+      stdinText: JSON.stringify({
+        base_commit_sha: headSha,
+        modules: [
+          {
+            root_path: "src",
+            name: "app-domain",
+            kind: "domain",
+            language_primary: "typescript",
+            entrypoints: ["src/app.ts"],
+            test_commands: ["bun test"],
+          },
+        ],
+      }),
+    })
+    expect(ingestStageB.exitCode).toBe(0)
+    const rebuiltReadable = await runCli(["rebuild", "--repo", repo, "--json"], { hivemindHome })
+    expect(rebuiltReadable.exitCode).toBe(0)
+    const hubAfterRebuild = queryHubSnapshot(dbPath, { canonicalRoot: repo })
+    expect(hubAfterRebuild.project?.init_stage).toBe("B_enriched")
+    expect(
+      hubAfterRebuild.modules.some((m) => m.name === "app-domain" && m.source === "agent_enriched"),
+    ).toBe(true)
+
+    // 4. quiesceLiveDaemon checks daemon.lock PID before unlinking so a lock freshly claimed by another PID is NEVER unlinked
+    const lockRaceHome = makeTempDir("hm-remb-lockrace-")
+    const sleeper = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" })
+    try {
+      // Simulate stale daemon.json from dead PID 999999 while another starter (sleeper.pid) freshly claimed daemon.lock
+      writeFileSync(
+        path.join(lockRaceHome, "daemon.json"),
+        JSON.stringify({ pid: 999999, host: "127.0.0.1", port: 41234, token_file: path.join(lockRaceHome, "token") }),
+        "utf8",
+      )
+      writeFileSync(path.join(lockRaceHome, "daemon.lock"), `${sleeper.pid} ${Date.now()} freshstarter\n`, "utf8")
+
+      const stopRace = await runCli(["daemon", "stop", "--json"], { hivemindHome: lockRaceHome })
+      expect(stopRace.exitCode).toBe(0)
+      expect((JSON.parse(stopRace.stdout) as { stopped: boolean }).stopped).toBe(false)
+      expect(existsSync(path.join(lockRaceHome, "daemon.lock"))).toBe(true)
+      expect(readFileSync(path.join(lockRaceHome, "daemon.lock"), "utf8")).toContain(String(sleeper.pid))
+    } finally {
+      try {
+        sleeper.kill("SIGKILL")
+      } catch {
+        // intentional: cleanup test sleeper subprocess
+      }
+    }
+
+    // 5. bin/install.mjs rejects malformed JSONC, rejects non-array plugins, and recognizes local build snapshot paths
+    const installBin = path.join(REPO_ROOT, "bin/install.mjs")
+
+    const malformedDir = makeTempDir("hm-inst-badjsonc-")
+    const malformedPath = path.join(malformedDir, "opencode.jsonc")
+    const malformedRaw = '{\n  "plugins": [\n'
+    writeFileSync(malformedPath, malformedRaw, "utf8")
+    const badJsoncRes = Bun.spawnSync(["node", installBin, "--project", malformedDir], { stdout: "pipe", stderr: "pipe" })
+    expect(badJsoncRes.exitCode).toBe(1)
+    expect(badJsoncRes.stderr.toString("utf8")).toContain("invalid JSONC")
+    expect(readFileSync(malformedPath, "utf8")).toBe(malformedRaw)
+
+    const nonArrayDir = makeTempDir("hm-inst-nonarray-")
+    const nonArrayPath = path.join(nonArrayDir, "opencode.json")
+    const nonArrayRaw = JSON.stringify({ plugins: "hivemind-substrate" }, null, 2)
+    writeFileSync(nonArrayPath, nonArrayRaw, "utf8")
+    const nonArrayRes = Bun.spawnSync(["node", installBin, "--project", nonArrayDir], { stdout: "pipe", stderr: "pipe" })
+    expect(nonArrayRes.exitCode).toBe(1)
+    expect(nonArrayRes.stderr.toString("utf8")).toContain("non-array")
+    expect(readFileSync(nonArrayPath, "utf8")).toBe(nonArrayRaw)
+
+    const snapshotDir = makeTempDir("hm-inst-snapshot-")
+    const snapshotPath = path.join(snapshotDir, "opencode.json")
+    const snapshotRaw =
+      JSON.stringify(
+        {
+          plugins: [
+            {
+              package:
+                "/Users/MAC/Documents/coding-projects/hivemind-substrate/.local-builds/snapshots/deadbeef12345678",
+            },
+          ],
+        },
+        null,
+        2,
+      ) + "\n"
+    writeFileSync(snapshotPath, snapshotRaw, "utf8")
+    const snapshotRes = Bun.spawnSync(["node", installBin, "--project", snapshotDir], { stdout: "pipe", stderr: "pipe" })
+    expect(snapshotRes.exitCode).toBe(0)
+    expect(snapshotRes.stdout.toString("utf8")).toContain("already wired")
+    expect(readFileSync(snapshotPath, "utf8")).toBe(snapshotRaw)
+
+    const checkoutDir = makeTempDir("hm-inst-checkout-")
+    const checkoutPath = path.join(checkoutDir, "opencode.json")
+    const checkoutRaw = JSON.stringify({ plugins: ["/Users/MAC/Documents/coding-projects/hivemind-substrate"] }, null, 2) + "\n"
+    writeFileSync(checkoutPath, checkoutRaw, "utf8")
+    const checkoutRes = Bun.spawnSync(["node", installBin, "--project", checkoutDir], { stdout: "pipe", stderr: "pipe" })
+    expect(checkoutRes.exitCode).toBe(0)
+    expect(checkoutRes.stdout.toString("utf8")).toContain("already wired")
+    expect(readFileSync(checkoutPath, "utf8")).toBe(checkoutRaw)
+  })
 })

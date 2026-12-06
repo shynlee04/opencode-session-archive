@@ -15,13 +15,16 @@ import {
 } from "./orientation.ts"
 
 export const STEWARD_OWNED_PROVIDERS: ReadonlySet<string> = new Set([
-  "devin-native",
-  "antigravity-native",
   "devin",
+  "devin-native",
   "antigravity",
+  "antigravity-native",
   "claude-acp",
+  "claude-native",
+  "claude",
   "cursor",
-  "github-copilot",
+  "cursor-native",
+  "github-copilot-acp",
 ])
 
 export type SystemEntryLike = string | { type: "text"; text: string }
@@ -37,7 +40,6 @@ export interface CompactionHookEventLike extends ProviderScopedEventLike {
   readonly sessionID?: string
   system?: Array<SystemEntryLike>
   prompt?: string
-  context?: string[]
   result?: unknown
 }
 
@@ -129,7 +131,9 @@ async function resolveSessionProviderId(
   if (cached) return cached
   if (typeof ctx.session?.get === "function") {
     try {
-      const info = (await ctx.session.get(sessionID as unknown as Parameters<Plugin.Context["session"]["get"]>[0])) as
+      const info = (await ctx.session.get({
+        sessionID: sessionID as Parameters<Plugin.Context["session"]["get"]>[0]["sessionID"],
+      })) as
         | { model?: { providerID?: string }; providerID?: string }
         | null
         | undefined
@@ -204,9 +208,9 @@ export async function registerOpenCodeLifecycleHooks(
       try {
         const pid = extractEventProviderID(promptEvt)
         if (pid) setBoundedMap(sessionProviders, sessionID, pid)
-        const extracted = extractPromptTaskHints(promptEvt.prompt)
+        const extracted = extractPromptTaskHints(promptEvt.prompt, options.projectRoot)
         let activeHints = sessionHints.get(sessionID)
-        if (extracted.activeTicketId || extracted.activeSlice || extracted.focusPaths.length > 0) {
+        if (extracted.focusPaths.length > 0) {
           activeHints = extracted
           setBoundedMap(sessionHints, sessionID, extracted)
         }
@@ -248,9 +252,6 @@ export async function registerOpenCodeLifecycleHooks(
         maxTokenBudget: 1200,
       })
 
-      if (Array.isArray(compEvent.context)) {
-        compEvent.context.push(packet.markdown)
-      }
       if (Array.isArray(compEvent.system)) {
         // Preserve event.system[0] byte-identical when already populated
         compEvent.system.push({ type: "text", text: packet.markdown })
