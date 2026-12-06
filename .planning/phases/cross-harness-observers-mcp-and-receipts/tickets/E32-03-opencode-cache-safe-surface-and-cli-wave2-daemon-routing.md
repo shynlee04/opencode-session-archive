@@ -4,7 +4,7 @@ id: E32-03
 uri: hm://coding-projects/hivemind-substrate/tickets/E32-03
 phase: cross-harness-observers-mcp-and-receipts
 title: "src/surfaces/opencode.ts Cache-Safe Plugin + src/cli/ Wave 2 Commands (mcp-stdio, daemon, hook, setup) & Daemon-Client Routing"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -57,12 +57,12 @@ github_issue: null
 
 - **Automated command:** `bun test test/opencode-surface.test.ts && bun run typecheck`
 - **Failing direction (RED):** Fails if `src/surfaces/opencode.ts` mutates `event.messages` or `event.system[0]`; if any of the 7 `STEWARD_OWNED_PROVIDERS` is not skipped; if `shouldYieldCompaction` does not yield when `event.result !== undefined`; if `hivemind mcp-stdio` emits `"type"` on `claude-agent-acp` stdio entries or fails to auto-start stopped daemon; if CLI writes bypass a live daemon without emitting SSE or `hivemind rebuild` replaces SQLite while an active daemon holds it open; if `hivemind setup` corrupts TOML/hooks/JSON or touches real `~/` in unit tests; or if `src/surfaces/opencode.ts` imports `bun:sqlite` or `src/daemon/index.ts`.
-- [ ] `REQ-E3-08`: `src/surfaces/opencode.ts` + `lib/opencode/` imports only `src/core/index.ts`, `src/daemon/client.ts`, and `import type` `@opencode/*`; never mutates `event.messages` or `event.system[0]`; skips all 7 `STEWARD_OWNED_PROVIDERS`; yields compaction on `event.result !== undefined`; publishes bounded Hop-0 (`<= 300` tok) via async `ctx.session.instructions.entry.put` on task transitions.
-- [ ] `REQ-E3-08` / `REQ-E3-09`: `hivemind mcp-stdio` auto-starts a stopped daemon and omits `"type"` on `claude-agent-acp` stdio entries; `hivemind daemon {start,stop,status}` and `hivemind hook <claude|cursor|codex>` operate cleanly; `hivemind setup` creates `.bak` backups and merges JSON/TOML/hooks idempotently in isolated temp dirs.
-- [ ] `REQ-E3-08` / `REQ-E3-12`: Live-daemon CLI write/query commands route via `src/daemon/client.ts` (preserving single-writer WAL and emitting SSE) and `hivemind rebuild` cleanly quiesces/restarts a live daemon via `daemon.lock`.
-- [ ] Verification: `bun test test/opencode-surface.test.ts && bun run typecheck` passes with 0 errors.
+- [x] `REQ-E3-08`: `src/surfaces/opencode.ts` + `lib/opencode/` imports only `src/core/index.ts`, `src/daemon/client.ts`, and `import type` `@opencode/*`; never mutates `event.messages` or `event.system[0]`; skips all 7 `STEWARD_OWNED_PROVIDERS`; yields compaction on `event.result !== undefined`; publishes bounded Hop-0 (`<= 300` tok) via async `ctx.session.instructions.entry.put` on task transitions.
+- [x] `REQ-E3-08` / `REQ-E3-09`: `hivemind mcp-stdio` auto-starts a stopped daemon and omits `"type"` on `claude-agent-acp` stdio entries; `hivemind daemon {start,stop,status}` and `hivemind hook <claude|cursor|codex>` operate cleanly; `hivemind setup` creates `.bak` backups and merges JSON/TOML/hooks idempotently in isolated temp dirs.
+- [x] `REQ-E3-08` / `REQ-E3-12`: Live-daemon CLI write/query commands route via `src/daemon/client.ts` (preserving single-writer WAL and emitting SSE) and `hivemind rebuild` cleanly quiesces/restarts a live daemon via `daemon.lock`.
+- [x] Verification: `bun test test/opencode-surface.test.ts && bun run typecheck` passes with 0 errors.
 
 ## Runtime / UAT
 
 - **Real journey:** OpenCode sessions receive KV-cache-safe Hop-0 orientation while CLI, stdio MCP, and standalone harness configs share one live daemon without WAL contention.
-- **Gate status:** `todo`.
+- **Gate status:** `engineering_verified` (`bun test test/opencode-surface.test.ts test/cli-wave1.test.ts test/daemon-e3.test.ts` -> 18 pass / 0 fail / 434 expect(); `bun run typecheck` -> exit 0; `bun run lint:boundaries` -> 0 violations across 223 modules).
