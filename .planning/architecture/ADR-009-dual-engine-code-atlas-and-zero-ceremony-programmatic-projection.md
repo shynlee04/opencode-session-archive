@@ -3,7 +3,7 @@ id: ADR-009
 kind: adr
 uri: hm://coding-projects/hivemind-substrate/architecture/ADR-009
 title: "Dual-Engine Code Atlas, Passive Verification Receipt Capture & Terminal-Native Atomic Markdown Projections"
-status: proposed
+status: accepted
 date: 2026-12-06
 epic: E4
 amends:
@@ -20,7 +20,7 @@ evidence:
 
 # ADR-009: Dual-Engine Code Atlas, Passive Verification Receipt Capture & Terminal-Native Atomic Markdown Projections
 
-- **Status:** `proposed` — Drafted during Epic `E4` first-principles redesign; final acceptance occurs only after owner HITL resolution of `D-E4-1..D-E4-8` and independent `spec-review` of `SPEC-E4-01`. Harmonized with [`ADR-012`](./ADR-012-living-artifact-skills-nested-loops-and-ecosystem-laws.md) and [`ADR-013`](./ADR-013-local-vector-memory-palace-warmup-and-minimal-mcp-surface.md).
+- **Status:** `accepted` — Accepted on `2026-12-06` following owner HITL ratification of `D-E4-1..D-E4-8`, pre-`E4.4` Bun ONNX spike confirmation ([`RF-SUB-12`](../research/RF-SUB-12-bun-onnx-embedder-spike.md)), and independent `spec-review` Pass #2 `PASS` ([`SPEC-REVIEW-E4.md`](../reviews/SPEC-REVIEW-E4.md)) on `SPEC-E4-01`. Harmonized with [`ADR-012`](./ADR-012-living-artifact-skills-nested-loops-and-ecosystem-laws.md) and [`ADR-013`](./ADR-013-local-vector-memory-palace-warmup-and-minimal-mcp-surface.md).
 - **Date:** 2026-12-06
 - **Amends / Partially Supersedes:** [`ADR-007`](./ADR-007-repo-git-first-control-plane-and-out-of-repo-storage.md) (replaces manifest-only `module_node`, manual-only `VerificationReceipt`, noisy `minCoCommits=1` co-change, uncapped 15s FTS5 epoch churn, and MCP-first `eager: true` tool delivery).
 - **Preserves:** [`ADR-004`](./ADR-004-hybrid-daemon-and-steward-coplugin-boundary.md) (`DEC-02` Steward co-plugin isolation, single-writer WAL), [`ADR-005`](./ADR-005-acp-registry-hybrid-and-tiered-harness-rollout.md) (Hybrid ACP Registry, `quarantine.json`, `ArtifactIntegrityVerdict`, AST-banned private stores), and `ADR-007`'s core custody invariants (out-of-repo `~/.hivemind/`, passive `.git/` watch, `O(dirty)` SHA-256 receipt digest, `Adaptive Read-Only Opener`, zero KV-prefix mutation, opt-in `--portable`).

@@ -3,7 +3,7 @@ id: ADR-011
 kind: adr
 uri: hm://coding-projects/hivemind-substrate/architecture/ADR-011
 title: "Stage-Boundary Auto-Split, Evidence-First Durable Handoff Bundles & Truthful Workstream-First Desktop Mirror"
-status: proposed
+status: accepted
 date: 2026-12-06
 epic: E4
 supersedes:
@@ -21,7 +21,7 @@ evidence:
 
 # ADR-011: Stage-Boundary Auto-Split, Evidence-First Durable Handoff Bundles & Truthful Workstream-First Desktop Mirror
 
-- **Status:** `proposed` — Drafted during Epic `E4` first-principles redesign; final acceptance occurs only after owner HITL resolution of `D-E4-1..D-E4-8` and independent `spec-review` of `SPEC-E4-01`. Harmonized with [`ADR-012`](./ADR-012-living-artifact-skills-nested-loops-and-ecosystem-laws.md) and [`ADR-013`](./ADR-013-local-vector-memory-palace-warmup-and-minimal-mcp-surface.md).
+- **Status:** `accepted` — Accepted on `2026-12-06` following owner HITL ratification of `D-E4-1..D-E4-8`, pre-`E4.4` Bun ONNX spike confirmation ([`RF-SUB-12`](../research/RF-SUB-12-bun-onnx-embedder-spike.md)), and independent `spec-review` Pass #2 `PASS` ([`SPEC-REVIEW-E4.md`](../reviews/SPEC-REVIEW-E4.md)) on `SPEC-E4-01` & `UI-SPEC-E4-01`. Harmonized with [`ADR-012`](./ADR-012-living-artifact-skills-nested-loops-and-ecosystem-laws.md) and [`ADR-013`](./ADR-013-local-vector-memory-palace-warmup-and-minimal-mcp-surface.md).
 - **Date:** 2026-12-06
 - **Amends / Partially Supersedes:** [`ADR-008`](./ADR-008-desktop-control-center-steward-cosurface-and-auto-split.md) (replaces the 4-signal-only Auto-Split evaluator, goal-dominated `HandoffPacket` shrink order, flat `1:Hub` run cards, and `2:Graph & DB` primary human tab).
 - **Preserves:** [`ADR-008`](./ADR-008-desktop-control-center-steward-cosurface-and-auto-split.md)'s Electron `main(ctx)` `Ipc.define({ id: "hivemind-substrate.daemon" })` security boundary, `tsconfig.gui.json` Solid-DOM isolation, OpenTUI retirement, Steward `steward-acp-harnesses` Settings deep-link, and deferred post-Plan 05 Steward loopback HTTP MCP passthrough (`D5`).

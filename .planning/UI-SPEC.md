@@ -1,161 +1,137 @@
 ---
-id: UI-SPEC-E3-01
+id: UI-SPEC-E4-01
 kind: ui-spec
-uri: hm://coding-projects/hivemind-substrate/spec/UI-SPEC-E3-01
-title: "Hivemind Substrate — OpenCode Desktop Multi-Project Control Center UI Specification (E3)"
-status: aligned_to_SPEC-E3-01
-epic: E3
-supersedes: UI-SPEC-01
+uri: hm://coding-projects/hivemind-substrate/spec/UI-SPEC-E4-01
+title: "Hivemind Substrate — Workstream/Loop/Artifact-First Desktop Control Center UI Specification (E4)"
+status: approved
+epic: E4
+supersedes: UI-SPEC-E3-01
 date: 2026-12-06
-requirements: [REQ-E3-08, REQ-E3-09, REQ-E3-10, REQ-E3-11, REQ-E3-12]
-adr_anchors: [ADR-004, ADR-005, ADR-007, ADR-008]
+requirements: [REQ-E4-01, REQ-E4-06, REQ-E4-07, REQ-E4-10, REQ-E4-11, REQ-E4-12]
+adr_anchors: [ADR-004, ADR-005, ADR-008, ADR-011, ADR-012, ADR-013]
 depends_on:
-  - SPEC-E3-01
+  - SPEC-E4-01
   - ADR-008
+  - ADR-011
 ---
 
-# Hivemind Substrate — OpenCode Desktop Multi-Project Control Center UI Specification (`UI-SPEC-E3-01`)
+# Hivemind Substrate — Workstream/Loop/Artifact-First Desktop Control Center UI Specification (`UI-SPEC-E4-01`)
 
-> **Subordinate Companion Notice:** This document is a subordinate UX, interaction, and visual design companion to the sole authoritative product specification [`.planning/SPEC.md`](./SPEC.md) (`SPEC-E3-01`) and [`ADR-008`](./architecture/ADR-008-desktop-control-center-steward-cosurface-and-auto-split.md). It introduces **zero competing requirements**; if any detail conflicts, `SPEC-E3-01` and `ADR-008` govern.
+> **Subordinate Companion Notice:** This document is a subordinate UX, interaction, and visual design companion to the sole authoritative product specification [`.planning/SPEC.md`](./SPEC.md) (`SPEC-E4-01`) and [`ADR-011`](./architecture/ADR-011-stage-boundary-auto-split-durable-handoff-bundles-and-workstream-gui.md). It introduces **zero competing requirements**; if any detail conflicts, `SPEC-E4-01` governs.
 >
-> **Runtime Target (`Wave 3` / `E3.3`):** OpenCode Desktop GUI (`@opencode/plugin@2.4.4/gui` -> `./gui-experimental` CJS bundle `dist/gui-experimental.cjs`, `solid-js@1.9.17`, `effect@4.1.0` devDep for host-shared `Schema`) plus the `hivemind` CLI binary.
+> **Runtime Target (`E4.5`):** OpenCode Desktop GUI (`@opencode/plugin@2.4.4/gui` -> `./gui-experimental` CJS bundle `dist/gui-experimental.cjs`, `solid-js@1.9.17`, `effect@4.1.0` devDep for host-shared `Schema`) plus the unified `hivemind` CLI binary.
 
 ---
 
-## 1. E2 Surface Retirement Notice (`D2`, `D6`)
+## 1. E3 Surface Corrections & Demotions (`ADR-011`, `RF-SUB-11`)
 
-Epic `E3` Wave 3 (`E33` — `desktop-control-center-autosplit-and-cutover`) retires the entire `E2` TUI and legacy Cockpit stack cleanly on `main` (preserved under local Git ref `archive/e2-baseline` at `e00d212`):
+Live Desktop forensics ([`RF-SUB-11`](./research/RF-SUB-11-live-session-forensics-and-e3-premise-failure.md)) proved four UI/bridge failures in `UI-SPEC-E3-01` that `UI-SPEC-E4-01` eliminates:
 
-- **OpenTUI Fully Retired:** All `15` OpenTUI files (`tui.tsx` + `14` files in `src/tui/*.tsx`, `4,815` LOC), `"./tui"` package export, `"tui.tsx"` in `package.json` `"files"`, and `@opentui/{core,solid}` peer/devDependencies are deleted in Wave 3.
-- **Legacy Cockpit & RPC Retired:** Legacy 5-tab Human Coordination Cockpit (`src/gui.tsx`, `src/gui/*`, `src/control/*`), `cockpitRpcContract` (`src/rpc.ts`), and `"./rpc"` export are deleted in Wave 3.
-- **Deleted Anti-Patterns:** No competing right-panel prompt box, no TUI vim hints (`[0-4]`, `[j/k]`, `[a/A/d]`), no hardcoded `Lead · Working` / `"OpenCode"` fallbacks, no untracked noise counted as tracked files, and no `"Open a session first"` dead ends on Home or Draft screens.
-- **Post-MVP Standalone Browser Hub:** Explicitly deferred beyond MVP (`D6`); the daemon's authenticated loopback HTTP/SSE API (`127.0.0.1:<port>`) stays clean so a standalone browser Hub served directly by `127.0.0.1:<port>` mounts later with same-origin `fetch`-based Bearer SSE.
-
----
-
-## 2. Electron Dual-Process Architecture & Daemon Bridge (`oc://renderer` Fix)
-
-OpenCode Desktop renders windows inside an isolated `oc://renderer` origin where renderer code cannot read `~/.hivemind/{daemon.json,token}` or spawn local daemons directly. The `./gui-experimental` bundle therefore splits cleanly across OpenCode's dual-process GUI plugin model (`src/surfaces/gui.tsx` + `src/surfaces/lib/gui/**`):
-
-1. **Dual-Process Entrypoint & Typed IPC Contract:**
-   - Export `Plugin.define({ main(ctx), setup(ctx) })` from `src/surfaces/gui.tsx`.
-   - Define one typed main-to-window bridge via `@opencode/plugin/gui` `Ipc.define({ id: "hivemind-substrate.daemon", ... })` using host-shared `{ Schema } from "effect"` (`effect@4.1.0` devDep matching OpenCode Desktop's shared module allowlist; zero `effect/*` subpath imports).
-2. **Main-Process Daemon Owner (`main(ctx)`):**
-   - Load Node builtins exclusively via lazy CJS `require("node:*")` strictly inside `main(ctx)` — **zero top-level `node:*` imports** and **zero dynamic `import(...)`** so window bundle evaluation never touches Node globals.
-   - Read `~/.hivemind/daemon.json` and `~/.hivemind/token` (`0600`) to discover the loopback daemon URL and Bearer token.
-   - Spawn `hivemind daemon start` when the user invokes `[Start Daemon]` from any global or panel recovery banner.
-   - Maintain a **single Node `fetch`-based Bearer SSE stream** (`Authorization: Bearer <token>`, never `EventSource` with URL query tokens) to `http://127.0.0.1:<port>/events` and fan out state snapshots and live invalidation events to all open Desktop windows via `IpcProvider`.
-   - **Restart & Port-Rotation Resilience:** On `401 Unauthorized`, network drop, or EOF, re-read `~/.hivemind/{daemon.json,token}` (handling daemon restarts and ephemeral port rotation), reconnect with bounded backoff, and surface truthful `Daemon Off` / `Reconnecting` status until healthy.
-   - **Cleanup Budget (`<= 3 s`):** Register `ctx.onCleanup` to abort the SSE `AbortController` and release listeners within `3 s` without killing the background `hivemind` daemon (which serves CLI, MCP, and sibling harnesses independently).
-3. **Synchronous Window Setup (`setup(ctx)`) & Honest Web Fallback:**
-   - `setup(ctx)` MUST remain strictly synchronous (never `async`; `@opencode/plugin@2.4.4/gui` rejects thenables).
-   - When `ctx.desktop !== undefined`, consume `ctx.main(HivemindDaemonIpc)` for state, commands, and live updates.
-   - When `ctx.desktop === undefined` (OpenCode Web browser host without an Electron main process), render an honest informational fallback (`Desktop daemon bridge unavailable in Web mode — run hivemind CLI or open OpenCode Desktop`) instead of throwing or hanging on IPC.
-4. **Build, Topology & Sandbox Verification Gate:**
-   - **Depth-2 Surface Isolation:** `src/surfaces/gui.tsx` is the sole GUI entrypoint; private components, styles, and IPC schemas live under `src/surfaces/lib/gui/**`. Cross-imports between `src/surfaces/lib/gui/**` and `src/surfaces/lib/opencode/**` are mutually forbidden by `.dependency-cruiser.cjs`. `src/surfaces/gui.tsx` and `src/surfaces/lib/gui/**` (`isGuiFile`) MUST NEVER import `bun:sqlite`, `@opentui/*`, or `src/core/crypto.ts` (`src/core/index.ts` is 100% browser-safe).
-   - **Compilation & Sandbox Test:** `scripts/build.ts` compiles `src/surfaces/gui.tsx` -> `dist/gui-experimental.cjs` (`format: "cjs"`, `target: "browser"`) using Babel Solid-DOM filter `/[\\/]src[\\/]surfaces[\\/](?:gui\.tsx|lib[\\/]gui[\\/].*\.tsx)$/` against `node_modules/@opencode/plugin/dist/gui/modules.js` and typechecks under `tsconfig.gui.json` (`jsxImportSource: "solid-js"`, DOM `lib`, `0` errors, `0 any`, `0` casts). Automated Wave 3 tests MUST evaluate the built `dist/gui-experimental.cjs` inside a strict window-sandbox `new Function("require", "module", "exports", code)` harness proving zero top-level `node:*` calls during window load.
+- **Demote `2:Graph & DB` Out of Default Human Tabs:** Raw SQLite table row counters (`git_file_event: 1265`, `work_unit: 0`) are developer diagnostics, NOT a primary human operator workflow. The side panel converges strictly to **2 primary tabs**: **`1:Workstreams`** (default) and **`2:Setup & Harnesses`**. Raw ecosystem/DB diagnostics move to CLI (`hivemind doctor --db --ecosystem`) and an optional opt-in `[Ecosystem Diagnostics]` modal button inside `2:Setup & Harnesses`.
+- **Replace Flat Run Cards With Workstream/Loop/Artifact Collapsible Trees:** Replace `96` flat identical `antigravity · subagent · subagent` rows with canonical **`Workstream` -> Nested `WorkflowLoop` -> `LivingArtifact` Chain -> `TurnAnchor` Arc -> Collapsible `Depth 0..3` (`D0..D3`) `ExecutionTree` -> `CommitBatch`es**, showing real titles, real executed models, `TaskDispatch` prompt-to-deliverable cards, and 1-click workstream reassignment when `assignment_state === "ambiguous"`.
+- **Eliminate False `Behind (clean)` Bleed & Mislabeled `Outdated` Receipts:** Project-level staleness MUST aggregate strictly over **active** (`running | waiting_human | compacting`) runs, active `Workstream`s, and active `LivingArtifact` conflicts — never finished historical sessions. Multi-lane `ReceiptHealth` badges MUST strictly separate `Failed (full gate)`, `Timed out`, `Cancelled`, `Partial pass (targeted)`, `Stale (new edits/commits)`, `Verified @ <sha>`, and `No receipt`.
+- **Fix Silent Buttons & Lobotomized Handoffs:** Every button (`[Init / Refresh Atlas]`, `[Run Impacted Tests]`, `[Split + Bundle Handoff]`, `[Start Daemon]`, `[Wire Harnesses]`, `[Focus]`) MUST bind per-action `busy` spinners and `ctx.toast.show` feedback; `ComposerPill` MUST preserve raw-Markdown `HandoffBundle` `MANIFEST.md` (zero `sanitizeHumanText()`, zero duplicated `draftText`) and pass durable `file://` attachments natively via `PromptInput.Prompt.files` (`PromptInput.FileAttachment[]`).
 
 ---
 
-## 3. Preserved UX Invariants & Human-vs-Inspector Sanitization
+## 2. Preserved `ADR-008` Electron Dual-Process Boundary & Daemon Bridge
 
-All five proven Desktop UX invariants carry forward into `UI-SPEC-E3-01`:
+All proven `ADR-008` Electron/Solid-DOM isolation guarantees remain strictly intact:
 
-1. **OpenCode Desktop CSS Tokens & `?inline` Styling:**
-   - Style all views with OpenCode Desktop semantic CSS variables (`--background-base`, `--surface-raised-base`, `--text-base`, `--border-weak-base`, plus host feedback tokens) imported via `?inline` CSS and registered once via `ctx.add(Style, stylesCss)`. Never hardcode raw terminal black surfaces or `@opentui/*` widgets.
-2. **Stable `PanelTab` Caching & Explicit Error/Retry Recovery:**
-   - Cache stable `PanelTab` instances per mounted session key using `createKeyed` so session switching does not remount scroll state or flicker.
-   - Drive async panel/dialog reads through `createLatest` with an explicit error and `[Retry]` banner whenever IPC or daemon queries fail — never rendering fabricated placeholder data or silent empty panes.
-3. **`userSelectedTab` Anti-Jump Latch:**
-   - Latch `userSelectedTab = true` on any explicit tab click (`1:Hub`, `2:Graph & DB`, `3:Setup & Harnesses`). Live SSE updates MUST NEVER override or reset the operator's chosen tab.
-4. **Audit-vs-Test Separation (`actionKind: "test" | "audit"`):**
-   - Separate verification actions (`actionKind: "test"`, running real test/typecheck/build commands via `hivemind run` to mint a `VerificationReceipt`) from setup/diagnostic actions (`actionKind: "audit"`, such as `[Run Deterministic Init]`, `[Run Agent Semantic Bootstrap]`, or MCP config checks).
-   - An `actionKind: "audit"` run MUST NEVER mint a passing `VerificationReceipt` or flip a project's receipt badge to `Verified @ <sha>`.
-5. **Human-vs-Inspector Sanitization Boundary (Resolves `STALE` Contradiction):**
-   - **Banned on Human Surfaces:** `1:Hub`, `3:Setup & Harnesses`, `ComposerPill`, Multi-Project Hub Dialog, `TitlebarItem`, and `Slot["window.bottom"]` MUST NEVER render `PageRank`, `[GOD FILE]`, `GOD SYMBOL`, `HIDDEN COUPLING`, `AST estimate`, `FRESH`, `SLICE`, `STALE`, raw `ses_*` IDs, or raw stack traces. All dynamic strings pass through `src/core/index.ts`'s browser-safe human sanitizer (which strips stack traces and banned tokens).
-   - **Plain-English Human Copy on `1:Hub`:**
-     - `VerificationReceipt` status badge: `PASS` -> **`Verified @ <sha>`** · `STALE` -> **`Outdated`** · `NO_RECEIPT` -> **`No receipt`**.
-     - `StalenessVerdict` freshness pill: `VALID` -> **`Up to date`** · `BEHIND_CLEAN` -> **`Behind (clean)`** · `PARTIAL_DRIFT` -> **`Drifted`** · `SUPERSEDED` -> **`Superseded`**.
-   - **Raw Inspector Exemption (`2:Graph & DB` Only):** `2:Graph & DB` is a read-only database and graph inspector over `~/.hivemind/control-plane.sqlite` and is explicitly exempt so operators and developers can inspect verbatim canonical enums (`VALID|BEHIND_CLEAN|PARTIAL_DRIFT|SUPERSEDED`, `PASS|STALE|NO_RECEIPT`) and canonical IDs (`prj_*`, `wu_*`, `run_*`, `rcpt_*`).
+1. **Dual-Process Entrypoint & Typed IPC (`src/surfaces/gui.tsx`, `src/surfaces/gui-bridge.ts`, `src/surfaces/lib/gui/ipc-contract.ts`):**
+   - Export `Plugin.define({ main(ctx), setup(ctx) })` from `src/surfaces/gui.tsx` using `Ipc.define({ id: "hivemind-substrate.daemon", ... })` and host-shared `{ Schema } from "effect"` (`effect@4.1.0` devDep; zero `effect/*` subpath imports).
+   - **E4 `DaemonIpc` Schema & Method Extensions (`ipc-contract.ts`):**
+     - `HubResponseSchema` includes `workstreams`, `workflow_loops`, `living_artifacts`, `turn_anchors`, `task_dispatches`, `active_staleness`, `receipt_health` (multi-lane), and `active_count` (`N active`), plus `active_only` project staleness aggregation.
+     - `SetupReadinessResponseSchema` adds `skills` readiness (`4` `.agents/skills/**` pack) and optional `diagnostics` summary.
+     - `StageHandoffPacketResponseSchema` adds `manifest_markdown` (raw Markdown, zero `sanitizeHumanText()`), `bundle_path`, and `attachments: Array<{ sha256, fileUri, filename, mime, exists, supported }>`.
+     - Add IPC methods: `reassignWorkstream` (`{ projectId, runId, targetWorkstreamId }`), `installSkills` (`{ scope: "global" | "project", projectId? }`), `wireHarnesses` (`{ projectId? }`), and `getEcosystemDiagnostics` (`{ projectId? }` for the tucked Diagnostics modal).
+2. **Main-Process Owner (`main(ctx)`):**
+   - Lazy CJS `require("node:*")` strictly inside `main(ctx)` (`src/surfaces/lib/gui/main-bridge.ts`) — **zero top-level `node:*` imports** and **zero dynamic `import(...)`**. Keep `lazyNodeRequires` strictly within `["node:child_process", "node:fs", "node:os", "node:path"]` (`test/boundaries.test.ts` parity; construct `file://` attachment URIs using `node:path` without adding `node:url` — or update `test/boundaries.test.ts` explicitly in `E4.5` if `node:url` is added).
+   - Reads `~/.hivemind/{daemon.json,token}` (`0600`), spawns `hivemind daemon start` on `[Start Daemon]`, maintains one Node `fetch`-based Bearer SSE stream (`Authorization: Bearer <token>`) to `http://127.0.0.1:<port>/events` (re-reading daemon files on `401`/drop/port-rotation), and fans out live snapshots to windows. `ctx.onCleanup` aborts SSE within `<= 3 s` without killing the background daemon.
+3. **Synchronous Window Setup (`setup(ctx)`) & Web Fallback:**
+   - `setup(ctx)` MUST remain strictly synchronous. Uses `ctx.main(HivemindDaemonIpc)` when `ctx.desktop !== undefined`; renders an honest informational notice when `ctx.desktop === undefined` (Web mode).
+4. **Build, Sandbox & CSS Invariants:**
+   - Dedicated `tsconfig.gui.json` (`jsxImportSource: "solid-js"`, DOM `lib`, `0` errors, `0 any`, `0` casts); `scripts/build.ts` compiles `src/surfaces/gui.tsx` -> `dist/gui-experimental.cjs` (`format: "cjs"`, `target: "browser"`) passing the strict `new Function(...)` window-sandbox test.
+   - Styled exclusively with OpenCode Desktop semantic CSS tokens via `?inline` (`styles.css`), `createKeyed` tab stability, `createLatest` error/retry recovery, `userSelectedTab` anti-jump latch, and `actionKind: "test" | "audit"` separation (`audit` actions NEVER mint passing receipts).
 
 ---
 
-## 4. Global Multi-Project Surfaces (Home, Draft & Active Screens)
+## 3. Human-vs-Inspector Sanitization & Multi-Lane `ReceiptHealth` Copy
 
-Global primitives mount unconditionally on every OpenCode Desktop screen so the Multi-Project Control Center is always reachable without opening a session first:
+### 3.1 Banned Mechanical Tokens on All Human Surfaces
+`1:Workstreams`, `2:Setup & Harnesses`, `ComposerPill`, Multi-Project Hub Dialog, `TitlebarItem`, and `Slot["window.bottom"]` MUST NEVER render `PageRank`, `[GOD FILE]`, `GOD SYMBOL`, `HIDDEN COUPLING`, `AST estimate`, `FRESH`, `SLICE`, `STALE`, raw `ses_*` IDs, or raw stack traces.
+- **Critical Raw-Markdown Exception (`HandoffBundle`):** `sanitizeHumanText()` applies **ONLY** to human UI labels/cards — it MUST **NEVER** be called on agent-bound `HandoffBundle` `MANIFEST.md` payloads sent via `ComposerPill`!
 
-| Primitive | Placement & Visibility | Live Content & Interactions |
+### 3.2 Multi-Lane `ReceiptHealth` & `MultiFactorStaleness` Copy Table
+
+| Domain Signal | Human Surface Badge / Pill | Tone |
 |---|---|---|
-| **`TitlebarItem`** | Top Desktop window titlebar (Home, Draft, Active) | Shows live daemon pulse (`Hivemind · N repos · M running`) when connected, or truthful `Hivemind · Daemon Off` when stopped. Clicking opens the Multi-Project Hub Dialog (`ctx.dialogs.open`). |
-| **`Slot["window.bottom"]`** | Collapsible bottom status strip (Home, Draft, Active) | Compact pulse bar showing active repository count, running harness count, latest alert count, and a direct `[Start Daemon]` button when offline. Never blocks the composer or forces `"Open a session first"`. |
-| **Multi-Project Hub Dialog (`ctx.dialogs.open`)** | Modal opened from `TitlebarItem` or bottom strip | Lists all registered `~/.hivemind/` `Project`s and linked `Worktree`s with current `branch@head_sha`, deduplicated active harness runs, plain-English freshness pills (`Up to date` / `Behind (clean)` / `Drifted` / `Superseded`), plain-English receipt badges (`Verified @ <sha>` / `Outdated` / `No receipt`), `[Open Draft]` (`ctx.layout.draft`), and `[Run Deterministic Init]` (`actionKind: "audit"`). |
+| `PASS` + `current` (covering changed modules) | **`Verified @ <sha>`** | `success` |
+| `FAIL` (`full_gate` / `suite_test` / `typecheck` / `lint` / `build`) | **`Failed (<scope>)`** | `error` |
+| `TIMEOUT` | **`Timed out`** *(NEVER `"Outdated"`!)* | `error` |
+| `CANCELLED` | **`Cancelled`** | `warning` / `neutral` |
+| `PASS` (`targeted_test`) while `full_gate` missing or failed | **`Partial pass (targeted)`** | `warning` |
+| `stale_by_edit` / `stale_by_commit` | **`Stale (new edits/commits)`** | `warning` |
+| Missing | **`No receipt`** | `neutral` |
+| `VALID` (active-only repo / workstream) | **`Up to date`** | `success` |
+| `BEHIND_CLEAN` (active run only) | **`Behind (clean)`** | `neutral` |
+| `PARTIAL_DRIFT` | **`Drifted`** | `warning` |
+| `PRECEDENT_INVALIDATED` | **`Precedent invalidated`** | `error` |
+| `CONCURRENT_WRITER_OVERLAP` / `ARTIFACT_CODE_CONTRADICTION` / `DECISION_CONTRADICTION` / `GATE_REGRESSION` | **`Conflict: <plain reason>`** | `error` / `warning` |
 
 ---
 
-## 5. Active Session Right Side Panel (`Panel(region: "side", width: 480)`)
+## 4. Global Surfaces & 2-Tab Side Panel (`Panel(region: "side", width: 480)`)
 
-Mounted on active sessions via `Panel` (`region: "side"`, default `width: 480`; OpenCode `v2.4.4` supports only `region: "side"`). Renders a sticky header above three focused tabs with zero competing prompt input box:
+### 4.1 Global Multi-Project Surfaces (Home, Draft, Active)
+- **`TitlebarItem` & `Slot["window.bottom"]`:** Show live pulse (`Hivemind · N repos · M active`, exact live count — never `1292 running`) or truthful `Daemon Off` with `[Start Daemon]` (`busy` + toast). Clicking opens Multi-Project Hub Dialog (`ctx.dialogs.open`).
+- **Multi-Project Hub Dialog:** Lists registered `~/.hivemind/` projects + worktrees, `branch@head_sha`, **active-only** staleness pill, multi-lane `ReceiptHealth` badge, active `Workstream` count, `[Open Draft]`, and `[Init / Refresh Atlas]` (`actionKind: "audit"`, `busy` + toast metrics).
+- **Global Command & Menu:** `Command` (`id: "hivemind-control-center"`, `bind: "mod+shift+h"`, `palette: true`, `slash: { name: "hivemind" }`) and `MenuItem` (`menu: "session.panel"`).
+
+### 4.2 Two-Tab Side Panel Header & Layout
 
 ```text
 ┌─ [Project Switcher v]  branch@head_sha  ● Daemon  [↻] ───────┐
-│  [1:Hub]   [2:Graph & DB]   [3:Setup & Harnesses]            │
+│  [1:Workstreams]   [2:Setup & Harnesses]                     │
 ├──────────────────────────────────────────────────────────────┤
 │  Active tab body (scrollable, responsive flex layout)        │
 └──────────────────────────────────────────────────────────────┘
 ```
 
-### 5.1 Tab `1:Hub` (Default Landing Tab)
-1. **Conditional Prerequisite Alert Strip:** Visible only when daemon is offline, repository lacks Stage A init, or MCP wiring is missing; offers direct jump to `3:Setup & Harnesses` or `[Start Daemon]`.
-2. **Deduplicated Cross-Harness `ExecutionRun` Tree:** Sorted by `last_active_at DESC`; unifies Steward-bridged runs with underlying Antigravity trajectories via `ForeignRunLink` (never double-counted); displays harness label, role/mode, active model, and plain-English freshness pill (`Up to date` / `Behind (clean)` / `Drifted` / `Superseded`).
-3. **Typed `CommitBatch` & Material `WorkingTreeDelta` Card:** Shows recent ordered `CommitBatch`es by sector/module alongside material tracked edits; untracked workspace noise (such as `.claude/skills/...`) is collapsed in a separate expandable disclosure and never added to the material tracked count.
-4. **Truthful Receipt Status Strip:** Displays plain-English `VerificationReceipt` badge (`Verified @ <sha>` / `Outdated` / `No receipt`) bound strictly to real `actionKind: "test"` runs.
+#### Tab `1:Workstreams` (Default Landing Tab)
+1. **Repo & Multi-Lane Receipt Truth Strip:** `branch@HEAD`, material dirty count (noise collapsed), active-only project staleness pill, multi-lane `ReceiptHealth` badge, truthful active count (`N active`), and conditional Prerequisite Alert Strip when daemon/Atlas/skills need setup.
+2. **Quick Action Bar (All `busy` + `ctx.toast.show` Feedback):** `[Init / Refresh Atlas]` (`audit`), `[Run Impacted Tests]` (`test`), `[+ Fresh Session]`, `[Attach Warm-Up]`, and `[Stage Handoff Bundle]`.
+3. **Active Workstreams, Nested Loops & Collapsible Trees:**
+   - Top-level cards grouped by **`<workstream-slug>`** (`DevelopmentStage`, `MultiFactorStaleness` / `ConflictVerdict` pill, plus `[Reassign Workstream]` selector when `assignment_state === "ambiguous"`).
+   - Expanding a Workstream reveals:
+     - **Nested `WorkflowLoop`s:** `orchestration_pattern` (`/teamwork`, `/boost`, `/swarm`, `/workflow`) + `loop_kind` (`tdd`, `debug`, `review_remediate`, `uat`) + preflight/exit gate badges.
+     - **Linked `LivingArtifact` Chain:** `PRD -> Epic -> Arch -> Spec -> Plan -> Ticket <-> GitHub #N` with `DocFactVerdict` (`CONTRADICTS_CODE` / `PARTIAL_DRIFT` callouts).
+     - **`TurnAnchor` & Collapsible `D0..D3` `ExecutionTree`:** Human turn intent pivots + `DO NOT RE-PROPOSE` rejections alongside deduplicated canonical runs (`human title`, `actual model_ref`, `5-timestamp duration`, `TaskDispatch` prompt-anchor -> `DeliverableCard` links).
+4. **Commits That Tell & Material Deltas:** Attributed `/atomic-git-commit` `CommitBatch`es with conventional summary + forensic trailers (`Ticket:`, `Issue:`, `ADR:`, `Verified-by:`) and collapsed noise deltas.
 
-### 5.2 Tab `2:Graph & DB` (Read-Only Inspector Exemption)
-- Live read-only inspector over `~/.hivemind/control-plane.sqlite` (served via `main(ctx)` IPC -> daemon `/api/*`; zero `bun:sqlite` in GUI).
-- Displays per-table row counts across the `16` relational tables + `hivemind_fts`, interactive FTS5 search input, and 1–2 hop graph traversal cards displaying verbatim canonical enums (`VALID|BEHIND_CLEAN|PARTIAL_DRIFT|SUPERSEDED`, `PASS|STALE|NO_RECEIPT`) and canonical IDs (`prj_*`, `wu_*`, `run_*`, `rcpt_*`, `ep_*`, `pat_*`, `dec_*`, `retro_*`).
-
-### 5.3 Tab `3:Setup & Harnesses` (Interactive Onboarding & Steward Co-Surface)
-- **Live Prerequisite Checklist:** Daemon health (`[Start Daemon]` if stopped), Stage A initialization status, accurate per-harness MCP config check (fixing `~/.config/opencode/opencode.json` JSON/JSONC parsing), and Hybrid ACP Registry status (`ADR-005`: `sha256-verified` / `local-override` / `unpinned-upstream` + `Quarantined Harness` indicator).
-- **Stage A Inline Bootstrap (`[Run Deterministic Init]`):** Triggers Stage A deterministic scan via daemon RPC (`actionKind: "audit"`, `< 5 s`) and updates panel state live via SSE.
-- **Stage B Live Streaming Session (`[Run Agent Semantic Bootstrap]`):** Spawns and focuses a live streaming OpenCode session (`actionKind: "audit"`) using exact `v2.4.4` SDK signatures:
-  1. `server.client.session.create({ location: { directory }, model?, agent? })`
-  2. `ctx.tabs.open({ server: server.id, id }, { focus: true })`
-  3. `server.client.session.prompt({ sessionID: id, text })`
-- **Steward Settings Co-Surface Deep-Link:** Exposes `[Open ACP Harnesses Settings]` calling `ctx.layout.settings("steward-acp-harnesses")` to open Steward's live `SettingsPage`. Substrate MUST NOT register any `SettingsPage` with a `steward-*` ID and MUST NOT register colliding `/acp-harnesses`, `/harnesses`, or `/acp` slash commands.
+#### Tab `2:Setup & Harnesses` (Onboarding, Skills, Steward Co-Surface & Tucked Diagnostics)
+- **Live Readiness Checklist:** Daemon health (`[Start Daemon]`), Code Atlas & Living Artifact status (`[Init / Refresh Atlas]`), `.agents/skills/**` 4-skill pack status (`[Install 4 Skills]`), accurate per-harness MCP config check (zero `eager: true`!), and `ADR-005` Hybrid ACP Registry (`sha256-verified | local-override | unpinned-upstream` + `Quarantined Harness`).
+- **Stage B Live Streaming Session:** `[Run Agent Semantic Bootstrap]` launches and focuses a live session (`server.client.session.create({ location: { directory }, model?, agent? })` -> `ctx.tabs.open({ server: server.id, id }, { focus: true })` -> `server.client.session.prompt`).
+- **`[Focus]` Behavior:** Opens the side panel reliably with toast feedback while staying overridable by active directory switching.
+- **Tucked Diagnostics Modal (`[Ecosystem Diagnostics]`):** Optional developer-only modal displaying the `25`-object `hivemind doctor --ecosystem --strict` report (`control-plane.sqlite` + `vectors.sqlite` health), kept completely out of default tabs.
+- **Steward Co-Surface Deep-Link (`ADR-004` / `ADR-008`):** `[Open ACP Harnesses Settings]` -> `ctx.layout.settings("steward-acp-harnesses")`. Never registers `steward-*` pages or `/acp-harnesses`, `/harnesses`, `/acp` commands.
 
 ---
 
-## 6. Steward-Aware `ComposerPill` & Auto-Split Interaction Flow (`D4`)
+## 5. `ComposerPill` Raw-Markdown `HandoffBundle` & `FileAttachment[]` Flow (`D-E4-4`)
 
-The center OpenCode/Steward composer remains the sole prompt input surface. `ComposerPill` augments it without duplicating controls:
+The center OpenCode/Steward composer remains the sole prompt input surface:
 
-1. **Truthful Identity & Quiet-When-Clean Default:**
-   - Reads the active composer model from `screen.composer.model()` (handling `ComposerModel.modelID` vs `ModelRef.id` explicitly) combined with read-only Steward `kv` bindings from the daemon.
-   - Stays visually quiet (`stay` verdict: `Up to date` and healthy context window). Never displays fabricated `Lead · Working` status.
-   - Pulses only when the deterministic 4-signal `Auto-Split Decision Engine` (`< 5 ms`, `0` LLM) emits `suggest_split` or `strong_split` (`STALE_RESUMPTION`, `WINDOW_FATIGUE` against the active model's true context limit, `TOPIC_SWITCH`, or `MULTI_SLICE_SPLIT`), summarizing the plain-English reason (e.g. `Drifted: 6 newer commits touched 2 of your files`).
-2. **Three Separated SDK-Valid Interactive Split Actions (Default `suggest` Mode):**
-   - **`[Send in Fresh Linked Session]` (Direct Submit):**
+1. **Quiet-When-Clean Default & 6-Signal Pulse:** Reads `screen.composer.model()` + Steward `kv` identity; stays quiet on `stay` and pulses on `suggest_split` or `strong_split` (`COMMIT_STAGE_CLOSED`, `STAGE_TRANSITION`, `INTENT_PIVOT`, `STALE_RESUMPTION`, `WINDOW_FATIGUE`, `MULTI_SLICE_SPLIT`) with plain-English rationale.
+2. **Unsent-Composer-Image Notice:** Because `@opencode/plugin/gui` `Composer.text()` does not include unsent images currently sitting inside the source composer input box before send, `ComposerPill` displays an explicit inline hint (*"Sent session attachments & deliverables auto-bundle; drag any unsent composer image if attached before sending"*) while automatically carrying `100%` of sent session attachments.
+3. **Separated SDK-Valid Actions (`busy` + Toast Feedback):**
+   - **`[Split + Bundle Handoff]` (Direct Submit):**
      1. Captures `draftText = screen.composer.text()`.
-     2. Calls `server.client.session.create({ location: { directory }, model?, agent?, metadata })` (required whenever passing `metadata`; `server.data.session.create` omits `metadata`).
-     3. Focuses the new tab via `ctx.tabs.open({ server: server.id, id }, { focus: true })`.
-     4. Submits the `< 600`-tok `Git Continuity Packet` + `draftText` via `server.client.session.prompt({ sessionID: id, text: packet + draftText })`.
-     5. Clears the source composer (`screen.composer.setText("")`) **only after `session.prompt` succeeds** — leaving the source draft untouched on cancel or error, and never calling `screen.composer.attach` on the old routed `screen`.
-   - **`[Open Fresh Draft]` (Review Before Sending):**
-     - Calls `ctx.layout.draft({ server: server.id, directory, prompt: packet + draftText })` seeded with the `< 600`-tok `Git Continuity Packet` + captured draft text so the operator can edit, switch models, or cancel before sending.
-   - **`[Continue Here + Attach Drift Summary]` (Stay in Current Session):**
-     - Calls `screen.composer.attach(ComposerNote)` on the currently routed `screen` with a `< 600`-tok plain-English drift note so the current session reconciles cleanly.
-   - **`[Switch Harness / Model]` (Wave 3 MVP, `D7-1`):** Invokes `screen.composer.setModel` / `screen.composer.setVariant` on the current screen when the user prefers switching harness/model before sending.
-
----
-
-## 7. Locked Wave 3 MVP Discovery Shortcuts (`D7-1`) & Optional Polish
-
-Ratified under `decisions.tsv` `#23` (`SPEC.md` §9):
-
-- **Included in Wave 3 (`E33`) MVP:**
-  - **Global Command & Keybind:** `Command` (`id: "hivemind-control-center"`, `bind: "mod+shift+h"`, `palette: true`, `slash: { name: "hivemind" }`) opening the Multi-Project Hub Dialog on Home/Draft or toggling `Panel(region: "side")` on Active sessions (never colliding with `/acp-harnesses`, `/harnesses`, or `/acp`).
-  - **Session Panel Menu Entrypoint:** `MenuItem` (`menu: "session.panel"`) opening or toggling the side panel cleanly.
-  - **`1:Hub` Quick-Action Shortcuts:** Inline buttons `[+ Fresh Session]`, `[Attach Orient Chip]`, `[Run Impacted Tests]` (`actionKind: "test"`), and `[Stage Handoff Packet]` directly beneath the receipt strip.
-- **Optional Lightweight Polish (Non-Blocking):**
-  - Compact `Slot["session.header"]` toggle badge reflecting active run/attention count.
-  - `Panel.mobile` metadata (`{ title: "Hivemind", order: 50, kind: "tab", icon: "status" }`).
+     2. Requests `HandoffBundle` (`manifest_markdown <= 800` tok raw Markdown + durable SHA-256 `attachments[]`) from `main(ctx)` IPC — **never** calling `sanitizeHumanText()` on `MANIFEST.md` and **never** duplicating `draftText`.
+     3. **Attachment Resilience Filter (`main-bridge.ts` / `ComposerPill`):** Before passing `files: fileAttachments` to `session.prompt`, verify each entry **both** exists on disk (`existsSync` + regular readable file via `statSync(p).isFile()` — preventing `opencode@v2` `SessionPrompt.readFileAttachment` `AttachmentError` from aborting the split if an attachment was GC'd) **and** matches OpenCode's supported MIME types (`image/*`, `application/pdf`, `text/plain` — preventing silent drops by `to-llm-message.ts`). All attachment paths/SHA-256 refs MUST remain listed in `MANIFEST.md` regardless of filter outcome.
+     4. Calls `server.client.session.create({ location: { directory }, model?, agent?, metadata })` -> `ctx.tabs.open({ server: server.id, id }, { focus: true })`.
+     5. Calls `server.client.session.prompt({ sessionID: id, text: manifestMarkdown + "\n\n" + draftText, files: filteredFileAttachments })` passing verified durable `file://` URIs via `@opencode/schema` **`PromptInput.Prompt.files` (`PromptInput.FileAttachment[]`)**.
+     6. Clears source composer (`screen.composer.setText("")`) **only after `session.prompt` succeeds** and shows completion toast.
+   - **`[Open Fresh Draft]` (Review Before Sending):** Calls `ctx.layout.draft({ server: server.id, directory, prompt: manifestMarkdown + "\n\n" + draftText })` (embedding durable local attachment paths in `MANIFEST.md` since `layout.draft` accepts `prompt: string` only).
+   - **`[Continue Here + Attach Drift Summary]`:** Calls `screen.composer.attach(ComposerNote)` on the current `screen`.
+   - **`[Switch Harness / Model]`:** Invokes `screen.composer.setModel` / `screen.composer.setVariant` on the current `screen`.

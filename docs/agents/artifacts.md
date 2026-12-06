@@ -8,26 +8,30 @@ says **where** it lives and **what** it is called. For harness discovery,
 | Artifact | Path | Name / ID |
 |---|---|---|
 | Project facts | `.planning/PROJECT.md` | — |
-| Epics and phase order | `.planning/ROADMAP.md` | epics `E1` (`archived`), `E2` (`archived`), `E3` (`as-built`, live UAT failed), `E4` (`planned`, redesign drafted) |
+| Epics and phase order | `.planning/ROADMAP.md` | epics `E1` (`archived`), `E2` (`archived`), `E3` (`superseded` by `E4`), `E4` (`active`, `E4.1..E4.5` sliced) |
 | Current position | `.planning/STATE.md` | `<= 60` lines strict |
-| Architecture & module map | `STRUCTURE.md`, `.planning/architecture/INDEX.md`, `CODEBASE-DESIGN-E4.md` (proposed E4), `CONTROL-PLANE-BLUEPRINT.md` (as-built E3) | — |
-| Authoritative product spec | `.planning/SPEC.md` | `SPEC-E3-01` (as-built; `SPEC-E4-01` authorized after `D-E4-1..D-E4-8` ratification) |
-| Authoritative UI spec | `.planning/UI-SPEC.md` | `UI-SPEC-E3-01` (as-built) |
-| Ticket graph | `.planning/phases/<slug>/TICKET-INDEX.md` | `.planning/phases/INDEX.md` (`E31..E33`; E1/E2 archived under `.planning/archive/`) |
-| Ticket | `.planning/phases/<slug>/tickets/<ID>.md` | `<PREFIX>-<NN>`, prefix per phase (`E31`, `E32`, `E33`) |
+| Architecture & module map | `STRUCTURE.md`, `.planning/architecture/INDEX.md`, `CODEBASE-DESIGN-E4.md` (E4 target), `CONTROL-PLANE-BLUEPRINT.md` (as-built E3 until `E4.2`) | — |
+| Authoritative product spec | `.planning/SPEC.md` | `SPEC-E4-01` (`approved`, superseding `SPEC-E3-01`) |
+| Authoritative UI spec | `.planning/UI-SPEC.md` | `UI-SPEC-E4-01` (`approved`, superseding `UI-SPEC-E3-01`) |
+| Ticket graph | `.planning/phases/<slug>/TICKET-INDEX.md` | `.planning/phases/INDEX.md` (`E41..E45` active, `E31..E33` as-built E3; E1/E2 archived under `.planning/archive/`) |
+| Ticket | `.planning/phases/<slug>/tickets/<ID>.md` | `<PREFIX>-<NN>`, prefix per phase (`E41`–`E45`, `E31`–`E33`) |
 | Gap / bug / refactor plan | `.planning/phases/<slug>/PLAN.md` (or `plans/<NN>-<slug>.md`) | `PLAN-E33-STAB-01` (`desktop-control-center-autosplit-and-cutover/PLAN.md`), `<PREFIX>-P<NN>` |
 | UAT record | `.planning/phases/<slug>/UAT.md` | — |
-| Reviews / evidence | `.planning/reviews/`, `.planning/phases/<slug>/reviews/`, `.audit/` | `SPEC-REVIEW-E3.md`, etc. |
-| Research & prototypes | `.planning/research/INDEX.md` & `prototype/` | `RF-SUB-10` (E3), `RF-SUB-11` (E4 forensics); `RF-SUB-01..09` archived under `.planning/archive/` |
+| Reviews / evidence | `.planning/reviews/`, `.planning/phases/<slug>/reviews/`, `.audit/` | `SPEC-REVIEW-E4.md` (`PASS`), `SPEC-REVIEW-E3.md`, etc. |
+| Research & prototypes | `.planning/research/INDEX.md` & `prototype/` | `RF-SUB-12` (E4 ONNX spike), `RF-SUB-11` (E4 forensics), `RF-SUB-10` (E3); `RF-SUB-01..09` archived under `.planning/archive/` |
 | Historical archive | `.planning/archive/README.md` | Superseded `E1`, `E2`, and early `E3` phases, research, and architecture docs |
 | Owner prompt archive | `.planning/human-used-prompting/` | historical prompt & critique archive (protected, read-only) |
-| Glossary / ADRs / decision log | see [`domain.md`](./domain.md) | `ADR-004`, `ADR-005` (preserved); `ADR-007`, `ADR-008` (E3 as-built); `ADR-009..013` (`proposed` E4); `decisions.tsv` (`#1..24`) |
+| Glossary / ADRs / decision log | see [`domain.md`](./domain.md) | `ADR-004`, `ADR-005` (preserved); `ADR-007`, `ADR-008` (E3); `ADR-009..013` (`accepted` E4); `decisions.tsv` (`#1..25`) |
 
 ## Phase prefixes
 
 | Phase / Epic | Slug | Prefix | Status |
 |---|---|---|---|
-| `E4.1..E4.5` | *(approved for `SPEC-E4-01` in `PRODUCT-REDESIGN-E4.md`, not yet ticketed)* | `E41`–`E45` | `planned` (`D-E4-1..D-E4-8` settled -> pre-`E4.4` ONNX spike + `SPEC-E4-01`) |
+| `E4.1` | `observers-sqlite-hygiene-and-passive-receipts` | `E41` | `planned` (`SPEC-E4-01` sliced) |
+| `E4.2` | `code-atlas-living-artifacts-and-ecosystem-ddl` | `E42` | `planned` (`SPEC-E4-01` sliced) |
+| `E4.3` | `nested-loops-staleness-autosplit-and-handoff` | `E43` | `planned` (`SPEC-E4-01` sliced) |
+| `E4.4` | `vector-memory-palace-warmup-mcp-and-skills` | `E44` | `planned` (`SPEC-E4-01` sliced) |
+| `E4.5` | `workstream-desktop-gui-packaging-and-docs` | `E45` | `planned` (`SPEC-E4-01` sliced) |
 | `E3.0` | `wave-0-kv-cache-valve-protection` | — | `done` (`9995c7d`) |
 | `E3.1` | `repo-git-first-core-and-zero-yaml-intel` | `E31` | `engineering_verified` (`uat_failed_redesign_e4`) |
 | `E3.2` | `cross-harness-observers-mcp-and-receipts` | `E32` | `engineering_verified` (`uat_failed_redesign_e4`) |
