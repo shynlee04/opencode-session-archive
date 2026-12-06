@@ -4,7 +4,7 @@ id: E44-02
 uri: hm://coding-projects/hivemind-substrate/tickets/E44-02
 phase: vector-memory-palace-warmup-mcp-and-skills
 title: "src/daemon/ LocalEmbedder (onnxruntime-node CPU + @huggingface/tokenizers), Dual Tunnels, SessionWarmupCrafter & 4-Tool HTTP MCP"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -56,11 +56,11 @@ github_issue: null
 
 - **Automated command:** `bun test test/daemon-e3.test.ts && bun run lint:boundaries && bun run typecheck`
 - **Failing direction (RED):** Fails if `@huggingface/transformers` is added to `package.json`, if `device: "coreml"` or `numThreads: 4` is used, if offline `LocalEmbedder` throws instead of degrading cleanly to Tier-2 FTS5+trigram+`tunnel_structural`, if `craftSessionWarmup` exceeds `500` tok (`main`) / `450` tok (`subagent`), or if MCP exposes `!= 4` tools.
-- [ ] `REQ-E4-08`: Offline `LocalEmbedder` (`S13`) degrades seamlessly to Tier-2 RRF + `tunnel_structural`, while mock/real embedder backfills `vectors.sqlite` and discovers `tunnel_similar` (`cos >= 0.78`).
-- [ ] `REQ-E4-09`: `craftSessionWarmup` obeys strict `<= 500` / `<= 450` token caps with exact session/deliverable IDs, and `/mcp` serves strictly `4` tools (`< 20 ms` p95).
-- [ ] Verification: `bun test test/daemon-e3.test.ts && bun run lint:boundaries && bun run typecheck` exits `0`.
+- [x] `REQ-E4-08`: Offline `LocalEmbedder` (`S13`) degrades seamlessly to Tier-2 RRF + `tunnel_structural`, while mock/real embedder backfills `vectors.sqlite` and discovers `tunnel_similar` (`cos >= 0.78`).
+- [x] `REQ-E4-09`: `craftSessionWarmup` obeys strict `<= 500` / `<= 450` token caps with exact session/deliverable IDs, and `/mcp` serves strictly `4` tools (`< 20 ms` p95).
+- [x] Verification: `bun test test/daemon-e3.test.ts && bun run lint:boundaries && bun run typecheck` exits `0`.
 
 ## Runtime / UAT
 
 - **Real journey:** Powers `< 15 ms` local NL vector search, cross-repo Tunnels, and laser-scoped Main & Subagent warm-ups (`J2`, `J4`, `S13`).
-- **Gate status:** `todo`.
+- **Gate status:** `engineering_verified`.

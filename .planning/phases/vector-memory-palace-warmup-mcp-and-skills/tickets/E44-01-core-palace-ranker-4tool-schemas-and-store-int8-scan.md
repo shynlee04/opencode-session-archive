@@ -4,7 +4,7 @@ id: E44-01
 uri: hm://coding-projects/hivemind-substrate/tickets/E44-01
 phase: vector-memory-palace-warmup-mcp-and-skills
 title: "src/core/ & src/store/ Relevance-Gated 4-Signal Palace Ranker, 4-Tool MCP Schemas, vectors.sqlite Exact Int8Array Scan & 00-WARMUP.md"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -54,11 +54,11 @@ github_issue: null
 
 - **Automated command:** `bun test test/core.test.ts test/store.test.ts && bun run lint:boundaries && bun run typecheck`
 - **Failing direction (RED):** Fails if `MCP_TOOL_DEFINITIONS.length !== 4`, if `hivemind_impact` remains a separate MCP tool, if a zero-relevance `graphHop = 1` neighbor outranks an exact cross-wing Tunnel hit, if `searchVectorPalaceExact` exceeds `10 ms` warm on `2,500`-chunk Wing or `30 ms` cold on `20,000`-chunk 10-repo, or if `vectors.sqlite` duplicates prose.
-- [ ] `REQ-E4-08`: `vectors.sqlite` exact `Int8Array` scan (`20,000` chunks / `10` repos) meets `< 10 MB` disk and `< 10 ms` Wing / `< 30 ms` 10-repo latencies with `0` `setCustomSQLite()` calls; negative-proof RRF test passes.
-- [ ] `REQ-E4-09`: `MCP_TOOL_DEFINITIONS.length === 4` with zero `eager: true` / `alwaysLoad`.
-- [ ] Verification: `bun test test/core.test.ts test/store.test.ts && bun run lint:boundaries && bun run typecheck` exits `0`.
+- [x] `REQ-E4-08`: `vectors.sqlite` exact `Int8Array` scan (`20,000` chunks / `10` repos) meets `< 10 MB` disk and `< 10 ms` Wing / `< 30 ms` 10-repo latencies with `0` `setCustomSQLite()` calls; negative-proof RRF test passes.
+- [x] `REQ-E4-09`: `MCP_TOOL_DEFINITIONS.length === 4` with zero `eager: true` / `alwaysLoad`.
+- [x] Verification: `bun test test/core.test.ts test/store.test.ts && bun run lint:boundaries && bun run typecheck` exits `0`.
 
 ## Runtime / UAT
 
 - **Real journey:** Delivers `< 10 ms` palace-scoped vector search and eliminates MCP tool sprawl (`D-E4-7`, `D-E4-8`).
-- **Gate status:** `todo`.
+- **Gate status:** `engineering_verified`.

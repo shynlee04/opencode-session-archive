@@ -4,7 +4,7 @@ id: E44-04
 uri: hm://coding-projects/hivemind-substrate/tickets/E44-04
 phase: vector-memory-palace-warmup-mcp-and-skills
 title: "src/cli/ (search, warmup, models prefetch), 4-Skill .agents/skills/** Pack, Full E4.4 Doctor & J4 Proof"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -54,11 +54,11 @@ github_issue: null
 
 - **Automated command:** `bun run prepublishOnly`
 - **Failing direction (RED):** Fails if `hivemind setup-skills --project` installs fewer than `4` skills or references obsolete `hivemind_impact` MCP tool names, if `hivemind search` fails offline (`S13`), if `doctor --ecosystem --strict` fails `E4.4` Tunnel/`vectors.sqlite` checks, or if `Journey J4` assertions fail.
-- [ ] `REQ-E4-09`: `hivemind setup-skills --project` and `--global` install all 4 cohesive `.agents/skills/**` skills atomically (`--check` verifies parity).
-- [ ] `REQ-E4-08` / `REQ-E4-09`: **Journey `J4`** passes end-to-end in `test/e2e-control-plane.test.ts`, including full `E4.4` `hivemind doctor --ecosystem --strict` (`0` orphans across `25` objects).
-- [ ] Verification: `bun run prepublishOnly` exits `0`.
+- [x] `REQ-E4-09`: `hivemind setup-skills --project` and `--global` install all 4 cohesive `.agents/skills/**` skills atomically (`--check` verifies parity).
+- [x] `REQ-E4-08` / `REQ-E4-09`: **Journey `J4`** passes end-to-end in `test/e2e-control-plane.test.ts`, including full `E4.4` `hivemind doctor --ecosystem --strict` (`0` orphans across `25` objects).
+- [x] Verification: `bun run prepublishOnly` exits `0`.
 
 ## Runtime / UAT
 
 - **Real journey:** Delivers **Journey `J4`** standardized multi-level artifact ecosystem, local vector warm-up, and cross-harness 4-tool parity.
-- **Gate status:** `todo`.
+- **Gate status:** `engineering_verified`.

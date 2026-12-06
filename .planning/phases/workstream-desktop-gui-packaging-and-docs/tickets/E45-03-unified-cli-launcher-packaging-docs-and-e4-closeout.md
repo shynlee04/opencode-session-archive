@@ -4,7 +4,7 @@ id: E45-03
 uri: hm://coding-projects/hivemind-substrate/tickets/E45-03
 phase: workstream-desktop-gui-packaging-and-docs
 title: "Unified Node/Bun CLI Launcher (bin/hivemind.mjs), setup Cutover, Diátaxis Docs & Full E4 prepublishOnly Closeout"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -55,11 +55,11 @@ github_issue: null
 
 - **Automated command:** `bun run prepublishOnly && node scripts/local-build.mjs list`
 - **Failing direction (RED):** Fails if `node bin/hivemind.mjs --help` fails outside the repo checkout, if `npx hivemind-substrate` skips `setup-skills` or emits `eager: true`, if `STRUCTURE.md` / `README.md` reference stale E3 `17`-object counts or `2:Graph & DB`, or if `bun run prepublishOnly` fails.
-- [ ] `REQ-E4-11`: `node bin/hivemind.mjs` executes cleanly outside the repo directory; `bin/install.mjs` unifies `setup` + `setup-skills` idempotently; Diátaxis docs & `STRUCTURE.md` match as-built E4.
-- [ ] `REQ-E4-12`: `bun run prepublishOnly` (`typecheck`, `lint:boundaries`, `build`, `test`) and `node scripts/local-build.mjs list` pass with `0` violations.
-- [ ] Verification: `bun run prepublishOnly && node scripts/local-build.mjs list` exits `0`.
+- [x] `REQ-E4-11`: `node bin/hivemind.mjs` executes cleanly outside the repo directory; `bin/install.mjs` unifies `setup` + `setup-skills` idempotently; Diátaxis docs & `STRUCTURE.md` match as-built E4.
+- [x] `REQ-E4-12`: `bun run prepublishOnly` (`typecheck`, `lint:boundaries`, `build`, `test`) and `node scripts/local-build.mjs list` pass with `0` violations.
+- [x] Verification: `bun run prepublishOnly && node scripts/local-build.mjs list` exits `0`.
 
 ## Runtime / UAT
 
 - **Real journey:** Fresh user runs single-command install + `setup-skills` across harnesses and reaches `UAT_PENDING` for Epic E4.
-- **Gate status:** `todo`.
+- **Gate status:** `engineering_verified`.

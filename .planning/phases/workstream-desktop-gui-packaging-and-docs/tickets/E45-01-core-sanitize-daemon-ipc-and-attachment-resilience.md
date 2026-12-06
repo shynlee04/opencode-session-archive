@@ -4,7 +4,7 @@ id: E45-01
 uri: hm://coding-projects/hivemind-substrate/tickets/E45-01
 phase: workstream-desktop-gui-packaging-and-docs
 title: "src/core/lib/sanitize.ts, DaemonIpc E4 Extensions & Attachment Existence/MIME Filter"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -55,11 +55,11 @@ github_issue: null
 
 - **Automated command:** `bun test test/gui-ipc.test.ts && tsc -p tsconfig.gui.json --noEmit && bun run lint:boundaries`
 - **Failing direction (RED):** Fails if `timeout` formats as `"Outdated"`, if `manifest_markdown` passes through `sanitizeHumanText()`, if a GC'd/missing or `.zip` file passes into `PromptInput.FileAttachment[]` (risking `AttachmentError` on `session.prompt`), or if `main-bridge.ts` adds `node:url` or top-level `node:*` imports.
-- [ ] `REQ-E4-10`: `DaemonIpc` schemas & `main-bridge.ts` expose all E4 Workstream/Loop/Skill/Diagnostics/HandoffBundle methods cleanly with `lazyNodeRequires` strictly `["node:child_process", "node:fs", "node:os", "node:path"]`.
-- [ ] `REQ-E4-10`: `attachments[]` filters missing/unreadable files and unsupported MIMEs while keeping every path inside raw-Markdown `manifest_markdown`.
-- [ ] Verification: `bun test test/gui-ipc.test.ts && tsc -p tsconfig.gui.json --noEmit && bun run lint:boundaries` exits `0`.
+- [x] `REQ-E4-10`: `DaemonIpc` schemas & `main-bridge.ts` expose all E4 Workstream/Loop/Skill/Diagnostics/HandoffBundle methods cleanly with `lazyNodeRequires` strictly `["node:child_process", "node:fs", "node:os", "node:path"]`.
+- [x] `REQ-E4-10`: `attachments[]` filters missing/unreadable files and unsupported MIMEs while keeping every path inside raw-Markdown `manifest_markdown`.
+- [x] Verification: `bun test test/gui-ipc.test.ts && tsc -p tsconfig.gui.json --noEmit && bun run lint:boundaries` exits `0`.
 
 ## Runtime / UAT
 
 - **Real journey:** Prevents `AttachmentError` crashes on split and preserves 100% raw-Markdown handoffs (`S3`, `J3`).
-- **Gate status:** `todo`.
+- **Gate status:** `engineering_verified`.

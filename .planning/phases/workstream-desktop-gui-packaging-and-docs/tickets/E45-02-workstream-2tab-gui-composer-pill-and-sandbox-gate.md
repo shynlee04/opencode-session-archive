@@ -4,7 +4,7 @@ id: E45-02
 uri: hm://coding-projects/hivemind-substrate/tickets/E45-02
 phase: workstream-desktop-gui-packaging-and-docs
 title: "src/surfaces/gui.tsx & lib/gui/** 2-Tab Workstream Control Center, busy+Toasts, ComposerPill FileAttachment[] & J3-GUI Gate"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -53,11 +53,11 @@ github_issue: null
 
 - **Automated command:** `bun test test/gui-plugin.test.ts test/boundaries.test.ts && tsc -p tsconfig.gui.json --noEmit && bun run build && bun run lint:boundaries`
 - **Failing direction (RED):** Fails if `2:Graph & DB` remains a primary tab, if `timeout` displays `"Outdated"`, if finished runs poison active repo staleness with `Behind (clean)`, if buttons lack `busy` + `ctx.toast.show`, if `ComposerPill` calls `sanitizeHumanText()` on `MANIFEST.md`, duplicates `draftText`, or drops `files: PromptInput.FileAttachment[]`, or if `dist/gui-experimental.cjs` fails window-sandbox eval.
-- [ ] `REQ-E4-10`: `1:Workstreams` and `2:Setup & Harnesses` pass all Solid-DOM behavioral checks (`J3`-GUI, active-only staleness, multi-lane badges, `busy`+toasts, `ComposerPill` `FileAttachment[]` + unsent-image notice).
-- [ ] `REQ-E4-12`: `graph-tab.tsx` is removed, `tsc -p tsconfig.gui.json --noEmit` exits `0` (`0 any`), and `dist/gui-experimental.cjs` passes strict window-sandbox eval.
-- [ ] Verification: `bun test test/gui-plugin.test.ts test/boundaries.test.ts && tsc -p tsconfig.gui.json --noEmit && bun run build && bun run lint:boundaries` exits `0`.
+- [x] `REQ-E4-10`: `1:Workstreams` and `2:Setup & Harnesses` pass all Solid-DOM behavioral checks (`J3`-GUI, active-only staleness, multi-lane badges, `busy`+toasts, `ComposerPill` `FileAttachment[]` + unsent-image notice).
+- [x] `REQ-E4-12`: `graph-tab.tsx` is removed, `tsc -p tsconfig.gui.json --noEmit` exits `0` (`0 any`), and `dist/gui-experimental.cjs` passes strict window-sandbox eval.
+- [x] Verification: `bun test test/gui-plugin.test.ts test/boundaries.test.ts && tsc -p tsconfig.gui.json --noEmit && bun run build && bun run lint:boundaries` exits `0`.
 
 ## Runtime / UAT
 
 - **Real journey:** Delivers **Journey `J3` (GUI)** and clears Desktop Control Center visual/functional defects (`RF-SUB-11`).
-- **Gate status:** `todo`.
+- **Gate status:** `engineering_verified`.

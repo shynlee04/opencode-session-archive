@@ -4,7 +4,7 @@ id: E44-03
 uri: hm://coding-projects/hivemind-substrate/tickets/E44-03
 phase: vector-memory-palace-warmup-mcp-and-skills
 title: "src/surfaces/opencode.ts ctx.mcp.transform + reload(), Dual Warm-Up (instructions.entry.put + synthetic resume:false) & Bundle Isolation"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -53,12 +53,12 @@ github_issue: null
 
 - **Automated command:** `bun test test/opencode-surface.test.ts test/boundaries.test.ts && bun run build && bun run lint:boundaries && bun run typecheck`
 - **Failing direction (RED):** Fails if `opencode.ts` still registers duplicate `ctx.tool.transform` custom tools, if `ctx.mcp.transform` blocks synchronously on daemon startup or overwrites user `editor.get("hivemind")`, if `ctx.session.synthetic` omits `resume: false` or `metadata.source`, if `event.messages`/`system[0]` mutates, or if `dist/session-archive.ts` bundles `onnxruntime-node`/`@huggingface/tokenizers`.
-- [ ] `REQ-E4-09`: `ctx.mcp.transform` + `ctx.mcp.reload()` wires the 4-tool loopback HTTP MCP cleanly with zero `ctx.tool.transform` divergence and offline fail-soft.
-- [ ] `REQ-E4-09`: `ctx.session.synthetic` fallback passes `resume: false`, deduplicates per `(sessionID, stage, warmUpFingerprint)`, and attaches `metadata: { source: "hivemind_warmup" }`.
-- [ ] `REQ-E4-12`: `dist/session-archive.ts` builds with `0` `onnxruntime-node`/`@huggingface/tokenizers`/`bun:sqlite`/`daemon` leaks.
-- [ ] Verification: `bun test test/opencode-surface.test.ts test/boundaries.test.ts && bun run build && bun run lint:boundaries && bun run typecheck` exits `0`.
+- [x] `REQ-E4-09`: `ctx.mcp.transform` + `ctx.mcp.reload()` wires the 4-tool loopback HTTP MCP cleanly with zero `ctx.tool.transform` divergence and offline fail-soft.
+- [x] `REQ-E4-09`: `ctx.session.synthetic` fallback passes `resume: false`, deduplicates per `(sessionID, stage, warmUpFingerprint)`, and attaches `metadata: { source: "hivemind_warmup" }`.
+- [x] `REQ-E4-12`: `dist/session-archive.ts` builds with `0` `onnxruntime-node`/`@huggingface/tokenizers`/`bun:sqlite`/`daemon` leaks.
+- [x] Verification: `bun test test/opencode-surface.test.ts test/boundaries.test.ts && bun run build && bun run lint:boundaries && bun run typecheck` exits `0`.
 
 ## Runtime / UAT
 
 - **Real journey:** Eliminates OpenCode-vs-external MCP tool divergence and preserves 96%+ KV prompt prefix cache (`S14`).
-- **Gate status:** `todo`.
+- **Gate status:** `engineering_verified`.
