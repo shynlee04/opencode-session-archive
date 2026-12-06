@@ -25,7 +25,14 @@ export {
   type RequestAuthOutcome,
 } from "./lib/auth.ts"
 export { SseBroker, type SseBrokerOptions } from "./lib/sse.ts"
-export { MCP_TOOL_DEFINITIONS, type McpToolContext, type McpToolDefinition } from "./lib/mcp-server.ts"
+export {
+  MCP_TOOL_DEFINITIONS,
+  executeOrientTool,
+  executeSearchTool,
+  executeTraverseTool,
+  type McpToolContext,
+  type McpToolDefinition,
+} from "./lib/mcp-server.ts"
 export {
   createDaemonPoller,
   invalidateStaleReceiptsInTx,
@@ -35,9 +42,50 @@ export {
 export {
   assertGitCommitValid,
   assertRepoPathValid,
+  executeRecordTool,
   listTrackedSet,
   synthesizePatternFromChainInTx,
 } from "./lib/record-ops.ts"
+export {
+  closeDaemonVectorDb,
+  collectProjectMemoryChunks,
+  createLocalEmbedder,
+  createOfflineFallbackEmbedder,
+  enqueueProjectMemoryChunks,
+  getOrOpenDaemonVectorDb,
+  normalizeL2Vector,
+  prefetchOnnxModel,
+  processPendingEmbeddingsBatch,
+  resolveModelsCacheDir,
+  type CreateLocalEmbedderOptions,
+  type EmbedderPreference,
+  type LocalEmbedder,
+  type PrefetchOnnxModelOptions,
+  type PrefetchOnnxModelResult,
+  type ProcessPendingEmbeddingsOptions,
+  type ProcessPendingEmbeddingsResult,
+} from "./lib/embedder.ts"
+export {
+  DEFAULT_TUNNEL_COSINE_THRESHOLD,
+  mineDualMemoryTunnels,
+  runHybridPalaceSearch,
+  type HybridPalaceSearchInput,
+  type HybridPalaceSearchResult,
+  type MineTunnelsOptions,
+  type MineTunnelsResult,
+} from "./lib/tunnels.ts"
+export {
+  MAIN_WARMUP_MAX_TOKENS,
+  SUBAGENT_WARMUP_MAX_TOKENS,
+  craftSessionWarmup,
+  craftSessionWarmupAsync,
+  type CraftWarmupOptions,
+  type SessionWarmupPacket,
+  type WarmupDeliverableOverlap,
+  type WarmupRelevantSession,
+  type WarmupRequest,
+  type WarmupSubagentContract,
+} from "./lib/warmup.ts"
 
 function parseDaemonCliFlags(argv: readonly string[]): { homeDir?: string; port?: number } {
   let homeDir: string | undefined

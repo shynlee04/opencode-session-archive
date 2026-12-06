@@ -52,6 +52,7 @@ import {
 } from "./poller.ts"
 import { propagateEcosystemStaleness } from "../../store/index.ts"
 import type { SseBroker } from "./sse.ts"
+import type { LocalEmbedder } from "./embedder.ts"
 
 export const RECORD_TOKEN_CEILING = 300
 const UNBORN_SHA = "0".repeat(40)
@@ -112,6 +113,8 @@ const VALID_WU_STATUSES = new Set<WorkUnitStatus>([
 
 export interface McpToolContext {
   readonly db: Database
+  readonly vecDb?: Database | null
+  readonly embedder?: LocalEmbedder
   readonly homeDir: string
   readonly version: string
   readonly sse: SseBroker
@@ -142,7 +145,10 @@ export function serializeBoundedPayload<T extends Record<string, unknown>>(
   })
 
   let candidateStr = JSON.stringify(renderObj(maxTokens, false))
-  while (estimateTokens(candidateStr) > maxTokens) {
+  let guardIterations = 0
+  const maxIterations = Math.max(64, shrinkSteps.length * 16)
+  while (estimateTokens(candidateStr) > maxTokens && guardIterations < maxIterations) {
+    guardIterations += 1
     let shrank = false
     for (const step of shrinkSteps) {
       if (step()) {
@@ -152,7 +158,9 @@ export function serializeBoundedPayload<T extends Record<string, unknown>>(
       }
     }
     if (!shrank) break
-    candidateStr = JSON.stringify(renderObj(estimateTokens(candidateStr), truncated))
+    const nextStr = JSON.stringify(renderObj(estimateTokens(candidateStr), truncated))
+    if (nextStr === candidateStr) break
+    candidateStr = nextStr
   }
 
   let est = estimateTokens(candidateStr)

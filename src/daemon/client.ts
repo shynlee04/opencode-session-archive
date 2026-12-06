@@ -2,7 +2,7 @@ import { spawn } from "node:child_process"
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
-import { NotAGitRepoError, ValidationError } from "../core/index.ts"
+import { NotAGitRepoError, ValidationError, type PalaceHall } from "../core/index.ts"
 
 export interface DaemonConnectionInfo {
   readonly pid: number
@@ -709,4 +709,112 @@ export function subscribeDaemonEvents(
       return closed
     },
   }
+}
+
+export interface PalaceSearchParams {
+  readonly query: string
+  readonly repo?: string
+  readonly wing_project_id?: string
+  readonly room_id?: string
+  readonly hall?: PalaceHall
+  readonly include_history?: boolean
+  readonly limit?: number
+  readonly max_tokens?: number
+}
+
+export interface PalaceSearchHitResponse {
+  readonly id: string
+  readonly kind: string
+  readonly wing_project_id: string | null
+  readonly room_id: string | null
+  readonly hall: PalaceHall | null
+  readonly title: string
+  readonly snippet: string
+  readonly score: number
+  readonly relevance_source: "vector" | "bm25" | "trigram"
+  readonly badges: readonly string[]
+  readonly historical_or_contradicted?: boolean
+}
+
+export interface PalaceSearchResponse {
+  readonly ok: boolean
+  readonly query: string
+  readonly mode: "hybrid_vector" | "tier2_offline_fallback"
+  readonly embedder_id: string
+  readonly embedder_available: boolean
+  readonly relevance_gated: boolean
+  readonly active_wing_project_id: string | null
+  readonly wing_project_id: string | null
+  readonly include_history: boolean
+  readonly total_hits: number
+  readonly hits: readonly PalaceSearchHitResponse[]
+  readonly results: readonly PalaceSearchHitResponse[]
+  readonly truncated: boolean
+  readonly token_estimate: number
+}
+
+export interface SessionWarmupParams {
+  readonly repo: string
+  readonly mode?: "main" | "subagent"
+  readonly role?: string
+  readonly prompt_hint?: string
+  readonly scope_paths?: readonly string[]
+  readonly run_id?: string
+  readonly max_tokens?: number
+}
+
+export interface SessionWarmupResponse {
+  readonly ok: boolean
+  readonly bootstrapped: boolean
+  readonly mode: "main" | "subagent"
+  readonly role?: string
+  readonly project_id: string
+  readonly repo: string
+  readonly branch: string
+  readonly head_sha: string | null
+  readonly receipt: string
+  readonly summary_markdown: string
+  readonly token_estimate: number
+  readonly [key: string]: unknown
+}
+
+export interface TraverseControlPlaneParams {
+  readonly repo?: string
+  readonly mode?: "impact" | "lineage" | "artifacts" | "loops" | "tunnels"
+  readonly paths?: readonly string[]
+  readonly entity_id?: string
+  readonly wing_project_id?: string
+  readonly artifact_type?: string
+  readonly depth?: number
+  readonly limit?: number
+  readonly max_tokens?: number
+}
+
+export async function searchMemoryPalace(
+  params: PalaceSearchParams,
+  options: DaemonCallOptions = {},
+): Promise<PalaceSearchResponse> {
+  return await fetchDaemonApi<PalaceSearchResponse>("/api/search", {
+    ...options,
+    method: "POST",
+    body: params,
+  })
+}
+
+export async function fetchSessionWarmup(
+  params: SessionWarmupParams,
+  options: DaemonCallOptions = {},
+): Promise<SessionWarmupResponse> {
+  return await fetchDaemonApi<SessionWarmupResponse>("/api/warmup", {
+    ...options,
+    method: "POST",
+    body: params,
+  })
+}
+
+export async function traverseControlPlane<T = Record<string, unknown>>(
+  params: TraverseControlPlaneParams,
+  options: DaemonCallOptions = {},
+): Promise<T> {
+  return await callMcpTool<T>("hivemind_traverse", params as unknown as Record<string, unknown>, options)
 }

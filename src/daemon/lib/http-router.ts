@@ -3,7 +3,7 @@ import { ForbiddenPrivateStoreError } from "../../observers/index.ts"
 import { queryGraphInspect } from "../../store/readonly.ts"
 import { authorizeDaemonRequest, jsonResponse, parseRequestUrl } from "./auth.ts"
 import { handlePostHook } from "./hook-routes.ts"
-import { executeOrientTool, handleMcpHttpRequest } from "./mcp-server.ts"
+import { executeOrientTool, executeSearchTool, handleMcpHttpRequest } from "./mcp-server.ts"
 import {
   PayloadTooLargeError,
   buildProjectsSummary,
@@ -15,6 +15,7 @@ import {
   handlePostReassignWorkstream,
   handlePostStageHandoff,
   readBoundedBodyText,
+  readBoundedJsonObject,
   resolveProjectByIdOrThrow,
   type DaemonRouterContext,
 } from "./project-routes.ts"
@@ -87,6 +88,60 @@ export async function routeDaemonHttpRequest(
       return await handlePostReassignWorkstream(ctx, undefined, req)
     }
 
+    if ((req.method === "GET" || req.method === "POST") && pathname === "/api/search") {
+      const body = req.method === "POST" ? await readBoundedJsonObject(req) : {}
+      const qParam = url.searchParams.get("query") ?? url.searchParams.get("q")
+      const query =
+        typeof body.query === "string"
+          ? body.query
+          : typeof body.q === "string"
+            ? body.q
+            : qParam ?? ""
+      const repoParam = url.searchParams.get("repo") ?? url.searchParams.get("repo_path")
+      const limitParam = url.searchParams.get("limit")
+      const maxTokParam = url.searchParams.get("max_tokens")
+      const payload = await executeSearchTool(ctx, {
+        ...body,
+        query,
+        ...(body.repo === undefined && body.repo_path === undefined && repoParam ? { repo: repoParam } : {}),
+        ...(body.wing_project_id === undefined && url.searchParams.get("wing_project_id")
+          ? { wing_project_id: url.searchParams.get("wing_project_id") }
+          : {}),
+        ...(body.room_id === undefined && url.searchParams.get("room_id")
+          ? { room_id: url.searchParams.get("room_id") }
+          : {}),
+        ...(body.hall === undefined && url.searchParams.get("hall") ? { hall: url.searchParams.get("hall") } : {}),
+        ...(body.include_history === undefined && url.searchParams.get("include_history") === "true"
+          ? { include_history: true }
+          : {}),
+        ...(body.limit === undefined && limitParam ? { limit: Number.parseInt(limitParam, 10) } : {}),
+        ...(body.max_tokens === undefined && maxTokParam ? { max_tokens: Number.parseInt(maxTokParam, 10) } : {}),
+      })
+      return jsonResponse(200, payload)
+    }
+
+    if ((req.method === "GET" || req.method === "POST") && pathname === "/api/warmup") {
+      const body = req.method === "POST" ? await readBoundedJsonObject(req) : {}
+      const repoParam = url.searchParams.get("repo") ?? url.searchParams.get("repo_path")
+      const scopeParam = url.searchParams.get("scope_paths") ?? url.searchParams.get("paths")
+      const maxTokParam = url.searchParams.get("max_tokens")
+      const payload = await executeOrientTool(ctx, {
+        ...body,
+        ...(body.repo === undefined && body.repo_path === undefined && repoParam ? { repo: repoParam } : {}),
+        ...(body.mode === undefined && url.searchParams.get("mode") ? { mode: url.searchParams.get("mode") } : {}),
+        ...(body.role === undefined && url.searchParams.get("role") ? { role: url.searchParams.get("role") } : {}),
+        ...(body.prompt_hint === undefined && url.searchParams.get("prompt_hint")
+          ? { prompt_hint: url.searchParams.get("prompt_hint") }
+          : {}),
+        ...(body.run_id === undefined && url.searchParams.get("run_id") ? { run_id: url.searchParams.get("run_id") } : {}),
+        ...(body.scope_paths === undefined && body.paths === undefined && scopeParam
+          ? { scope_paths: scopeParam.split(",").map((s) => s.trim()).filter(Boolean) }
+          : {}),
+        ...(body.max_tokens === undefined && maxTokParam ? { max_tokens: Number.parseInt(maxTokParam, 10) } : {}),
+      })
+      return jsonResponse(200, payload)
+    }
+
     const projectNestedMatch =
       /^\/api\/projects\/([^/]+)\/(handoffs\/stage|workstreams\/reassign)$/.exec(pathname)
     if (projectNestedMatch && req.method === "POST") {
@@ -97,7 +152,7 @@ export async function routeDaemonHttpRequest(
     }
 
     const projectActionMatch =
-      /^\/api\/projects\/([^/]+)\/(hub|graph|orient|init|ingest-map|run|handoff|autosplit)$/.exec(pathname)
+      /^\/api\/projects\/([^/]+)\/(hub|graph|orient|search|warmup|init|ingest-map|run|handoff|autosplit)$/.exec(pathname)
     if (projectActionMatch) {
       const projectId = decodePathSegment(projectActionMatch[1]!, "project_id")
       const action = projectActionMatch[2]!
@@ -129,6 +184,56 @@ export async function routeDaemonHttpRequest(
           ...(url.searchParams.get("run_id") ? { run_id: url.searchParams.get("run_id") } : {}),
           ...(pathsParam ? { paths: pathsParam.split(",").map((s) => s.trim()).filter(Boolean) } : {}),
           ...(maxTokParam ? { max_tokens: Number.parseInt(maxTokParam, 10) } : {}),
+        })
+        return jsonResponse(200, payload)
+      }
+      if ((req.method === "GET" || req.method === "POST") && action === "warmup") {
+        const project = resolveProjectByIdOrThrow(ctx.db, projectId)
+        const body = req.method === "POST" ? await readBoundedJsonObject(req) : {}
+        const scopeParam = url.searchParams.get("scope_paths") ?? url.searchParams.get("paths")
+        const maxTokParam = url.searchParams.get("max_tokens")
+        const payload = await executeOrientTool(ctx, {
+          ...body,
+          repo: project.canonical_root,
+          ...(body.mode === undefined && url.searchParams.get("mode") ? { mode: url.searchParams.get("mode") } : {}),
+          ...(body.role === undefined && url.searchParams.get("role") ? { role: url.searchParams.get("role") } : {}),
+          ...(body.prompt_hint === undefined && url.searchParams.get("prompt_hint")
+            ? { prompt_hint: url.searchParams.get("prompt_hint") }
+            : {}),
+          ...(body.run_id === undefined && url.searchParams.get("run_id") ? { run_id: url.searchParams.get("run_id") } : {}),
+          ...(body.scope_paths === undefined && body.paths === undefined && scopeParam
+            ? { scope_paths: scopeParam.split(",").map((s) => s.trim()).filter(Boolean) }
+            : {}),
+          ...(body.max_tokens === undefined && maxTokParam ? { max_tokens: Number.parseInt(maxTokParam, 10) } : {}),
+        })
+        return jsonResponse(200, payload)
+      }
+      if ((req.method === "GET" || req.method === "POST") && action === "search") {
+        const project = resolveProjectByIdOrThrow(ctx.db, projectId)
+        const body = req.method === "POST" ? await readBoundedJsonObject(req) : {}
+        const qParam = url.searchParams.get("query") ?? url.searchParams.get("q")
+        const query =
+          typeof body.query === "string"
+            ? body.query
+            : typeof body.q === "string"
+              ? body.q
+              : qParam ?? ""
+        const limitParam = url.searchParams.get("limit")
+        const maxTokParam = url.searchParams.get("max_tokens")
+        const payload = await executeSearchTool(ctx, {
+          ...body,
+          query,
+          repo: project.canonical_root,
+          wing_project_id: typeof body.wing_project_id === "string" ? body.wing_project_id : project.project_id,
+          ...(body.room_id === undefined && url.searchParams.get("room_id")
+            ? { room_id: url.searchParams.get("room_id") }
+            : {}),
+          ...(body.hall === undefined && url.searchParams.get("hall") ? { hall: url.searchParams.get("hall") } : {}),
+          ...(body.include_history === undefined && url.searchParams.get("include_history") === "true"
+            ? { include_history: true }
+            : {}),
+          ...(body.limit === undefined && limitParam ? { limit: Number.parseInt(limitParam, 10) } : {}),
+          ...(body.max_tokens === undefined && maxTokParam ? { max_tokens: Number.parseInt(maxTokParam, 10) } : {}),
         })
         return jsonResponse(200, payload)
       }

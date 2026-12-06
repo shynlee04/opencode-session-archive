@@ -24,15 +24,47 @@ import {
   discoverDaemon,
   ensureDaemonRunning,
   fetchDaemonApi,
+  fetchSessionWarmup,
   listMcpTools,
+  searchMemoryPalace,
   subscribeDaemonEvents,
+  traverseControlPlane,
 } from "../src/daemon/client.ts"
-import { startControlPlaneDaemon, type ControlPlaneDaemonHandle } from "../src/daemon/index.ts"
+import {
+  SseBroker,
+  createDaemonPoller,
+  createLocalEmbedder,
+  enqueueProjectMemoryChunks,
+  getOrOpenDaemonVectorDb,
+  mineDualMemoryTunnels,
+  prefetchOnnxModel,
+  processPendingEmbeddingsBatch,
+  startControlPlaneDaemon,
+  type ControlPlaneDaemonHandle,
+  type LocalEmbedder,
+} from "../src/daemon/index.ts"
 import { computeCoveredPathsSha256, computeDirtyTreeDigest } from "../src/git-intel/index.ts"
 import { Database } from "bun:sqlite"
 import { addProject, addSession, addStewardKv, makeDbFile } from "./helpers.ts"
 import { openReadOnlyControlPlane, closeReadOnlyControlPlane } from "../src/store/readonly.ts"
-import { resolveProjectViewDirName } from "../src/store/index.ts"
+import {
+  checkpointAndClose,
+  openControlPlaneStore,
+  openVectorPalaceStore,
+  resolveProjectViewDirName,
+  runImmediate,
+  upsertE4FtsEntry,
+  upsertExecutionRun,
+  upsertLearnedPattern,
+  upsertLivingArtifact,
+  upsertModuleNode,
+  upsertProject,
+  upsertRetrospectiveNote,
+  upsertTaskDispatch,
+  upsertTurnAnchor,
+  upsertWorkflowLoop,
+  upsertWorkstream,
+} from "../src/store/index.ts"
 
 const tempDirs: string[] = []
 const activeDaemons: ControlPlaneDaemonHandle[] = []
@@ -299,10 +331,14 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
     const tools = await listMcpTools({ homeDir })
     expect(tools.map((t) => t.name)).toEqual([
       "hivemind_orient",
+      "hivemind_search",
       "hivemind_traverse",
-      "hivemind_impact",
       "hivemind_record",
     ])
+    expect(tools).toHaveLength(4)
+    await expect(
+      callMcpTool("hivemind_impact", { repo: repoDir, paths: ["src/app.ts"] }, { homeDir }),
+    ).rejects.toThrow(/Unknown MCP tool: hivemind_impact/)
     const orientTool = tools.find((t) => t.name === "hivemind_orient")!
     expect(orientTool._meta?.["antigravity/alwaysLoad"]).toBeUndefined()
     expect(tools.every((t) => t._meta?.["antigravity/alwaysLoad"] === undefined)).toBe(true)
@@ -471,21 +507,38 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
     expect(traversed.token_estimate).toBeLessThanOrEqual(800)
     expect(traversed.fts_hits.some((h) => h.id === recDecision.id)).toBe(true)
 
-    // hivemind_impact (<= 600 tok)
+    // hivemind_traverse(mode="impact") (<= 800 tok) + hivemind_search (<= 800 tok)
     const impact = await callMcpTool<{
       ok: boolean
+      mode: string
       cochange_neighbors: Array<{ source: string; neighbor: string }>
       affected_modules: Array<{ name: string; test_commands: string[] }>
       token_estimate: number
     }>(
-      "hivemind_impact",
-      { repo: repoDir, paths: ["src/app.ts"] },
+      "hivemind_traverse",
+      { repo: repoDir, mode: "impact", paths: ["src/app.ts"] },
       { homeDir },
     )
     expect(impact.ok).toBe(true)
-    expect(impact.token_estimate).toBeLessThanOrEqual(600)
+    expect(impact.mode).toBe("impact")
+    expect(impact.token_estimate).toBeLessThanOrEqual(800)
     expect(impact.cochange_neighbors.some((c) => c.neighbor === "test/app.test.ts")).toBe(true)
     expect(impact.affected_modules.length).toBeGreaterThanOrEqual(1)
+
+    const searched = await callMcpTool<{
+      ok: boolean
+      relevance_gated: boolean
+      hits: Array<{ id: string }>
+      token_estimate: number
+    }>(
+      "hivemind_search",
+      { repo: repoDir, query: "timingSafeEqual" },
+      { homeDir },
+    )
+    expect(searched.ok).toBe(true)
+    expect(searched.relevance_gated).toBe(true)
+    expect(searched.token_estimate).toBeLessThanOrEqual(800)
+    expect(searched.hits.some((h) => h.id === recDecision.id)).toBe(true)
   })
 
   test("4. /api/projects/:id/run O(dirty) receipt invalidation, Closeout Receipt Gate, and bounded LearnedPattern (<= 15 files / <= 400 LOC)", async () => {
@@ -1737,7 +1790,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       const indexMd = readFileSync(path.join(homeDir, "projects", projDirName, "00-INDEX.md"), "utf8")
       expect(indexMd).toContain("## Recent Runs (2)")
 
-      // 5. hivemind_impact checks live dirty digest and marks receipt is_stale: 1 when repo becomes dirty
+      // 5. hivemind_traverse(mode="impact") checks live dirty digest and marks receipt is_stale: 1 when repo becomes dirty
       await fetchDaemonApi(`/api/projects/${initA.project_id}/run`, {
         homeDir,
         method: "POST",
@@ -1745,14 +1798,14 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       })
       const impactFresh = await callMcpTool<{
         receipts: Array<{ command: string; is_stale: number }>
-      }>("hivemind_impact", { repo: repoA, paths: ["src/app.ts"] }, { homeDir })
+      }>("hivemind_traverse", { repo: repoA, mode: "impact", paths: ["src/app.ts"] }, { homeDir })
       expect(impactFresh.receipts.some((r) => r.is_stale === 0)).toBe(true)
 
-      // Dirty src/app.ts without waiting for watcher -> hivemind_impact MUST immediately report is_stale: 1!
+      // Dirty src/app.ts without waiting for watcher -> hivemind_traverse(mode="impact") MUST immediately report is_stale: 1!
       writeFileSync(path.join(repoA, "src/app.ts"), "export const sum = (a: number, b: number) => a + b + 999\n", "utf8")
       const impactDrifted = await callMcpTool<{
         receipts: Array<{ command: string; is_stale: number }>
-      }>("hivemind_impact", { repo: repoA, paths: ["src/app.ts"] }, { homeDir })
+      }>("hivemind_traverse", { repo: repoA, mode: "impact", paths: ["src/app.ts"] }, { homeDir })
       expect(impactDrifted.receipts.length).toBeGreaterThan(0)
       expect(impactDrifted.receipts.every((r) => r.is_stale === 1)).toBe(true)
     } finally {
@@ -2541,5 +2594,737 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
     expect(gcJson.attachments_gc.removed).toBe(1)
     expect(gcJson.attachments_gc.kept).toBeGreaterThanOrEqual(2)
     expect(existsSync(staleAtt)).toBe(false)
+  })
+})
+
+function makeBasisVector(primaryIndex: number, secondaryIndex?: number, secondaryWeight = 0.1): Float32Array {
+  const vec = new Float32Array(384)
+  vec[primaryIndex] = 1
+  if (secondaryIndex !== undefined) {
+    vec[secondaryIndex] = secondaryWeight
+  }
+  let norm = 0
+  for (let i = 0; i < vec.length; i += 1) norm += vec[i]! * vec[i]!
+  const scale = 1 / Math.sqrt(norm)
+  for (let i = 0; i < vec.length; i += 1) vec[i] = vec[i]! * scale
+  return vec
+}
+
+describe("E44-02 Local Embedder, Dual Tunnels, Dual-Mode Warm-Up & 4-Tool MCP", () => {
+  test("1. S13 offline LocalEmbedder degradation, zero @huggingface/transformers bloat, and structural cross-wing tunnels", async () => {
+    const pkg = JSON.parse(readFileSync(path.join(process.cwd(), "package.json"), "utf8")) as {
+      dependencies?: Record<string, string>
+      optionalDependencies?: Record<string, string>
+      devDependencies?: Record<string, string>
+    }
+    expect(pkg.dependencies?.["@huggingface/transformers"]).toBeUndefined()
+    expect(pkg.optionalDependencies?.["@huggingface/transformers"]).toBeUndefined()
+    expect(pkg.devDependencies?.["@huggingface/transformers"]).toBeUndefined()
+    expect(pkg.optionalDependencies?.["onnxruntime-node"]).toBeDefined()
+    expect(pkg.optionalDependencies?.["@huggingface/tokenizers"]).toBeDefined()
+
+    const prevMode = process.env.HIVEMIND_EMBEDDER
+    process.env.HIVEMIND_EMBEDDER = "none"
+    try {
+      const offline = await createLocalEmbedder()
+      expect(offline.id).toBe("fallback:trigram-sparse")
+      expect(offline.dim).toBe(384)
+      expect(offline.available).toBe(false)
+      const fallbackVecs = await offline.embedBatch(["hello world"])
+      expect(fallbackVecs).toHaveLength(1)
+      expect(fallbackVecs[0]?.length).toBe(384)
+    } finally {
+      if (prevMode === undefined) delete process.env.HIVEMIND_EMBEDDER
+      else process.env.HIVEMIND_EMBEDDER = prevMode
+    }
+
+    const modelsDir = makeTempDir("hm-models-offline-")
+    const prefetchRes = await prefetchOnnxModel(modelsDir, {
+      fetchImpl: Object.assign(
+        async () => {
+          throw new Error("offline network disabled")
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    })
+    expect(prefetchRes.ok).toBe(false)
+    expect(prefetchRes.cached).toBe(false)
+
+    const homeDir = makeTempDir("hm-e44-s13-")
+    const { repoDir: repoAlpha, headSha: headAlpha } = createTempGitRepo("hm-wing-alpha-")
+    const { repoDir: repoBeta, headSha: headBeta } = createTempGitRepo("hm-wing-beta-")
+
+    const daemon = await startControlPlaneDaemon({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      installSignalHandlers: false,
+      pollIntervalMs: 60_000,
+    })
+    activeDaemons.push(daemon)
+
+    const initAlpha = await callMcpTool<{ ok: boolean; project_id: string }>(
+      "hivemind_orient",
+      { repo: repoAlpha },
+      { homeDir },
+    )
+    const initBeta = await callMcpTool<{ ok: boolean; project_id: string }>(
+      "hivemind_orient",
+      { repo: repoBeta },
+      { homeDir },
+    )
+
+    // Seed shared structural error signature + cross-repo citation directly in store
+    const cpDb = openControlPlaneStore(path.join(homeDir, "control-plane.sqlite"))
+    try {
+      const now = Date.now()
+      upsertLearnedPattern(cpDb, {
+        pattern_id: "pat_alpha_busy",
+        project_id: initAlpha.project_id,
+        module_id: null,
+        category: "pitfall",
+        trigger_glob: "src/**/*.ts",
+        normalized_sig: "SQLITE_BUSY: database is locked on concurrent journal write",
+        symptom: "SQLITE_BUSY on write",
+        root_cause: "Unserialized WAL writer",
+        failing_receipt_id: null,
+        repair_diff_summary: "Wrap writes in BEGIN IMMEDIATE",
+        repair_commit_sha: headAlpha,
+        passing_receipt_id: null,
+        fix_rule: "Serialize writer transactions with BEGIN IMMEDIATE",
+        occurrences: 2,
+        last_seen_at: now,
+      })
+      upsertE4FtsEntry(cpDb, {
+        entityId: "pat_alpha_busy",
+        entityKind: "learned_pattern",
+        projectId: initAlpha.project_id,
+        title: "SQLITE_BUSY pitfall",
+        body: "SQLITE_BUSY: database is locked on concurrent journal write; use BEGIN IMMEDIATE",
+        paths: "src/app.ts",
+      })
+      upsertLivingArtifact(cpDb, {
+        artifact_id: "art_beta_spec",
+        project_id: initBeta.project_id,
+        parent_artifact_id: null,
+        owning_module_id: null,
+        workstream_id: null,
+        last_mutating_loop_id: null,
+        rel_path: "docs/SPEC-SHARED-BUSY.md",
+        artifact_family: "product_breakdown",
+        artifact_subtype: "spec",
+        title: `Beta SQLITE_BUSY Mitigation referencing ${initAlpha.project_id}`,
+        lifecycle_status: "active",
+        fact_verdict: "GROUNDED",
+        staleness_verdict: "VALID",
+        conflict_state: "NONE",
+        covered_digest: null,
+        github_issue_num: null,
+        semantic_hash: "b".repeat(64),
+        content_sha256: "b".repeat(64),
+        checked_at_head_sha: headBeta,
+        created_at: now,
+        updated_at: now,
+        ended_at: null,
+        lifecycle_duration_ms: 0,
+        last_verified_at: now,
+      })
+      upsertE4FtsEntry(cpDb, {
+        entityId: "art_beta_spec",
+        entityKind: "living_artifact",
+        projectId: initBeta.project_id,
+        title: "Beta SQLITE_BUSY Mitigation",
+        body: `Cross-repo reference to ${initAlpha.project_id} for SQLITE_BUSY database is locked handling`,
+        paths: "docs/SPEC-SHARED-BUSY.md src/beta.ts",
+      })
+
+      const tunnelRes = runImmediate(cpDb, () => mineDualMemoryTunnels(cpDb, null, { nowMs: now }))
+      expect(tunnelRes.structuralEdges).toBeGreaterThanOrEqual(1)
+      expect(tunnelRes.edges.some((e) => e.edge_kind === "tunnel_structural" && e.is_tunnel === 1)).toBe(true)
+    } finally {
+      checkpointAndClose(cpDb)
+    }
+
+    // Tier-2 offline search via /api/search & searchMemoryPalace + traverse tunnels
+    const prevEmbedEnv = process.env.HIVEMIND_EMBEDDER
+    process.env.HIVEMIND_EMBEDDER = "none"
+    try {
+      const searchRes = await searchMemoryPalace(
+        { repo: repoAlpha, query: "SQLITE_BUSY database locked" },
+        { homeDir },
+      )
+      expect(searchRes.ok).toBe(true)
+      expect(searchRes.embedder_available).toBe(false)
+      expect(searchRes.relevance_gated).toBe(true)
+      expect(searchRes.hits.length).toBeGreaterThanOrEqual(1)
+
+      const traversedTunnels = await traverseControlPlane<{
+        ok: boolean
+        mode: string
+        edges: Array<{ kind: string; src: string; dst: string }>
+      }>({ repo: repoAlpha, mode: "tunnels" }, { homeDir })
+      expect(traversedTunnels.ok).toBe(true)
+      expect(traversedTunnels.mode).toBe("tunnels")
+      expect(traversedTunnels.edges.some((e) => e.kind === "tunnel_structural")).toBe(true)
+    } finally {
+      if (prevEmbedEnv === undefined) delete process.env.HIVEMIND_EMBEDDER
+      else process.env.HIVEMIND_EMBEDDER = prevEmbedEnv
+    }
+    expect(headAlpha.length).toBe(40)
+  })
+
+  test("2. Sequential 1..8 embedder batching, tunnel_similar (cos >= 0.78), relevance-gated recall & include_history", async () => {
+    const homeDir = makeTempDir("hm-e44-vec-")
+    const cpDb = openControlPlaneStore(path.join(homeDir, "control-plane.sqlite"))
+    const vecDb = openVectorPalaceStore(path.join(homeDir, "vectors.sqlite"))
+
+    const mockEmbedder: LocalEmbedder = {
+      id: "onnx:all-MiniLM-L6-v2-int8",
+      dim: 384,
+      available: true,
+      async embedBatch(texts) {
+        return texts.map((t) => {
+          const lower = t.toLowerCase()
+          if (lower.includes("exponential retry") || lower.includes("circuit delay") || lower.includes("backoff")) {
+            return makeBasisVector(5, 6, 0.08)
+          }
+          if (lower.includes("deprecated polling")) {
+            return makeBasisVector(5, 7, 0.12)
+          }
+          return makeBasisVector(42)
+        })
+      },
+    }
+
+    try {
+      const now = Date.now()
+      for (const [id, root, name] of [
+        ["proj_wing_a", "/tmp/repo-wing-a", "wing-a"],
+        ["proj_wing_b", "/tmp/repo-wing-b", "wing-b"],
+      ] as const) {
+        upsertProject(cpDb, {
+          project_id: id,
+          canonical_root: root,
+          name,
+          git_remote_fp: null,
+          default_branch: "main",
+          init_stage: "A_deterministic",
+          last_head_sha: "a".repeat(40),
+          created_at: now,
+          updated_at: now,
+        })
+      }
+
+      upsertLivingArtifact(cpDb, {
+        artifact_id: "art_wing_a_retry",
+        project_id: "proj_wing_a",
+        parent_artifact_id: null,
+        owning_module_id: null,
+        workstream_id: null,
+        last_mutating_loop_id: null,
+        rel_path: "src/retry.ts",
+        artifact_family: "architecture_decision",
+        artifact_subtype: "design",
+        title: "Wing A Exponential Retry Design",
+        lifecycle_status: "active",
+        fact_verdict: "GROUNDED",
+        staleness_verdict: "VALID",
+        conflict_state: "NONE",
+        covered_digest: null,
+        github_issue_num: null,
+        semantic_hash: "c".repeat(64),
+        content_sha256: "c".repeat(64),
+        checked_at_head_sha: "a".repeat(40),
+        created_at: now,
+        updated_at: now,
+        ended_at: null,
+        lifecycle_duration_ms: 0,
+        last_verified_at: now,
+      })
+
+      // Disjoint wording ("Circuit Delay" instead of "Exponential Retry") so BM25 misses, testing vector + tunnel_similar!
+      upsertLivingArtifact(cpDb, {
+        artifact_id: "art_wing_b_backoff",
+        project_id: "proj_wing_b",
+        parent_artifact_id: null,
+        owning_module_id: null,
+        workstream_id: null,
+        last_mutating_loop_id: null,
+        rel_path: "src/backoff.ts",
+        artifact_family: "architecture_decision",
+        artifact_subtype: "design",
+        title: "Wing B Circuit Delay Backoff",
+        lifecycle_status: "active",
+        fact_verdict: "GROUNDED",
+        staleness_verdict: "VALID",
+        conflict_state: "NONE",
+        covered_digest: null,
+        github_issue_num: null,
+        semantic_hash: "d".repeat(64),
+        content_sha256: "d".repeat(64),
+        checked_at_head_sha: "a".repeat(40),
+        created_at: now,
+        updated_at: now,
+        ended_at: null,
+        lifecycle_duration_ms: 0,
+        last_verified_at: now,
+      })
+
+      upsertLivingArtifact(cpDb, {
+        artifact_id: "art_wing_b_old",
+        project_id: "proj_wing_b",
+        parent_artifact_id: null,
+        owning_module_id: null,
+        workstream_id: null,
+        last_mutating_loop_id: null,
+        rel_path: "docs/OLD-RETRY.md",
+        artifact_family: "architecture_decision",
+        artifact_subtype: "legacy",
+        title: "Deprecated Polling Loop",
+        lifecycle_status: "superseded",
+        fact_verdict: "PARTIAL_DRIFT",
+        staleness_verdict: "SUPERSEDED",
+        conflict_state: "NONE",
+        covered_digest: null,
+        github_issue_num: null,
+        semantic_hash: "e".repeat(64),
+        content_sha256: "e".repeat(64),
+        checked_at_head_sha: "a".repeat(40),
+        created_at: now - 10_000,
+        updated_at: now - 5_000,
+        ended_at: now - 5_000,
+        lifecycle_duration_ms: 5_000,
+        last_verified_at: now - 10_000,
+      })
+
+      const enqA = enqueueProjectMemoryChunks(cpDb, vecDb, "proj_wing_a")
+      const enqB = enqueueProjectMemoryChunks(cpDb, vecDb, "proj_wing_b")
+      expect(enqA).toBeGreaterThanOrEqual(1)
+      expect(enqB).toBeGreaterThanOrEqual(2)
+
+      // Zero duplicate chunk prose in vectors.sqlite
+      const vecCols = (vecDb.query("PRAGMA table_info(memory_chunk)").all() as Array<{ name: string }>).map((c) => c.name)
+      expect(vecCols).not.toContain("drawer_text")
+
+      const batch = await processPendingEmbeddingsBatch(cpDb, vecDb, mockEmbedder, { batchSize: 8 })
+      expect(batch.available).toBe(true)
+      expect(batch.processed).toBeLessThanOrEqual(8)
+      expect(batch.embedded).toBeGreaterThanOrEqual(3)
+      const durations = vecDb
+        .query("SELECT embed_duration_ms FROM memory_chunk WHERE embed_status = 'ready'")
+        .all() as Array<{ embed_duration_ms: number | null }>
+      expect(durations.every((d) => typeof d.embed_duration_ms === "number" && d.embed_duration_ms >= 0)).toBe(true)
+
+      const tunnelRes = runImmediate(cpDb, () => mineDualMemoryTunnels(cpDb, vecDb, { similarityThreshold: 0.78 }))
+      expect(tunnelRes.semanticEdges).toBeGreaterThanOrEqual(1)
+      expect(tunnelRes.edges.some((e) => e.edge_kind === "tunnel_similar" && e.weight >= 0.78)).toBe(true)
+
+      // Cross-wing search from wing A via hybrid ranker + include_history gating
+      const { runHybridPalaceSearch } = await import("../src/daemon/index.ts")
+      const activeSearch = await runHybridPalaceSearch(cpDb, vecDb, mockEmbedder, {
+        query: "exponential retry",
+        activeWingProjectId: "proj_wing_a",
+        includeHistory: false,
+        limit: 10,
+      })
+      expect(activeSearch.mode).toBe("hybrid_vector")
+      expect(activeSearch.hits.some((h) => h.id === "art_wing_b_backoff")).toBe(true)
+      expect(activeSearch.hits.some((h) => h.id === "art_wing_b_old")).toBe(false)
+
+      const historySearch = await runHybridPalaceSearch(cpDb, vecDb, mockEmbedder, {
+        query: "exponential retry",
+        activeWingProjectId: "proj_wing_a",
+        includeHistory: true,
+        limit: 10,
+      })
+      const oldHit = historySearch.hits.find((h) => h.id === "art_wing_b_old")
+      expect(oldHit).toBeDefined()
+      expect(oldHit?.historical_or_contradicted).toBe(true)
+    } finally {
+      checkpointAndClose(vecDb)
+      checkpointAndClose(cpDb)
+    }
+  })
+
+  test("3. craftSessionWarmup (main <= 500 tok, subagent <= 450 tok), /api/warmup & poller 00-WARMUP.md refresh", async () => {
+    const homeDir = makeTempDir("hm-e44-warmup-")
+    const { repoDir, headSha } = createTempGitRepo("hm-warmup-repo-")
+    mkdirSync(path.join(repoDir, "src", "core"), { recursive: true })
+    writeFileSync(path.join(repoDir, "src", "core", "AGENTS.md"), "# Core Rules\nNever import sqlite in core.\n", "utf8")
+    writeFileSync(path.join(repoDir, "src", "core", "GLOSSARY.md"), "# Core Glossary\n`WarmupPacket` is bounded.\n", "utf8")
+    writeFileSync(path.join(repoDir, "src", "core", "index.ts"), "export const x = 1\n", "utf8")
+    runGit(repoDir, ["add", "."])
+    runGit(repoDir, ["commit", "-m", "feat: add core module and nested AGENTS"])
+
+    const daemon = await startControlPlaneDaemon({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      installSignalHandlers: false,
+      pollIntervalMs: 60_000,
+    })
+    activeDaemons.push(daemon)
+
+    const init = await callMcpTool<{ ok: boolean; project_id: string }>(
+      "hivemind_orient",
+      { repo: repoDir },
+      { homeDir },
+    )
+
+    const cpDb = openControlPlaneStore(path.join(homeDir, "control-plane.sqlite"))
+    try {
+      const now = Date.now()
+      const existingMod = cpDb
+        .query("SELECT module_id FROM module_node WHERE project_id = ? AND root_path = ? LIMIT 1")
+        .get(init.project_id, "src/core") as { module_id: string } | null
+      const coreModuleId = existingMod?.module_id ?? "mod_core_boundary"
+      upsertModuleNode(cpDb, {
+        module_id: coreModuleId,
+        project_id: init.project_id,
+        name: "core",
+        root_path: "src/core",
+        kind: "domain",
+        language_primary: "typescript",
+        manifest_path: null,
+        entrypoints_json: JSON.stringify(["src/core/index.ts"]),
+        test_commands_json: JSON.stringify(["bun test test/core.test.ts"]),
+        owner_hint: null,
+        loc_approx: 120,
+        source: "deterministic",
+        updated_commit_sha: headSha,
+        updated_at: now,
+      })
+      upsertWorkstream(cpDb, {
+        workstream_id: "ws_e44_main",
+        project_id: init.project_id,
+        parent_workstream_id: null,
+        slug: "e44-palace",
+        title: "E4.4 Memory Palace & Warmup",
+        kind: "feature",
+        external_ref: null,
+        current_stage: "implement",
+        status: "active",
+        assignment_state: "confirmed",
+        candidate_workstream_ids_json: "[]",
+        branch: "main",
+        base_commit_sha: headSha,
+        latest_commit_sha: headSha,
+        target_modules_json: JSON.stringify([coreModuleId]),
+        staleness_verdict: "VALID",
+        conflict_state: "NONE",
+        started_at: now,
+        ended_at: null,
+        duration_ms: 0,
+        last_active_at: now,
+        updated_at: now,
+      })
+      upsertExecutionRun(cpDb, {
+        run_id: "run_e44_prev",
+        project_id: init.project_id,
+        work_unit_id: "ws_e44_main",
+        root_run_id: "run_e44_prev",
+        parent_run_id: null,
+        supersedes_run_id: null,
+        depth: 0,
+        harness: "opencode",
+        driver: "opencode_db",
+        mode: "interactive",
+        role: "orchestrator",
+        model_ref: null,
+        worktree_id: null,
+        title: "Previous E4.4 Warmup Run",
+        status: "running",
+        native_uri: "opencode://session/ses_e44_prev",
+        start_head_sha: headSha,
+        last_head_sha: headSha,
+        step_count: 3,
+        tok_in: 1200,
+        tok_cache_read: 800,
+        tok_out: 400,
+        started_at: now - 5_000,
+        last_active_at: now,
+      })
+      upsertExecutionRun(cpDb, {
+        run_id: "run_sibling_exec",
+        project_id: init.project_id,
+        work_unit_id: "ws_e44_main",
+        root_run_id: "run_e44_prev",
+        parent_run_id: "run_e44_prev",
+        supersedes_run_id: null,
+        depth: 1,
+        harness: "opencode",
+        driver: "opencode_db",
+        mode: "subagent",
+        role: "executor",
+        model_ref: null,
+        worktree_id: null,
+        title: "Sibling Core Ranker Run",
+        status: "completed",
+        native_uri: "opencode://session/ses_e44_sibl",
+        start_head_sha: headSha,
+        last_head_sha: headSha,
+        step_count: 2,
+        tok_in: 600,
+        tok_cache_read: 400,
+        tok_out: 250,
+        started_at: now - 2_000,
+        last_active_at: now - 500,
+      })
+      upsertWorkflowLoop(cpDb, {
+        workflow_loop_id: "loop_e44_1",
+        parent_loop_id: null,
+        root_loop_id: "loop_e44_1",
+        preceding_loop_id: null,
+        depth: 0,
+        iteration_seq: 1,
+        project_id: init.project_id,
+        workstream_id: "ws_e44_main",
+        primary_run_id: "run_e44_prev",
+        loop_kind: "implement",
+        orchestration_pattern: "swarm",
+        intent_class: "new_capability",
+        stage: "implement",
+        primary_actor_role: "executor",
+        preflight_gate_status: "passed",
+        preflight_evidence_json: "[]",
+        exit_gate_status: "open",
+        next_recommended_loop_kind: null,
+        next_continuation_target: null,
+        staleness_verdict: "VALID",
+        conflict_state: "NONE",
+        started_at: now,
+        ended_at: null,
+        duration_ms: 0,
+        updated_at: now,
+      })
+      upsertTaskDispatch(cpDb, {
+        dispatch_id: "td_sibling_1",
+        project_id: init.project_id,
+        parent_run_id: "run_e44_prev",
+        turn_seq: 1,
+        child_run_id: "run_sibling_exec",
+        workflow_loop_id: "loop_e44_1",
+        role: "executor",
+        model_ref: null,
+        task_title: "Sibling core ranker edit",
+        task_prompt_anchor: "src/core/index.ts",
+        scope_paths_json: JSON.stringify(["src/core/index.ts"]),
+        reported_outcome: "passed",
+        verified_outcome: "passed",
+        commit_shas_json: "[]",
+        deliverable_card_path: "deliverables/run_sibl_core-ranker.md",
+        started_at: now,
+        ended_at: now,
+        duration_ms: 100,
+      })
+      upsertTurnAnchor(cpDb, {
+        turn_id: "turn_e44_1",
+        run_id: "run_e44_prev",
+        project_id: init.project_id,
+        workflow_loop_id: "loop_e44_1",
+        turn_seq: 1,
+        pivot_kind: "initial",
+        intent_class: "new_capability",
+        intent_summary: "Build 4-tool MCP and warmup",
+        rejected_claims_json: JSON.stringify(["Do not install @huggingface/transformers (511 MB bloat)"]),
+        attachment_refs_json: "[]",
+        assistant_outcome_summary: "4-tool MCP built",
+        started_at: now,
+        ended_at: now,
+        duration_ms: 100,
+      })
+      for (const [aid, rel, fam, sub, title] of [
+        ["art_core_agents", "src/core/AGENTS.md", "constitution", "agents_md", "Core AGENTS.md Rules"],
+        ["art_core_glossary", "src/core/GLOSSARY.md", "domain_vocabulary", "glossary", "Core GLOSSARY.md Terms"],
+        ["art_core_debug", "docs/DEBUG-CORE.md", "quality_loop_artifact", "debug", "Core Ranker Threshold Debugging"],
+      ] as const) {
+        const existingArt = cpDb
+          .query("SELECT artifact_id FROM living_artifact WHERE project_id = ? AND rel_path = ? LIMIT 1")
+          .get(init.project_id, rel) as { artifact_id: string } | null
+        upsertLivingArtifact(cpDb, {
+          artifact_id: existingArt?.artifact_id ?? aid,
+          project_id: init.project_id,
+          parent_artifact_id: null,
+          owning_module_id: coreModuleId,
+          workstream_id: "ws_e44_main",
+          last_mutating_loop_id: "loop_e44_1",
+          rel_path: rel,
+          artifact_family: fam,
+          artifact_subtype: sub,
+          title,
+          lifecycle_status: "active",
+          fact_verdict: "GROUNDED",
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          covered_digest: null,
+          github_issue_num: null,
+          semantic_hash: "f".repeat(64),
+          content_sha256: "f".repeat(64),
+          checked_at_head_sha: headSha,
+          created_at: now,
+          updated_at: now,
+          ended_at: null,
+          lifecycle_duration_ms: 0,
+          last_verified_at: now,
+        })
+      }
+      upsertLearnedPattern(cpDb, {
+        pattern_id: "pat_core_pure",
+        project_id: init.project_id,
+        module_id: coreModuleId,
+        category: "contract",
+        trigger_glob: "src/core/**/*.ts",
+        normalized_sig: "core must stay browser-safe without bun:sqlite",
+        symptom: "sqlite import breaks browser bundle",
+        root_cause: "direct node/sqlite import in core",
+        failing_receipt_id: null,
+        repair_diff_summary: "move DB logic to store",
+        repair_commit_sha: headSha,
+        passing_receipt_id: null,
+        fix_rule: "Keep node:fs and bun:sqlite imports strictly out of src/core",
+        occurrences: 1,
+        last_seen_at: now,
+      })
+      upsertRetrospectiveNote(cpDb, {
+        retro_id: "retro_reject_transformers",
+        project_id: init.project_id,
+        kind: "retrospective",
+        scope: "project",
+        target_ref: "package.json",
+        category: "architecture",
+        summary: "Do not install @huggingface/transformers (511 MB bloat)",
+        evidence_ref: "ADR-013",
+        status: "active",
+        updated_at: now,
+      })
+
+      const vecDb = getOrOpenDaemonVectorDb(cpDb, homeDir)
+      enqueueProjectMemoryChunks(cpDb, vecDb, init.project_id)
+    } finally {
+      checkpointAndClose(cpDb)
+    }
+
+    // 1) Main session warmup <= 500 tok via /api/warmup client
+    const mainWarmup = await fetchSessionWarmup({ repo: repoDir, mode: "main" }, { homeDir })
+    expect(mainWarmup.ok).toBe(true)
+    expect(mainWarmup.mode).toBe("main")
+    expect(mainWarmup.token_estimate).toBeLessThanOrEqual(500)
+    expect(mainWarmup.summary_markdown).toContain("ws_e44_main")
+    expect(mainWarmup.summary_markdown).toContain("workstreams/e44-palace.md")
+    expect(mainWarmup.summary_markdown).toContain("DO NOT RE-PROPOSE")
+    expect(mainWarmup.summary_markdown).toContain("Next:")
+
+    // 2) Subagent scoped warmup <= 450 tok via hivemind_orient
+    const subWarmup = await callMcpTool<{
+      ok: boolean
+      mode: string
+      role: string
+      summary_markdown: string
+      token_estimate: number
+      contracts: Array<{ name: string; testCommands: string[]; constraintDocs: string[] }>
+      overlapping_deliverables: Array<{ dispatchId: string }>
+    }>(
+      "hivemind_orient",
+      {
+        repo: repoDir,
+        mode: "subagent",
+        role: "executor",
+        prompt_hint: "implement core ranker threshold",
+        scope_paths: ["src/core/index.ts"],
+      },
+      { homeDir },
+    )
+    expect(subWarmup.ok).toBe(true)
+    expect(subWarmup.mode).toBe("subagent")
+    expect(subWarmup.role).toBe("executor")
+    expect(subWarmup.token_estimate).toBeLessThanOrEqual(450)
+    expect(subWarmup.summary_markdown).toContain("bun test test/core.test.ts")
+    expect(subWarmup.summary_markdown).toContain("src/core/AGENTS.md")
+    expect(subWarmup.summary_markdown).toContain("src/core/GLOSSARY.md")
+    expect(subWarmup.summary_markdown).toContain("DO NOT RE-PROPOSE")
+    expect(subWarmup.summary_markdown).toContain("td_sibling_1")
+
+    // 3) Poller background worker runs enqueue + batch embed + dual tunnels + writes 00-WARMUP.md
+    const pollerHome = makeTempDir("hm-e44-poller-")
+    const pollerDb = openControlPlaneStore(path.join(pollerHome, "control-plane.sqlite"))
+    const pollerVecDb = openVectorPalaceStore(path.join(pollerHome, "vectors.sqlite"))
+    const mockPollerEmbedder: LocalEmbedder = {
+      id: "onnx:all-MiniLM-L6-v2-int8",
+      dim: 384,
+      available: true,
+      async embedBatch(texts) {
+        return texts.map(() => makeBasisVector(9))
+      },
+    }
+    const pollerSse = new SseBroker()
+    const poller = createDaemonPoller({
+      db: pollerDb,
+      vecDb: pollerVecDb,
+      embedder: mockPollerEmbedder,
+      homeDir: pollerHome,
+      sse: pollerSse,
+      runSerialWrite: async (fn) => await fn(),
+      pollIntervalMs: 60_000,
+      maintenanceEveryPolls: 1,
+      opencodeDbPath: path.join(pollerHome, "missing-oc.db"),
+      geminiDirs: [],
+      stewardAccountsDir: path.join(pollerHome, "missing-steward"),
+      t3DbPath: path.join(pollerHome, "missing-t3.sqlite"),
+    })
+    try {
+      const now = Date.now()
+      const projectRec = {
+        project_id: "proj_poller_e44",
+        canonical_root: repoDir,
+        name: path.basename(repoDir),
+        git_remote_fp: null,
+        default_branch: "main",
+        init_stage: "A_deterministic" as const,
+        last_head_sha: headSha,
+        created_at: now,
+        updated_at: now,
+      }
+      upsertProject(pollerDb, projectRec)
+      upsertWorkstream(pollerDb, {
+        workstream_id: "ws_poller_1",
+        project_id: projectRec.project_id,
+        parent_workstream_id: null,
+        slug: "poller",
+        title: "Poller Warmup Refresh",
+        kind: "feature",
+        external_ref: null,
+        current_stage: "implement",
+        status: "active",
+        assignment_state: "confirmed",
+        candidate_workstream_ids_json: "[]",
+        branch: "main",
+        base_commit_sha: headSha,
+        latest_commit_sha: headSha,
+        target_modules_json: "[]",
+        staleness_verdict: "VALID",
+        conflict_state: "NONE",
+        started_at: now,
+        ended_at: null,
+        duration_ms: 0,
+        last_active_at: now,
+        updated_at: now,
+      })
+
+      await poller.pollObserversNow()
+      const readyCount = pollerVecDb
+        .query("SELECT COUNT(*) as c FROM memory_chunk WHERE embed_status = 'ready'")
+        .get() as { c: number }
+      expect(readyCount.c).toBeGreaterThanOrEqual(1)
+
+      const warmupFile = path.join(pollerHome, "projects", resolveProjectViewDirName(projectRec), "00-WARMUP.md")
+      expect(existsSync(warmupFile)).toBe(true)
+      const warmupMd = readFileSync(warmupFile, "utf8")
+      expect(estimateTokens(warmupMd)).toBeLessThanOrEqual(500)
+      expect(warmupMd).toContain("ws_poller_1")
+    } finally {
+      poller.stop()
+      checkpointAndClose(pollerVecDb)
+      checkpointAndClose(pollerDb)
+    }
   })
 })

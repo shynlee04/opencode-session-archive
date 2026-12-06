@@ -11,6 +11,7 @@ import {
   validateLearnedPatternChain,
   type ExecutionRunRecord,
   type LearnedPatternCategory,
+  type ProjectRecord,
   type VerificationReceiptRecord,
 } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
@@ -42,7 +43,18 @@ import {
   runStoreMaintenance,
   upsertLearnedPattern,
   upsertVerificationReceipt,
+  writeWarmupView,
 } from "../../store/index.ts"
+import {
+  closeDaemonVectorDb,
+  createLocalEmbedder,
+  enqueueProjectMemoryChunks,
+  getOrOpenDaemonVectorDb,
+  processPendingEmbeddingsBatch,
+  type LocalEmbedder,
+} from "./embedder.ts"
+import { mineDualMemoryTunnels } from "./tunnels.ts"
+import { craftSessionWarmup } from "./warmup.ts"
 import {
   autoRegisterObservedRepos,
   invalidateStaleReceiptsInTx,
@@ -87,6 +99,8 @@ export interface DaemonPollerOptions {
   readonly geminiDirs?: readonly string[]
   readonly stewardAccountsDir?: string
   readonly t3DbPath?: string
+  readonly vecDb?: Database | null
+  readonly embedder?: LocalEmbedder
 }
 
 export interface DaemonPoller {
@@ -490,8 +504,30 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
   const attemptedFailedRoots = new Set<string>()
   let pollCount = 0
   const maintenanceEveryPolls = Math.max(1, Math.trunc(options.maintenanceEveryPolls ?? DEFAULT_MAINTENANCE_EVERY_POLLS))
+  let cachedEmbedderPromise: Promise<LocalEmbedder> | null = options.embedder ? Promise.resolve(options.embedder) : null
 
   const isClosed = (): boolean => stopped || options.isStopping?.() === true
+  const resolveVecDb = (): Database | null =>
+    options.vecDb !== undefined ? options.vecDb : getOrOpenDaemonVectorDb(options.db, options.homeDir)
+  const getEmbedder = (): Promise<LocalEmbedder> =>
+    (cachedEmbedderPromise ??= createLocalEmbedder({ homeDir: options.homeDir }))
+
+  const refreshPalaceProject = (projectId: string, runTunnels: boolean): void => {
+    if (isClosed()) return
+    const vecDb = resolveVecDb()
+    if (vecDb) enqueueProjectMemoryChunks(options.db, vecDb, projectId)
+    if (runTunnels) mineDualMemoryTunnels(options.db, vecDb, { projectId })
+    const project = options.db.query("SELECT * FROM project WHERE project_id = ? LIMIT 1").get(projectId) as
+      | ProjectRecord
+      | null
+    if (!project) return
+    const warmup = craftSessionWarmup(options.db, vecDb, {
+      repoPath: project.canonical_root,
+      projectId: project.project_id,
+      mode: "main",
+    })
+    writeWarmupView(options.homeDir, project, { mode: "main", summaryMarkdown: warmup.summaryMarkdown })
+  }
 
   const handleGitChange = async (canonicalRoot: string): Promise<void> => {
     if (isClosed() || !existsSync(canonicalRoot)) return
@@ -523,6 +559,7 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
           commandEvents: [],
         })
         refreshEngineBProjectViews(options.db, options.homeDir, scan.project.project_id, canonicalRoot, false)
+        refreshPalaceProject(scan.project.project_id, true)
         options.sse.publish("hubUpdated", {
           projectId: scan.project.project_id,
           kind: "git_watch",
@@ -784,6 +821,14 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
             const root = projects.find((p) => p.project_id === projId)?.canonical_root
             if (root) refreshEngineBProjectViews(options.db, options.homeDir, projId, root, false)
           }
+          const palaceRefreshIds = new Set<string>(distilled.affectedProjectIds)
+          for (const reg of autoRegistered) palaceRefreshIds.add(reg.projectId)
+          if (shouldRunMaintenance) {
+            for (const p of projects) palaceRefreshIds.add(p.project_id)
+          }
+          for (const projId of palaceRefreshIds) {
+            refreshPalaceProject(projId, true)
+          }
           if (shouldRunMaintenance) runStoreMaintenance(options.db)
           return {
             runsPersisted: runsCount,
@@ -812,6 +857,16 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
           affectedProjectIds,
         })
       }
+      const vecDb = resolveVecDb()
+      if (vecDb && !isClosed()) {
+        const embedder = await getEmbedder()
+        const embedRes = await processPendingEmbeddingsBatch(options.db, vecDb, embedder, { batchSize: 8 })
+        if (!isClosed() && embedRes.embedded > 0) {
+          await options.runSerialWrite(() => {
+            if (!isClosed()) mineDualMemoryTunnels(options.db, vecDb)
+          })
+        }
+      }
       return { updated, runsPersisted }
     } finally {
       observerInFlight = false
@@ -838,6 +893,7 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
       }
       for (const watcher of watchers.values()) watcher.close()
       watchers.clear()
+      if (options.vecDb === undefined) closeDaemonVectorDb(options.db)
     },
   }
 }
