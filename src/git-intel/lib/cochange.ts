@@ -4,7 +4,7 @@ import {
   normalizeRepoPath,
   type CoChangeEdgeRecord,
 } from "../../core/index.ts"
-import { runImmediate, upsertCoChangeEdge } from "../../store/index.ts"
+import { runImmediate, upsertCoChangeEdgesBatch } from "../../store/index.ts"
 
 export interface CoChangeCommitInput {
   readonly hash: string
@@ -157,9 +157,7 @@ export function computePolyglotCoChange(options: ComputeCoChangeOptions): Comput
   if (db) {
     runImmediate(db, () => {
       db.query("DELETE FROM cochange_edge WHERE project_id = ?").run(projectId)
-      for (const edge of edges) {
-        upsertCoChangeEdge(db, edge)
-      }
+      upsertCoChangeEdgesBatch(db, edges)
     })
   }
 

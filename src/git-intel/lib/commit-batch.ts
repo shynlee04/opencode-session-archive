@@ -10,7 +10,7 @@ import {
   type ModuleNodeRecord,
 } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
-import { runImmediate, upsertCommitBatch, upsertGitFileEvent } from "../../store/index.ts"
+import { runImmediate, upsertCommitBatchesBatch, upsertGitFileEventsBatch } from "../../store/index.ts"
 import {
   computeBatchPatchIds,
   computeBatchPatchIdsAsync,
@@ -201,14 +201,26 @@ export function indexCommitHistory(options: IndexCommitHistoryOptions): IndexCom
   }
 
   const logProc = Bun.spawnSync(
-    ["git", "log", "--all", "-n", String(maxCommits), "--topo-order", "--numstat", "--name-status", "--format=%x1e%H%x1f%P%x1f%T%x1f%an%x1f%ae%x1f%ct%x1f%s%x1f%b%x1d"],
+    ["git", "log", "--all", "-n", String(maxCommits), "--date-order", "--numstat", "--name-status", "--format=%x1e%H%x1f%P%x1f%T%x1f%an%x1f%ae%x1f%ct%x1f%s%x1f%b%x1d"],
     { cwd: repoRoot, stdout: "pipe", stderr: "pipe" },
   )
   if (logProc.exitCode !== 0) throw new NotAGitRepoError(repoRoot, logProc.stderr.toString("utf8").trim())
 
   const parsed = parseGitCommitStream(logProc.stdout.toString("utf8"))
-  const syncPatchMap = computeBatchPatchIds(repoRoot, parsed.slice(0, syncLimit).map((c) => c.commitSha))
-  const asyncShas = parsed.slice(syncLimit, syncLimit + asyncLimit).map((c) => c.commitSha)
+  const syncShas: string[] = []
+  const asyncShas: string[] = []
+  for (const c of parsed) {
+    if (c.parentShas.length > 1) continue
+    let totalLines = 0
+    for (const ev of c.fileEvents) totalLines += ev.additions + ev.deletions
+    const isBulkOrGrafted = c.fileEvents.length > 200 || totalLines > 50_000
+    if (!isBulkOrGrafted && syncShas.length < syncLimit) {
+      syncShas.push(c.commitSha)
+    } else if (asyncShas.length < asyncLimit) {
+      asyncShas.push(c.commitSha)
+    }
+  }
+  const syncPatchMap = computeBatchPatchIds(repoRoot, syncShas)
 
   const batches: CommitBatchRecord[] = []
   const fileEvents: GitFileEventRecord[] = []
@@ -228,21 +240,25 @@ export function indexCommitHistory(options: IndexCommitHistoryOptions): IndexCom
     const batchId = mintCommitBatchId(sha256Hex(`${projectId}:${c.commitSha}`).slice(0, 12))
     let additions = 0
     let deletions = 0
+    const isBulkCommit = c.fileEvents.length > 500
     for (const ev of c.fileEvents) {
       additions += ev.additions
       deletions += ev.deletions
-      fileEvents.push({
-        project_id: projectId, rel_path: ev.relPath, commit_sha: c.commitSha, op: ev.op, old_path: ev.oldPath,
-        sector: classifyChangeSector(ev.relPath), module_id: moduleId, additions: ev.additions, deletions: ev.deletions, committed_at: c.committedAt,
-      })
+      if (!isBulkCommit) {
+        fileEvents.push({
+          project_id: projectId, rel_path: ev.relPath, commit_sha: c.commitSha, op: ev.op, old_path: ev.oldPath,
+          sector: classifyChangeSector(ev.relPath), module_id: moduleId, additions: ev.additions, deletions: ev.deletions, committed_at: c.committedAt,
+        })
+      }
     }
+    const storedPaths = paths.length > 200 ? paths.slice(0, 100) : paths
     batches.push({
       batch_id: batchId, project_id: projectId, work_unit_id: workUnitId, commit_sha: c.commitSha,
       parent_shas_json: JSON.stringify(c.parentShas), tree_sha: c.treeSha, patch_id: syncPatchMap.get(c.commitSha) ?? null,
       seq_order: total - idx, sector: resolvePrimarySector(sectors), module_id: moduleId, author_name: c.authorName, author_email: c.authorEmail,
       pr_number: parsedTrailers.prNumber, trailers_json: JSON.stringify(parsedTrailers.trailers),
       attributed_harness: parsedTrailers.harness ?? "external_git", attributed_run_id: null,
-      file_count: c.fileEvents.length, additions, deletions, paths_json: JSON.stringify(paths), summary: c.summary,
+      file_count: c.fileEvents.length, additions, deletions, paths_json: JSON.stringify(storedPaths), summary: c.summary,
       is_reachable: reachableSet.has(c.commitSha) ? 1 : 0, superseded_by_sha: null, committed_at: c.committedAt,
     })
   }
@@ -251,8 +267,8 @@ export function indexCommitHistory(options: IndexCommitHistoryOptions): IndexCom
   let migratedWorkUnits = 0
   if (db) {
     runImmediate(db, () => {
-      for (const b of batches) upsertCommitBatch(db, b)
-      for (const ev of fileEvents) upsertGitFileEvent(db, ev)
+      upsertCommitBatchesBatch(db, batches)
+      upsertGitFileEventsBatch(db, fileEvents)
       const reconciled = reconcileCommitRewrites(db, repoRoot, projectId, reachableSet, batches)
       supersededCommits = reconciled.superseded
       migratedWorkUnits = reconciled.migratedWorkUnits

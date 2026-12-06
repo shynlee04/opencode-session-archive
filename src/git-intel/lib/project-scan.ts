@@ -22,7 +22,7 @@ import {
   runImmediate,
   upsertModuleNode,
   upsertProject,
-  upsertRepoDoc,
+  upsertRepoDocsBatch,
   upsertRetrospectiveNote,
   upsertWorktree,
 } from "../../store/index.ts"
@@ -103,7 +103,7 @@ export function runStageADeterministicScan(options: StageAScanOptions): StageASc
       upsertProject(options.db!, project)
       for (const wt of worktrees) upsertWorktree(options.db!, wt)
       for (const mod of modules) upsertModuleNode(options.db!, mod)
-      for (const doc of docs) upsertRepoDoc(options.db!, doc)
+      upsertRepoDocsBatch(options.db!, docs)
       options.db!.query("DELETE FROM working_tree_delta WHERE worktree_id IN (SELECT worktree_id FROM worktree WHERE project_id = ?)").run(project.project_id)
       const insertDelta = options.db!.query(
         "INSERT OR REPLACE INTO working_tree_delta (worktree_id, rel_path, base_head_sha, op, sector, module_id, materiality, attribution_kind, attributing_run_id, content_sha256, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

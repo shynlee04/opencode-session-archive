@@ -68,6 +68,29 @@ export function scanRepoDocs(options: ScanRepoDocsOptions): RepoDocRecord[] {
   const modules = options.modules ?? []
   const now = options.nowMs ?? Date.now()
   const fileToPos = collectRecentFileCommitPositions(repoRoot)
+  const sortedModuleRoots = modules
+    .map((m) => m.root_path)
+    .filter((r) => r !== ".")
+    .sort((a, b) => b.length - a.length)
+  const moduleRootById = new Map(modules.map((m) => [m.module_id, m.root_path]))
+  let globalMinCodeIdx = Number.POSITIVE_INFINITY
+  const minCodeIdxByRoot = new Map<string, number>()
+
+  for (const [fPath, fPos] of fileToPos) {
+    if (isRepoDocFile(fPath)) continue
+    if (fPos.idx < globalMinCodeIdx) globalMinCodeIdx = fPos.idx
+    for (const root of sortedModuleRoots) {
+      if (fPath === root || fPath.startsWith(`${root}/`)) {
+        const prev = minCodeIdxByRoot.get(root)
+        if (prev === undefined || fPos.idx < prev) minCodeIdxByRoot.set(root, fPos.idx)
+      }
+    }
+  }
+  const hasRootDot = modules.some((m) => m.root_path === ".")
+  if (hasRootDot && globalMinCodeIdx < Number.POSITIVE_INFINITY) {
+    minCodeIdxByRoot.set(".", globalMinCodeIdx)
+  }
+
   const docs: RepoDocRecord[] = []
 
   for (const relPath of tracked.filter(isRepoDocFile).sort()) {
@@ -112,12 +135,14 @@ export function scanRepoDocs(options: ScanRepoDocsOptions): RepoDocRecord[] {
       freshness = "stale"
     } else if (docPos) {
       let minCodeIdx = Number.POSITIVE_INFINITY
-      const linkedRoots = new Set(modules.filter((m) => linkedModules.includes(m.module_id)).map((m) => m.root_path))
-      for (const [fPath, fPos] of fileToPos) {
-        if (isRepoDocFile(fPath)) continue
-        const matchesLinked = [...linkedRoots].some((r) => r === "." || fPath === r || fPath.startsWith(`${r}/`))
-        if (linkedRoots.size === 0 || matchesLinked) {
-          if (fPos.idx < minCodeIdx) minCodeIdx = fPos.idx
+      if (linkedModules.length === 0) {
+        minCodeIdx = globalMinCodeIdx
+      } else {
+        for (const modId of linkedModules) {
+          const root = moduleRootById.get(modId)
+          if (!root) continue
+          const rootIdx = minCodeIdxByRoot.get(root)
+          if (rootIdx !== undefined && rootIdx < minCodeIdx) minCodeIdx = rootIdx
         }
       }
       if (minCodeIdx < docPos.idx) {

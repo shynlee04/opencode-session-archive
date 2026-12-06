@@ -24,7 +24,7 @@ export function computeBatchPatchIds(repoRoot: string, commitShas: readonly stri
   if (commitShas.length === 0) return new Map()
   const stdinText = `${commitShas.join("\n")}\n`
   const logProc = Bun.spawnSync(
-    ["git", "log", "--no-walk=unsorted", "--stdin", "-p", "--no-ext-diff", "--full-index", "--format=From %H Mon Sep 17 00:00:00 2001"],
+    ["git", "log", "--no-walk=unsorted", "--stdin", "-p", "--no-ext-diff", "--no-renames", "--format=From %H Mon Sep 17 00:00:00 2001"],
     { cwd: repoRoot, stdin: Buffer.from(stdinText, "utf8"), stdout: "pipe", stderr: "pipe" },
   )
   if (logProc.exitCode !== 0 || logProc.stdout.byteLength === 0) return new Map()
@@ -41,20 +41,21 @@ export function computeBatchPatchIds(repoRoot: string, commitShas: readonly stri
 export async function computeBatchPatchIdsAsync(repoRoot: string, commitShas: readonly string[]): Promise<Map<string, string>> {
   if (commitShas.length === 0) return new Map()
   const logProc = Bun.spawn(
-    ["git", "log", "--no-walk=unsorted", "--stdin", "-p", "--no-ext-diff", "--full-index", "--format=From %H Mon Sep 17 00:00:00 2001"],
+    ["git", "log", "--no-walk=unsorted", "--stdin", "-p", "--no-ext-diff", "--no-renames", "--format=From %H Mon Sep 17 00:00:00 2001"],
     { cwd: repoRoot, stdin: new TextEncoder().encode(`${commitShas.join("\n")}\n`), stdout: "pipe", stderr: "pipe" },
   )
-  const logBytes = await new Response(logProc.stdout).arrayBuffer()
-  const logExit = await logProc.exited
-  if (logExit !== 0 || logBytes.byteLength === 0) return new Map()
   const patchProc = Bun.spawn(["git", "patch-id", "--stable"], {
     cwd: repoRoot,
-    stdin: new Uint8Array(logBytes),
+    stdin: logProc.stdout,
     stdout: "pipe",
     stderr: "pipe",
   })
-  const [outText, patchExit] = await Promise.all([new Response(patchProc.stdout).text(), patchProc.exited])
-  if (patchExit !== 0) return new Map()
+  const [outText, logExit, patchExit] = await Promise.all([
+    new Response(patchProc.stdout).text(),
+    logProc.exited,
+    patchProc.exited,
+  ])
+  if (logExit !== 0 || patchExit !== 0) return new Map()
   return parsePatchIdLines(outText)
 }
 
