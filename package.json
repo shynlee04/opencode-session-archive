@@ -22,6 +22,7 @@
   "files": [
     "index.ts",
     "tui.tsx",
+    "dist/session-archive.ts",
     "src",
     "packages",
     "skills",
@@ -40,8 +41,7 @@
     "typecheck": "tsc --noEmit",
     "lint:boundaries": "node ./node_modules/.bin/depcruise --config .dependency-cruiser.cjs src packages index.ts test",
     "build": "bun scripts/build.ts",
-    "substrate": "bun src/cli.ts",
-    "trace": "bun scripts/trace-live.ts",
+    "substrate": "bun src/cli/index.ts",
     "prepublishOnly": "bun run typecheck && bun run lint:boundaries && bun run build && bun run test"
   },
   "publishConfig": {

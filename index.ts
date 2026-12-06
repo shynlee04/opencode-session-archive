@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin"
-import substratePlugin from "./src/plugin.ts"
+import substratePlugin from "./src/surfaces/opencode.ts"
 
 export const createSubstratePlugin = () =>
   Plugin.define({
@@ -8,4 +8,4 @@ export const createSubstratePlugin = () =>
   })
 
 export default createSubstratePlugin()
-export * from "./src/plugin.ts"
+export * from "./src/surfaces/opencode.ts"

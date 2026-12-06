@@ -5,7 +5,7 @@ import path from "node:path"
 const root = path.dirname(import.meta.dir)
 
 const result = await Bun.build({
-  entrypoints: [path.join(root, "src/plugin.ts")],
+  entrypoints: [path.join(root, "src/surfaces/opencode.ts")],
   target: "bun",
   format: "esm",
   external: ["bun:*", "node:*"],
