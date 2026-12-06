@@ -4,7 +4,7 @@ id: E32-02
 uri: hm://coding-projects/hivemind-substrate/tickets/E32-02
 phase: cross-harness-observers-mcp-and-receipts
 title: "src/daemon/ Single-Instance Loopback HTTP, /mcp (4 Tools), /api/*, /hooks/*, SSE & client.ts"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -56,12 +56,12 @@ github_issue: null
 
 - **Automated command:** `bun test test/daemon-e3.test.ts && bun run typecheck`
 - **Failing direction (RED):** Fails if daemon binds non-`127.0.0.1`, accepts bad/missing Bearer token (non-`401`), accepts `?token=` query auth, accepts non-loopback `Host` (non-`403`), emits wildcard CORS, fails stale-PID `daemon.lock`/`daemon.json` reclamation or `SIGTERM` WAL `TRUNCATE`; if `tools/list` omits `_meta: { "antigravity/alwaysLoad": true }` on `hivemind_orient`; if `hivemind_orient` exceeds `600` tok, omits `bootstrapped: true` on cold Git repo, or fails to reject non-Git repo loudly; if `50x` concurrent `hivemind_orient` exceeds `20 ms` p95; if `hivemind_record` commits hallucinated SHAs/paths; if `VerificationReceipt` fails to mark `is_stale = 1` on file edit or `Closeout Receipt Gate` passes stale/tampered receipts; if `LearnedPattern` auto-synthesizes on `> 15` files or `> 400` LOC; or if `src/daemon/client.ts` imports `bun:sqlite`.
-- [ ] `REQ-E3-08`: Loopback daemon enforces `0600` `daemon.lock`/`daemon.json`/`token`, stale-PID reclamation, `SIGTERM`/`SIGINT` WAL `TRUNCATE`, `127.0.0.1` bind, `Host` `403`, `timingSafeEqual` `401` (rejecting `?token=`), zero wildcard CORS, and bounded `/events` SSE (`20 s` heartbeat, per-subscriber drop/resync).
-- [ ] `REQ-E3-08`: `/mcp` serves the 4 universal tools (`hivemind_{orient,traverse,impact,record}`) with `_meta: { "antigravity/alwaysLoad": true }` on `hivemind_orient`, deterministic token caps (`<= 600`/`800`/`600`/`300` tok), cold Git auto-Stage-A (`bootstrapped: true`), `< 20 ms` p95 on `50x` concurrent `orient`, and loud `JSON-RPC -32602` errors; `/api/*` & `/hooks/*` expose setup, projects, hub, graph, orient, init, run, handoff, autosplit, and Tier-2 hooks.
-- [ ] `REQ-E3-07`: `POST /api/projects/:id/run` and `hivemind_record` enforce `O(dirty)` receipt digests, automatic `is_stale = 1` invalidation on file edits/commits, `Closeout Receipt Gate`, and bounded `LearnedPattern` (`<= 15` files, `<= 400` LOC); `src/daemon/client.ts` has zero `bun:sqlite` or `src/daemon/index.ts` imports.
-- [ ] Verification: `bun test test/daemon-e3.test.ts && bun run typecheck` passes with 0 errors.
+- [x] `REQ-E3-08`: Loopback daemon enforces `0600` `daemon.lock`/`daemon.json`/`token`, stale-PID reclamation, `SIGTERM`/`SIGINT` WAL `TRUNCATE`, `127.0.0.1` bind, `Host` `403`, `timingSafeEqual` `401` (rejecting `?token=`), zero wildcard CORS, and bounded `/events` SSE (`20 s` heartbeat, per-subscriber drop/resync).
+- [x] `REQ-E3-08`: `/mcp` serves the 4 universal tools (`hivemind_{orient,traverse,impact,record}`) with `_meta: { "antigravity/alwaysLoad": true }` on `hivemind_orient`, deterministic token caps (`<= 600`/`800`/`600`/`300` tok), cold Git auto-Stage-A (`bootstrapped: true`), `< 20 ms` p95 on `50x` concurrent `orient`, and loud `JSON-RPC -32602` errors; `/api/*` & `/hooks/*` expose setup, projects, hub, graph, orient, init, run, handoff, autosplit, and Tier-2 hooks.
+- [x] `REQ-E3-07`: `POST /api/projects/:id/run` and `hivemind_record` enforce `O(dirty)` receipt digests, automatic `is_stale = 1` invalidation on file edits/commits, `Closeout Receipt Gate`, and bounded `LearnedPattern` (`<= 15` files, `<= 400` LOC); `src/daemon/client.ts` has zero `bun:sqlite` or `src/daemon/index.ts` imports.
+- [x] Verification: `bun test test/daemon-e3.test.ts && bun run typecheck` passes with 0 errors (`5 pass, 0 fail, 122 expect()`; `bun run lint:boundaries` `0` violations across `217` modules / `1216` edges).
 
 ## Runtime / UAT
 
 - **Real journey:** Single background `hivemind` daemon coordinates passive Git watches, cross-harness observers, authenticated HTTP MCP, SSE streams, and tamper-evident receipts across multiple projects.
-- **Gate status:** `todo`.
+- **Gate status:** `engineering_verified` (Reviewer `E32-02` `PASS`; polish applied for `listMcpTools` port-rotation retry and `payload.run_id` pre-validation).
