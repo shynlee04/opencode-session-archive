@@ -19,7 +19,8 @@ import {
   queryImpactData,
   queryOrientData,
 } from "../../store/readonly.ts"
-import { refreshProjectViews, type CliCommandOutcome } from "./commands-init.ts"
+import { callMcpTool, discoverDaemon } from "../../daemon/client.ts"
+import { refreshProjectViews } from "./commands-init.ts"
 import type { ParsedCliArgs } from "./parse.ts"
 import {
   IMPACT_TOKEN_CEILING,
@@ -28,6 +29,7 @@ import {
   clampTokenBudget,
   renderBudgetedText,
   serializeBudgetedJson,
+  type CliCommandOutcome,
 } from "./render.ts"
 
 function safeParseArray(raw: string): string[] {
@@ -75,11 +77,56 @@ function ensureRepoBootstrappedIfCold(
   }
 }
 
-export function runOrientCommand(args: ParsedCliArgs, homeDirInput?: string): CliCommandOutcome {
+export async function runOrientCommand(args: ParsedCliArgs, homeDirInput?: string): Promise<CliCommandOutcome> {
   const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
   const identity = inspectRepositoryGitIdentity(args.repo)
-  const bootstrapped = ensureRepoBootstrappedIfCold(identity.canonicalRoot, identity.projectId, homeDir)
   const maxTokens = clampTokenBudget(args.maxTokens, ORIENT_TOKEN_CEILING)
+
+  const liveDaemon = await discoverDaemon({ homeDir })
+  if (liveDaemon) {
+    const res = await callMcpTool<{
+      ok: boolean
+      bootstrapped?: boolean
+      project_id: string
+      repo?: string
+      branch?: string
+      head_sha?: string | null
+      receipt?: string
+      sibling_overlap_alert?: string
+      active_work_units?: Array<{ id: string; status: string; title: string }>
+      recent_commits?: Array<{ sha: string; sector: string; harness: string; summary: string }>
+      recent_runs?: Array<{ run_id: string; harness: string; status: string; verdict: string }>
+      active_patterns?: Array<{ id: string; category: string; fix_rule: string }>
+      active_decisions?: Array<{ id: string; summary: string }>
+      counts?: { modules: number; docs: number; deltas: number }
+    }>(
+      "hivemind_orient",
+      {
+        repo: identity.canonicalRoot,
+        ...(args.runId ? { run_id: args.runId } : {}),
+        ...(args.paths.length > 0 ? { paths: args.paths } : {}),
+        max_tokens: maxTokens,
+      },
+      { homeDir },
+    )
+    if (args.json) {
+      return { exitCode: 0, stdout: `${JSON.stringify(res)}\n`, stderr: "" }
+    }
+    const lines = [
+      `Orient: ${res.repo ?? identity.name} (${res.project_id ?? identity.projectId}) | branch=${res.branch ?? identity.defaultBranch} | HEAD=${res.head_sha ?? "unborn"} | bootstrapped=${Boolean(res.bootstrapped)}`,
+      `Verification: ${res.receipt ?? "No receipt"} | Modules: ${res.counts?.modules ?? 0} | Docs: ${res.counts?.docs ?? 0} | Deltas: ${res.counts?.deltas ?? 0}`,
+      ...(res.sibling_overlap_alert ? [`Alert: ${res.sibling_overlap_alert}`] : []),
+      ...(res.active_work_units ?? []).map((wu) => `WU [${wu.status}] ${wu.id}: ${wu.title}`),
+      ...(res.recent_commits ?? []).map((c) => `Commit ${c.sha} [${c.sector}/${c.harness}]: ${c.summary}`),
+      ...(res.recent_runs ?? []).map((r) => `Run ${r.run_id} (${r.harness}/${r.status}): ${r.verdict}`),
+      ...(res.active_patterns ?? []).map((p) => `Pitfall ${p.id} (${p.category}): ${p.fix_rule}`),
+      ...(res.active_decisions ?? []).map((d) => `Decision ${d.id}: ${d.summary}`),
+    ]
+    const rendered = renderBudgetedText(lines, maxTokens)
+    return { exitCode: 0, stdout: rendered.text, stderr: "" }
+  }
+
+  const bootstrapped = ensureRepoBootstrappedIfCold(identity.canonicalRoot, identity.projectId, homeDir)
 
   const dbPath = path.join(homeDir, "control-plane.sqlite")
   const data = queryOrientData(dbPath, {
@@ -193,11 +240,49 @@ export function runOrientCommand(args: ParsedCliArgs, homeDirInput?: string): Cl
   return { exitCode: 0, stdout: rendered.text, stderr: "" }
 }
 
-export function runTraverseCommand(args: ParsedCliArgs, homeDirInput?: string): CliCommandOutcome {
+export async function runTraverseCommand(args: ParsedCliArgs, homeDirInput?: string): Promise<CliCommandOutcome> {
   const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
   const identity = inspectRepositoryGitIdentity(args.repo)
   const maxTokens = clampTokenBudget(args.maxTokens, TRAVERSE_TOKEN_CEILING)
   const queryText = args.query ?? (args.positionals.length > 0 ? args.positionals.join(" ") : undefined)
+
+  const liveDaemon = await discoverDaemon({ homeDir })
+  if (liveDaemon) {
+    const res = await callMcpTool<{
+      ok: boolean
+      exists?: boolean
+      project_id: string
+      depth: number
+      nodes?: Array<{ id: string; kind: string; title: string; summary: string; paths: string[] }>
+      edges?: Array<{ src: string; dst: string; kind: string }>
+      fts_hits?: Array<{ id: string; kind: string; title: string }>
+    }>(
+      "hivemind_traverse",
+      {
+        repo: identity.canonicalRoot,
+        ...(args.nodeId ? { node_id: args.nodeId } : {}),
+        ...(queryText ? { query: queryText } : {}),
+        depth: args.depth,
+        ...(args.kinds.length > 0 ? { kinds: args.kinds } : {}),
+        max_tokens: maxTokens,
+      },
+      { homeDir },
+    )
+    if (args.json) {
+      return { exitCode: 0, stdout: `${JSON.stringify(res)}\n`, stderr: "" }
+    }
+    const nodes = res.nodes ?? []
+    const edges = res.edges ?? []
+    const ftsHits = res.fts_hits ?? []
+    const lines = [
+      `Traverse (${res.project_id ?? identity.projectId}, depth=${res.depth ?? args.depth}): nodes=${nodes.length}, edges=${edges.length}, fts_hits=${ftsHits.length}`,
+      ...nodes.map((n) => `- [${n.kind}] ${n.id}: ${n.title} — ${n.summary}${n.paths.length ? ` (${n.paths.join(", ")})` : ""}`),
+      ...edges.map((e) => `  edge: ${e.src} -[${e.kind}]-> ${e.dst}`),
+      ...ftsHits.map((h) => `  fts: [${h.kind}] ${h.id}: ${h.title}`),
+    ]
+    const rendered = renderBudgetedText(lines, maxTokens)
+    return { exitCode: 0, stdout: rendered.text, stderr: "" }
+  }
 
   const dbPath = path.join(homeDir, "control-plane.sqlite")
   const result = queryGraphInspect(dbPath, {
@@ -261,7 +346,7 @@ export function runTraverseCommand(args: ParsedCliArgs, homeDirInput?: string): 
   return { exitCode: 0, stdout: rendered.text, stderr: "" }
 }
 
-export function runImpactCommand(args: ParsedCliArgs, homeDirInput?: string): CliCommandOutcome {
+export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: string): Promise<CliCommandOutcome> {
   const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
   const targetPaths = args.paths.length > 0 ? args.paths : args.positionals
   if (targetPaths.length === 0) {
@@ -269,6 +354,42 @@ export function runImpactCommand(args: ParsedCliArgs, homeDirInput?: string): Cl
   }
   const identity = inspectRepositoryGitIdentity(args.repo)
   const maxTokens = clampTokenBudget(args.maxTokens, IMPACT_TOKEN_CEILING)
+
+  const liveDaemon = await discoverDaemon({ homeDir })
+  if (liveDaemon) {
+    const res = await callMcpTool<{
+      ok: boolean
+      exists?: boolean
+      project_id: string
+      target_paths?: string[]
+      cochange_neighbors?: Array<{ source: string; neighbor: string; co_commits: number; probability: number }>
+      affected_modules?: Array<{ name: string; root_path: string; test_commands: string[] }>
+      receipts?: Array<{ receipt_id: string; command: string; outcome: string; is_stale: number }>
+      matching_patterns?: Array<{ pattern_id: string; category: string; fix_rule: string }>
+      linked_docs?: Array<{ rel_path: string; kind: string; freshness: string }>
+    }>(
+      "hivemind_impact",
+      {
+        repo: identity.canonicalRoot,
+        paths: targetPaths,
+        max_tokens: maxTokens,
+      },
+      { homeDir },
+    )
+    if (args.json) {
+      return { exitCode: 0, stdout: `${JSON.stringify(res)}\n`, stderr: "" }
+    }
+    const lines = [
+      `Impact (${res.project_id ?? identity.projectId}): targets=${(res.target_paths ?? targetPaths).join(", ")}`,
+      ...(res.affected_modules ?? []).map((m) => `Module ${m.name} (${m.root_path}) tests=${m.test_commands.join("; ") || "none"}`),
+      ...(res.cochange_neighbors ?? []).map((c) => `Co-change: ${c.source} <-> ${c.neighbor} (${c.co_commits} commits, p=${c.probability})`),
+      ...(res.receipts ?? []).map((r) => `Receipt ${r.receipt_id}: ${r.command} [${r.is_stale === 1 ? "STALE" : r.outcome}]`),
+      ...(res.matching_patterns ?? []).map((p) => `Pattern ${p.pattern_id} (${p.category}): ${p.fix_rule}`),
+      ...(res.linked_docs ?? []).map((d) => `Doc ${d.rel_path} [${d.kind}/${d.freshness}]`),
+    ]
+    const rendered = renderBudgetedText(lines, maxTokens)
+    return { exitCode: 0, stdout: rendered.text, stderr: "" }
+  }
 
   const dbPath = path.join(homeDir, "control-plane.sqlite")
   const impact = queryImpactData(dbPath, {

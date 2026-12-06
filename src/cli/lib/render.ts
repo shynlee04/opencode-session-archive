@@ -1,5 +1,11 @@
 import { budgetPromptSection, estimateTokens, sanitizeHumanText } from "../../core/index.ts"
 
+export interface CliCommandOutcome {
+  readonly exitCode: number
+  readonly stdout: string
+  readonly stderr: string
+}
+
 export const ORIENT_TOKEN_CEILING = 600
 export const TRAVERSE_TOKEN_CEILING = 800
 export const IMPACT_TOKEN_CEILING = 600

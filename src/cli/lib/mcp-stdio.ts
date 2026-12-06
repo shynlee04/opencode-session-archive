@@ -1,0 +1,169 @@
+import {
+  discoverDaemon,
+  ensureDaemonRunning,
+  type DaemonConnectionInfo,
+} from "../../daemon/client.ts"
+import { resolveHivemindHome } from "../../store/index.ts"
+import type { ParsedCliArgs } from "./parse.ts"
+import type { CliCommandOutcome } from "./render.ts"
+
+export interface McpStdioEntryConfig {
+  readonly command: string
+  readonly args: readonly string[]
+  readonly tools?: Readonly<Record<string, { readonly eager?: boolean }>>
+}
+
+export function buildMcpStdioServerConfig(options: {
+  readonly command?: string
+  readonly hivemindHome?: string
+  readonly eagerOrient?: boolean
+} = {}): McpStdioEntryConfig {
+  const args = options.hivemindHome
+    ? ["mcp-stdio", "--hivemind-home", options.hivemindHome]
+    : ["mcp-stdio"]
+  // Omit "type" on stdio entries for claude-agent-acp compatibility
+  return {
+    command: options.command?.trim() || "hivemind",
+    args,
+    ...(options.eagerOrient ? { tools: { hivemind_orient: { eager: true } } } : {}),
+  }
+}
+
+async function postRawMcp(conn: DaemonConnectionInfo, rawBody: string): Promise<Response> {
+  return await fetch(`${conn.baseUrl}/mcp`, {
+    method: "POST",
+    headers: {
+      Host: `${conn.host}:${conn.port}`,
+      Authorization: `Bearer ${conn.token}`,
+      "content-type": "application/json",
+    },
+    body: rawBody,
+  })
+}
+
+export async function processMcpStdioLine(
+  rawLine: string,
+  homeDir: string,
+  cachedConn?: DaemonConnectionInfo,
+): Promise<{ readonly responseLine: string | null; readonly conn: DaemonConnectionInfo }> {
+  const trimmed = rawLine.trim()
+  let activeConn = cachedConn ?? (await ensureDaemonRunning({ homeDir }))
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    // intentional: invalid JSON-RPC line produces standard -32700 parse error without crashing bridge
+    return {
+      responseLine: JSON.stringify({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error: invalid JSON" },
+      }),
+      conn: activeConn,
+    }
+  }
+
+  const isNotification =
+    Boolean(parsed) &&
+    typeof parsed === "object" &&
+    !Array.isArray(parsed) &&
+    (parsed as Record<string, unknown>).id === undefined &&
+    typeof (parsed as Record<string, unknown>).method === "string"
+
+  let res: Response
+  try {
+    res = await postRawMcp(activeConn, trimmed)
+  } catch {
+    // intentional: daemon may have restarted on a new port; re-ensure connection once
+    activeConn = await ensureDaemonRunning({ homeDir })
+    res = await postRawMcp(activeConn, trimmed)
+  }
+
+  if (res.status === 401) {
+    activeConn = (await discoverDaemon({ homeDir })) ?? (await ensureDaemonRunning({ homeDir }))
+    res = await postRawMcp(activeConn, trimmed)
+  }
+
+  const bodyText = await res.text()
+  if (isNotification) {
+    return { responseLine: null, conn: activeConn }
+  }
+
+  if (!res.ok) {
+    const reqId =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? ((parsed as Record<string, unknown>).id ?? null)
+        : null
+    return {
+      responseLine: JSON.stringify({
+        jsonrpc: "2.0",
+        id: reqId,
+        error: { code: -32603, message: `Daemon HTTP ${res.status}: ${bodyText.slice(0, 200)}` },
+      }),
+      conn: activeConn,
+    }
+  }
+
+  return { responseLine: bodyText.trim(), conn: activeConn }
+}
+
+export async function runMcpStdioCommand(
+  args: ParsedCliArgs,
+  stdinText: string | undefined,
+  homeDirInput?: string,
+): Promise<CliCommandOutcome> {
+  const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
+  let conn = await ensureDaemonRunning({ homeDir })
+
+  if (stdinText !== undefined) {
+    const outLines: string[] = []
+    for (const line of stdinText.split(/\r?\n/)) {
+      if (!line.trim()) continue
+      const res = await processMcpStdioLine(line, homeDir, conn)
+      conn = res.conn
+      if (res.responseLine !== null) {
+        outLines.push(`${res.responseLine}\n`)
+      }
+    }
+    return { exitCode: 0, stdout: outLines.join(""), stderr: "" }
+  }
+
+  const reader = Bun.stdin.stream().getReader()
+  const decoder = new TextDecoder()
+  let buffer = ""
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      buffer += decoder.decode(value, { stream: true })
+      let nlIdx = buffer.indexOf("\n")
+      while (nlIdx !== -1) {
+        const line = buffer.slice(0, nlIdx)
+        buffer = buffer.slice(nlIdx + 1)
+        if (line.trim().length > 0) {
+          const res = await processMcpStdioLine(line, homeDir, conn)
+          conn = res.conn
+          if (res.responseLine !== null) {
+            process.stdout.write(`${res.responseLine}\n`)
+          }
+        }
+        nlIdx = buffer.indexOf("\n")
+      }
+    }
+    buffer += decoder.decode()
+    if (buffer.trim().length > 0) {
+      const res = await processMcpStdioLine(buffer, homeDir, conn)
+      conn = res.conn
+      if (res.responseLine !== null) {
+        process.stdout.write(`${res.responseLine}\n`)
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+
+  return { exitCode: 0, stdout: "", stderr: "" }
+}

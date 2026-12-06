@@ -10,6 +10,10 @@ export type CliCommandName =
   | "record"
   | "run"
   | "setup-skills"
+  | "mcp-stdio"
+  | "daemon"
+  | "hook"
+  | "setup"
   | "help"
   | "version"
 
@@ -23,6 +27,11 @@ export interface ParsedCliArgs {
   readonly global: boolean
   readonly projectDir?: string
   readonly check: boolean
+  readonly harnesses: readonly string[]
+  readonly includeOpencode: boolean
+  readonly foreground: boolean
+  readonly port?: number
+  readonly host?: string
   readonly runId?: string
   readonly workUnitId?: string
   readonly paths: readonly string[]
@@ -57,6 +66,10 @@ const KNOWN_COMMANDS = new Set<string>([
   "record",
   "run",
   "setup-skills",
+  "mcp-stdio",
+  "daemon",
+  "hook",
+  "setup",
   "help",
   "version",
 ])
@@ -64,7 +77,11 @@ const KNOWN_COMMANDS = new Set<string>([
 const VALUE_FLAGS = new Set<string>([
   "--repo",
   "--hivemind-home",
+  "--home",
   "--project",
+  "--harnesses",
+  "--port",
+  "--host",
   "--run-id",
   "--work-unit-id",
   "--paths",
@@ -93,6 +110,8 @@ const BOOLEAN_FLAGS = new Set<string>([
   "--stdin",
   "--global",
   "--check",
+  "--include-opencode",
+  "--foreground",
   "--help",
   "-h",
   "--version",
@@ -121,6 +140,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       stdin: false,
       global: false,
       check: false,
+      harnesses: [],
+      includeOpencode: false,
+      foreground: false,
       paths: [],
       depth: 1,
       kinds: [],
@@ -211,6 +233,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       stdin: false,
       global: false,
       check: false,
+      harnesses: [],
+      includeOpencode: false,
+      foreground: false,
       paths: [],
       depth: 1,
       kinds: [],
@@ -259,6 +284,16 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     exitCode = parsed
   }
 
+  const portRaw = getLast("--port")
+  let port: number | undefined
+  if (portRaw !== undefined) {
+    const parsed = Number.parseInt(portRaw, 10)
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
+      throw new ValidationError(`Invalid --port "${portRaw}" (must be 0..65535)`, "--port")
+    }
+    port = parsed
+  }
+
   const runCommand =
     command === "run"
       ? (passthrough.length > 0 ? passthrough : positionals)
@@ -267,13 +302,18 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   return {
     command,
     repo: getLast("--repo") ?? ".",
-    hivemindHome: getLast("--hivemind-home"),
+    hivemindHome: getLast("--hivemind-home") ?? getLast("--home"),
     json: bools.has("--json"),
     portable: bools.has("--portable"),
     stdin: bools.has("--stdin"),
     global: bools.has("--global"),
     projectDir: getLast("--project"),
     check: bools.has("--check"),
+    harnesses: getAllCsv("--harnesses"),
+    includeOpencode: bools.has("--include-opencode"),
+    foreground: bools.has("--foreground"),
+    port,
+    host: getLast("--host"),
     runId: getLast("--run-id"),
     workUnitId: getLast("--work-unit-id"),
     paths: getAllCsv("--paths"),
@@ -306,7 +346,7 @@ export function renderHelpText(topic?: string): string {
   return [
     "hivemind — Repo/Git-first multi-project Trajectory Control Plane",
     "",
-    "Wave 1 Commands:",
+    "Wave 1–2 Commands:",
     "  hivemind init --repo <path> [--portable] [--json]",
     "  hivemind rebuild [--repo <path>] [--json]",
     "  hivemind ingest-map --repo <path> --stdin [--json]",
@@ -316,5 +356,9 @@ export function renderHelpText(topic?: string): string {
     "  hivemind record [--repo <path>] --kind <checkpoint|decision|pattern|receipt|retro> [--payload <json> | --stdin] [--json]",
     "  hivemind run [--repo <path>] [--work-unit-id <id>] [--covered <p1,p2>] [--json] -- <cmd...>",
     "  hivemind setup-skills [--global | --project <dir>] [--check] [--json]",
+    "  hivemind mcp-stdio [--hivemind-home <dir>]",
+    "  hivemind daemon <start|stop|status> [--hivemind-home <dir>] [--port <n>] [--json]",
+    "  hivemind hook <claude|cursor|codex> [--repo <path>] [--json]",
+    "  hivemind setup [--global | --project <dir>] [--harnesses <h1,h2>] [--check] [--json]",
   ].join("\n") + "\n"
 }

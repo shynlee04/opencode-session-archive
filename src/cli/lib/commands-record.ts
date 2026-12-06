@@ -36,9 +36,10 @@ import {
   upsertRetrospectiveNote,
   upsertVerificationReceipt,
 } from "../../store/index.ts"
-import { isPortableEnabled, refreshProjectViews, type CliCommandOutcome } from "./commands-init.ts"
+import { callMcpTool, discoverDaemon, fetchDaemonApi } from "../../daemon/client.ts"
+import { isPortableEnabled, refreshProjectViews } from "./commands-init.ts"
 import type { ParsedCliArgs } from "./parse.ts"
-import { RECORD_TOKEN_CEILING, clampTokenBudget, serializeBudgetedJson } from "./render.ts"
+import { RECORD_TOKEN_CEILING, clampTokenBudget, serializeBudgetedJson, type CliCommandOutcome } from "./render.ts"
 
 const VALID_RECORD_KINDS = new Set(["checkpoint", "decision", "pattern", "receipt", "retro"])
 const VALID_EPOCH_KINDS = new Set<CompactionEpochKind>(["auto", "manual", "checkpoint", "handoff"])
@@ -210,6 +211,56 @@ export async function runRecordCommand(
 
   const now = Date.now()
   const liveHead = identity.headSha ?? UNBORN_SHA
+  const portable = isPortableEnabled(identity.canonicalRoot, args.portable)
+
+  const liveDaemon = await discoverDaemon({ homeDir })
+  if (liveDaemon) {
+    const mergedPayload: Record<string, unknown> = {
+      ...rawPayload,
+      ...(args.summary !== undefined && rawPayload.summary === undefined ? { summary: args.summary } : {}),
+      ...(args.target !== undefined && rawPayload.target_ref === undefined ? { target_ref: args.target } : {}),
+      ...(args.evidence !== undefined && rawPayload.evidence_ref === undefined ? { evidence_ref: args.evidence } : {}),
+      ...(args.scope !== undefined && rawPayload.scope === undefined ? { scope: args.scope } : {}),
+      ...(args.category !== undefined && rawPayload.category === undefined ? { category: args.category } : {}),
+      ...(args.commandStr !== undefined && rawPayload.command === undefined ? { command: args.commandStr } : {}),
+      ...(args.exitCode !== undefined && rawPayload.exit_code === undefined ? { exit_code: args.exitCode } : {}),
+      ...(args.outcome !== undefined && rawPayload.outcome === undefined ? { outcome: args.outcome } : {}),
+      ...(args.outputText !== undefined && rawPayload.output_excerpt === undefined ? { output_excerpt: args.outputText } : {}),
+      ...(args.coveredPaths.length > 0 && rawPayload.covered_paths === undefined
+        ? { covered_paths: [...args.coveredPaths] }
+        : {}),
+    }
+    const ack = await callMcpTool<{
+      ok: boolean
+      kind: string
+      id: string
+      project_id: string
+      portable_synced?: boolean
+      views_updated?: number
+      truncated?: boolean
+      token_estimate?: number
+    }>(
+      "hivemind_record",
+      {
+        repo: identity.canonicalRoot,
+        kind,
+        ...(args.workUnitId ? { work_unit_id: args.workUnitId } : {}),
+        ...(args.runId ? { run_id: args.runId } : {}),
+        portable,
+        payload: mergedPayload,
+      },
+      { homeDir },
+    )
+    if (args.json) {
+      return { exitCode: 0, stdout: `${JSON.stringify(ack)}\n`, stderr: "" }
+    }
+    return {
+      exitCode: 0,
+      stdout: `Recorded ${ack.kind} ${ack.id} (${ack.project_id})${ack.portable_synced ? " [portable synced]" : ""}\n`,
+      stderr: "",
+    }
+  }
+
   const db = openControlPlaneStore({ homeDir })
   try {
     ensureProjectInDb(db, identity.canonicalRoot, identity.projectId)
@@ -421,6 +472,13 @@ export async function runRecordCommand(
   }
 }
 
+function formatShellCommandForDaemon(parts: readonly string[]): string {
+  if (parts.length === 1) return parts[0]!
+  return parts
+    .map((tok) => (/^[A-Za-z0-9_./:@%+=,-]+$/.test(tok) ? tok : `'${tok.replace(/'/g, `'\\''`)}'`))
+    .join(" ")
+}
+
 export async function runVerifyCommand(args: ParsedCliArgs, homeDirInput?: string): Promise<CliCommandOutcome> {
   if (args.runCommand.length === 0) {
     throw new ValidationError("run requires a command after -- (e.g. hivemind run -- bun test)", "command")
@@ -432,6 +490,70 @@ export async function runVerifyCommand(args: ParsedCliArgs, homeDirInput?: strin
     assertRepoPathValid(identity.canonicalRoot, trackedSet, p, `covered[${idx}]`),
   )
   const branch = currentBranchName(identity.canonicalRoot)
+
+  const liveDaemon = await discoverDaemon({ homeDir })
+  if (liveDaemon) {
+    const daemonCmd = formatShellCommandForDaemon(args.runCommand)
+    const postRun = () =>
+      fetchDaemonApi<{
+        ok: boolean
+        receipt: VerificationReceiptRecord
+        stale_invalidated: number
+        synthesized_pattern_id: string | null
+      }>(`/api/projects/${encodeURIComponent(identity.projectId)}/run`, {
+        homeDir,
+        method: "POST",
+        body: {
+          command: daemonCmd,
+          actionKind: "test",
+          ...(args.workUnitId ? { work_unit_id: args.workUnitId } : {}),
+          ...(args.runId ? { run_id: args.runId } : {}),
+          ...(validatedCovered.length > 0 ? { covered_paths: validatedCovered } : {}),
+        },
+      })
+
+    let res: Awaited<ReturnType<typeof postRun>>
+    try {
+      res = await postRun()
+    } catch (err) {
+      if (err instanceof Error && /Unknown project/i.test(err.message)) {
+        await fetchDaemonApi("/api/projects/by-path/init", {
+          homeDir,
+          method: "POST",
+          body: { repo_path: identity.canonicalRoot, portable: isPortableEnabled(identity.canonicalRoot, args.portable) },
+        })
+        res = await postRun()
+      } else {
+        throw err
+      }
+    }
+
+    const r = res.receipt
+    const out = {
+      ok: r.exit_code === 0,
+      receipt_id: r.receipt_id,
+      project_id: identity.projectId,
+      command: r.command,
+      exit_code: r.exit_code,
+      outcome: r.outcome,
+      git_head_sha: r.git_head_sha,
+      dirty_tree_digest: r.dirty_tree_digest,
+      duration_ms: r.duration_ms,
+      error_sig_normalized: r.error_sig_normalized,
+      stale_invalidated: res.stale_invalidated,
+      synthesized_pattern_id: res.synthesized_pattern_id,
+      via_daemon: true,
+    }
+    if (args.json) {
+      return { exitCode: r.exit_code, stdout: `${JSON.stringify(out)}\n`, stderr: "" }
+    }
+    const text = [
+      `Run "${r.command}" -> ${r.outcome.toUpperCase()} (exit=${r.exit_code}, ${r.duration_ms} ms) [daemon]`,
+      `Receipt: ${r.receipt_id} | HEAD: ${r.git_head_sha.slice(0, 12)} | Digest: ${r.dirty_tree_digest.slice(0, 12)} | Invalidated: ${res.stale_invalidated}`,
+      ...(res.synthesized_pattern_id ? [`Synthesized LearnedPattern: ${res.synthesized_pattern_id}`] : []),
+    ].join("\n") + "\n"
+    return { exitCode: r.exit_code, stdout: text, stderr: r.exit_code === 0 ? "" : r.output_excerpt }
+  }
 
   const spawnArgs =
     args.runCommand.length === 1 && /\s/.test(args.runCommand[0]!)

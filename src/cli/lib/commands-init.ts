@@ -25,18 +25,17 @@ import {
   writeMarkdownViews,
   type RebuildProjectInput,
 } from "../../store/index.ts"
+import { discoverDaemon, fetchDaemonApi } from "../../daemon/client.ts"
 import {
   closeReadOnlyControlPlane,
   openReadOnlyControlPlane,
   queryHubSnapshot,
 } from "../../store/readonly.ts"
+import { quiesceLiveDaemon, startDaemonDetached } from "./commands-daemon.ts"
 import type { ParsedCliArgs } from "./parse.ts"
+import type { CliCommandOutcome } from "./render.ts"
 
-export interface CliCommandOutcome {
-  readonly exitCode: number
-  readonly stdout: string
-  readonly stderr: string
-}
+export type { CliCommandOutcome }
 
 export function isPortableEnabled(canonicalRoot: string, explicitFlag: boolean): boolean {
   if (explicitFlag) return true
@@ -90,11 +89,50 @@ export function refreshProjectViews(
   return { viewsWritten: views.filesWritten, portableExported }
 }
 
-export function runInitCommand(args: ParsedCliArgs, homeDirInput?: string): CliCommandOutcome {
+export async function runInitCommand(args: ParsedCliArgs, homeDirInput?: string): Promise<CliCommandOutcome> {
   const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
-  // Validate Git repository BEFORE touching control-plane.sqlite
+  // Validate Git repository BEFORE touching control-plane.sqlite or daemon
   const identity = inspectRepositoryGitIdentity(args.repo)
   const dbPath = path.join(homeDir, "control-plane.sqlite")
+  const portable = isPortableEnabled(identity.canonicalRoot, args.portable)
+
+  const liveDaemon = await discoverDaemon({ homeDir })
+  if (liveDaemon) {
+    const res = await fetchDaemonApi<{
+      ok: boolean
+      project_id: string
+      canonical_root: string
+      name: string
+      head_sha: string | null
+      init_stage: string
+      worktrees: number
+      commits_indexed: number
+      modules: number
+      cochange_edges: number
+      repo_docs: number
+      deltas: number
+    }>("/api/projects/by-path/init", {
+      homeDir,
+      method: "POST",
+      body: { repo_path: identity.canonicalRoot, portable },
+    })
+    const summary = {
+      ...res,
+      portable,
+      db_path: dbPath,
+      via_daemon: true,
+    }
+    if (args.json) {
+      return { exitCode: 0, stdout: `${JSON.stringify(summary)}\n`, stderr: "" }
+    }
+    const text = [
+      `Initialized ${summary.name} (${summary.project_id}) [daemon]`,
+      `HEAD: ${summary.head_sha ?? "unborn"} | Stage: ${summary.init_stage}`,
+      `Worktrees: ${summary.worktrees} | Commits: ${summary.commits_indexed} | Modules: ${summary.modules} | Co-change: ${summary.cochange_edges} | Docs: ${summary.repo_docs}`,
+    ].join("\n") + "\n"
+    return { exitCode: 0, stdout: text, stderr: "" }
+  }
+
   const db = openControlPlaneStore({ dbPath, homeDir })
 
   try {
@@ -103,7 +141,6 @@ export function runInitCommand(args: ParsedCliArgs, homeDirInput?: string): CliC
       db,
       computeAsyncPatchIds: false,
     })
-    const portable = isPortableEnabled(identity.canonicalRoot, args.portable)
     const { viewsWritten, portableExported } = refreshProjectViews(
       db,
       homeDir,
@@ -153,7 +190,7 @@ export function runInitCommand(args: ParsedCliArgs, homeDirInput?: string): CliC
   }
 }
 
-export function runRebuildCommand(args: ParsedCliArgs, homeDirInput?: string): CliCommandOutcome {
+export async function runRebuildCommand(args: ParsedCliArgs, homeDirInput?: string): Promise<CliCommandOutcome> {
   const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
   const dbPath = resolveControlPlaneDbPath(path.join(homeDir, "control-plane.sqlite"))
 
@@ -173,103 +210,124 @@ export function runRebuildCommand(args: ParsedCliArgs, homeDirInput?: string): C
     repoRoots.add(id.canonicalRoot)
   }
 
-  if (existsSync(dbPath)) {
-    const roDb = openReadOnlyControlPlane(dbPath)
-    try {
-      if (roDb) {
-        const snap = queryHubSnapshot(roDb)
-        for (const proj of snap.projects) {
-          if (existsSync(proj.canonical_root)) {
-            try {
-              const id = inspectRepositoryGitIdentity(proj.canonical_root)
-              if (args.repo === "." || id.canonicalRoot === [...repoRoots][0]) {
-                repoRoots.add(id.canonicalRoot)
+  // Quiesce any live daemon holding daemon.lock / control-plane.sqlite before reading & replacing DB
+  const quiesced = await quiesceLiveDaemon(homeDir)
+  let daemonRestarted = false
+
+  try {
+    if (existsSync(dbPath)) {
+      const roDb = openReadOnlyControlPlane(dbPath)
+      try {
+        if (roDb) {
+          const snap = queryHubSnapshot(roDb)
+          for (const proj of snap.projects) {
+            if (existsSync(proj.canonical_root)) {
+              try {
+                const id = inspectRepositoryGitIdentity(proj.canonical_root)
+                if (args.repo === "." || id.canonicalRoot === [...repoRoots][0]) {
+                  repoRoots.add(id.canonicalRoot)
+                }
+                const projSnap = queryHubSnapshot(roDb, { projectId: proj.project_id })
+                const epochs = roDb
+                  .query("SELECT * FROM compaction_epoch WHERE project_id = ? ORDER BY created_at DESC")
+                  .all(proj.project_id) as CompactionEpochRecord[]
+                existingHubByRoot.set(id.canonicalRoot, {
+                  workUnits: projSnap.workUnits,
+                  runs: projSnap.runs,
+                  epochs,
+                  receipts: projSnap.receipts,
+                  patterns: projSnap.patterns,
+                  notes: projSnap.notes,
+                })
+              } catch {
+                // intentional: skip stale project path that is no longer a valid git checkout during rebuild discovery
               }
-              const projSnap = queryHubSnapshot(roDb, { projectId: proj.project_id })
-              const epochs = roDb
-                .query("SELECT * FROM compaction_epoch WHERE project_id = ? ORDER BY created_at DESC")
-                .all(proj.project_id) as CompactionEpochRecord[]
-              existingHubByRoot.set(id.canonicalRoot, {
-                workUnits: projSnap.workUnits,
-                runs: projSnap.runs,
-                epochs,
-                receipts: projSnap.receipts,
-                patterns: projSnap.patterns,
-                notes: projSnap.notes,
-              })
-            } catch {
-              // intentional: skip stale project path that is no longer a valid git checkout during rebuild discovery
             }
           }
         }
+      } catch {
+        // intentional: corrupted existing sqlite db is ignored during disposable rebuild
+      } finally {
+        closeReadOnlyControlPlane(roDb)
       }
-    } catch {
-      // intentional: corrupted existing sqlite db is ignored during disposable rebuild
-    } finally {
-      closeReadOnlyControlPlane(roDb)
     }
-  }
 
-  if (repoRoots.size === 0) {
-    // Fall back to cwd as a Git repo; throws NotAGitRepoError outside Git
-    const id = inspectRepositoryGitIdentity(args.repo)
-    repoRoots.add(id.canonicalRoot)
-  }
+    if (repoRoots.size === 0) {
+      // Fall back to cwd as a Git repo; throws NotAGitRepoError outside Git
+      const id = inspectRepositoryGitIdentity(args.repo)
+      repoRoots.add(id.canonicalRoot)
+    }
 
-  const projectInputs: RebuildProjectInput[] = []
-  for (const root of repoRoots) {
-    const scan = runStageADeterministicScan({ repoRoot: root, computeAsyncPatchIds: false })
-    const preserved = existingHubByRoot.get(root)
-    projectInputs.push({
-      project: scan.project,
-      worktrees: scan.worktrees,
-      modules: scan.modules,
-      docs: scan.docs,
-      commitBatches: scan.commitBatches,
-      gitFileEvents: scan.fileEvents,
-      workingTreeDeltas: scan.deltas,
-      cochangeEdges: scan.cochangeEdges,
-      workUnits: preserved?.workUnits,
-      runs: preserved?.runs,
-      compactionEpochs: preserved?.epochs,
-      verificationReceipts: preserved?.receipts,
-      learnedPatterns: preserved?.patterns,
-      retrospectiveNotes: preserved?.notes,
-      portableDir: path.join(root, ".hivemind"),
+    const projectInputs: RebuildProjectInput[] = []
+    for (const root of repoRoots) {
+      const scan = runStageADeterministicScan({ repoRoot: root, computeAsyncPatchIds: false })
+      const preserved = existingHubByRoot.get(root)
+      projectInputs.push({
+        project: scan.project,
+        worktrees: scan.worktrees,
+        modules: scan.modules,
+        docs: scan.docs,
+        commitBatches: scan.commitBatches,
+        gitFileEvents: scan.fileEvents,
+        workingTreeDeltas: scan.deltas,
+        cochangeEdges: scan.cochangeEdges,
+        workUnits: preserved?.workUnits,
+        runs: preserved?.runs,
+        compactionEpochs: preserved?.epochs,
+        verificationReceipts: preserved?.receipts,
+        learnedPatterns: preserved?.patterns,
+        retrospectiveNotes: preserved?.notes,
+        portableDir: path.join(root, ".hivemind"),
+      })
+    }
+
+    if (projectInputs.length === 0) {
+      throw new NotAGitRepoError(args.repo, "No valid Git repository found for rebuild.")
+    }
+
+    const rebuilt = rebuildControlPlane({
+      homeDir,
+      dbPath,
+      projects: projectInputs,
+      loadPortable: true,
+      writeViews: true,
+      replaceExisting: true,
     })
-  }
 
-  if (projectInputs.length === 0) {
-    throw new NotAGitRepoError(args.repo, "No valid Git repository found for rebuild.")
-  }
+    if (quiesced.wasRunning) {
+      await startDaemonDetached(homeDir)
+      daemonRestarted = true
+    }
 
-  const rebuilt = rebuildControlPlane({
-    homeDir,
-    dbPath,
-    projects: projectInputs,
-    loadPortable: true,
-    writeViews: true,
-    replaceExisting: true,
-  })
+    const out = {
+      ok: true,
+      db_path: rebuilt.dbPath,
+      projects_rebuilt: rebuilt.projectsRebuilt,
+      decisions_restored: rebuilt.decisionsRestored,
+      patterns_restored: rebuilt.patternsRestored,
+      fts_indexed: rebuilt.ftsIndexed,
+      views_written: rebuilt.viewsWritten.length,
+      total_rows: rebuilt.rowCounts.totalRows,
+      daemon_restarted: daemonRestarted,
+    }
 
-  const out = {
-    ok: true,
-    db_path: rebuilt.dbPath,
-    projects_rebuilt: rebuilt.projectsRebuilt,
-    decisions_restored: rebuilt.decisionsRestored,
-    patterns_restored: rebuilt.patternsRestored,
-    fts_indexed: rebuilt.ftsIndexed,
-    views_written: rebuilt.viewsWritten.length,
-    total_rows: rebuilt.rowCounts.totalRows,
-  }
-
-  if (args.json) {
-    return { exitCode: 0, stdout: `${JSON.stringify(out)}\n`, stderr: "" }
-  }
-  return {
-    exitCode: 0,
-    stdout: `Rebuilt ${out.db_path}: ${out.projects_rebuilt} project(s), ${out.decisions_restored} portable decision(s), ${out.patterns_restored} portable pattern(s), ${out.fts_indexed} FTS rows.\n`,
-    stderr: "",
+    if (args.json) {
+      return { exitCode: 0, stdout: `${JSON.stringify(out)}\n`, stderr: "" }
+    }
+    return {
+      exitCode: 0,
+      stdout: `Rebuilt ${out.db_path}: ${out.projects_rebuilt} project(s), ${out.decisions_restored} portable decision(s), ${out.patterns_restored} portable pattern(s), ${out.fts_indexed} FTS rows.${daemonRestarted ? " [daemon restarted]" : ""}\n`,
+      stderr: "",
+    }
+  } catch (err) {
+    if (quiesced.wasRunning && !daemonRestarted) {
+      try {
+        await startDaemonDetached(homeDir)
+      } catch {
+        // intentional: best-effort daemon restart when rebuild fails
+      }
+    }
+    throw err
   }
 }
 
@@ -299,14 +357,28 @@ export async function runIngestMapCommand(
     )
   }
 
-  // Pre-validate against live Git before opening/mutating control-plane.sqlite
+  // Pre-validate against live Git before quiescing daemon or opening/mutating control-plane.sqlite
   validateAndIngestStageBMap(identity.canonicalRoot, parsed)
 
-  const db = openControlPlaneStore({ homeDir })
+  // Coordinate single-writer WAL custody if a live daemon holds control-plane.sqlite
+  const quiesced = await quiesceLiveDaemon(homeDir)
+  let daemonRestarted = false
+
   try {
-    const result = validateAndIngestStageBMap(identity.canonicalRoot, parsed, { db })
-    const portable = isPortableEnabled(identity.canonicalRoot, args.portable)
-    refreshProjectViews(db, homeDir, result.projectId, identity.canonicalRoot, portable)
+    const db = openControlPlaneStore({ homeDir })
+    let result: ReturnType<typeof validateAndIngestStageBMap>
+    try {
+      result = validateAndIngestStageBMap(identity.canonicalRoot, parsed, { db })
+      const portable = isPortableEnabled(identity.canonicalRoot, args.portable)
+      refreshProjectViews(db, homeDir, result.projectId, identity.canonicalRoot, portable)
+    } finally {
+      checkpointAndClose(db)
+    }
+
+    if (quiesced.wasRunning) {
+      await startDaemonDetached(homeDir)
+      daemonRestarted = true
+    }
 
     const out = {
       ok: true,
@@ -315,6 +387,7 @@ export async function runIngestMapCommand(
       docs_updated: result.docsUpdated,
       decisions_recorded: result.decisionsRecorded,
       base_commit_sha: result.baseCommitSha,
+      ...(daemonRestarted ? { daemon_restarted: true } : {}),
     }
     if (args.json) {
       return { exitCode: 0, stdout: `${JSON.stringify(out)}\n`, stderr: "" }
@@ -324,7 +397,14 @@ export async function runIngestMapCommand(
       stdout: `Ingested Stage B map for ${out.project_id}: ${out.modules_updated} modules, ${out.decisions_recorded} decisions (HEAD ${out.base_commit_sha ?? "unborn"}).\n`,
       stderr: "",
     }
-  } finally {
-    checkpointAndClose(db)
+  } catch (err) {
+    if (quiesced.wasRunning && !daemonRestarted) {
+      try {
+        await startDaemonDetached(homeDir)
+      } catch {
+        // intentional: best-effort daemon restart when ingest-map fails
+      }
+    }
+    throw err
   }
 }

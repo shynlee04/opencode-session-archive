@@ -1,12 +1,16 @@
 #!/usr/bin/env bun
 import { readFileSync } from "node:fs"
 import path from "node:path"
-import { runInitCommand, runIngestMapCommand, runRebuildCommand, type CliCommandOutcome } from "./lib/commands-init.ts"
+import { runDaemonCommand, runHookCommand } from "./lib/commands-daemon.ts"
+import { runInitCommand, runIngestMapCommand, runRebuildCommand } from "./lib/commands-init.ts"
 import { runImpactCommand, runOrientCommand, runTraverseCommand } from "./lib/commands-query.ts"
 import { runRecordCommand, runVerifyCommand } from "./lib/commands-record.ts"
+import { buildMcpStdioServerConfig, runMcpStdioCommand } from "./lib/mcp-stdio.ts"
 import { parseCliArgs, renderHelpText } from "./lib/parse.ts"
-import { renderCliError } from "./lib/render.ts"
-import { runSetupSkillsCommand } from "./lib/setup.ts"
+import { renderCliError, type CliCommandOutcome } from "./lib/render.ts"
+import { runSetupCommand, runSetupSkillsCommand } from "./lib/setup.ts"
+
+export { buildMcpStdioServerConfig }
 
 export interface RunCliOptions {
   readonly hivemindHome?: string
@@ -52,23 +56,31 @@ export async function runCli(
         }
       }
       case "init":
-        return runInitCommand(args, options.hivemindHome)
+        return await runInitCommand(args, options.hivemindHome)
       case "rebuild":
-        return runRebuildCommand(args, options.hivemindHome)
+        return await runRebuildCommand(args, options.hivemindHome)
       case "ingest-map":
         return await runIngestMapCommand(args, options.stdinText, options.hivemindHome)
       case "orient":
-        return runOrientCommand(args, options.hivemindHome)
+        return await runOrientCommand(args, options.hivemindHome)
       case "traverse":
-        return runTraverseCommand(args, options.hivemindHome)
+        return await runTraverseCommand(args, options.hivemindHome)
       case "impact":
-        return runImpactCommand(args, options.hivemindHome)
+        return await runImpactCommand(args, options.hivemindHome)
       case "record":
         return await runRecordCommand(args, options.stdinText, options.hivemindHome)
       case "run":
         return await runVerifyCommand(args, options.hivemindHome)
       case "setup-skills":
         return runSetupSkillsCommand(args, options.homeDir)
+      case "mcp-stdio":
+        return await runMcpStdioCommand(args, options.stdinText, options.hivemindHome)
+      case "daemon":
+        return await runDaemonCommand(args, options.hivemindHome)
+      case "hook":
+        return await runHookCommand(args, options.stdinText, options.hivemindHome)
+      case "setup":
+        return runSetupCommand(args, options.homeDir)
     }
   } catch (error) {
     return renderCliError(error, wantsJson)
