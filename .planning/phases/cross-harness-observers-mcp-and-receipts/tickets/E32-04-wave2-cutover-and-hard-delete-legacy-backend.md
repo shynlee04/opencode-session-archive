@@ -4,7 +4,7 @@ id: E32-04
 uri: hm://coding-projects/hivemind-substrate/tickets/E32-04
 phase: cross-harness-observers-mcp-and-receipts
 title: "Wave 2 Cutover (index.ts, scripts/build.ts, package.json, .dependency-cruiser.cjs W2) & Mass Hard-Delete of 12 Legacy Backend Dirs/Files + Backend-Coupled Tests"
-status: todo
+status: engineering_verified
 type: refactor
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -58,11 +58,11 @@ github_issue: null
 
 - **Automated command:** `bun run typecheck && bun run lint:boundaries && bun run build && bun run test && ARCHIVE_REAL_DB=1 bun test test/realdb.test.ts && node scripts/local-build.mjs list`
 - **Failing direction (RED):** Fails if any deleted legacy backend file survives; if `dist/session-archive.ts` contains `src/daemon/index.ts`, `src/daemon/lib/`, `bun:sqlite`, or non-builtin/native imports; if `test/boundaries.test.ts` permits non-`{ readonly: true }` SQLite opens in `src/observers/**`; if `ARCHIVE_REAL_DB=1` creates `-shm`/`-wal` in host DBs or achieves `< 95%` Steward FK join; or if legacy `tui.tsx`/`src/tui/*`/`src/control/*`/`src/rpc.ts` fail `tsc` or `build`.
-- [ ] `REQ-E3-12`: `index.ts`, `scripts/build.ts`, `package.json`, and `.dependency-cruiser.cjs` (`ACTIVE_WAVE = 2`) cut over cleanly to `src/surfaces/opencode.ts` -> `dist/session-archive.ts` with all 12 legacy backend dirs/files and 25 retired tests deleted and zero `E3.3` UI compilation breakages.
-- [ ] `REQ-E3-05` / `REQ-E3-08`: Migrated `test/boundaries.test.ts` enforces `{ readonly: true }` across `src/observers/**`, narrowed `dist/session-archive.ts` / `surfaces/opencode.ts` isolation, and Wave 2 Tarjan SCC + empty-`catch {}` gates; `test/{acp-registry,tier2-adapters}.test.ts` pass against `src/observers/` and `src/daemon/`.
-- [ ] `REQ-E3-05`: `ARCHIVE_REAL_DB=1 bun test test/realdb.test.ts` passes read-only over live host DBs with `>= 95%` Steward FK join and `0` created `-shm`/`-wal` sidecars; `node scripts/local-build.mjs list` exits `0` and `UAT.md` is authored.
+- [x] `REQ-E3-12`: `index.ts`, `scripts/build.ts`, `package.json`, and `.dependency-cruiser.cjs` (`ACTIVE_WAVE = 2`) cut over cleanly to `src/surfaces/opencode.ts` -> `dist/session-archive.ts` with all 12 legacy backend dirs/files and 25 retired tests deleted and zero `E3.3` UI compilation breakages.
+- [x] `REQ-E3-05` / `REQ-E3-08`: Migrated `test/boundaries.test.ts` enforces `{ readonly: true }` across `src/observers/**`, narrowed `dist/session-archive.ts` / `surfaces/opencode.ts` isolation, and Wave 2 Tarjan SCC + empty-`catch {}` gates; `test/{acp-registry,tier2-adapters}.test.ts` pass against `src/observers/` and `src/daemon/`.
+- [x] `REQ-E3-05`: `ARCHIVE_REAL_DB=1 bun test test/realdb.test.ts` passes read-only over live host DBs with `>= 95%` Steward FK join and `0` created `-shm`/`-wal` sidecars; `node scripts/local-build.mjs list` exits `0` and `UAT.md` is authored.
 
 ## Runtime / UAT
 
 - **Real journey:** Installed server bundle (`dist/session-archive.ts`) and `hivemind` daemon run cleanly with `~20k+` LOC of legacy backend bloat removed and live host DB reads verified read-only.
-- **Gate status:** `todo`.
+- **Gate status:** `engineering_verified` (`bun run prepublishOnly` -> `tsc --noEmit` exit `0`, `depcruise` `ACTIVE_WAVE = 2` `0` violations across `118` modules / `513` deps, `bun scripts/build.ts` -> `dist/session-archive.ts` `38,026` bytes, `bun test test/` -> `112 pass, 1 skip, 0 fail, 1691 expect()`; `ARCHIVE_REAL_DB=1 bun test test/realdb.test.ts` -> `1 pass, 0 fail` with `97.84%` (`454/464`) Steward FK join & `0` `-shm`/`-wal` sidecars; `node scripts/local-build.mjs list` -> exit `0`; Wave 2 `/verify-work` live daemon/HTTP MCP/`hivemind run` smoke drive green & `UAT.md` recorded).
