@@ -4,7 +4,7 @@ id: E31-05
 uri: hm://coding-projects/hivemind-substrate/tickets/E31-05
 phase: repo-git-first-core-and-zero-yaml-intel
 title: "src/cli/ Wave 1 Commands (init, rebuild, ingest-map, orient, traverse, impact, record, run, setup-skills) + Bundled Skill + Wave 1 Closeout"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -59,11 +59,11 @@ github_issue: null
 
 - **Automated command:** `bun test test/cli-wave1.test.ts && bun run typecheck && bun run lint:boundaries && bun run build && bun run test && node scripts/local-build.mjs list`
 - **Failing direction (RED):** Fails if `src/cli/index.ts` lacks `#!/usr/bin/env bun` or `0755` executable mode; if `hivemind init --repo <gitRepo> --json` dirties `git status` without `--portable` or fails idempotency; if `init` on a non-Git dir exits `0` or corrupts SQLite; if `ingest-map` exits `0` on hallucinated path/SHA; if `setup-skills` fails to install `skills/hivemind-project-init/SKILL.md` idempotently into isolated temp `HOME/.agents/skills/hivemind-project-init/SKILL.md`; or if extensionless imports collide with legacy `src/cli.ts`.
-- [ ] `REQ-E3-01` / `REQ-E3-03`: `hivemind init --repo <path> [--portable] [--json]`, `rebuild`, and `ingest-map --stdin` work idempotently, reject non-Git dirs and hallucinated Stage B paths/SHAs with non-zero exit, and pass the `opencode@v2` scale gate (`< 5 s`, `< 15 MB` DB, `0` dirty files).
-- [ ] `REQ-E3-04` / `REQ-E3-07`: `hivemind orient`, `traverse`, `impact`, `record`, and `run -- <cmd>` execute cleanly through `src/{core,store,git-intel}` and respect `--portable` scrubbing and `O(dirty)` verification receipts.
-- [ ] `REQ-E3-03` / `REQ-E3-12`: `hivemind setup-skills` installs `skills/hivemind-project-init/SKILL.md` idempotently in isolated temp dirs; `src/cli/index.ts` has `#!/usr/bin/env bun` + `0755`; full Wave 1 chain (`typecheck`, `lint:boundaries`, `build`, `test`, `local-build.mjs list`) passes green and `UAT.md` is authored.
+- [x] `REQ-E3-01` / `REQ-E3-03`: `hivemind init --repo <path> [--portable] [--json]`, `rebuild`, and `ingest-map --stdin` work idempotently, reject non-Git dirs and hallucinated Stage B paths/SHAs with non-zero exit, and pass the `opencode@v2` scale gate (`< 5 s`, `< 15 MB` DB, `0` dirty files).
+- [x] `REQ-E3-04` / `REQ-E3-07`: `hivemind orient`, `traverse`, `impact`, `record`, and `run -- <cmd>` execute cleanly through `src/{core,store,git-intel}` and respect `--portable` scrubbing and `O(dirty)` verification receipts.
+- [x] `REQ-E3-03` / `REQ-E3-12`: `hivemind setup-skills` installs `skills/hivemind-project-init/SKILL.md` idempotently in isolated temp dirs; `src/cli/index.ts` has `#!/usr/bin/env bun` + `0755`; full Wave 1 chain (`typecheck`, `lint:boundaries`, `build`, `test`, `local-build.mjs list`) passes green and `UAT.md` is authored.
 
 ## Runtime / UAT
 
 - **Real journey:** Developer runs `hivemind init` on any repo (`opencode@v2` scale), inspects `~/.hivemind/projects/*/00-INDEX.md` and `hivemind orient`, and runs `hivemind run -- bun test` with clean `git status`.
-- **Gate status:** `todo`.
+- **Gate status:** `engineering_verified` (`bun test test/cli-wave1.test.ts` -> 8 pass, 0 fail, 107 expect() incl. `opencode@v2` Stage A init in `1983.32 ms`; `bun run typecheck` -> exit 0; `bun run lint:boundaries` -> 0 violations across 194 modules / 1059 deps; `bun run build` -> exit 0; `bun run test` -> 396 pass, 1 skip, 0 fail, 6466 expect() across 33 files; `node scripts/local-build.mjs list` -> exit 0; `UAT.md` authored `ENGINEERING_VERIFIED` / `UAT_PENDING`).
