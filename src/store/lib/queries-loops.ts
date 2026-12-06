@@ -1,15 +1,13 @@
 import type { Database } from "bun:sqlite"
 import {
   inspectQueryPlanText,
-  type ClassificationTagNamespace,
-  type ClassificationTagRecord,
   type OrchestrationPattern,
   type QueryPlanCheckResult,
   type WorkUnitStatus,
   type WorkflowLoopKind,
 } from "../../core/index.ts"
 import {
-  queryClassificationTags,
+  queryRecentRootTurnAnchors,
   type EcosystemEdgeRecord,
   type HandoffBundleRecord,
   type TaskDispatchRecord,
@@ -176,6 +174,7 @@ export function queryTurnAnchorsIndexed(
     readonly projectId?: string
     readonly runId?: string
     readonly pivotKind?: TurnAnchorRecord["pivot_kind"]
+    readonly includeChildRuns?: boolean
     readonly limit?: number
   },
 ): TurnAnchorRecord[] {
@@ -185,7 +184,18 @@ export function queryTurnAnchorsIndexed(
       .query("SELECT * FROM turn_anchor WHERE run_id = ? ORDER BY turn_seq ASC LIMIT ?")
       .all(options.runId, limit) as TurnAnchorRecord[]
   }
+  const rootOnly = options.includeChildRuns !== true
   if (options.projectId && options.pivotKind) {
+    if (rootOnly) {
+      return db
+        .query(
+          `SELECT ta.* FROM turn_anchor ta
+           JOIN execution_run er ON er.run_id = ta.run_id
+           WHERE ta.project_id = ? AND ta.pivot_kind = ? AND er.depth = 0
+           ORDER BY ta.started_at DESC LIMIT ?`,
+        )
+        .all(options.projectId, options.pivotKind, limit) as TurnAnchorRecord[]
+    }
     return db
       .query(
         "SELECT * FROM turn_anchor WHERE project_id = ? AND pivot_kind = ? ORDER BY started_at DESC LIMIT ?",
@@ -193,10 +203,13 @@ export function queryTurnAnchorsIndexed(
       .all(options.projectId, options.pivotKind, limit) as TurnAnchorRecord[]
   }
   if (options.projectId) {
+    if (rootOnly) {
+      return queryRecentRootTurnAnchors(db, options.projectId, limit)
+    }
     const rows = db
       .query("SELECT * FROM turn_anchor WHERE project_id = ? LIMIT ?")
       .all(options.projectId, limit) as TurnAnchorRecord[]
-    rows.sort((a, b) => b.started_at - a.started_at || a.turn_seq - b.turn_seq)
+    rows.sort((a, b) => b.started_at - a.started_at || b.turn_seq - a.turn_seq)
     return rows
   }
   return []
@@ -322,25 +335,6 @@ export function queryEcosystemEdgesByDirection(
     return kindFilter ? rows.filter((r) => kindFilter.has(r.edge_kind)) : rows
   }
   return []
-}
-
-export function queryClassificationTagsByEntity(
-  db: Database,
-  entityKind: string,
-  entityId: string,
-  activeOnly = true,
-): ClassificationTagRecord[] {
-  return queryClassificationTags(db, { entityKind, entityId, activeOnly })
-}
-
-export function queryClassificationTagsByFacet(
-  db: Database,
-  projectId: string,
-  namespace: ClassificationTagNamespace,
-  value?: string,
-  activeOnly = true,
-): ClassificationTagRecord[] {
-  return queryClassificationTags(db, { projectId, namespace, value, activeOnly })
 }
 
 const LAYER2_HOT_QUERIES: ReadonlyArray<{ readonly name: string; readonly sql: string }> = [

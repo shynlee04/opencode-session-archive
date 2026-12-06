@@ -376,39 +376,50 @@ export function lookupFtsDrawersByEntity(
 ): Map<string, FtsDrawerRow> {
   const out = new Map<string, FtsDrawerRow>()
   if (keys.length === 0) return out
-  const byKindAndId = db.prepare(
-    "SELECT entity_id, entity_kind, project_id, title, body, paths FROM hivemind_fts WHERE entity_id = ? AND entity_kind = ? LIMIT 1",
-  )
-  const byIdOnly = db.prepare(
-    "SELECT entity_id, entity_kind, project_id, title, body, paths FROM hivemind_fts WHERE entity_id = ? LIMIT 1",
-  )
-  try {
-    for (const { entityKind, entityId } of keys) {
-      const key = `${entityKind}\0${entityId}`
-      if (out.has(key)) continue
-      const exact = byKindAndId.get(entityId, entityKind) as {
+  const uniqueIds = [...new Set(keys.map((k) => k.entityId).filter((id) => id.length > 0))]
+  if (uniqueIds.length === 0) return out
+
+  const exactByKey = new Map<string, FtsDrawerRow>()
+  const fallbackById = new Map<string, FtsDrawerRow>()
+  const CHUNK_SIZE = 200
+  for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + CHUNK_SIZE)
+    const placeholders = chunk.map(() => "?").join(", ")
+    const stmt = db.prepare(
+      `SELECT entity_id, entity_kind, project_id, title, body, paths FROM hivemind_fts WHERE entity_id IN (${placeholders})`,
+    )
+    try {
+      const rows = stmt.all(...chunk) as Array<{
         entity_id: string
         entity_kind: string
         project_id: string
         title: string
         body: string
         paths: string
-      } | null
-      const row = exact ?? (byIdOnly.get(entityId) as typeof exact)
-      if (row) {
-        out.set(key, {
+      }>
+      for (const row of rows) {
+        const mapped: FtsDrawerRow = {
           entityId: row.entity_id,
           entityKind: row.entity_kind,
           projectId: row.project_id,
           title: row.title,
           body: row.body,
           paths: row.paths,
-        })
+        }
+        const exactKey = `${row.entity_kind}\0${row.entity_id}`
+        if (!exactByKey.has(exactKey)) exactByKey.set(exactKey, mapped)
+        if (!fallbackById.has(row.entity_id)) fallbackById.set(row.entity_id, mapped)
       }
+    } finally {
+      stmt.finalize()
     }
-  } finally {
-    byKindAndId.finalize()
-    byIdOnly.finalize()
+  }
+
+  for (const { entityKind, entityId } of keys) {
+    const key = `${entityKind}\0${entityId}`
+    if (out.has(key)) continue
+    const row = exactByKey.get(key) ?? fallbackById.get(entityId)
+    if (row) out.set(key, row)
   }
   return out
 }

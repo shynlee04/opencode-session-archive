@@ -6,7 +6,6 @@ import type {
   CompactionEpochRecord,
   ExecutionRunRecord,
   ForeignRunLinkRecord,
-  GitFileEventRecord,
   LivingArtifactFamily,
   LivingArtifactRecord,
   ModuleNodeRecord,
@@ -293,18 +292,4 @@ export function queryCochangeNeighborsForPaths(
     stmtB.finalize()
   }
   return out
-}
-
-export function queryPathCommitHistory(
-  db: Database,
-  projectId: string,
-  relPath: string,
-  limit = 20,
-): GitFileEventRecord[] {
-  const safeLimit = Math.max(1, Math.min(200, Math.trunc(limit)))
-  return db
-    .query(
-      "SELECT * FROM git_file_event WHERE project_id = ? AND rel_path = ? ORDER BY committed_at DESC LIMIT ?",
-    )
-    .all(projectId, relPath, safeLimit) as GitFileEventRecord[]
 }

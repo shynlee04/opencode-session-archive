@@ -20,6 +20,10 @@ const CONTROL_PLANE_HOT_QUERIES: ReadonlyArray<{ readonly name: string; readonly
     sql: "SELECT * FROM worktree WHERE project_id = 'p' AND valid_to IS NULL ORDER BY material_dirty_count DESC",
   },
   {
+    name: "commit_batch_time",
+    sql: "SELECT * FROM commit_batch WHERE project_id = 'p' ORDER BY committed_at DESC LIMIT 20",
+  },
+  {
     name: "commit_batch_order",
     sql: "SELECT * FROM commit_batch WHERE project_id = 'p' ORDER BY seq_order DESC LIMIT 20",
   },
@@ -132,15 +136,15 @@ const CONTROL_PLANE_HOT_QUERIES: ReadonlyArray<{ readonly name: string; readonly
 const VECTOR_HOT_QUERIES: ReadonlyArray<{ readonly name: string; readonly sql: string }> = [
   {
     name: "memory_chunk_room",
-    sql: "SELECT chunk_id, vec, scale FROM memory_chunk WHERE wing_project_id = 'p' AND valid_to IS NULL AND room_id = 'r' AND hall = 'code_contracts'",
+    sql: "SELECT chunk_id, vec, scale FROM memory_chunk WHERE wing_project_id = 'p' AND valid_to IS NULL AND room_id = 'r' AND hall = 'code_contracts' AND +embed_model = 'onnx:all-MiniLM-L6-v2-int8'",
   },
   {
     name: "memory_chunk_wing",
-    sql: "SELECT chunk_id, vec, scale FROM memory_chunk WHERE wing_project_id = 'p' AND valid_to IS NULL AND hall = 'living_artifacts'",
+    sql: "SELECT chunk_id, vec, scale FROM memory_chunk WHERE wing_project_id = 'p' AND valid_to IS NULL AND hall = 'living_artifacts' AND +embed_model = 'onnx:all-MiniLM-L6-v2-int8'",
   },
   {
     name: "memory_chunk_hall",
-    sql: "SELECT chunk_id, vec, scale FROM memory_chunk WHERE valid_to IS NULL AND hall = 'decisions_patterns' AND wing_project_id = 'p'",
+    sql: "SELECT chunk_id, vec, scale FROM memory_chunk WHERE valid_to IS NULL AND hall = 'decisions_patterns' AND wing_project_id = 'p' AND +embed_model = 'onnx:all-MiniLM-L6-v2-int8'",
   },
   {
     name: "memory_chunk_embed",

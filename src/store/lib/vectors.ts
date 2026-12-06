@@ -8,6 +8,7 @@ import {
   StoreLockError,
   inspectQueryPlanText,
   mintMemoryChunkId,
+  scrubPortableText,
   type CanonicalE4VectorObject,
   type ConflictVerdict,
   type DocFactVerdict,
@@ -16,7 +17,8 @@ import {
   type QueryPlanCheckResult,
 } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
-import { lookupFtsDrawersByEntity, type FtsDrawerRow } from "./fts.ts"
+import { lookupFtsDrawersByEntity, truncateUtf8ToBytes, type FtsDrawerRow } from "./fts.ts"
+import { readSafeContainedTextFile } from "./safe-read.ts"
 import { ensurePrivateParentDir, isSqliteLockError, resolveHivemindHome, runImmediate } from "./wal.ts"
 
 export const CANONICAL_VECTOR_OBJECTS = CANONICAL_E4_VECTOR_OBJECTS
@@ -175,10 +177,16 @@ export interface MarkMemoryChunksEmbeddedResult {
   readonly skippedStale: number
 }
 
+export interface RequeueMismatchedEmbedModelResult {
+  readonly requeued: number
+  readonly targetModel: string
+}
+
 export interface VectorSearchScope {
   readonly wingProjectId?: string
   readonly roomId?: string
   readonly hall?: PalaceHall
+  readonly embedModel?: string
   readonly includeHistory?: boolean
   readonly limit: number
 }
@@ -192,6 +200,7 @@ export interface VectorScoreHit {
   readonly entityId: string
   readonly chunkSeq: number
   readonly score: number
+  readonly embedModel?: string | null
   readonly stalenessVerdict: MultiFactorStalenessVerdict
   readonly conflictState: ConflictVerdict
   readonly validTo: number | null
@@ -493,8 +502,8 @@ const FALLBACK_DRAWER_QUERIES: Readonly<Record<string, {
     map: (r, entityKind, entityId) => ({ entityId, entityKind, projectId: String(r.project_id ?? ""), title: String(r.title ?? entityId), body: String(r.body ?? ""), paths: "" }),
   },
   turn_anchor: {
-    sql: "SELECT project_id, 'Turn ' || turn_seq || ' (' || pivot_kind || ')' AS title, intent_summary || ' ' || rejected_claims_json || ' ' || assistant_outcome_summary AS body, '' AS paths FROM turn_anchor WHERE turn_id = ?",
-    map: (r, entityKind, entityId) => ({ entityId, entityKind, projectId: String(r.project_id ?? ""), title: String(r.title ?? entityId), body: String(r.body ?? "").trim(), paths: "" }),
+    sql: "SELECT project_id, 'Turn ' || turn_seq || ' (' || pivot_kind || ')' AS title, intent_class || ' ' || intent_summary || ' ' || rejected_claims_json || ' ' || assistant_outcome_summary AS body, attachment_refs_json AS paths FROM turn_anchor WHERE turn_id = ?",
+    map: (r, entityKind, entityId) => ({ entityId, entityKind, projectId: String(r.project_id ?? ""), title: String(r.title ?? entityId), body: String(r.body ?? "").trim(), paths: String(r.paths ?? "") }),
   },
   task_dispatch: {
     sql: "SELECT project_id, role || ': ' || task_title AS title, task_prompt_anchor AS body, scope_paths_json AS paths FROM task_dispatch WHERE dispatch_id = ?",
@@ -517,10 +526,26 @@ const FALLBACK_DRAWER_QUERIES: Readonly<Record<string, {
 function resolveDrawerFallback(cpDb: Database, entityKind: string, entityId: string): FtsDrawerRow | null {
   const normalizedKind =
     entityKind === "repo_doc" ? "living_artifact" : entityKind === "work_unit" ? "workstream" : entityKind === "decision" ? "retrospective_note" : entityKind
-  const spec = FALLBACK_DRAWER_QUERIES[normalizedKind]
+  const spec = Object.hasOwn(FALLBACK_DRAWER_QUERIES, normalizedKind) ? FALLBACK_DRAWER_QUERIES[normalizedKind] : undefined
   if (!spec) return null
   const row = cpDb.query(spec.sql).get(entityId) as Record<string, unknown> | null
   return row ? spec.map(row, entityKind, entityId) : null
+}
+
+const MAX_ARTIFACT_EXCERPT_READ_BYTES = 4096
+const MAX_ARTIFACT_EXCERPT_BYTES = 2048
+
+function readSafeLivingArtifactExcerpt(canonicalRoot: string, relPath: string): string {
+  const cleanRoot = canonicalRoot.trim()
+  if (!cleanRoot) return ""
+  const rootAbs = path.resolve(cleanRoot)
+  const targetAbs = path.resolve(rootAbs, relPath)
+  const raw = readSafeContainedTextFile([targetAbs], [rootAbs], MAX_ARTIFACT_EXCERPT_READ_BYTES)
+  if (!raw) return ""
+  const scrubbed = scrubPortableText(raw, { allowSecretOnly: true })
+  const text = scrubbed.replace(/\s+/g, " ").trim()
+  if (!text) return ""
+  return truncateUtf8ToBytes(text, MAX_ARTIFACT_EXCERPT_BYTES)
 }
 
 export function fetchPendingMemoryChunks(
@@ -547,12 +572,36 @@ export function fetchPendingMemoryChunks(
   const ftsMap = options.cpDb
     ? lookupFtsDrawersByEntity(options.cpDb, filtered.map((r) => ({ entityKind: r.entity_kind, entityId: r.entity_id })))
     : null
+  const projectRootCache = new Map<string, string | null>()
+  const getProjectRoot = (projectId: string): string | null => {
+    if (!options.cpDb) return null
+    if (projectRootCache.has(projectId)) return projectRootCache.get(projectId)!
+    const row = options.cpDb
+      .query("SELECT canonical_root FROM project WHERE project_id = ?")
+      .get(projectId) as { canonical_root?: string } | null
+    const root = row?.canonical_root?.trim() || null
+    projectRootCache.set(projectId, root)
+    return root
+  }
 
   return filtered.map((row) => {
     let drawerText = row.text_body
     if (!drawerText && options.cpDb) {
       const fts = ftsMap?.get(`${row.entity_kind}\0${row.entity_id}`) ?? resolveDrawerFallback(options.cpDb, row.entity_kind, row.entity_id)
-      if (fts) drawerText = [fts.title, fts.body, fts.paths].filter(Boolean).join("\n")
+      let bodyText = fts?.body ?? ""
+      if (
+        (row.entity_kind === "living_artifact" || row.entity_kind === "repo_doc") &&
+        !bodyText.includes("\n") &&
+        bodyText.length < 200
+      ) {
+        const relPath = fts?.paths?.trim() || ""
+        const root = relPath ? getProjectRoot(fts?.projectId || row.wing_project_id) : null
+        if (root && relPath) {
+          const excerpt = readSafeLivingArtifactExcerpt(root, relPath)
+          if (excerpt) bodyText = bodyText ? `${bodyText}\n${excerpt}` : excerpt
+        }
+      }
+      if (fts) drawerText = [fts.title, bodyText, fts.paths].filter(Boolean).join("\n")
     }
     return {
       chunkId: row.chunk_id, wingProjectId: row.wing_project_id, roomId: row.room_id, hall: row.hall,
@@ -560,6 +609,27 @@ export function fetchPendingMemoryChunks(
       contentFingerprint: row.content_fingerprint, drawerText, updatedAt: row.updated_at,
     }
   })
+}
+
+export function requeueMismatchedEmbedModel(
+  vecDb: Database,
+  activeEmbedModel: string,
+  nowMs = Date.now(),
+): RequeueMismatchedEmbedModelResult {
+  const targetModel = activeEmbedModel.trim()
+  if (!targetModel) return { requeued: 0, targetModel: "" }
+  let requeued = 0
+  runImmediate(vecDb, () => {
+    const res = vecDb
+      .query(
+        `UPDATE memory_chunk
+         SET embed_status = 'pending', updated_at = ?
+         WHERE embed_status != 'pending' AND (embed_model IS NULL OR embed_model != ?)`,
+      )
+      .run(nowMs, targetModel)
+    requeued = Number(res.changes ?? 0)
+  })
+  return { requeued, targetModel }
 }
 
 export function markMemoryChunksEmbedded(
@@ -607,6 +677,10 @@ function buildPalaceVectorWhereClause(scope: VectorSearchScope): {
 } {
   const where: string[] = ["+embed_status = 'ready'", "+vec IS NOT NULL", "+scale > 0"]
   const params: Array<string | number> = []
+  if (scope.embedModel !== undefined) {
+    where.push("+embed_model = ?")
+    params.push(scope.embedModel)
+  }
   if (scope.wingProjectId) {
     where.push("wing_project_id = ?")
     params.push(scope.wingProjectId)
@@ -737,19 +811,19 @@ export function searchVectorPalaceExact(
   const placeholders = winnerRowIds.map(() => "?").join(", ")
   const metaRows = vecDb
     .query(
-      `SELECT rowid, chunk_id, wing_project_id, room_id, hall, entity_kind, entity_id, chunk_seq, staleness_verdict, conflict_state, valid_to
+      `SELECT rowid, chunk_id, wing_project_id, room_id, hall, entity_kind, entity_id, chunk_seq, embed_model, staleness_verdict, conflict_state, valid_to
        FROM memory_chunk WHERE rowid IN (${placeholders})`,
     )
     .all(...winnerRowIds) as Array<{
     rowid: number; chunk_id: string; wing_project_id: string; room_id: string; hall: PalaceHall
-    entity_kind: string; entity_id: string; chunk_seq: number
+    entity_kind: string; entity_id: string; chunk_seq: number; embed_model: string | null
     staleness_verdict: MultiFactorStalenessVerdict; conflict_state: ConflictVerdict; valid_to: number | null
   }>
 
   const hits: VectorScoreHit[] = metaRows.map((row) => ({
     chunkId: row.chunk_id, wingProjectId: row.wing_project_id, roomId: row.room_id, hall: row.hall,
     entityKind: row.entity_kind, entityId: row.entity_id, chunkSeq: row.chunk_seq,
-    score: scoreByRowId.get(row.rowid) ?? 0, stalenessVerdict: row.staleness_verdict,
+    score: scoreByRowId.get(row.rowid) ?? 0, embedModel: row.embed_model, stalenessVerdict: row.staleness_verdict,
     conflictState: row.conflict_state, validTo: row.valid_to,
   }))
 
@@ -798,23 +872,31 @@ export function searchVectorPalaceWithDrawers(
 
 export function explainVectorPalaceQueries(vecDb: Database): readonly QueryPlanCheckResult[] {
   const checks: Array<{ readonly name: string; readonly scope: VectorSearchScope }> = [
-    { name: "palace_room_active", scope: { wingProjectId: "prj_demo_00000001", roomId: "room_1", hall: "code_contracts", limit: 20 } },
-    { name: "palace_wing_active", scope: { wingProjectId: "prj_demo_00000001", limit: 20 } },
-    { name: "palace_wing_hall_active", scope: { wingProjectId: "prj_demo_00000001", hall: "decisions_patterns", limit: 20 } },
-    { name: "palace_cross_wing_hall_active", scope: { hall: "living_artifacts", limit: 20 } },
-    { name: "palace_cross_wing_all_active", scope: { limit: 20 } },
+    { name: "palace_room_active", scope: { wingProjectId: "prj_demo_00000001", roomId: "room_1", hall: "code_contracts", embedModel: "onnx:all-MiniLM-L6-v2-int8", limit: 20 } },
+    { name: "palace_wing_active", scope: { wingProjectId: "prj_demo_00000001", embedModel: "onnx:all-MiniLM-L6-v2-int8", limit: 20 } },
+    { name: "palace_wing_hall_active", scope: { wingProjectId: "prj_demo_00000001", hall: "decisions_patterns", embedModel: "onnx:all-MiniLM-L6-v2-int8", limit: 20 } },
+    { name: "palace_cross_wing_hall_active", scope: { hall: "living_artifacts", embedModel: "onnx:all-MiniLM-L6-v2-int8", limit: 20 } },
+    { name: "palace_cross_wing_all_active", scope: { embedModel: "onnx:all-MiniLM-L6-v2-int8", limit: 20 } },
   ]
   const results: QueryPlanCheckResult[] = []
   for (const check of checks) {
     const { whereSql, params } = buildPalaceVectorWhereClause(check.scope)
-    const rows = vecDb
-      .query(`EXPLAIN QUERY PLAN SELECT chunk_id FROM memory_chunk WHERE ${whereSql}`)
-      .all(...params) as Array<{ detail?: string }>
-    results.push(inspectQueryPlanText(check.name, rows.map((r) => r.detail ?? "")))
+    const stmt = vecDb.prepare(`EXPLAIN QUERY PLAN SELECT chunk_id FROM memory_chunk WHERE ${whereSql}`)
+    try {
+      const rows = stmt.all(...params) as Array<{ detail?: string }>
+      results.push(inspectQueryPlanText(check.name, rows.map((r) => r.detail ?? "")))
+    } finally {
+      stmt.finalize()
+    }
   }
-  const embedRows = vecDb
-    .query("EXPLAIN QUERY PLAN SELECT chunk_id FROM memory_chunk WHERE embed_status = 'pending' ORDER BY updated_at ASC LIMIT 32")
-    .all() as Array<{ detail?: string }>
-  results.push(inspectQueryPlanText("palace_pending_queue", embedRows.map((r) => r.detail ?? "")))
+  const embedStmt = vecDb.prepare(
+    "EXPLAIN QUERY PLAN SELECT chunk_id FROM memory_chunk WHERE embed_status = 'pending' ORDER BY updated_at ASC LIMIT 32",
+  )
+  try {
+    const embedRows = embedStmt.all() as Array<{ detail?: string }>
+    results.push(inspectQueryPlanText("palace_pending_queue", embedRows.map((r) => r.detail ?? "")))
+  } finally {
+    embedStmt.finalize()
+  }
   return results
 }

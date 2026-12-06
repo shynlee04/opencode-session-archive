@@ -179,6 +179,274 @@ export interface HydratedGraphEdge {
   readonly evidence_ref: string | null
 }
 
+export interface GraphNodeLookupTarget {
+  readonly entityId: string
+  readonly entityKind?: string | null
+}
+
+type GraphNodeTableKey =
+  | "workstream"
+  | "workflow_loop"
+  | "living_artifact"
+  | "execution_run"
+  | "turn_anchor"
+  | "task_dispatch"
+  | "handoff_bundle"
+  | "compaction_epoch"
+  | "commit_batch"
+  | "verification_receipt"
+  | "learned_pattern"
+  | "retrospective_note"
+  | "module_node"
+  | "worktree"
+  | "project"
+
+interface GraphNodeTableSpec {
+  readonly table: GraphNodeTableKey
+  readonly pkCol: string
+  readonly mapRow: (row: Record<string, unknown>) => HydratedGraphNode
+}
+
+const GRAPH_NODE_TABLE_SPECS: readonly GraphNodeTableSpec[] = [
+  {
+    table: "workstream", pkCol: "workstream_id",
+    mapRow: (raw) => {
+      const ws = raw as unknown as WorkstreamRecord
+      return { id: ws.workstream_id, kind: "workstream", projectId: ws.project_id, title: ws.title, summary: `${ws.kind} (${ws.status}, ${ws.current_stage})${ws.external_ref ? ` [${ws.external_ref}]` : ""}`, paths: parseArray(ws.target_modules_json), status: ws.status }
+    },
+  },
+  {
+    table: "workflow_loop", pkCol: "workflow_loop_id",
+    mapRow: (raw) => {
+      const l = raw as unknown as WorkflowLoopRecord
+      return { id: l.workflow_loop_id, kind: "workflow_loop", projectId: l.project_id, title: `${l.loop_kind} (${l.orchestration_pattern})`, summary: `${l.stage} exit=${l.exit_gate_status}`, paths: [], status: l.exit_gate_status }
+    },
+  },
+  {
+    table: "living_artifact", pkCol: "artifact_id",
+    mapRow: (raw) => {
+      const a = raw as unknown as LivingArtifactRecord
+      return { id: a.artifact_id, kind: "living_artifact", projectId: a.project_id, title: a.title, summary: `${a.artifact_family}/${a.artifact_subtype || "doc"} (${a.fact_verdict})`, paths: [a.rel_path], status: a.fact_verdict }
+    },
+  },
+  {
+    table: "execution_run", pkCol: "run_id",
+    mapRow: (raw) => {
+      const r = hydrateRunCompat(raw)
+      return { id: r.run_id, kind: "execution_run", projectId: r.project_id, title: r.title || `${r.harness} ${r.mode}`, summary: `${r.harness} (${r.status}) steps=${r.step_count}`, paths: [], status: r.status }
+    },
+  },
+  {
+    table: "turn_anchor", pkCol: "turn_id",
+    mapRow: (raw) => {
+      const t = raw as unknown as TurnAnchorRecord
+      return { id: t.turn_id, kind: "turn_anchor", projectId: t.project_id, title: `Turn #${t.turn_seq} (${t.pivot_kind})`, summary: t.intent_summary, paths: [] }
+    },
+  },
+  {
+    table: "task_dispatch", pkCol: "dispatch_id",
+    mapRow: (raw) => {
+      const td = raw as unknown as TaskDispatchRecord
+      return { id: td.dispatch_id, kind: "task_dispatch", projectId: td.project_id, title: td.task_title || `${td.role} dispatch`, summary: td.task_prompt_anchor, paths: parseArray(td.scope_paths_json), status: td.verified_outcome }
+    },
+  },
+  {
+    table: "handoff_bundle", pkCol: "handoff_id",
+    mapRow: (raw) => {
+      const hb = raw as unknown as HandoffBundleRecord
+      return { id: hb.handoff_id, kind: "handoff_bundle", projectId: hb.project_id, title: `Handoff ${hb.stage_from} -> ${hb.stage_to}`, summary: hb.trigger_signal, paths: [hb.manifest_path], status: hb.delivery_status }
+    },
+  },
+  {
+    table: "compaction_epoch", pkCol: "epoch_id",
+    mapRow: (raw) => {
+      const ep = hydrateEpochCompat(raw)
+      return { id: ep.epoch_id, kind: "compaction_epoch", projectId: ep.project_id, title: `Epoch #${ep.seq} (${ep.kind})`, summary: ep.summary_md, paths: parseArray(ep.touched_paths_json) }
+    },
+  },
+  {
+    table: "commit_batch", pkCol: "batch_id",
+    mapRow: (raw) => {
+      const cb = hydrateCommitBatchCompat(raw)
+      return { id: cb.batch_id, kind: "commit_batch", projectId: cb.project_id, title: `${cb.commit_sha.slice(0, 8)} ${cb.summary}`, summary: `${cb.sector} (${cb.file_count} files)`, paths: parseArray(cb.paths_json) }
+    },
+  },
+  {
+    table: "verification_receipt", pkCol: "receipt_id",
+    mapRow: (raw) => {
+      const rcpt = hydrateReceiptCompat(raw)
+      return { id: rcpt.receipt_id, kind: "verification_receipt", projectId: rcpt.project_id, title: `${rcpt.command} (${rcpt.outcome})`, summary: rcpt.output_excerpt || `exit=${rcpt.exit_code}`, paths: parseKeys(rcpt.covered_paths_sha256_json), status: rcpt.is_stale === 1 ? "stale" : rcpt.outcome }
+    },
+  },
+  {
+    table: "learned_pattern", pkCol: "pattern_id",
+    mapRow: (raw) => {
+      const p = raw as unknown as LearnedPatternRecord
+      return { id: p.pattern_id, kind: "learned_pattern", projectId: p.project_id, title: `${p.category}: ${p.symptom}`, summary: p.fix_rule, paths: [p.trigger_glob] }
+    },
+  },
+  {
+    table: "retrospective_note", pkCol: "retro_id",
+    mapRow: (raw) => {
+      const n = raw as unknown as RetrospectiveNoteRecord
+      return { id: n.retro_id, kind: n.kind === "decision" ? "decision" : "retrospective_note", projectId: n.project_id, title: `${n.kind} (${n.category})`, summary: n.summary, paths: [n.target_ref], status: n.status }
+    },
+  },
+  {
+    table: "module_node", pkCol: "module_id",
+    mapRow: (raw) => {
+      const m = raw as unknown as ModuleNodeRecord
+      return { id: m.module_id, kind: "module_node", projectId: m.project_id, title: m.name, summary: `${m.kind} (${m.language_primary})`, paths: [m.root_path] }
+    },
+  },
+  {
+    table: "worktree", pkCol: "worktree_id",
+    mapRow: (raw) => {
+      const wt = raw as unknown as WorktreeRecord
+      return { id: wt.worktree_id, kind: "worktree", projectId: wt.project_id, title: wt.branch ?? wt.path, summary: `ahead=${wt.ahead_count} behind=${wt.behind_count}`, paths: [wt.path] }
+    },
+  },
+  {
+    table: "project", pkCol: "project_id",
+    mapRow: (raw) => {
+      const prj = raw as unknown as ProjectRecord
+      return { id: prj.project_id, kind: "project", projectId: prj.project_id, title: prj.name, summary: prj.canonical_root, paths: [prj.canonical_root] }
+    },
+  },
+]
+
+const TABLE_SPEC_BY_KEY = new Map<GraphNodeTableKey, GraphNodeTableSpec>(
+  GRAPH_NODE_TABLE_SPECS.map((s) => [s.table, s]),
+)
+
+const KIND_TO_TABLE = new Map<string, GraphNodeTableKey>([
+  ["workstream", "workstream"],
+  ["work_unit", "workstream"],
+  ["workflow_loop", "workflow_loop"],
+  ["living_artifact", "living_artifact"],
+  ["repo_doc", "living_artifact"],
+  ["execution_run", "execution_run"],
+  ["turn_anchor", "turn_anchor"],
+  ["task_dispatch", "task_dispatch"],
+  ["handoff_bundle", "handoff_bundle"],
+  ["compaction_epoch", "compaction_epoch"],
+  ["commit_batch", "commit_batch"],
+  ["verification_receipt", "verification_receipt"],
+  ["learned_pattern", "learned_pattern"],
+  ["retrospective_note", "retrospective_note"],
+  ["decision", "retrospective_note"],
+  ["retrospective", "retrospective_note"],
+  ["module_node", "module_node"],
+  ["worktree", "worktree"],
+  ["project", "project"],
+])
+
+function inferGraphNodeTable(entityId: string, entityKind?: string | null): GraphNodeTableKey | null {
+  if (entityKind) {
+    const mapped = KIND_TO_TABLE.get(entityKind.trim().toLowerCase())
+    if (mapped) return mapped
+  }
+  const lower = entityId.trim().toLowerCase()
+  if (lower.startsWith("ws_") || lower.startsWith("wu_")) return "workstream"
+  if (lower.startsWith("loop_")) return "workflow_loop"
+  if (lower.startsWith("art_") || lower.startsWith("doc_")) return "living_artifact"
+  if (lower.startsWith("run_")) return "execution_run"
+  if (lower.startsWith("turn_")) return "turn_anchor"
+  if (lower.startsWith("td_") || lower.startsWith("disp_")) return "task_dispatch"
+  if (lower.startsWith("ho_") || lower.startsWith("hnd_")) return "handoff_bundle"
+  if (lower.startsWith("ep_")) return "compaction_epoch"
+  if (lower.startsWith("cb_")) return "commit_batch"
+  if (lower.startsWith("rcpt_")) return "verification_receipt"
+  if (lower.startsWith("pat_")) return "learned_pattern"
+  if (lower.startsWith("dec_") || lower.startsWith("retro_")) return "retrospective_note"
+  if (lower.startsWith("mod_")) return "module_node"
+  if (lower.startsWith("wt_")) return "worktree"
+  if (lower.startsWith("prj_")) return "project"
+  return null
+}
+
+function fetchGraphNodesForTable(
+  db: Database,
+  spec: GraphNodeTableSpec,
+  ids: readonly string[],
+  out: Map<string, HydratedGraphNode>,
+): void {
+  const BATCH_SIZE = 200
+  for (let i = 0; i < ids.length; i += BATCH_SIZE) {
+    const chunk = ids.slice(i, i + BATCH_SIZE)
+    const placeholders = chunk.map(() => "?").join(", ")
+    const stmt = db.prepare(`SELECT * FROM ${spec.table} WHERE ${spec.pkCol} IN (${placeholders})`)
+    try {
+      const rows = stmt.all(...chunk) as Record<string, unknown>[]
+      for (const row of rows) {
+        const node = spec.mapRow(row)
+        out.set(node.id, node)
+      }
+    } finally {
+      stmt.finalize()
+    }
+  }
+}
+
+export function lookupGraphNodesLiteFromDb(
+  db: Database | null,
+  targets: ReadonlyArray<string | GraphNodeLookupTarget>,
+): Map<string, HydratedGraphNode> {
+  const out = new Map<string, HydratedGraphNode>()
+  if (!db || targets.length === 0) return out
+
+  const normalized = new Map<string, GraphNodeTableKey | null>()
+  for (const raw of targets) {
+    const id = typeof raw === "string" ? raw.trim() : raw.entityId.trim()
+    if (!id) continue
+    const kind = typeof raw === "string" ? null : raw.entityKind
+    const inferred = inferGraphNodeTable(id, kind)
+    if (!normalized.has(id) || (normalized.get(id) === null && inferred !== null)) {
+      normalized.set(id, inferred)
+    }
+  }
+  if (normalized.size === 0) return out
+
+  const buckets = new Map<GraphNodeTableKey, string[]>()
+  const triedById = new Map<string, Set<GraphNodeTableKey>>()
+  const unresolved = new Set<string>(normalized.keys())
+
+  for (const [id, table] of normalized) {
+    if (!table) continue
+    const arr = buckets.get(table) ?? []
+    arr.push(id)
+    buckets.set(table, arr)
+    triedById.set(id, new Set([table]))
+  }
+
+  for (const [table, ids] of buckets) {
+    const spec = TABLE_SPEC_BY_KEY.get(table)
+    if (!spec || ids.length === 0) continue
+    fetchGraphNodesForTable(db, spec, ids, out)
+    for (const id of ids) {
+      if (out.has(id)) unresolved.delete(id)
+    }
+  }
+
+  if (unresolved.size > 0) {
+    for (const spec of GRAPH_NODE_TABLE_SPECS) {
+      if (unresolved.size === 0) break
+      const toTry: string[] = []
+      for (const id of unresolved) {
+        const tried = triedById.get(id)
+        if (!tried || !tried.has(spec.table)) toTry.push(id)
+      }
+      if (toTry.length === 0) continue
+      fetchGraphNodesForTable(db, spec, toTry, out)
+      for (const id of toTry) {
+        if (out.has(id)) unresolved.delete(id)
+      }
+    }
+  }
+
+  return out
+}
+
 function parseArray(raw: string): string[] {
   try {
     const parsed = JSON.parse(raw)
@@ -350,9 +618,48 @@ export function queryWorkflowLoops(
     .all(options.projectId, limit) as WorkflowLoopRecord[]
 }
 
+export function queryRecentRootTurnAnchors(
+  db: Database,
+  projectId: string,
+  limit: number,
+): TurnAnchorRecord[] {
+  const runLimit = Math.min(200, Math.max(limit, 32))
+  const recentRuns = db
+    .query("SELECT run_id, last_event_at FROM execution_run WHERE project_id = ? AND depth = 0 ORDER BY last_event_at DESC LIMIT ?")
+    .all(projectId, runLimit) as Array<{ run_id: string; last_event_at: number }>
+  if (recentRuns.length === 0) return []
+  const stmt = db.prepare("SELECT * FROM turn_anchor WHERE run_id = ? ORDER BY turn_seq DESC LIMIT ?")
+  let rows: TurnAnchorRecord[] = []
+  let minTopStartedAt = -1
+  try {
+    for (const run of recentRuns) {
+      if (minTopStartedAt >= 0 && run.last_event_at > 0 && run.last_event_at < minTopStartedAt) {
+        break
+      }
+      const batch = stmt.all(run.run_id, limit) as TurnAnchorRecord[]
+      if (batch.length === 0) continue
+      rows.push(...batch)
+      if (rows.length >= limit * 2) {
+        rows.sort((a, b) => b.started_at - a.started_at || b.turn_seq - a.turn_seq)
+        rows = rows.slice(0, limit)
+        minTopStartedAt = rows[limit - 1]!.started_at
+      }
+    }
+  } finally {
+    stmt.finalize()
+  }
+  rows.sort((a, b) => b.started_at - a.started_at || b.turn_seq - a.turn_seq)
+  return rows.slice(0, limit)
+}
+
 export function queryTurnAnchors(
   db: Database,
-  options: { readonly projectId?: string; readonly runId?: string; readonly limit?: number },
+  options: {
+    readonly projectId?: string
+    readonly runId?: string
+    readonly includeChildRuns?: boolean
+    readonly limit?: number
+  },
 ): TurnAnchorRecord[] {
   const limit = Math.max(1, Math.min(200, Math.trunc(options.limit ?? 50)))
   if (options.runId) {
@@ -361,9 +668,12 @@ export function queryTurnAnchors(
       .all(options.runId, limit) as TurnAnchorRecord[]
   }
   if (options.projectId) {
-    return db
-      .query("SELECT * FROM turn_anchor WHERE project_id = ? ORDER BY started_at DESC LIMIT ?")
-      .all(options.projectId, limit) as TurnAnchorRecord[]
+    if (options.includeChildRuns === true) {
+      return db
+        .query("SELECT * FROM turn_anchor WHERE project_id = ? ORDER BY started_at DESC LIMIT ?")
+        .all(options.projectId, limit) as TurnAnchorRecord[]
+    }
+    return queryRecentRootTurnAnchors(db, options.projectId, limit)
   }
   return []
 }
@@ -471,183 +781,7 @@ export function queryEcosystemEdges(
 }
 
 export function hydrateEcosystemGraphNode(db: Database, id: string): HydratedGraphNode | null {
-  const ws = db.query("SELECT * FROM workstream WHERE workstream_id = ?").get(id) as WorkstreamRecord | null
-  if (ws) {
-    return {
-      id: ws.workstream_id,
-      kind: "workstream",
-      projectId: ws.project_id,
-      title: ws.title,
-      summary: `${ws.kind} (${ws.status}, ${ws.current_stage})${ws.external_ref ? ` [${ws.external_ref}]` : ""}`,
-      paths: parseArray(ws.target_modules_json),
-      status: ws.status,
-    }
-  }
-  const loop = db.query("SELECT * FROM workflow_loop WHERE workflow_loop_id = ?").get(id) as WorkflowLoopRecord | null
-  if (loop) {
-    return {
-      id: loop.workflow_loop_id,
-      kind: "workflow_loop",
-      projectId: loop.project_id,
-      title: `${loop.loop_kind} (${loop.orchestration_pattern})`,
-      summary: `${loop.stage} exit=${loop.exit_gate_status}`,
-      paths: [],
-      status: loop.exit_gate_status,
-    }
-  }
-  const art = db.query("SELECT * FROM living_artifact WHERE artifact_id = ?").get(id) as LivingArtifactRecord | null
-  if (art) {
-    return {
-      id: art.artifact_id,
-      kind: "living_artifact",
-      projectId: art.project_id,
-      title: art.title,
-      summary: `${art.artifact_family}/${art.artifact_subtype || "doc"} (${art.fact_verdict})`,
-      paths: [art.rel_path],
-      status: art.fact_verdict,
-    }
-  }
-  const rawRun = db.query("SELECT * FROM execution_run WHERE run_id = ?").get(id) as Record<string, unknown> | null
-  if (rawRun) {
-    const run = hydrateRunCompat(rawRun)
-    return {
-      id: run.run_id,
-      kind: "execution_run",
-      projectId: run.project_id,
-      title: run.title || `${run.harness} ${run.mode}`,
-      summary: `${run.harness} (${run.status}) steps=${run.step_count}`,
-      paths: [],
-      status: run.status,
-    }
-  }
-  const turn = db.query("SELECT * FROM turn_anchor WHERE turn_id = ?").get(id) as TurnAnchorRecord | null
-  if (turn) {
-    return {
-      id: turn.turn_id,
-      kind: "turn_anchor",
-      projectId: turn.project_id,
-      title: `Turn #${turn.turn_seq} (${turn.pivot_kind})`,
-      summary: turn.intent_summary,
-      paths: [],
-    }
-  }
-  const td = db.query("SELECT * FROM task_dispatch WHERE dispatch_id = ?").get(id) as TaskDispatchRecord | null
-  if (td) {
-    return {
-      id: td.dispatch_id,
-      kind: "task_dispatch",
-      projectId: td.project_id,
-      title: td.task_title || `${td.role} dispatch`,
-      summary: td.task_prompt_anchor,
-      paths: parseArray(td.scope_paths_json),
-      status: td.verified_outcome,
-    }
-  }
-  const hb = db.query("SELECT * FROM handoff_bundle WHERE handoff_id = ?").get(id) as HandoffBundleRecord | null
-  if (hb) {
-    return {
-      id: hb.handoff_id,
-      kind: "handoff_bundle",
-      projectId: hb.project_id,
-      title: `Handoff ${hb.stage_from} -> ${hb.stage_to}`,
-      summary: hb.trigger_signal,
-      paths: [hb.manifest_path],
-      status: hb.delivery_status,
-    }
-  }
-  const rawEp = db.query("SELECT * FROM compaction_epoch WHERE epoch_id = ?").get(id) as Record<string, unknown> | null
-  if (rawEp) {
-    const ep = hydrateEpochCompat(rawEp)
-    return {
-      id: ep.epoch_id,
-      kind: "compaction_epoch",
-      projectId: ep.project_id,
-      title: `Epoch #${ep.seq} (${ep.kind})`,
-      summary: ep.summary_md,
-      paths: parseArray(ep.touched_paths_json),
-    }
-  }
-  const rawCb = db.query("SELECT * FROM commit_batch WHERE batch_id = ?").get(id) as Record<string, unknown> | null
-  if (rawCb) {
-    const cb = hydrateCommitBatchCompat(rawCb)
-    return {
-      id: cb.batch_id,
-      kind: "commit_batch",
-      projectId: cb.project_id,
-      title: `${cb.commit_sha.slice(0, 8)} ${cb.summary}`,
-      summary: `${cb.sector} (${cb.file_count} files)`,
-      paths: parseArray(cb.paths_json),
-    }
-  }
-  const rawRcpt = db.query("SELECT * FROM verification_receipt WHERE receipt_id = ?").get(id) as Record<string, unknown> | null
-  if (rawRcpt) {
-    const rcpt = hydrateReceiptCompat(rawRcpt)
-    return {
-      id: rcpt.receipt_id,
-      kind: "verification_receipt",
-      projectId: rcpt.project_id,
-      title: `${rcpt.command} (${rcpt.outcome})`,
-      summary: rcpt.output_excerpt || `exit=${rcpt.exit_code}`,
-      paths: parseKeys(rcpt.covered_paths_sha256_json),
-      status: rcpt.is_stale === 1 ? "stale" : rcpt.outcome,
-    }
-  }
-  const pat = db.query("SELECT * FROM learned_pattern WHERE pattern_id = ?").get(id) as LearnedPatternRecord | null
-  if (pat) {
-    return {
-      id: pat.pattern_id,
-      kind: "learned_pattern",
-      projectId: pat.project_id,
-      title: `${pat.category}: ${pat.symptom}`,
-      summary: pat.fix_rule,
-      paths: [pat.trigger_glob],
-    }
-  }
-  const note = db.query("SELECT * FROM retrospective_note WHERE retro_id = ?").get(id) as RetrospectiveNoteRecord | null
-  if (note) {
-    return {
-      id: note.retro_id,
-      kind: note.kind === "decision" ? "decision" : "retrospective_note",
-      projectId: note.project_id,
-      title: `${note.kind} (${note.category})`,
-      summary: note.summary,
-      paths: [note.target_ref],
-      status: note.status,
-    }
-  }
-  const mod = db.query("SELECT * FROM module_node WHERE module_id = ?").get(id) as ModuleNodeRecord | null
-  if (mod) {
-    return {
-      id: mod.module_id,
-      kind: "module_node",
-      projectId: mod.project_id,
-      title: mod.name,
-      summary: `${mod.kind} (${mod.language_primary})`,
-      paths: [mod.root_path],
-    }
-  }
-  const wt = db.query("SELECT * FROM worktree WHERE worktree_id = ?").get(id) as WorktreeRecord | null
-  if (wt) {
-    return {
-      id: wt.worktree_id,
-      kind: "worktree",
-      projectId: wt.project_id,
-      title: wt.branch ?? wt.path,
-      summary: `ahead=${wt.ahead_count} behind=${wt.behind_count}`,
-      paths: [wt.path],
-    }
-  }
-  const prj = db.query("SELECT * FROM project WHERE project_id = ?").get(id) as ProjectRecord | null
-  return prj
-    ? {
-        id: prj.project_id,
-        kind: "project",
-        projectId: prj.project_id,
-        title: prj.name,
-        summary: prj.canonical_root,
-        paths: [prj.canonical_root],
-      }
-    : null
+  return lookupGraphNodesLiteFromDb(db, [id]).get(id.trim()) ?? null
 }
 
 export function collectEcosystemFkNeighbors(

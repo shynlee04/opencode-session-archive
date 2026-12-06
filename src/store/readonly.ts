@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite"
 import { existsSync } from "node:fs"
 import { pathToFileURL } from "node:url"
+import type { RecentHumanSessionSummary } from "../core/index.ts"
 import { queryFts5, lookupFtsDrawersByEntity, type FtsDrawerRow, type FtsSearchHit, type SearchFts5Options } from "./lib/fts.ts"
 import {
   listTableRowCountsFromDb,
@@ -52,8 +53,6 @@ export {
   getWorkflowLoopById,
   getWorkstreamById,
   getWorkstreamBySlug,
-  queryClassificationTagsByEntity,
-  queryClassificationTagsByFacet,
   queryEcosystemEdgesByDirection,
   queryHandoffBundlesIndexed,
   queryTaskDispatchesIndexed,
@@ -67,14 +66,38 @@ export {
   queryBlobParseCacheBatch,
   queryCochangeNeighborsForPaths,
   queryModuleHierarchy,
-  queryPathCommitHistory,
   queryWorktreeFileEntries,
   type BlobParseCacheRecord,
   type ModuleNodeE4Record,
   type WorktreeFileEntryRecord,
 } from "./lib/queries-atlas.ts"
 
+import {
+  queryRecentHumanSessionsFromDb,
+  querySessionTrajectoryFromDb,
+  type ActiveSessionTrajectoryState,
+  type MissingProjectTrajectoryState,
+  type RecentHumanSessionsQueryOptions,
+  type SessionTrajectoryQueryOptions,
+  type SessionTrajectoryQueryResult,
+} from "./lib/queries-trajectory.ts"
 export {
+  queryRecentHumanSessionsFromDb,
+  querySessionTrajectoryFromDb,
+  type ActiveSessionTrajectoryState,
+  type MissingProjectTrajectoryState,
+  type RecentHumanSessionsQueryOptions,
+  type SessionTrajectoryQueryOptions,
+  type SessionTrajectoryQueryResult,
+} from "./lib/queries-trajectory.ts"
+
+import {
+  lookupGraphNodesLiteFromDb,
+  type GraphNodeLookupTarget,
+  type HydratedGraphNode,
+} from "./lib/queries-artifacts.ts"
+export {
+  lookupGraphNodesLiteFromDb,
   queryClassificationTags,
   queryEcosystemEdges,
   queryHandoffBundles,
@@ -84,7 +107,9 @@ export {
   queryWorkflowLoops,
   queryWorkstreams,
   type EcosystemEdgeRecord,
+  type GraphNodeLookupTarget,
   type HandoffBundleRecord,
+  type HydratedGraphNode,
   type TaskDispatchRecord,
   type TurnAnchorRecord,
   type WorkflowLoopRecord,
@@ -248,4 +273,25 @@ export function queryImpactData(
   options: ImpactQueryOptions,
 ): ImpactDataResult {
   return withReadOnlyDb(source, (db) => queryImpactDataFromDb(db, options))
+}
+
+export function lookupGraphNodesLite(
+  source: ReadOnlyControlPlaneSource,
+  targets: ReadonlyArray<string | GraphNodeLookupTarget>,
+): Map<string, HydratedGraphNode> {
+  return withReadOnlyDb(source, (db) => lookupGraphNodesLiteFromDb(db, targets))
+}
+
+export function querySessionTrajectory(
+  source: ReadOnlyControlPlaneSource,
+  options: SessionTrajectoryQueryOptions = {},
+): SessionTrajectoryQueryResult {
+  return withReadOnlyDb(source, (db) => querySessionTrajectoryFromDb(db, options))
+}
+
+export function queryRecentHumanSessions(
+  source: ReadOnlyControlPlaneSource,
+  options: RecentHumanSessionsQueryOptions = {},
+): RecentHumanSessionSummary[] {
+  return withReadOnlyDb(source, (db) => queryRecentHumanSessionsFromDb(db, options))
 }

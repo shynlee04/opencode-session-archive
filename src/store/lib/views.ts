@@ -6,6 +6,7 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  rmdirSync,
   statSync,
   unlinkSync,
   utimesSync,
@@ -20,6 +21,7 @@ import {
   estimateTokens,
   formatReceiptBadgeHuman,
   isExcludedNoisePath,
+  sanitizeHumanMarkdown,
   sanitizeHumanText,
   scrubPortableText,
   type CoChangeEdgeRecord,
@@ -45,6 +47,7 @@ import type {
   WorkflowLoopRecord,
   WorkstreamRecord,
 } from "./queries-artifacts.ts"
+import { isRealDirInsideRoot, isRealFileInsideRoot } from "./safe-read.ts"
 import { resolveHivemindHome } from "./wal.ts"
 
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
@@ -120,6 +123,7 @@ const TEXT_ATTACHMENT_EXTS = new Set([
 ])
 
 const sanitizeViewText = (raw: string): string => sanitizeHumanText(scrubPortableText(raw, { allowSecretOnly: true }))
+const sanitizeViewMarkdown = (raw: string): string => sanitizeHumanMarkdown(scrubPortableText(raw, { allowSecretOnly: true }))
 
 function safeParseStringArray(rawJson: string): string[] {
   try {
@@ -159,11 +163,43 @@ function slugifyFileSegment(raw: string, fallback = "item"): string {
   return cleaned || fallback
 }
 
-const resolveWorkUnitFileSlug = (wu: Pick<WorkUnitRecord, "slug" | "work_unit_id">) =>
-  slugifyFileSegment(wu.slug, slugifyFileSegment(wu.work_unit_id, "item"))
-
 const resolveWorkstreamFileSlug = (ws: Pick<WorkstreamRecord, "slug" | "workstream_id">) =>
   slugifyFileSegment(ws.slug, slugifyFileSegment(ws.workstream_id, "item"))
+
+function toWorkstreamFromLegacyWorkUnit(wu: WorkUnitRecord): WorkstreamRecord {
+  return {
+    workstream_id: wu.work_unit_id,
+    project_id: wu.project_id,
+    parent_workstream_id: null,
+    slug: wu.slug,
+    title: wu.title,
+    kind: wu.kind,
+    external_ref: wu.external_ref,
+    current_stage: "intake",
+    status: wu.status,
+    assignment_state: "confirmed",
+    candidate_workstream_ids_json: "[]",
+    branch: wu.branch,
+    base_commit_sha: wu.base_commit_sha,
+    latest_commit_sha: wu.latest_commit_sha,
+    target_modules_json: wu.target_modules_json,
+    staleness_verdict: "VALID",
+    conflict_state: "NONE",
+    started_at: wu.updated_at,
+    ended_at: null,
+    duration_ms: 0,
+    last_active_at: wu.updated_at,
+    updated_at: wu.updated_at,
+  }
+}
+
+function resolveSnapshotWorkstreams(snapshot: MarkdownViewsSnapshot): readonly WorkstreamRecord[] {
+  if (snapshot.workstreams && snapshot.workstreams.length > 0) return snapshot.workstreams
+  if (snapshot.workUnits && snapshot.workUnits.length > 0) {
+    return snapshot.workUnits.map(toWorkstreamFromLegacyWorkUnit)
+  }
+  return []
+}
 
 function sanitizeSafeFileStem(rawId: string, fallbackPrefix = "item"): string {
   const cleaned = rawId
@@ -431,10 +467,12 @@ export function pruneStaleAttachments(
   return { scanned, removed, kept, freedBytes, removedPaths }
 }
 
-function buildIndexMarkdown(snapshot: MarkdownViewsSnapshot, maxTokens: number): string {
+function buildIndexMarkdown(
+  snapshot: MarkdownViewsSnapshot,
+  workstreams: readonly WorkstreamRecord[],
+  maxTokens: number,
+): string {
   const { project } = snapshot
-  const workstreams = snapshot.workstreams ?? []
-  const workUnits = snapshot.workUnits ?? []
   const modules = snapshot.modules ?? []
   const artifacts = snapshot.livingArtifacts ?? []
   const foreignRunIds = new Set((snapshot.foreignRunLinks ?? []).map((link) => link.foreign_run_id))
@@ -462,17 +500,10 @@ function buildIndexMarkdown(snapshot: MarkdownViewsSnapshot, maxTokens: number):
     `Root: \`${scrubPortableText(project.canonical_root, { allowSecretOnly: true })}\` | Branch: \`${project.default_branch}\` | HEAD: \`${headShort}\``,
     `Stage: ${project.init_stage} | Verification: ${formatReceiptBadgeHuman(receipts[0] ?? null)} | Dirty: ${materialDirty} | Modules: ${modules.length} | Artifacts: ${artifacts.length}`,
     "",
+    `## Active Workstreams (${workstreams.length})`,
     ...(workstreams.length > 0
-      ? [
-          `## Active Workstreams (${workstreams.length})`,
-          ...workstreams.slice(0, 5).map((ws) => `- [${ws.current_stage}/${ws.status}] ${sanitizeViewText(ws.title)} -> \`workstreams/${resolveWorkstreamFileSlug(ws)}.md\``),
-        ]
-      : [
-          `## Active Work Units (${workUnits.length})`,
-          ...(workUnits.length > 0
-            ? workUnits.slice(0, 5).map((wu) => `- [${wu.status}] ${sanitizeViewText(wu.title)} -> \`work-units/wu_${resolveWorkUnitFileSlug(wu)}.md\``)
-            : ["- none"]),
-        ]),
+      ? workstreams.slice(0, 5).map((ws) => `- [${ws.current_stage}/${ws.status}] ${sanitizeViewText(ws.title)} -> \`workstreams/${resolveWorkstreamFileSlug(ws)}.md\``)
+      : ["- none"]),
     "",
     `## Recent Runs (${runs.length})`,
     ...(runs.length > 0 ? runs.slice(0, 4).map((r) => `- ${r.harness} (${r.status}): ${sanitizeViewText(r.title || r.run_id)}`) : ["- none"]),
@@ -483,7 +514,12 @@ function buildIndexMarkdown(snapshot: MarkdownViewsSnapshot, maxTokens: number):
   return renderBudgetedMarkdown(lines, maxTokens)
 }
 
-function buildAtlasMarkdown(snapshot: MarkdownViewsSnapshot, maxTokens: number): string {
+function buildAtlasMarkdown(
+  snapshot: MarkdownViewsSnapshot,
+  moduleFileById: ReadonlyMap<string, string>,
+  artifactFileById: ReadonlyMap<string, string>,
+  maxTokens: number,
+): string {
   const modules = snapshot.modules ?? []
   const artifacts = snapshot.livingArtifacts ?? []
   const lines: string[] = [
@@ -492,12 +528,18 @@ function buildAtlasMarkdown(snapshot: MarkdownViewsSnapshot, maxTokens: number):
     "",
     "## Modules",
     ...(modules.length > 0
-      ? modules.slice(0, 12).map((m) => `- \`${m.root_path}\` (${m.kind}/${m.language_primary}, ~${m.loc_approx} LOC) -> \`modules/${slugifyFileSegment(m.root_path, m.module_id)}.md\``)
+      ? modules.slice(0, 12).map((m) => {
+          const fileName = moduleFileById.get(m.module_id) ?? `${slugifyFileSegment(m.root_path === "." ? "root" : m.root_path, "mod")}.md`
+          return `- \`${m.root_path}\` (${m.kind}/${m.language_primary}, ~${m.loc_approx} LOC) -> \`modules/${fileName}\``
+        })
       : ["- none"]),
     "",
     "## Living Artifacts",
     ...(artifacts.length > 0
-      ? artifacts.slice(0, 12).map((a) => `- [${a.artifact_family}/${a.fact_verdict}] \`${a.rel_path}\` -> \`artifacts/${slugifyFileSegment(a.artifact_id, "art")}.md\``)
+      ? artifacts.slice(0, 12).map((a) => {
+          const fileName = artifactFileById.get(a.artifact_id) ?? `${slugifyFileSegment(a.artifact_id, "art")}.md`
+          return `- [${a.artifact_family}/${a.fact_verdict}] \`${a.rel_path}\` -> \`artifacts/${fileName}\``
+        })
       : ["- none"]),
   ]
   return renderBudgetedMarkdown(lines, maxTokens)
@@ -551,18 +593,6 @@ function buildWorkstreamMarkdown(
   return renderBudgetedMarkdown(lines, maxTokens)
 }
 
-function buildWorkUnitMarkdown(wu: WorkUnitRecord, maxTokens: number, canonicalRoot: string): string {
-  const targetModules = filterNoiseJsonPaths(wu.target_modules_json, canonicalRoot, true)
-  const lines: string[] = [
-    `# Work Unit: ${sanitizeViewText(wu.title)}`,
-    `ID: \`${wu.work_unit_id}\` | Kind: ${wu.kind} | Status: ${wu.status}`,
-    `Branch: \`${wu.branch ?? "detached"}\` | Base: \`${wu.base_commit_sha?.slice(0, 12) ?? "none"}\` | Latest: \`${wu.latest_commit_sha?.slice(0, 12) ?? "none"}\``,
-    ...(wu.external_ref ? [`Ref: ${sanitizeViewText(wu.external_ref)}`] : []),
-    `Target Modules: ${sanitizeViewText(targetModules)}`,
-  ]
-  return renderBudgetedMarkdown(lines, maxTokens)
-}
-
 function buildLoopMarkdown(loop: WorkflowLoopRecord, maxTokens: number): string {
   const lines: string[] = [
     `# Loop: ${loop.loop_kind} (${loop.orchestration_pattern}) #${loop.iteration_seq}`,
@@ -599,7 +629,7 @@ function buildEpochMarkdown(epoch: CompactionEpochRecord, maxTokens: number, can
     `Run: \`${epoch.run_id}\` | HEAD: \`${epoch.git_head_sha.slice(0, 12)}\` | Tree: \`${epoch.worktree_tree_sha.slice(0, 12)}\``,
     "",
     "## Summary",
-    sanitizeViewText(epoch.summary_md),
+    sanitizeViewMarkdown(epoch.summary_md),
     "",
     `Touched: ${sanitizeViewText(filterNoiseJsonPaths(epoch.touched_paths_json, canonicalRoot))}`,
     `Decisions: ${sanitizeViewText(epoch.decisions_json)}`,
@@ -717,7 +747,7 @@ export function writeWarmupView(
   if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
     throw new ValidationError("Warmup view path escapes project view directory", "relPath")
   }
-  const scrub = (s: string) => scrubPortableText(s, { allowSecretOnly: true })
+  const scrub = (s: string) => sanitizeViewMarkdown(s)
   const rawLines: string[] =
     typeof warmupInput === "string"
       ? [scrub(warmupInput)]
@@ -736,6 +766,34 @@ export function writeWarmupView(
   const content = renderBudgetedMarkdown(rawLines, maxTokens)
   writeFileAtomic(warmupPath, content)
   return { warmupPath, relPath: "00-WARMUP.md", tokens: estimateTokens(content) }
+}
+
+function cleanStaleMarkdownDir(
+  resolvedProjectDir: string,
+  subDir: string,
+  keepFileNames: ReadonlySet<string>,
+  removeDirIfEmpty = false,
+): void {
+  const dirPath = path.resolve(resolvedProjectDir, subDir)
+  if (!isRealDirInsideRoot(resolvedProjectDir, dirPath)) return
+  try {
+    for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+      if (!entry.isFile() || entry.isSymbolicLink() || entry.name.startsWith(".") || !entry.name.endsWith(".md")) continue
+      if (keepFileNames.has(entry.name)) continue
+      const target = path.resolve(dirPath, entry.name)
+      if (!isRealFileInsideRoot(resolvedProjectDir, target)) continue
+      try {
+        unlinkSync(target)
+      } catch {
+        // intentional: skip already-removed stale view file
+      }
+    }
+    if (removeDirIfEmpty && readdirSync(dirPath).length === 0) {
+      rmdirSync(dirPath)
+    }
+  } catch {
+    // intentional: ignore unreadable directory during stale view GC
+  }
 }
 
 export function writeMarkdownViews(
@@ -770,6 +828,22 @@ export function writeMarkdownViews(
     tokenCounts[relFile] = estimateTokens(content)
   }
 
+  const effectiveWorkstreams = resolveSnapshotWorkstreams(snapshot)
+
+  // Pre-compute canonical module & artifact filenames so 01-ATLAS.md links match disk writes 1:1
+  const usedModNames = new Set<string>()
+  const moduleFileById = new Map<string, string>()
+  for (const mod of snapshot.modules ?? []) {
+    const stem = slugifyFileSegment(mod.root_path === "." ? "root" : mod.root_path, "mod")
+    moduleFileById.set(mod.module_id, claimUniqueFileName(usedModNames, stem, mod.module_id))
+  }
+  const usedArtNames = new Set<string>()
+  const artifactFileById = new Map<string, string>()
+  for (const art of snapshot.livingArtifacts ?? []) {
+    const stem = slugifyFileSegment(art.artifact_id, "art")
+    artifactFileById.set(art.artifact_id, claimUniqueFileName(usedArtNames, stem, art.rel_path))
+  }
+
   if (snapshot.warmup !== undefined) {
     const warmupRes = writeWarmupView(homeDir, snapshot.project, snapshot.warmup, {
       maxTokensPerView: options.maxTokensPerView !== undefined ? Math.min(500, maxTokens) : undefined,
@@ -777,26 +851,31 @@ export function writeMarkdownViews(
     filesWritten.push(warmupRes.warmupPath)
     tokenCounts[warmupRes.relPath] = warmupRes.tokens
   }
-  recordWrite("00-INDEX.md", buildIndexMarkdown(snapshot, indexMaxTokens))
+  recordWrite("00-INDEX.md", buildIndexMarkdown(snapshot, effectiveWorkstreams, indexMaxTokens))
   if ((snapshot.modules?.length ?? 0) > 0 || (snapshot.livingArtifacts?.length ?? 0) > 0) {
-    recordWrite("01-ATLAS.md", buildAtlasMarkdown(snapshot, atlasMaxTokens))
+    recordWrite("01-ATLAS.md", buildAtlasMarkdown(snapshot, moduleFileById, artifactFileById, atlasMaxTokens))
+  } else if (snapshot.modules !== undefined && snapshot.livingArtifacts !== undefined) {
+    const staleAtlas = path.resolve(resolvedProjectDir, "01-ATLAS.md")
+    if (isRealFileInsideRoot(resolvedProjectDir, staleAtlas)) {
+      try {
+        unlinkSync(staleAtlas)
+      } catch {
+        // intentional: best-effort stale 01-ATLAS.md cleanup
+      }
+    }
   }
 
-  const usedModNames = new Set<string>()
   for (const mod of snapshot.modules ?? []) {
-    const stem = slugifyFileSegment(mod.root_path === "." ? "root" : mod.root_path, "mod")
-    recordWrite(path.join("modules", claimUniqueFileName(usedModNames, stem, mod.module_id)), buildModuleMarkdown(mod, cardMaxTokens, snapshot.project.canonical_root))
+    recordWrite(path.join("modules", moduleFileById.get(mod.module_id)!), buildModuleMarkdown(mod, cardMaxTokens, snapshot.project.canonical_root))
   }
-  const usedArtNames = new Set<string>()
   for (const art of snapshot.livingArtifacts ?? []) {
-    const stem = slugifyFileSegment(art.artifact_id, "art")
-    recordWrite(path.join("artifacts", claimUniqueFileName(usedArtNames, stem, art.rel_path)), buildArtifactMarkdown(art, cardMaxTokens))
+    recordWrite(path.join("artifacts", artifactFileById.get(art.artifact_id)!), buildArtifactMarkdown(art, cardMaxTokens))
   }
-  for (const ws of snapshot.workstreams ?? []) {
-    recordWrite(path.join("workstreams", `${resolveWorkstreamFileSlug(ws)}.md`), buildWorkstreamMarkdown(ws, workstreamMaxTokens, snapshot.project.canonical_root, snapshot.workflowLoops ?? []))
-  }
-  for (const wu of snapshot.workUnits ?? []) {
-    recordWrite(path.join("work-units", `wu_${resolveWorkUnitFileSlug(wu)}.md`), buildWorkUnitMarkdown(wu, maxTokens, snapshot.project.canonical_root))
+  const usedWsNames = new Set<string>()
+  for (const ws of effectiveWorkstreams) {
+    const fileName = `${resolveWorkstreamFileSlug(ws)}.md`
+    usedWsNames.add(fileName)
+    recordWrite(path.join("workstreams", fileName), buildWorkstreamMarkdown(ws, workstreamMaxTokens, snapshot.project.canonical_root, snapshot.workflowLoops ?? []))
   }
   const usedLoopNames = new Set<string>()
   for (const loop of snapshot.workflowLoops ?? []) {
@@ -829,6 +908,16 @@ export function writeMarkdownViews(
     usedPatternNames.add(fileName)
     recordWrite(path.join("patterns", fileName), buildPatternMarkdown(pat, cardMaxTokens))
   }
+
+  // Garbage-collect stale managed view files & remove obsolete duplicate work-units/ dir
+  if (snapshot.modules !== undefined) cleanStaleMarkdownDir(resolvedProjectDir, "modules", usedModNames)
+  if (snapshot.livingArtifacts !== undefined) cleanStaleMarkdownDir(resolvedProjectDir, "artifacts", usedArtNames)
+  if (snapshot.workstreams !== undefined || snapshot.workUnits !== undefined) cleanStaleMarkdownDir(resolvedProjectDir, "workstreams", usedWsNames)
+  if (snapshot.workflowLoops !== undefined) cleanStaleMarkdownDir(resolvedProjectDir, "loops", usedLoopNames)
+  if (snapshot.taskDispatches !== undefined) cleanStaleMarkdownDir(resolvedProjectDir, "deliverables", usedDelivNames)
+  if (snapshot.epochs !== undefined) cleanStaleMarkdownDir(resolvedProjectDir, "epochs", usedEpochNames)
+  if (snapshot.patterns !== undefined) cleanStaleMarkdownDir(resolvedProjectDir, "patterns", usedPatternNames)
+  cleanStaleMarkdownDir(resolvedProjectDir, "work-units", new Set<string>(), true)
 
   return { projectDir, filesWritten, tokenCounts }
 }

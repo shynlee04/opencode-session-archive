@@ -55,6 +55,7 @@ export {
   openReadOnlyVectorPalace,
   openVectorPalaceStore,
   quantizeNormalizedVectorInt8,
+  requeueMismatchedEmbedModel,
   resolveVectorDbPath,
   searchVectorPalaceExact,
   searchVectorPalaceWithDrawers,
@@ -69,6 +70,7 @@ export {
   type MemoryChunkRecord,
   type OpenVectorStoreOptions,
   type PendingMemoryChunk,
+  type RequeueMismatchedEmbedModelResult,
   type VectorScoreHit,
   type VectorSearchScope,
 } from "./lib/vectors.ts"
@@ -147,8 +149,6 @@ export {
   getWorkflowLoopById,
   getWorkstreamById,
   getWorkstreamBySlug,
-  queryClassificationTagsByEntity,
-  queryClassificationTagsByFacet,
   queryEcosystemEdgesByDirection,
   queryHandoffBundlesIndexed,
   queryTaskDispatchesIndexed,
@@ -166,7 +166,6 @@ export {
   queryBlobParseCacheBatch,
   queryCochangeNeighborsForPaths,
   queryModuleHierarchy,
-  queryPathCommitHistory,
   queryWorktreeFileEntries,
   type BlobParseCacheRecord,
   type ModuleNodeE4Record,
@@ -174,6 +173,17 @@ export {
 } from "./lib/queries-atlas.ts"
 
 export {
+  queryRecentHumanSessionsFromDb,
+  querySessionTrajectoryFromDb,
+  type ActiveSessionTrajectoryState,
+  type MissingProjectTrajectoryState,
+  type RecentHumanSessionsQueryOptions,
+  type SessionTrajectoryQueryOptions,
+  type SessionTrajectoryQueryResult,
+} from "./lib/queries-trajectory.ts"
+
+export {
+  lookupGraphNodesLiteFromDb,
   queryClassificationTags,
   queryEcosystemEdges,
   queryHandoffBundles,
@@ -183,7 +193,9 @@ export {
   queryWorkflowLoops,
   queryWorkstreams,
   type EcosystemEdgeRecord,
+  type GraphNodeLookupTarget,
   type HandoffBundleRecord,
+  type HydratedGraphNode,
   type TaskDispatchRecord,
   type TurnAnchorRecord,
   type WorkflowLoopRecord,
@@ -191,8 +203,12 @@ export {
 } from "./lib/queries-artifacts.ts"
 
 export {
-  replaceWorkingTreeDeltas,
-  upsertBlobParseCache,
+  lookupGraphNodesLite,
+  queryRecentHumanSessions,
+  querySessionTrajectory,
+} from "./readonly.ts"
+
+export {
   upsertBlobParseCacheBatch,
   upsertCoChangeEdge,
   upsertCoChangeEdgesBatch,
@@ -210,23 +226,25 @@ export {
   upsertRepoDocsBatch,
   upsertWorkingTreeDelta,
   upsertWorktree,
-  upsertWorktreeFileEntry,
   upsertWorktreeFileEntriesBatch,
   type CoChangeEdgeE4Input,
   type CommitBatchE4Input,
   type E4FtsEntityKind,
   type GitFileEventE4Input,
+  type LivingArtifactUpsertInput,
   type ProjectE4Input,
   type WorkingTreeDeltaE4Input,
   type WorktreeE4Input,
 } from "./lib/rebuild-atlas.ts"
 
 export {
+  autoCloseInactiveWorkstreams,
   deleteWorkflowLoop,
   deleteWorkstream,
   rebuildControlPlane,
   updateHandoffBundleDelivery,
   updateLivingArtifactStaleness,
+  updateLivingArtifactWorkstreamBindings,
   updateWorkflowLoopStaleness,
   updateWorkstreamStaleness,
   upsertClassificationTag,
@@ -251,10 +269,13 @@ export {
   upsertWorkflowLoopsBatch,
   upsertWorkstream,
   upsertWorkstreamsBatch,
+  type AutoCloseInactiveWorkstreamsOptions,
+  type AutoCloseInactiveWorkstreamsResult,
   type CompactionEpochE4Input,
   type ExecutionRunE4Input,
   type ForeignRunLinkE4Input,
   type LearnedPatternE4Input,
+  type LivingArtifactWorkstreamBinding,
   type RebuildControlPlaneOptions,
   type RebuildControlPlaneResult,
   type RebuildObserverData,

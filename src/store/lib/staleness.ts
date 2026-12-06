@@ -1,5 +1,7 @@
 import type { Database } from "bun:sqlite"
 import {
+  MAX_FUTURE_EPOCH_SKEW_MS,
+  MIN_VALID_EPOCH_MS,
   aggregateActiveProjectStaleness,
   evaluateMultiFactorStaleness,
   evaluateStalenessVerdict,
@@ -41,6 +43,7 @@ export interface EvaluateEcosystemStalenessInput {
   readonly liveSemanticHashes?: Readonly<Record<string, string>>
   readonly liveModuleContractFingerprints?: Readonly<Record<string, string>>
   readonly respectRejectPivots?: boolean
+  readonly nowMs?: number
 }
 
 export interface EcosystemStalenessResult {
@@ -78,6 +81,8 @@ interface ReceiptMeta {
   readonly receipt_scope: string
   readonly outcome: string
   readonly freshness_state: string
+  readonly completed_at: number
+  readonly started_at: number
 }
 
 const VERDICT_RANK: Readonly<Record<MultiFactorStalenessVerdict, number>> = {
@@ -338,12 +343,21 @@ export function evaluateEcosystemStaleness(
   const modules = db
     .query("SELECT * FROM module_node WHERE project_id = ?")
     .all(input.projectId) as Array<ModuleNodeRecord & { contract_fingerprint?: string | null; valid_to?: number | null }>
-  const turns = db.query("SELECT * FROM turn_anchor WHERE project_id = ?").all(input.projectId) as TurnAnchorRecord[]
+  const turns = db
+    .query(
+      `SELECT ta.* FROM turn_anchor ta
+       JOIN execution_run er ON er.run_id = ta.run_id
+       WHERE ta.project_id = ? AND er.depth = 0`,
+    )
+    .all(input.projectId) as TurnAnchorRecord[]
   const dispatches = db
     .query("SELECT td.* FROM execution_run er JOIN task_dispatch td ON td.parent_run_id = er.run_id WHERE er.project_id = ?")
     .all(input.projectId) as TaskDispatchRecord[]
   const receipts = db
-    .query("SELECT receipt_id, workstream_id, workflow_loop_id, receipt_scope, outcome, freshness_state FROM verification_receipt WHERE project_id = ?")
+    .query(
+      `SELECT receipt_id, workstream_id, workflow_loop_id, receipt_scope, outcome, freshness_state, completed_at, started_at
+       FROM verification_receipt WHERE project_id = ? ORDER BY completed_at DESC`,
+    )
     .all(input.projectId) as ReceiptMeta[]
   const edges = db
     .query("SELECT * FROM ecosystem_edge WHERE src_project_id = ? AND dst_project_id = ? AND valid_to IS NULL")
@@ -382,20 +396,103 @@ export function evaluateEcosystemStaleness(
     }
   }
 
-  const failedFullGateByWs = new Set<string>()
-  const staleReceiptByWs = new Set<string>()
-  const failedFullGateByLoop = new Set<string>()
-  const staleReceiptByLoop = new Set<string>()
-  for (const rcpt of receipts) {
-    if (rcpt.receipt_scope === "full_gate" && rcpt.outcome === "fail") {
-      if (rcpt.workstream_id) failedFullGateByWs.add(rcpt.workstream_id)
-      if (rcpt.workflow_loop_id) failedFullGateByLoop.add(rcpt.workflow_loop_id)
+  const safeNow =
+    typeof input.nowMs === "number" && Number.isFinite(input.nowMs) && input.nowMs >= MIN_VALID_EPOCH_MS
+      ? Math.trunc(input.nowMs)
+      : Date.now()
+  const maxValidEpoch = safeNow + MAX_FUTURE_EPOCH_SKEW_MS
+  const normalizeReceiptEpoch = (raw: number): number =>
+    Number.isFinite(raw) && raw >= MIN_VALID_EPOCH_MS && raw <= maxValidEpoch ? Math.trunc(raw) : 0
+  const receiptTime = (r: ReceiptMeta): number => {
+    const completed = normalizeReceiptEpoch(r.completed_at)
+    return completed > 0 ? completed : normalizeReceiptEpoch(r.started_at)
+  }
+  const recordLatestByScope = (
+    target: Map<string, Map<string, ReceiptMeta>>,
+    ownerId: string | null,
+    rcpt: ReceiptMeta,
+  ): void => {
+    if (!ownerId) return
+    let byScope = target.get(ownerId)
+    if (!byScope) {
+      byScope = new Map<string, ReceiptMeta>()
+      target.set(ownerId, byScope)
     }
-    if (rcpt.freshness_state === "stale_by_edit" || rcpt.freshness_state === "stale_by_commit") {
-      if (rcpt.workstream_id) staleReceiptByWs.add(rcpt.workstream_id)
-      if (rcpt.workflow_loop_id) staleReceiptByLoop.add(rcpt.workflow_loop_id)
+    const prev = byScope.get(rcpt.receipt_scope)
+    if (
+      !prev ||
+      receiptTime(rcpt) > receiptTime(prev) ||
+      (receiptTime(rcpt) === receiptTime(prev) && rcpt.receipt_id > prev.receipt_id)
+    ) {
+      byScope.set(rcpt.receipt_scope, rcpt)
     }
   }
+
+  const latestReceiptsByWs = new Map<string, Map<string, ReceiptMeta>>()
+  const latestReceiptsByLoop = new Map<string, Map<string, ReceiptMeta>>()
+  for (const rcpt of receipts) {
+    recordLatestByScope(latestReceiptsByWs, rcpt.workstream_id, rcpt)
+    recordLatestByScope(latestReceiptsByLoop, rcpt.workflow_loop_id, rcpt)
+  }
+
+  const NARROW_GATE_SCOPES: ReadonlySet<string> = new Set(["suite_test", "typecheck", "lint", "build"])
+  const classifyOwnerReceipts = (
+    byOwner: ReadonlyMap<string, ReadonlyMap<string, ReceiptMeta>>,
+  ): { readonly failedFullGate: Set<string>; readonly staleReceipt: Set<string> } => {
+    const failedFullGate = new Set<string>()
+    const staleReceipt = new Set<string>()
+    for (const [ownerId, byScope] of byOwner) {
+      const latestFullGate = byScope.get("full_gate")
+      const passingFullGateAt = latestFullGate?.outcome === "pass" ? receiptTime(latestFullGate) : -1
+      const freshPassingFullGateAt =
+        latestFullGate &&
+        latestFullGate.outcome === "pass" &&
+        latestFullGate.freshness_state === "current"
+          ? receiptTime(latestFullGate)
+          : -1
+      const latestSuiteTest = byScope.get("suite_test")
+      const freshPassingSuiteTestAt =
+        latestSuiteTest &&
+        latestSuiteTest.outcome === "pass" &&
+        latestSuiteTest.freshness_state === "current"
+          ? receiptTime(latestSuiteTest)
+          : -1
+
+      if (latestFullGate?.outcome === "fail") {
+        failedFullGate.add(ownerId)
+      } else {
+        for (const [scope, latest] of byScope) {
+          if (NARROW_GATE_SCOPES.has(scope) && latest.outcome === "fail" && passingFullGateAt < receiptTime(latest)) {
+            failedFullGate.add(ownerId)
+            break
+          }
+        }
+      }
+
+      for (const [scope, latest] of byScope) {
+        if (latest.freshness_state !== "stale_by_edit" && latest.freshness_state !== "stale_by_commit") {
+          continue
+        }
+        const latestTime = receiptTime(latest)
+        if (freshPassingFullGateAt >= latestTime) {
+          continue
+        }
+        if (scope === "targeted_test" && freshPassingSuiteTestAt >= latestTime) {
+          continue
+        }
+        staleReceipt.add(ownerId)
+        break
+      }
+    }
+    return { failedFullGate, staleReceipt }
+  }
+
+  const wsReceiptHealth = classifyOwnerReceipts(latestReceiptsByWs)
+  const loopReceiptHealth = classifyOwnerReceipts(latestReceiptsByLoop)
+  const failedFullGateByWs = wsReceiptHealth.failedFullGate
+  const staleReceiptByWs = wsReceiptHealth.staleReceipt
+  const failedFullGateByLoop = loopReceiptHealth.failedFullGate
+  const staleReceiptByLoop = loopReceiptHealth.staleReceipt
 
   const outEdges = new Map<string, EcosystemEdgeRecord[]>()
   const inEdges = new Map<string, EcosystemEdgeRecord[]>()

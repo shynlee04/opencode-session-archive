@@ -540,6 +540,8 @@ CREATE TABLE IF NOT EXISTS commit_batch (
 );
 CREATE INDEX IF NOT EXISTS idx_commit_batch_project_order
   ON commit_batch(project_id, seq_order DESC);
+CREATE INDEX IF NOT EXISTS idx_commit_batch_project_time
+  ON commit_batch(project_id, committed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_commit_batch_workstream
   ON commit_batch(workstream_id, committed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_commit_batch_patch_id

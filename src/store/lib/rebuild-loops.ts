@@ -1,8 +1,10 @@
 import type { Database } from "bun:sqlite"
-import type {
-  ConflictVerdict,
-  MultiFactorStalenessVerdict,
-  WorkUnitRecord,
+import {
+  clampLifecycleSpan,
+  normalizeRepoPath,
+  type ConflictVerdict,
+  type MultiFactorStalenessVerdict,
+  type WorkUnitRecord,
 } from "../../core/index.ts"
 import { deleteFtsEntry, truncateUtf8ToBytes, upsertFtsEntry, type FtsEntityKind } from "./fts.ts"
 import type {
@@ -358,6 +360,157 @@ export function updateHandoffBundleDelivery(
       upsertE4FtsEntriesBatch(db, [buildHandoffBundleFtsEntry(row)])
     }
   })
+}
+
+export interface LivingArtifactWorkstreamBinding {
+  readonly artifactId?: string
+  readonly relPath?: string
+  readonly workstreamId: string
+  readonly lastMutatingLoopId?: string | null
+}
+
+export interface AutoCloseInactiveWorkstreamsOptions {
+  readonly projectId?: string
+  readonly inactivityMs?: number
+  readonly nowMs?: number
+  readonly targetStatus?: "done" | "superseded"
+}
+
+export interface AutoCloseInactiveWorkstreamsResult {
+  readonly closedCount: number
+  readonly closedWorkstreamIds: readonly string[]
+}
+
+const DEFAULT_WORKSTREAM_INACTIVITY_MS = 7 * 24 * 60 * 60 * 1000
+
+export function updateLivingArtifactWorkstreamBindings(
+  db: Database,
+  projectId: string,
+  bindings: readonly LivingArtifactWorkstreamBinding[],
+  nowMs = Date.now(),
+): number {
+  if (bindings.length === 0) return 0
+  let updated = 0
+  runImmediate(db, () => {
+    const validWs = new Set(
+      (db.query("SELECT workstream_id FROM workstream WHERE project_id = ?").all(projectId) as Array<{ workstream_id: string }>).map(
+        (r) => r.workstream_id,
+      ),
+    )
+    const validLoops = new Set(
+      (db.query("SELECT workflow_loop_id FROM workflow_loop WHERE project_id = ?").all(projectId) as Array<{ workflow_loop_id: string }>).map(
+        (r) => r.workflow_loop_id,
+      ),
+    )
+    const byIdStmt = db.prepare(
+      `UPDATE living_artifact
+       SET workstream_id = ?,
+           last_mutating_loop_id = COALESCE(?, last_mutating_loop_id),
+           updated_at = ?
+       WHERE project_id = ? AND artifact_id = ?
+         AND (workstream_id IS NOT ? OR (? IS NOT NULL AND last_mutating_loop_id IS NOT ?))`,
+    )
+    const byPathStmt = db.prepare(
+      `UPDATE living_artifact
+       SET workstream_id = ?,
+           last_mutating_loop_id = COALESCE(?, last_mutating_loop_id),
+           updated_at = ?
+       WHERE project_id = ? AND rel_path = ?
+         AND (workstream_id IS NOT ? OR (? IS NOT NULL AND last_mutating_loop_id IS NOT ?))`,
+    )
+    try {
+      for (const b of bindings) {
+        if (!validWs.has(b.workstreamId)) continue
+        const loopId = b.lastMutatingLoopId && validLoops.has(b.lastMutatingLoopId) ? b.lastMutatingLoopId : null
+        if (b.artifactId?.trim()) {
+          const res = byIdStmt.run(b.workstreamId, loopId, nowMs, projectId, b.artifactId.trim(), b.workstreamId, loopId, loopId)
+          updated += Number(res.changes ?? 0)
+        } else if (b.relPath?.trim()) {
+          const normPath = normalizeRepoPath(b.relPath)
+          if (!normPath) continue
+          const res = byPathStmt.run(b.workstreamId, loopId, nowMs, projectId, normPath, b.workstreamId, loopId, loopId)
+          updated += Number(res.changes ?? 0)
+        }
+      }
+    } finally {
+      byIdStmt.finalize()
+      byPathStmt.finalize()
+    }
+  })
+  return updated
+}
+
+export function autoCloseInactiveWorkstreams(
+  db: Database,
+  options: AutoCloseInactiveWorkstreamsOptions = {},
+): AutoCloseInactiveWorkstreamsResult {
+  const nowMs = options.nowMs ?? Date.now()
+  const inactivityMs = Math.max(0, Math.trunc(options.inactivityMs ?? DEFAULT_WORKSTREAM_INACTIVITY_MS))
+  const cutoffMs = nowMs - inactivityMs
+  const targetStatus = options.targetStatus === "superseded" ? "superseded" : "done"
+  const closedWorkstreamIds: string[] = []
+
+  runImmediate(db, () => {
+    const projectFilter = options.projectId?.trim() ? "AND ws.project_id = ?" : ""
+    const params: Array<string | number> = [cutoffMs]
+    if (options.projectId?.trim()) params.push(options.projectId.trim())
+    const staleRows = db
+      .query(
+        `SELECT ws.* FROM workstream ws
+         WHERE ws.status IN ('discovered', 'active')
+           AND ws.last_active_at <= ?
+           ${projectFilter}
+           AND NOT EXISTS (
+             SELECT 1 FROM execution_run er
+             WHERE er.workstream_id = ws.workstream_id
+               AND er.status IN ('running', 'waiting_human', 'compacting')
+           )`,
+      )
+      .all(...params) as WorkstreamRecord[]
+
+    if (staleRows.length === 0) return
+    const updStmt = db.prepare(
+      `UPDATE workstream
+       SET status = ?,
+           current_stage = 'closed',
+           started_at = ?,
+           ended_at = ?,
+           duration_ms = ?,
+           updated_at = ?
+       WHERE workstream_id = ?`,
+    )
+    const ftsEntries: ReturnType<typeof buildWorkstreamFtsEntry>[] = []
+    try {
+      for (const ws of staleRows) {
+        const fallbackMs = ws.last_active_at > 0 ? ws.last_active_at : nowMs
+        const span = clampLifecycleSpan({
+          startedAt: ws.started_at,
+          endedAt: ws.ended_at ?? fallbackMs,
+          fallbackMs,
+          nowMs,
+        })
+        const closedEndedAt = span.endedAt ?? fallbackMs
+        updStmt.run(targetStatus, span.startedAt, closedEndedAt, span.durationMs, nowMs, ws.workstream_id)
+        closedWorkstreamIds.push(ws.workstream_id)
+        ftsEntries.push(
+          buildWorkstreamFtsEntry({
+            ...ws,
+            status: targetStatus,
+            current_stage: "closed",
+            started_at: span.startedAt,
+            ended_at: closedEndedAt,
+            duration_ms: span.durationMs,
+            updated_at: nowMs,
+          }),
+        )
+      }
+    } finally {
+      updStmt.finalize()
+    }
+    upsertE4FtsEntriesBatch(db, ftsEntries)
+  })
+
+  return { closedCount: closedWorkstreamIds.length, closedWorkstreamIds }
 }
 
 export function deleteWorkstream(db: Database, workstreamId: string): void {

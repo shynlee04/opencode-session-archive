@@ -319,7 +319,7 @@ export function queryHubSnapshotFromDb(db: Database | null, options: HubQueryOpt
     .query("SELECT * FROM foreign_run_link WHERE project_id = ? ORDER BY last_verified_at DESC")
     .all(pid) as Record<string, unknown>[]
   const rawBatches = db
-    .query("SELECT * FROM commit_batch WHERE project_id = ? ORDER BY seq_order DESC LIMIT ?")
+    .query("SELECT * FROM commit_batch WHERE project_id = ? ORDER BY committed_at DESC LIMIT ?")
     .all(pid, limit) as Record<string, unknown>[]
   const rawReceipts = db
     .query("SELECT * FROM verification_receipt WHERE project_id = ? ORDER BY completed_at DESC LIMIT ?")
@@ -403,7 +403,7 @@ export function queryGraphInspectFromDb(db: Database | null, options: GraphInspe
     if (seedIds.length === 0) {
       const fallbackSqls = [
         "SELECT run_id AS id FROM execution_run WHERE project_id = ? ORDER BY last_event_at DESC LIMIT 4",
-        "SELECT batch_id AS id FROM commit_batch WHERE project_id = ? AND is_reachable = 1 ORDER BY seq_order DESC LIMIT 4",
+        "SELECT batch_id AS id FROM commit_batch WHERE project_id = ? AND is_reachable = 1 ORDER BY committed_at DESC LIMIT 4",
         "SELECT module_id AS id FROM module_node WHERE project_id = ? ORDER BY root_path ASC LIMIT 4",
         "SELECT receipt_id AS id FROM verification_receipt WHERE project_id = ? ORDER BY completed_at DESC LIMIT 3",
         "SELECT retro_id AS id FROM retrospective_note WHERE project_id = ? ORDER BY updated_at DESC LIMIT 3",
@@ -547,7 +547,7 @@ export function queryOrientDataFromDb(db: Database | null, options: OrientQueryO
     .all(pid) as WorkstreamRecord[]
   const livingArtifacts = queryLivingArtifacts(db, { projectId: pid, limit: 50 })
   const rawBatches = db
-    .query("SELECT * FROM commit_batch WHERE project_id = ? AND is_reachable = 1 ORDER BY seq_order DESC LIMIT 20")
+    .query("SELECT * FROM commit_batch WHERE project_id = ? AND is_reachable = 1 ORDER BY committed_at DESC LIMIT 20")
     .all(pid) as Record<string, unknown>[]
   const rawRuns = db
     .query("SELECT * FROM execution_run WHERE project_id = ? ORDER BY last_event_at DESC LIMIT 20")

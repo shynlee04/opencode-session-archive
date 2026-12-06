@@ -7,6 +7,7 @@ import {
   mintDecisionId,
   mintEcosystemEdgeId,
   mintPatternId,
+  scrubPortableText,
   type ClassificationTagRecord,
   type CoChangeEdgeRecord,
   type CommitBatchRecord,
@@ -27,7 +28,7 @@ import {
 } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
 import { EXPECTED_TABLE_COLUMNS, type CanonicalSchemaObject } from "./ddl.ts"
-import { upsertFtsEntriesBatch, upsertFtsEntry, type FtsEntityKind, type FtsIndexEntry } from "./fts.ts"
+import { truncateUtf8ToBytes, upsertFtsEntriesBatch, upsertFtsEntry, type FtsEntityKind, type FtsIndexEntry } from "./fts.ts"
 import type { BlobParseCacheRecord, ModuleNodeE4Record, WorktreeFileEntryRecord } from "./queries-atlas.ts"
 import type { EcosystemEdgeRecord } from "./queries-artifacts.ts"
 import { runImmediate } from "./wal.ts"
@@ -220,15 +221,6 @@ export function upsertModuleNode(db: Database, r: ModuleNodeE4Record): void {
   })
 }
 
-export function upsertBlobParseCache(db: Database, r: BlobParseCacheRecord): void {
-  runImmediate(db, () => {
-    db.query(getUpsertSqlForTable("blob_parse_cache", ["blob_sha", "extractor_version"])).run(
-      r.blob_sha, r.extractor_version, r.language, r.exports_json, r.imports_json,
-      r.contract_tokens_json, r.test_targets_json, r.loc_approx, r.indexed_at, r.parse_duration_ms,
-    )
-  })
-}
-
 export function upsertBlobParseCacheBatch(db: Database, records: readonly BlobParseCacheRecord[]): void {
   if (records.length === 0) return
   runImmediate(db, () => {
@@ -243,15 +235,6 @@ export function upsertBlobParseCacheBatch(db: Database, records: readonly BlobPa
     } finally {
       stmt.finalize()
     }
-  })
-}
-
-export function upsertWorktreeFileEntry(db: Database, r: WorktreeFileEntryRecord): void {
-  runImmediate(db, () => {
-    db.query(getUpsertSqlForTable("worktree_file_entry", ["worktree_id", "rel_path"])).run(
-      r.worktree_id, r.rel_path, r.project_id, r.blob_sha, r.extractor_version, r.module_id,
-      r.sector, r.is_dirty, r.first_observed_at, r.observed_at, r.valid_to, r.duration_ms,
-    )
   })
 }
 
@@ -346,17 +329,6 @@ export function upsertWorkingTreeDelta(db: Database, r: WorkingTreeDeltaE4Input)
   })
 }
 
-export function replaceWorkingTreeDeltas(
-  db: Database,
-  worktreeId: string,
-  deltas: readonly WorkingTreeDeltaE4Input[],
-): void {
-  runImmediate(db, () => {
-    db.query("DELETE FROM working_tree_delta WHERE worktree_id = ?").run(worktreeId)
-    for (const delta of deltas) upsertWorkingTreeDelta(db, delta)
-  })
-}
-
 export function upsertCoChangeEdge(db: Database, r: CoChangeEdgeE4Input): void {
   upsertCoChangeEdgesBatch(db, [r])
 }
@@ -394,12 +366,16 @@ function assertValidLivingArtifact(r: LivingArtifactRecord): void {
   }
 }
 
-export function upsertLivingArtifact(db: Database, r: LivingArtifactRecord): void {
+export type LivingArtifactUpsertInput = LivingArtifactRecord & {
+  readonly body_excerpt?: string
+}
+
+export function upsertLivingArtifact(db: Database, r: LivingArtifactUpsertInput): void {
   assertValidLivingArtifact(r)
   upsertLivingArtifactsBatch(db, [r])
 }
 
-export function upsertLivingArtifactsBatch(db: Database, records: readonly LivingArtifactRecord[]): void {
+export function upsertLivingArtifactsBatch(db: Database, records: readonly LivingArtifactUpsertInput[]): void {
   if (records.length === 0) return
   for (const r of records) assertValidLivingArtifact(r)
   runImmediate(db, () => {
@@ -415,12 +391,17 @@ export function upsertLivingArtifactsBatch(db: Database, records: readonly Livin
           r.checked_at_head_sha, r.created_at, r.updated_at, r.ended_at,
           r.lifecycle_duration_ms, r.last_verified_at,
         )
+        const metaBody = [r.artifact_family, r.artifact_subtype, r.lifecycle_status, r.fact_verdict, r.staleness_verdict].join(" ")
+        const excerpt = r.body_excerpt?.trim()
+        const scrubbedExcerpt = excerpt
+          ? truncateUtf8ToBytes(scrubPortableText(excerpt, { allowSecretOnly: true }), 2048)
+          : ""
         ftsEntries.push({
           entityId: r.artifact_id,
           entityKind: "living_artifact",
           projectId: r.project_id,
           title: r.title,
-          body: [r.artifact_family, r.artifact_subtype, r.lifecycle_status, r.fact_verdict, r.staleness_verdict].join(" "),
+          body: scrubbedExcerpt ? `${metaBody}\n${scrubbedExcerpt}` : metaBody,
           paths: r.rel_path,
         })
       }

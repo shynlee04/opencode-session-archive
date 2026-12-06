@@ -71,10 +71,12 @@ import {
   upsertWorkUnit,
 } from "./rebuild-loops.ts"
 export {
+  autoCloseInactiveWorkstreams,
   deleteWorkflowLoop,
   deleteWorkstream,
   updateHandoffBundleDelivery,
   updateLivingArtifactStaleness,
+  updateLivingArtifactWorkstreamBindings,
   updateWorkflowLoopStaleness,
   updateWorkstreamStaleness,
   upsertHandoffBundle,
@@ -88,6 +90,9 @@ export {
   upsertWorkflowLoopsBatch,
   upsertWorkstream,
   upsertWorkstreamsBatch,
+  type AutoCloseInactiveWorkstreamsOptions,
+  type AutoCloseInactiveWorkstreamsResult,
+  type LivingArtifactWorkstreamBinding,
 } from "./rebuild-loops.ts"
 import { writeMarkdownViews, writeWarmupView, type WarmupViewInput } from "./views.ts"
 export { writeWarmupView, type WarmupViewInput }
