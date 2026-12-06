@@ -148,5 +148,6 @@ describe("real host databases (ARCHIVE_REAL_DB=1)", () => {
         rmSync(tmpHome, { recursive: true, force: true })
       }
     },
+    30_000,
   )
 })

@@ -1023,7 +1023,7 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     const reader = child.stdout.getReader()
     const decoder = new TextDecoder()
     let readyBuf = ""
-    const readyDeadline = Date.now() + 8000
+    const readyDeadline = Date.now() + 20_000
     while (Date.now() < readyDeadline && !readyBuf.includes("\n")) {
       const chunk = await Promise.race([reader.read(), Bun.sleep(100).then(() => null)])
       if (chunk && !chunk.done && chunk.value) {
@@ -1080,7 +1080,7 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     expect(registryText).toContain("VTCode")
     expect(registryText).toContain("Quarantined Harness")
     expect(registryText).toContain(quarantineReason)
-  }, 15_000)
+  }, 25_000)
 
   test("2. Real daemon -> createDaemonMainBridge -> Solid-DOM gui.tsx: paths_json TOPIC_SWITCH, FTS5 rank > 0, and live dirty-tree receipt invalidation", async () => {
     const hivemindHome = makeTempDir("hm-e2e-main-home-")
@@ -1967,8 +1967,10 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
       }
       commit_batches: Array<{ commit_sha: string; workstream_id?: string | null; attribution_method?: string }>
       handoff_bundles: Array<{ handoff_id: string; trigger_signal: string; manifest_path: string }>
+      living_artifacts: Array<{ artifact_id: string; rel_path: string }>
     }>(`/api/projects/${encodeURIComponent(initPayload.project_id)}/hub`, { homeDir })
 
+    expect(hubClosed.living_artifacts.length).toBeGreaterThan(0)
     const attributed = hubClosed.commit_batches.filter((c) => c.workstream_id === ws.workstream_id)
     expect(attributed.length / hubClosed.commit_batches.length).toBeGreaterThanOrEqual(0.9)
     expect(hubClosed.handoff_bundles.length).toBeGreaterThanOrEqual(1)

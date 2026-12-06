@@ -12,7 +12,7 @@ Hosts the multi-project `~/.hivemind/` single-writer HTTP/MCP/SSE daemon (`src/d
 | Daemon entrypoint | `index.ts` | Single-instance lifecycle startup, loopback `127.0.0.1` server, graceful `SIGTERM`/`SIGINT` WAL `TRUNCATE` |
 | Typed client | `client.ts` | Daemon discovery, auto-start/reclaim, authenticated MCP/API calls, `fetch` Bearer SSE (zero `bun:sqlite`) |
 | Security & lock | `lib/lock.ts`, `lib/auth.ts` | `0600` `daemon.lock`/`daemon.json`/`token`, stale-PID reclamation, `Host` `403` DNS-rebinding guard, `timingSafeEqual` Bearer `401`, zero wildcard CORS |
-| HTTP, MCP & SSE | `lib/http-router.ts`, `lib/mcp-server.ts`, `lib/sse.ts` | `/health`, `/mcp` (4 `hivemind_*` tools, `alwaysLoad` on `hivemind_orient`), `/events` SSE (`20 s` heartbeat, bounded queue) |
+| HTTP, MCP & SSE | `lib/http-router.ts`, `lib/mcp-server.ts`, `lib/sse.ts` | `/health`, `/mcp` (4 `hivemind_*` tools, zero `alwaysLoad`), `/events` SSE (`20 s` heartbeat, bounded queue) |
 | Project & hook ops | `lib/project-routes.ts`, `lib/record-ops.ts`, `lib/hook-routes.ts` | `/api/setup`, `/api/projects/:id/{hub,graph,orient,init,run,handoff,autosplit}`, `/hooks/{claude,cursor,codex}` |
 | Observer poller | `lib/poller.ts`, `lib/lifecycle.ts` | Periodic Git watch + read-only OpenCode/Antigravity/T3 polling and lifecycle shutdown cleanup |
 

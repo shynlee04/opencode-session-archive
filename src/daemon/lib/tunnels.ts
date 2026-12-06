@@ -617,6 +617,39 @@ function hydrateCandidateMetadata(
         hall: "decisions_patterns",
       }
     }
+  } else if (entityKind === "commit_batch") {
+    const row = db
+      .query("SELECT primary_module_id, workstream_id, is_reachable FROM commit_batch WHERE batch_id = ?")
+      .get(entityId) as { primary_module_id: string | null; workstream_id: string | null; is_reachable: number } | null
+    if (row) {
+      return {
+        stalenessVerdict: row.is_reachable === 1 ? "VALID" : "SUPERSEDED",
+        roomId: row.primary_module_id ?? row.workstream_id ?? undefined,
+        hall: "commits_trailers",
+      }
+    }
+  } else if (entityKind === "task_dispatch") {
+    const row = db
+      .query("SELECT workflow_loop_id, parent_run_id FROM task_dispatch WHERE dispatch_id = ?")
+      .get(entityId) as { workflow_loop_id: string | null; parent_run_id: string } | null
+    if (row) {
+      return {
+        roomId: row.workflow_loop_id ?? row.parent_run_id,
+        hall: "deliverables",
+      }
+    }
+  } else if (entityKind === "turn_anchor") {
+    const row = db
+      .query("SELECT workflow_loop_id, run_id FROM turn_anchor WHERE turn_id = ?")
+      .get(entityId) as { workflow_loop_id: string | null; run_id: string } | null
+    if (row) {
+      return {
+        roomId: row.workflow_loop_id ?? row.run_id,
+        hall: "turns_intents",
+      }
+    }
+  } else if (entityKind === "module_node") {
+    return { roomId: entityId, hall: "code_contracts" }
   }
   return { hall: entityKindToHall(entityKind) }
 }

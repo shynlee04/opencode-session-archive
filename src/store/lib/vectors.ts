@@ -623,6 +623,11 @@ function buildPalaceVectorWhereClause(scope: VectorSearchScope): {
   return { whereSql: where.join(" AND "), params }
 }
 
+const INT8_F64_LUT = new Float64Array(256)
+for (let i = 0; i < 256; i += 1) {
+  INT8_F64_LUT[i] = (i << 24) >> 24
+}
+
 export function searchVectorPalaceExact(
   vecDb: Database,
   queryVec: Float32Array,
@@ -630,9 +635,11 @@ export function searchVectorPalaceExact(
 ): readonly VectorScoreHit[] {
   const limit = Math.max(1, Math.min(200, Math.trunc(scope.limit || 20)))
   const qLen = queryVec.length
+  const q64 = new Float64Array(qLen)
   let qNormSq = 0
   for (let i = 0; i < qLen; i += 1) {
     const q = queryVec[i]!
+    q64[i] = q
     qNormSq += q * q
   }
   const qNorm = Math.sqrt(qNormSq)
@@ -652,34 +659,46 @@ export function searchVectorPalaceExact(
   let filled = 0
   let minScore = -Infinity
   let minIdx = 0
-  const unrolledEnd = qLen - (qLen % 4)
+  const unrolledEnd = qLen - (qLen % 8)
+  const lut = INT8_F64_LUT
 
-  for (let r = 0; r < rows.length; r += 1) {
+  for (let r = 0, n = rows.length; r < n; r += 1) {
     const row = rows[r]!
-    const rowid = row[0]
     const bytes = row[1]
     if (!bytes || bytes.byteLength !== qLen) continue
     let dot = 0
     let vSq = 0
     let i = 0
-    for (; i < unrolledEnd; i += 4) {
-      const a = (bytes[i]! << 24) >> 24
-      const b = (bytes[i + 1]! << 24) >> 24
-      const c = (bytes[i + 2]! << 24) >> 24
-      const d = (bytes[i + 3]! << 24) >> 24
-      dot += queryVec[i]! * a + queryVec[i + 1]! * b + queryVec[i + 2]! * c + queryVec[i + 3]! * d
-      vSq += a * a + b * b + c * c + d * d
+    for (; i < unrolledEnd; i += 8) {
+      const a0 = lut[bytes[i]!]!
+      const a1 = lut[bytes[i + 1]!]!
+      const a2 = lut[bytes[i + 2]!]!
+      const a3 = lut[bytes[i + 3]!]!
+      const a4 = lut[bytes[i + 4]!]!
+      const a5 = lut[bytes[i + 5]!]!
+      const a6 = lut[bytes[i + 6]!]!
+      const a7 = lut[bytes[i + 7]!]!
+      dot +=
+        q64[i]! * a0 +
+        q64[i + 1]! * a1 +
+        q64[i + 2]! * a2 +
+        q64[i + 3]! * a3 +
+        q64[i + 4]! * a4 +
+        q64[i + 5]! * a5 +
+        q64[i + 6]! * a6 +
+        q64[i + 7]! * a7
+      vSq += a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3 + a4 * a4 + a5 * a5 + a6 * a6 + a7 * a7
     }
     for (; i < qLen; i += 1) {
-      const a = (bytes[i]! << 24) >> 24
-      dot += queryVec[i]! * a
+      const a = lut[bytes[i]!]!
+      dot += q64[i]! * a
       vSq += a * a
     }
     const denom = qNorm * Math.sqrt(vSq)
     const cosine = denom > 0 ? dot / denom : 0
 
     if (filled < limit) {
-      topRowIds[filled] = rowid
+      topRowIds[filled] = row[0]
       topScores[filled] = cosine
       filled += 1
       if (filled === limit) {
@@ -693,7 +712,7 @@ export function searchVectorPalaceExact(
         }
       }
     } else if (cosine > minScore) {
-      topRowIds[minIdx] = rowid
+      topRowIds[minIdx] = row[0]
       topScores[minIdx] = cosine
       minScore = topScores[0]!
       minIdx = 0

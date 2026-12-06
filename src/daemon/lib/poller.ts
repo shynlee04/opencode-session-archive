@@ -734,13 +734,19 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
 
       const projectIdsByRoot = new Map<string, string>()
       const headShaByProjectId = new Map<string, string | null>()
+      const liveHeadByProjectId = new Map<string, string>()
+      const liveHeadChangedProjectIds = new Set<string>()
       for (const p of projects) {
         projectIdsByRoot.set(p.canonical_root, p.project_id)
         const real = safeRealpath(p.canonical_root)
-        if (real && real !== p.canonical_root) {
-          projectIdsByRoot.set(real, p.project_id)
+        if (real && real !== p.canonical_root) projectIdsByRoot.set(real, p.project_id)
+        const gitDir = path.join(p.canonical_root, ".git")
+        const liveHead = readFileHeadShaFast(gitDir, gitDir)?.headSha ?? null
+        if (liveHead) {
+          liveHeadByProjectId.set(p.project_id, liveHead)
+          if (liveHead !== p.last_head_sha) liveHeadChangedProjectIds.add(p.project_id)
         }
-        headShaByProjectId.set(p.project_id, p.last_head_sha ?? null)
+        headShaByProjectId.set(p.project_id, liveHead ?? p.last_head_sha ?? null)
       }
 
       const openRunRows = options.db
@@ -919,14 +925,23 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
 
       for (const proj of projects) {
         if (isClosed()) return { updated: false, runsPersisted: 0 }
+        const headChanged = liveHeadChangedProjectIds.has(proj.project_id)
         const distilled = await distillEngineBProjectAsync(
           options.db, options.homeDir, proj.project_id,
-          { turnAnchors: observedTurnAnchors, taskDispatches: observedTaskDispatches, commandEvents: observedCommandEvents, userUploadsBySessionId, snapshotsByProjectId, projectId: proj.project_id, indexCommitsOffThread },
+          { turnAnchors: observedTurnAnchors, taskDispatches: observedTaskDispatches, commandEvents: observedCommandEvents, userUploadsBySessionId, snapshotsByProjectId, projectId: proj.project_id, forceCommitCheck: headChanged, indexCommitsOffThread },
           options.runSerialWrite, yieldEventLoop, isClosed,
         )
+        if (headChanged && !isClosed()) {
+          const nextHead = liveHeadByProjectId.get(proj.project_id)
+          if (nextHead) {
+            await options.runSerialWrite(() => {
+              if (!isClosed()) options.db.query("UPDATE project SET last_head_sha = ?, updated_at = ? WHERE project_id = ?").run(nextHead, Date.now(), proj.project_id)
+            })
+          }
+        }
         distilledCount += distilled.distilledCount
         handoffsStaged += distilled.handoffsStaged
-        const wasAffected = distilled.affectedProjectIds.includes(proj.project_id)
+        const wasAffected = distilled.affectedProjectIds.includes(proj.project_id) || headChanged
         if (wasAffected) affectedProjectIds.push(proj.project_id)
         await yieldEventLoop()
         if (isClosed()) return { updated: false, runsPersisted: 0 }

@@ -396,6 +396,7 @@ export async function handleGetHub(ctx: DaemonRouterContext, projectId: string):
     patterns: snap.patterns,
     notes: snap.notes,
     modules: snap.modules,
+    living_artifacts: snap.livingArtifacts,
     docs: snap.docs,
     setup: inspectSetupReadiness(ctx.db, ctx),
   })
