@@ -46,7 +46,8 @@ import {
 import { runHybridPalaceSearch } from "./tunnels.ts"
 import { craftSessionWarmup, craftSessionWarmupAsync } from "./warmup.ts"
 
-export const ORIENT_MAIN_TOKEN_CEILING = 500
+export const ORIENT_MAIN_TOKEN_CEILING = 600
+export const ORIENT_MAIN_DEFAULT_TOKENS = 500
 export const ORIENT_SUBAGENT_TOKEN_CEILING = 450
 export const SEARCH_TOKEN_CEILING = 800
 export const TRAVERSE_TOKEN_CEILING = 800
@@ -153,7 +154,11 @@ export async function executeOrientTool(
   const scopePaths = rawScopePaths?.map(String).filter(Boolean)
   const runId = typeof args.run_id === "string" && args.run_id.trim() ? args.run_id.trim() : undefined
   const ceiling = mode === "subagent" ? ORIENT_SUBAGENT_TOKEN_CEILING : ORIENT_MAIN_TOKEN_CEILING
-  const maxTokens = clampBudget(args.max_tokens, ceiling)
+  const warmupCeiling = mode === "subagent" ? ORIENT_SUBAGENT_TOKEN_CEILING : ORIENT_MAIN_DEFAULT_TOKENS
+  const maxTokens =
+    args.max_tokens === undefined || args.max_tokens === null
+      ? warmupCeiling
+      : clampBudget(args.max_tokens, ceiling)
 
   const identity = await resolveGitIdentityFast(repo)
   const vecDb = getDaemonVectorDb(ctx)
@@ -268,7 +273,7 @@ export async function executeOrientTool(
     promptHint,
     scopePaths,
     runId,
-    maxTokens: Math.min(maxTokens, ceiling),
+    maxTokens: Math.min(maxTokens, warmupCeiling),
   }
   const warmup = promptHint
     ? await craftSessionWarmupAsync(ctx.db, vecDb, warmupReq, {
@@ -345,24 +350,19 @@ export async function executeOrientTool(
 
   const bounded = serializeBoundedPayload(payload, maxTokens, [
     () => (tunnels.length > 0 ? (tunnels.pop(), true) : false),
+    () => (relevantSessions.length > 0 ? (relevantSessions.pop(), true) : false),
+    () => (rejectedClaims.length > 0 ? (rejectedClaims.pop(), true) : false),
+    () => (recentCommits.length > 0 ? (recentCommits.pop(), true) : false),
     () => (overlappingDeliverables.length > 1 ? (overlappingDeliverables.pop(), true) : false),
     () => (matchedArtifacts.length > 1 ? (matchedArtifacts.pop(), true) : false),
     () => (pitfalls.length > 1 ? (pitfalls.pop(), true) : false),
     () => (contracts.length > 1 ? (contracts.pop(), true) : false),
-    () => (recentRuns.length > 1 ? (recentRuns.pop(), true) : false),
-    () => (activeWorkUnits.length > 1 ? (activeWorkUnits.pop(), true) : false),
-    () => (recentCommits.length > 1 ? (recentCommits.pop(), true) : false),
-    () => (relevantSessions.length > 1 ? (relevantSessions.pop(), true) : false),
-    () => (rejectedClaims.length > 1 ? (rejectedClaims.pop(), true) : false),
-    () => (recentRuns.length > 0 ? (recentRuns.pop(), true) : false),
-    () => (activeWorkUnits.length > 0 ? (activeWorkUnits.pop(), true) : false),
-    () => (recentCommits.length > 0 ? (recentCommits.pop(), true) : false),
     () => (overlappingDeliverables.length > 0 ? (overlappingDeliverables.pop(), true) : false),
     () => (matchedArtifacts.length > 0 ? (matchedArtifacts.pop(), true) : false),
     () => (pitfalls.length > 0 ? (pitfalls.pop(), true) : false),
     () => (contracts.length > 0 ? (contracts.pop(), true) : false),
-    () => (relevantSessions.length > 0 ? (relevantSessions.pop(), true) : false),
-    () => (rejectedClaims.length > 0 ? (rejectedClaims.pop(), true) : false),
+    () => (activeWorkUnits.length > 1 ? (activeWorkUnits.pop(), true) : false),
+    () => (recentRuns.length > 3 ? (recentRuns.pop(), true) : false),
     () => {
       if (summaryLines.value.length > 80) {
         const prev = summaryLines.value
@@ -376,6 +376,8 @@ export async function executeOrientTool(
       }
       return false
     },
+    () => (recentRuns.length > 0 ? (recentRuns.pop(), true) : false),
+    () => (activeWorkUnits.length > 0 ? (activeWorkUnits.pop(), true) : false),
   ])
 
   const hasFreshPassingReceipt = Boolean(latestReceipt && latestReceipt.is_stale === 0 && latestReceipt.exit_code === 0 && latestReceipt.outcome === "pass")
