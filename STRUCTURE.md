@@ -4,12 +4,12 @@ kind: structure
 uri: hm://coding-projects/hivemind-substrate/structure
 title: "Structure — hivemind-substrate"
 status: epic_e4_complete
-updated: 2026-12-06
+updated: 2026-12-07
 ---
 
 # Structure — `hivemind-substrate`
 
-Maps the **as-built Epic `E4` codebase** (`119` active TS/TSX source files / `55,662` LOC across `packages/acp-contract/` + 7 acyclic depth-2 modules; `0` legacy E2/OpenTUI/Graph-tab files; `15` TS files / `29,605` LOC in `test/` + `4` wire fixtures; `17` TS files / `6,161` LOC in `prototype/`; `5` files / `1,576` LOC in `scripts/` + `bin/`; `4` `SKILL.md` files / `220` LOC in `skills/`). Rollback safety refs remain pinned at `archive/e2-baseline` (`e00d212`) and `archive/e2-gui-wip` (`1150534`). Full seam contracts and `25`-object SQLite DDL (`23` relational tables + `hivemind_fts` in `control-plane.sqlite` + `memory_chunk` in `vectors.sqlite`) live in [`.planning/architecture/CONTROL-PLANE-BLUEPRINT.md`](./.planning/architecture/CONTROL-PLANE-BLUEPRINT.md).
+Maps the **as-built Epic `E4` codebase** (`119` active TS/TSX source files / `56,158` LOC across `packages/acp-contract/` + 7 acyclic depth-2 modules; `0` legacy E2/OpenTUI/Graph-tab files; `15` TS files / `30,083` LOC in `test/` + `4` wire fixtures; `17` TS files / `6,161` LOC in `prototype/`; `5` files / `1,576` LOC in `scripts/` + `bin/`; `4` `SKILL.md` files / `220` LOC in `skills/`). Rollback safety refs remain pinned at `archive/e2-baseline` (`e00d212`) and `archive/e2-gui-wip` (`1150534`). Full seam contracts and `25`-object SQLite DDL (`23` relational tables + `hivemind_fts` in `control-plane.sqlite` + `memory_chunk` in `vectors.sqlite`) live in [`.planning/architecture/CONTROL-PLANE-BLUEPRINT.md`](./.planning/architecture/CONTROL-PLANE-BLUEPRINT.md).
 
 ## 1. As-Built Epic E4 Inventory
 
@@ -20,16 +20,16 @@ Aligned to `@opencode/{client,plugin}@2.4.4`, `solid-js@1.9.17`, `effect@4.1.0`,
 | `index.ts` | 1 | 11 | Root package entry re-exporting cache-safe `src/surfaces/opencode.ts` |
 | `packages/acp-contract/` | 5 | 1,013 | Zero-runtime-dep shared ACP/Steward seam (`index`, `events`, `registry-types`, `spellings`, `steward-kv`) |
 | `src/core/` | 19 | 8,054 | `index.ts` (100% browser-safe domain: IDs, 6-factor staleness/conflict, 6-signal auto-split, Palace RRF ranker, LivingArtifact taxonomy, EQL audit registry, scrubber, multi-lane receipt sanitizer, closeout gate, 4-tool `mcp-schemas.ts`) + `crypto.ts` + `lib/*` |
-| `src/store/` | 17 | 9,176 | `index.ts` (WAL `BEGIN IMMEDIATE`, `auto_vacuum = INCREMENTAL`, `user_version = 4`, `24`-object `control-plane.sqlite` + `vectors.sqlite` `memory_chunk`, atomic views, atomic rebuild, EQL audit) + `readonly.ts` (`{ readonly: true }` queries) + `lib/*` |
+| `src/store/` | 17 | 9,392 | `index.ts` (WAL `BEGIN IMMEDIATE`, `auto_vacuum = INCREMENTAL`, `user_version = 4`, `24`-object `control-plane.sqlite` + `vectors.sqlite` `memory_chunk`, atomic views, atomic rebuild, EQL audit) + `readonly.ts` (`{ readonly: true }` queries) + `lib/*` |
 | `src/git-intel/` | 18 | 4,603 | `index.ts` + `lib/*` (every `lib/*.ts` `< 400` LOC: passive `.git/` watch, `CommitBatch` + async `patch-id` + `/atomic-git-commit` trailers, `O(dirty)` digest, blob-SHA Code Atlas, 9-family `LivingArtifact` scanner, co-change `>= 2`, Stage A/B, `--portable`) |
 | `src/observers/` | 16 | 9,853 | `index.ts` + `lib/*` (`Adaptive Read-Only Opener`, 5-timestamp OpenCode `v2.4.4` + turns, Antigravity + protobuf + Steward FK join, T3 `statev2.sqlite`, Tier-2 hooks, passive multi-lane receipts, deterministic `WorkflowLoop` synthesizer, Hybrid ACP Registry) |
-| `src/daemon/` | 19 | 10,803 | `index.ts` (`127.0.0.1` HTTP/MCP/SSE daemon) + `client.ts` (zero `bun:sqlite`, launchd-safe launcher) + `lib/*` (`LocalEmbedder`, dual `SessionWarmUp`, Tunnel linker, poller, 4-tool MCP server, HTTP/project/run/hook routes, `record-ops`, `setup-readiness`) |
+| `src/daemon/` | 19 | 11,121 | `index.ts` (`127.0.0.1` HTTP/MCP/SSE daemon) + `client.ts` (zero `bun:sqlite`, launchd-safe launcher) + `lib/*` (`LocalEmbedder`, dual `SessionWarmUp`, Tunnel linker, poller, 4-tool MCP server, HTTP/project/run/hook routes, `record-ops`, `setup-readiness`) |
 | `src/cli/` | 10 | 5,391 | `index.ts` (`#!/usr/bin/env bun` `0755`, invoked via Node-or-Bun `bin/hivemind.mjs`) + `lib/*` (`init`, `orient`, `search`, `warmup`, `models`, `traverse`, `impact`, `record`, `run`, `workstream`, `ingest-map`, `ignore`, `doctor`, `rebuild`, `mcp-stdio`, `daemon`, `hook`, `setup`, `setup-skills`) |
-| `src/surfaces/` | 14 | 6,758 | `opencode.ts` (`ctx.mcp.transform` + `instructions.entry.put` / `synthetic` fallback -> `dist/session-archive.ts`) + `gui.tsx` (`1:Workstreams` & `2:Setup & Harnesses` + Diagnostics modal -> `dist/gui-experimental.cjs`) + `gui-bridge.ts` + `lib/opencode/*` + `lib/gui/*` |
-| **Total Active TS/TSX** | **119** | **55,662** | **100% Epic E4 target topology (`0` legacy E2/OpenTUI/`graph-tab.tsx` files remaining)** |
+| `src/surfaces/` | 14 | 6,720 | `opencode.ts` (`ctx.mcp.transform` + `instructions.entry.put` / `synthetic` fallback -> `dist/session-archive.ts`) + `gui.tsx` (`1:Workstreams` & `2:Setup & Harnesses` + Diagnostics modal -> `dist/gui-experimental.cjs`) + `gui-bridge.ts` + `lib/opencode/*` + `lib/gui/*` |
+| **Total Active TS/TSX** | **119** | **56,158** | **100% Epic E4 target topology (`0` legacy E2/OpenTUI/`graph-tab.tsx` files remaining)** |
 
 Non-production & support trees:
-- `test/` (`15` TS files / `29,605` LOC + `4` `test/fixtures/tier2-wire/*` fixtures) — unit, integration, GUI Solid-DOM + IPC, unmocked end-to-end control-plane Journeys `J1..J4` (`test/e2e-control-plane.test.ts`), and global AST/SCC/packaging gates (`test/boundaries.test.ts`).
+- `test/` (`15` TS files / `30,083` LOC + `4` `test/fixtures/tier2-wire/*` fixtures) — unit, integration, GUI Solid-DOM + IPC, unmocked end-to-end control-plane Journeys `J1..J4` (`test/e2e-control-plane.test.ts`), and global AST/SCC/packaging gates (`test/boundaries.test.ts`).
 - `prototype/` (`17` TS files / `6,161` LOC) — historical Wave 2 E2 spikes (`prototype/human-cockpit/`, `prototype/agent-intel-daemon/`), unreferenced by production code.
 - `scripts/` + `bin/` (`5` files / `1,576` LOC) — `bin/hivemind.mjs` (`#!/usr/bin/env node` external-cwd-safe CLI wrapper), `bin/install.mjs` (unified `opencode.json(c)` + `setup` + 4-skill `setup-skills` installer), `scripts/build.ts` (builds `dist/session-archive.ts` & `dist/gui-experimental.cjs` with window-sandbox + packaging parity checks), `scripts/local-build.mjs`, `scripts/babel.d.ts`.
 - `skills/` (`4` `SKILL.md` files / `220` LOC) — bundled 4-skill pack (`hivemind-workflow-init`, `hivemind-project-init`, `hivemind-breakdown-and-spec`, `hivemind-loop-and-memory`) installed via `npx hivemind-substrate` or `hivemind setup-skills`.
