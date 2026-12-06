@@ -269,7 +269,7 @@ All downstream tickets (`/to-tickets`) follow observable TDD (`tdd`, `principle-
 ## 9. Further Notes
 
 - **Authoritative Source Trail:**
-  - First-principles design synthesis: [`.planning/architecture/hivemind-substrate-first-principles-redesign.md`](./architecture/hivemind-substrate-first-principles-redesign.md)
+  - First-principles design synthesis (archived E3 thesis): [`.planning/archive/e3/hivemind-substrate-first-principles-redesign-e3.md`](./archive/e3/hivemind-substrate-first-principles-redesign-e3.md)
   - Architecture & decomposition blueprint: [`.planning/architecture/CONTROL-PLANE-BLUEPRINT.md`](./architecture/CONTROL-PLANE-BLUEPRINT.md) · [`STRUCTURE.md`](../STRUCTURE.md)
   - Subordinate Desktop UX & visual design companion (`UI-SPEC-E3-01`): [`.planning/UI-SPEC.md`](./UI-SPEC.md)
   - E3 architecture remediation & deep-module research: [`.planning/research/RF-SUB-10-e3-architecture-remediation-and-patterns.md`](./research/RF-SUB-10-e3-architecture-remediation-and-patterns.md)

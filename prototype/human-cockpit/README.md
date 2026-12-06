@@ -1,7 +1,7 @@
 # Prototype A: Human Coordination Cockpit (`prototype/human-cockpit/`)
 
 **Status:** Evidential prototype spike (not production code).
-**Purpose:** Empirically validate the pivoted **Human End-User Persona** UX defined in `.planning/research/RF-SUB-09-pm-ux-pivot-and-dec-settlement.md` (§3.1, §4, §6.2) and `.planning/research/RF-SUB-08-acp-registry-vs-steward.md` (§1, §4) before amending `.planning/SPEC.md`.
+**Purpose:** Empirically validate the pivoted **Human End-User Persona** UX defined in `.planning/archive/e2/research/RF-SUB-09-pm-ux-pivot-and-dec-settlement.md` (§3.1, §4, §6.2) and `.planning/archive/e2/research/RF-SUB-08-acp-registry-vs-steward.md` (§1, §4) before amending `.planning/SPEC.md`.
 
 ## Design Questions Answered
 

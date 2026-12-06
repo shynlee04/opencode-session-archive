@@ -16,9 +16,11 @@ adrs:
 research_ref: .planning/research/RF-SUB-10-e3-architecture-remediation-and-patterns.md
 ---
 
-# Control Plane Blueprint (`Epic E3`)
+# Control Plane Blueprint (`Epic E3` As-Built)
 
-Sole active technical blueprint translating [`SPEC-E3-01`](../SPEC.md), [`.planning/UI-SPEC.md`](../UI-SPEC.md), accepted [`ADR-007`](./ADR-007-repo-git-first-control-plane-and-out-of-repo-storage.md) and [`ADR-008`](./ADR-008-desktop-control-center-steward-cosurface-and-auto-split.md), preserved [`ADR-004`](./ADR-004-hybrid-daemon-and-steward-coplugin-boundary.md) (`DEC-02`) and [`ADR-005`](./ADR-005-acp-registry-hybrid-and-tiered-harness-rollout.md), and [`RF-SUB-10`](../research/RF-SUB-10-e3-architecture-remediation-and-patterns.md) into executable module boundaries, SQLite DDL, protocol contracts, a 3-wave cutover plan, `.dependency-cruiser.cjs` enforcement, and `test/boundaries.test.ts` gates.
+> **Proposed Epic `E4` Redesign Notice (`2026-12-06`):** This document remains the **as-built Epic `E3` technical blueprint** (`16` tables + `hivemind_fts`) currently enforced by live `test/boundaries.test.ts` and `src/store/lib/ddl.ts`. Following live UAT forensics ([`RF-SUB-11`](../research/RF-SUB-11-live-session-forensics-and-e3-premise-failure.md)), the proposed Epic `E4` architecture lives in [`INDEX.md`](./INDEX.md), [`PRODUCT-REDESIGN-E4.md`](./PRODUCT-REDESIGN-E4.md), [`DOMAIN-MODEL-E4.md`](./DOMAIN-MODEL-E4.md), [`CODEBASE-DESIGN-E4.md`](./CODEBASE-DESIGN-E4.md), and proposed [`ADR-009..013`](./INDEX.md).
+
+Sole active E3 as-built blueprint translating [`SPEC-E3-01`](../SPEC.md), [`.planning/UI-SPEC.md`](../UI-SPEC.md), accepted [`ADR-007`](./ADR-007-repo-git-first-control-plane-and-out-of-repo-storage.md) and [`ADR-008`](./ADR-008-desktop-control-center-steward-cosurface-and-auto-split.md), preserved [`ADR-004`](./ADR-004-hybrid-daemon-and-steward-coplugin-boundary.md) (`DEC-02`) and [`ADR-005`](./ADR-005-acp-registry-hybrid-and-tiered-harness-rollout.md), and [`RF-SUB-10`](../research/RF-SUB-10-e3-architecture-remediation-and-patterns.md) into executable module boundaries, SQLite DDL, protocol contracts, a 3-wave cutover plan, `.dependency-cruiser.cjs` enforcement, and `test/boundaries.test.ts` gates.
 
 ## Phase schedule and ticket prefixes
 

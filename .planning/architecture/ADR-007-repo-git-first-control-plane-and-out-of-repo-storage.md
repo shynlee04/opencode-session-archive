@@ -9,19 +9,21 @@ date: 2026-12-06
 
 # ADR-007: Repo/Git-First Multi-Project Control Plane, Out-of-Repo Storage Custody & Adaptive Read-Only Cross-Harness Observation (`D1`, `D2`, `D3`)
 
+> **Proposed Epic `E4` Amendment (`2026-12-06`):** Live UAT forensics ([`RF-SUB-11`](../research/RF-SUB-11-live-session-forensics-and-e3-premise-failure.md)) proved E3's manifest-only Layer 1, flat `repo_doc` scraping, manual-only receipts, flat `execution_run` rows, FTS5-only recall, and MCP-first/host-forked tool delivery are insufficient. [`ADR-009`](./ADR-009-dual-engine-code-atlas-and-zero-ceremony-programmatic-projection.md), [`ADR-010`](./ADR-010-two-axis-trajectory-turn-dispatch-anchors-and-stage-namespacing.md), [`ADR-012`](./ADR-012-living-artifact-skills-nested-loops-and-ecosystem-laws.md), and [`ADR-013`](./ADR-013-local-vector-memory-palace-warmup-and-minimal-mcp-surface.md) propose amending this ADR while preserving out-of-repo `~/.hivemind/`, passive `.git/` watch, `O(dirty)` digest, `Adaptive Read-Only Opener`, and KV-prefix-cache protection.
+
 - **Status / Approver:** `accepted` — Owner ratified underlying decisions `D1`, `D2`, and `D3` and accepted `ADR-007` on `2026-12-06` following independent `spec-review` Pass #2 **`PASS`** ([`SPEC-REVIEW-E3.md`](../reviews/SPEC-REVIEW-E3.md)) of [`.planning/SPEC.md`](../SPEC.md) (`SPEC-E3-01`).
 - **Date:** 2026-12-06
 - **Spec Linkage:** [`.planning/SPEC.md`](../SPEC.md) (`SPEC-E3-01`: `REQ-E3-01`, `REQ-E3-02`, `REQ-E3-03`, `REQ-E3-04`, `REQ-E3-05`, `REQ-E3-06`, `REQ-E3-07`, `REQ-E3-08`, `REQ-E3-12`)
 - **Supersedes:**
-  - [`ADR-001`](./ADR-001-three-layer-context-substrate.md) (retires raw E1 session-archive blob mirroring and per-repo `.session-archive/` custody)
-  - [`ADR-002`](./ADR-002-step-watermark-valve-and-breadcrumb-handles.md) (retires `WorkingSetValve` in-place `event.messages` pruning, `FactBreadcrumb` tombstones, and `substrate.resolve`)
-  - [`ADR-003`](./ADR-003-bun-native-codebase-structural-graph.md) (retires TS-only `Bun.Transpiler` AST skeletonizer, `PageRank` RepoMap, and `JIT_SKELETON_MARKER` read footers)
+  - [`ADR-001`](../archive/e1-e2/architecture/ADR-001-three-layer-context-substrate.md) (retires raw E1 session-archive blob mirroring and per-repo `.session-archive/` custody)
+  - [`ADR-002`](../archive/e1-e2/architecture/ADR-002-step-watermark-valve-and-breadcrumb-handles.md) (retires `WorkingSetValve` in-place `event.messages` pruning, `FactBreadcrumb` tombstones, and `substrate.resolve`)
+  - [`ADR-003`](../archive/e1-e2/architecture/ADR-003-bun-native-codebase-structural-graph.md) (retires TS-only `Bun.Transpiler` AST skeletonizer, `PageRank` RepoMap, and `JIT_SKELETON_MARKER` read footers)
   - Partially supersedes [`ADR-004`](./ADR-004-hybrid-daemon-and-steward-coplugin-boundary.md) `DEC-01` (retires `E2.5` native language/vector engine assumptions — `web-tree-sitter`, `@ast-grep/napi`, `tsgo`/LSP, `sqlite-vec`/`setCustomSQLite()`, `EffectOutbox`, and per-repo `.session-archive/` custody — in favor of zero-AST polyglot Git intelligence and `~/.hivemind/control-plane.sqlite`)
-  - `DEC-04` and `DEC-05` runtime-budget and YAML-readiness portions of [`ADR-006`](./ADR-006-dual-persona-ux-and-progressive-l1-l3-budget.md) (retires AST/PageRank `intel.*`, mandatory YAML `hm://` readiness gating, and OpenCode-only `codemode` tool routing)
+  - `DEC-04` and `DEC-05` runtime-budget and YAML-readiness portions of [`ADR-006`](../archive/e1-e2/architecture/ADR-006-dual-persona-ux-and-progressive-l1-l3-budget.md) (retires AST/PageRank `intel.*`, mandatory YAML `hm://` readiness gating, and OpenCode-only `codemode` tool routing)
 - **Preserves:**
   - [`ADR-004`](./ADR-004-hybrid-daemon-and-steward-coplugin-boundary.md) `DEC-02` Option A (disjoint separate co-plugin custody with `hivemind-steward-oc-devin-dev`) and single-writer WAL discipline
   - [`ADR-005`](./ADR-005-acp-registry-hybrid-and-tiered-harness-rollout.md) (Hybrid ACP Registry discovery, explicit `quarantine.json` merge, client-resolved `RegistryHarnessId`, 3-state `ArtifactIntegrityVerdict`, zero-dependency `@hivemind/acp-contract`, and AST-enforced bans on forbidden private stores)
-- **Evidence:** [`hivemind-substrate-first-principles-redesign.md`](./hivemind-substrate-first-principles-redesign.md), [`DECISION-PACKET-E3-REDESIGN.md`](../wayfinder/DECISION-PACKET-E3-REDESIGN.md), Wave 0 verification, Spikes `S1`, `S3`, `S4`.
+- **Evidence:** [`hivemind-substrate-first-principles-redesign-e3.md`](../archive/e3/hivemind-substrate-first-principles-redesign-e3.md), [`DECISION-PACKET-E3-REDESIGN.md`](../wayfinder/DECISION-PACKET-E3-REDESIGN.md), Wave 0 verification, Spikes `S1`, `S3`, `S4`.
 
 ## Context
 

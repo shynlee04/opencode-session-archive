@@ -9,16 +9,18 @@ date: 2026-12-06
 
 # ADR-008: OpenCode Desktop Multi-Project Control Center, Steward Co-Surface MCP Seam & Deterministic Auto-Split Engine (`D4`, `D5`, `D6`)
 
+> **Proposed Epic `E4` Amendment (`2026-12-06`):** Live UAT forensics ([`RF-SUB-11`](../research/RF-SUB-11-live-session-forensics-and-e3-premise-failure.md)) exposed lobotomized handoffs, flat contextless `1:Hub` cards, developer-debug `2:Graph & DB` noise, and workflow-blind 4-signal splits. [`ADR-011`](./ADR-011-stage-boundary-auto-split-durable-handoff-bundles-and-workstream-gui.md) proposes superseding the Hub layout, `2:Graph & DB` tab, and 4-signal-only split while preserving Electron `main(ctx)` `Ipc.define`, OpenTUI retirement, and Steward co-surface / post-Plan 05 MCP passthrough.
+
 - **Status / Approver:** `accepted` — Owner ratified underlying decisions `D4`, `D5`, and `D6` and accepted `ADR-008` on `2026-12-06` following independent `spec-review` Pass #2 **`PASS`** ([`SPEC-REVIEW-E3.md`](../reviews/SPEC-REVIEW-E3.md)) of [`.planning/SPEC.md`](../SPEC.md) (`SPEC-E3-01`).
 - **Date:** 2026-12-06
 - **Spec Linkage:** [`.planning/SPEC.md`](../SPEC.md) (`SPEC-E3-01`: `REQ-E3-08`, `REQ-E3-09`, `REQ-E3-10`, `REQ-E3-11`, `REQ-E3-12`)
 - **Supersedes:**
-  - Human Coordination Cockpit / OpenTUI surface (`src/tui/*`, `tui.tsx`) portions of [`ADR-006`](./ADR-006-dual-persona-ux-and-progressive-l1-l3-budget.md)
+  - Human Coordination Cockpit / OpenTUI surface (`src/tui/*`, `tui.tsx`) portions of [`ADR-006`](../archive/e1-e2/architecture/ADR-006-dual-persona-ux-and-progressive-l1-l3-budget.md)
   - Legacy E2 OpenTUI/Cockpit [`.planning/UI-SPEC.md`](../UI-SPEC.md) (`UI-SPEC-01`; rewritten in place as aligned subordinate UX companion `UI-SPEC-E3-01`)
 - **Preserves:**
   - [`ADR-004`](./ADR-004-hybrid-daemon-and-steward-coplugin-boundary.md) `DEC-02` Option A (separate co-plugin custody with `hivemind-steward-oc-devin-dev`; Steward retains `Harness-as-Model` execution, `OAuth/authEpoch`, and its live `src/gui.tsx` `SettingsPage` `steward-acp-harnesses` + `/acp-harnesses` command; Substrate links to Steward via `ctx.layout.settings("steward-acp-harnesses")` without registering colliding `steward-*` pages or `/acp-harnesses`/`/harnesses`/`/acp` commands)
   - [`ADR-005`](./ADR-005-acp-registry-hybrid-and-tiered-harness-rollout.md) (Hybrid ACP Registry discovery, explicit `quarantine.json` overlay, and 3-state `ArtifactIntegrityVerdict` surfaced in `3:Setup & Harnesses`)
-- **Evidence:** [`hivemind-substrate-first-principles-redesign.md`](./hivemind-substrate-first-principles-redesign.md), [`DECISION-PACKET-E3-REDESIGN.md`](../wayfinder/DECISION-PACKET-E3-REDESIGN.md), Spikes `S1`, `S2`, `S3`, and live inspection of `../hivemind-steward-oc-devin-dev/src/opencode/runtime/mcp-bridge-session.ts`.
+- **Evidence:** [`hivemind-substrate-first-principles-redesign-e3.md`](../archive/e3/hivemind-substrate-first-principles-redesign-e3.md), [`DECISION-PACKET-E3-REDESIGN.md`](../wayfinder/DECISION-PACKET-E3-REDESIGN.md), Spikes `S1`, `S2`, `S3`, and live inspection of `../hivemind-steward-oc-devin-dev/src/opencode/runtime/mcp-bridge-session.ts`.
 
 ## Context
 

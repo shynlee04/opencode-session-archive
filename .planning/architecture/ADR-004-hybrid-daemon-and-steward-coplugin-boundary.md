@@ -14,8 +14,8 @@ date: 2026-12-04
 - **Status:** `accepted` (settled via `DEC-01` Option C, `DEC-02` Option A, `DEC-06` Option C; grounded in `RF-SUB-04..09` and `prototype/agent-intel-daemon/`)
 - **Date:** 2026-12-04
 - **Spec Linkage:** [`.planning/SPEC.md`](../SPEC.md) (`REQ-CTL-01`, `REQ-CTL-02`, `REQ-CTL-03`, `REQ-CTL-10`) · [`CONTROL-PLANE-BLUEPRINT.md`](./CONTROL-PLANE-BLUEPRINT.md)
-- **Supersedes / Extends:** [`ADR-001`](./ADR-001-three-layer-context-substrate.md) (expands single-plugin `E1` architecture into `FF3` Hybrid Daemon + Thin Plugin + Standalone Inspector while preserving read-only host isolation)
-- **Evidence:** [`RF-SUB-04`](../research/RF-SUB-04-salvage-retire-steward-and-host-stores.md), [`RF-SUB-05`](../research/RF-SUB-05-external-ecosystem-sdk-acp-t3-benchmarks.md), [`RF-SUB-06`](../research/RF-SUB-06-form-factor-and-stack-evaluation.md), [`prototype/agent-intel-daemon/`](../../prototype/agent-intel-daemon/README.md)
+- **Supersedes / Extends:** [`ADR-001`](../archive/e1-e2/architecture/ADR-001-three-layer-context-substrate.md) (expands single-plugin `E1` architecture into `FF3` Hybrid Daemon + Thin Plugin + Standalone Inspector while preserving read-only host isolation)
+- **Evidence:** [`RF-SUB-04`](../archive/e2/research/RF-SUB-04-salvage-retire-steward-and-host-stores.md), [`RF-SUB-05`](../archive/e2/research/RF-SUB-05-external-ecosystem-sdk-acp-t3-benchmarks.md), [`RF-SUB-06`](../archive/e2/research/RF-SUB-06-form-factor-and-stack-evaluation.md), [`prototype/agent-intel-daemon/`](../../prototype/agent-intel-daemon/README.md)
 
 ## Context
 

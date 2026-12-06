@@ -4,7 +4,7 @@ Sanitized, deterministic wire payload fixtures for Tier-2 cross-harness ingestio
 
 ## Provenance & Schema Basis
 
-Captured and normalized on `2026-12-04` against primary-source documentation recorded in `.planning/research/RF-SUB-05-external-ecosystem-sdk-acp-t3-benchmarks.md` (§1.5) and clean-room protocol inspection of `t3code@main` (`CodexAdapterV2`):
+Captured and normalized on `2026-12-04` against primary-source documentation recorded in `.planning/archive/e2/research/RF-SUB-05-external-ecosystem-sdk-acp-t3-benchmarks.md` (§1.5) and clean-room protocol inspection of `t3code@main` (`CodexAdapterV2`):
 
 | Fixture File | Harness | Documented Wire Contract | Included Events / Methods |
 |---|---|---|---|

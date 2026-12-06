@@ -14,7 +14,14 @@ Status values: `planned`, `active`, `done`, `empty`, `superseded`, `deferred`.
 
 ---
 
-## E3 Repo/Git-First Multi-Project Control Plane & Desktop Control Center (`active`)
+## E4 Dual-Engine Connected Ecosystem Control Plane (`planned` — Decisions `D-E4-1..D-E4-8` Ratified; Pre-`E4.4` ONNX Spike & `SPEC-E4-01` Authorized)
+
+- **PM lens:** Replace E3's hollow write-waiting control plane (falsified in live UAT, [`RF-SUB-11`](./research/RF-SUB-11-live-session-forensics-and-e3-premise-failure.md)) with a connected, zero-orphan dual-engine ecosystem (`EQL-1..EQL-5`) feeding terminal-native atomic Markdown views (`~/.hivemind/projects/<slug>/`), a shipped 4-skill cross-platform `.agents/skills/**` pack, a MemPalace-inspired local vector memory palace (`vectors.sqlite`) powering Main & Subagent L0/L1 Session Warm-Up, a strict `4`-tool cross-platform MCP surface (`hivemind_orient`, `hivemind_search`, `hivemind_traverse`, `hivemind_record`), and a slim Workstream/Loop/Artifact Desktop mirror: **Engine A** (Git-blob-SHA-cached polyglot Code/Contract/Test Atlas + Two-Tier `LivingArtifact` ecosystem covering multi-level `PRD -> Epic -> Arch -> Spec -> Plan -> Ticket <-> GitHub`, nested `AGENTS.md`/`GLOSSARY.md`, `gsd-core` & `mattpocock/skills` living artifacts + passive multi-lane `VerificationReceipt` capture) and **Engine B** (1-to-1 mirror-collapsed `ExecutionTree` + nested `WorkflowLoop` nodes spanning orthogonal `orchestration_pattern` (`/teamwork`/`/boost`/`/swarm`/`/workflow`) & `loop_kind` (`tdd`/`debug`/`review_remediate`/`uat`) + `TurnAnchor` & `TaskDispatch` anchors + 6-factor staleness/conflict propagation + `/atomic-git-commit` attribution + 6-signal Stage-Boundary Auto-Split with durable `HandoffBundle` attachments). See [`PRODUCT-REDESIGN-E4.md`](./architecture/PRODUCT-REDESIGN-E4.md), [`DOMAIN-MODEL-E4.md`](./architecture/DOMAIN-MODEL-E4.md), [`CODEBASE-DESIGN-E4.md`](./architecture/CODEBASE-DESIGN-E4.md), and proposed [`ADR-009..013`](./architecture/INDEX.md).
+- **Slices (Preview — not yet ticketed until `SPEC-E4-01` independent review):** `E4.1` (Truthful 5-timestamp observers, `< 15 MB` DB hygiene, passive multi-lane receipts, zero `eager: true`) -> `E4.2` (Engine A Code Atlas + Two-Tier `LivingArtifact` ecosystem w/ `covered_digest` & normalized `classification_tag` + `25`-object `EQL` strict validator) -> `E4.3` (Engine B nested `WorkflowLoop`s, `TurnAnchor`/`TaskDispatch`, stage namespacing, 6-factor staleness/conflict, commit attribution, 6-signal Auto-Split + durable `HandoffBundle`) -> `E4.4` (Local Vector Memory Palace `vectors.sqlite` + Daemon ONNX/Ollama/fallback cron, relevance-gated 4-signal RRF & Dual Structural/Semantic Tunnel Builder + Dual Main/Subagent Warm-Up + Strict 4-Tool Cross-Platform MCP via `ctx.mcp.transform` + Shipped 4-Skill `.agents/skills/**` Pack) -> `E4.5` (Workstream/Loop/Artifact Desktop mirror, unified CLI packaging/setup, Diátaxis docs).
+
+---
+
+## E3 Repo/Git-First Multi-Project Control Plane & Desktop Control Center (`active` as-built; live UAT failed -> redesigning in `E4`)
 
 - **PM lens:** Give human engineering leads and multi-harness coding agents one truthful, KV-cache-safe control plane anchored on Repository + Git history under `~/.hivemind/` — delivering zero-pollution onboarding (`< 5 s` on `500k+` LOC repos without YAML frontmatter), 4 universal loopback HTTP/stdio MCP + `hivemind` CLI tools (`< 20 ms` p95), deduplicated cross-harness `ExecutionRun` trees (`>= 95%` Steward FK join), tamper-evident `VerificationReceipt`s, a truthful OpenCode Desktop Multi-Project Control Center (`1:Hub`, `2:Graph & DB`, `3:Setup & Harnesses`), and a quiet 4-signal `Auto-Split` `ComposerPill` (`suggest` default). **Success signal:** `0` KV-prefix mutations, `0` fabricated GUI statuses, `< 15 MB` multi-repo WAL, and `~28k` LOC of retired E1/E2 bloat cleanly deleted behind `archive/e2-baseline`. **Non-goals:** `WorkingSetValve`, `substrate.resolve`, TS-only AST/PageRank, raw transcript mirroring, mandatory YAML frontmatter, OpenTUI maintenance (`15` files retired), or Electron IDE duplication.
 - **Architect lens:** Converge onto `packages/acp-contract/` (zero deps) plus 7 acyclic depth-2 deep modules with private `lib/` internals: `src/core/{index.ts,crypto.ts}` (browser-safe `index.ts`), `src/store/{index.ts,readonly.ts}` (`16` tables + `hivemind_fts`), `src/git-intel/index.ts`, `src/observers/index.ts` (`Adaptive Read-Only Opener` + Hybrid ACP Registry), `src/daemon/{index.ts,client.ts}` (`0600` `daemon.lock`/`daemon.json`/`token`, strict `Host` `403`, `/mcp`, `/api/*`, `/hooks/*`, `/events` SSE), `src/cli/index.ts` (`hivemind`), and `src/surfaces/{opencode.ts,gui.tsx}` (`main(ctx)` `Ipc.define({ id: "hivemind-substrate.daemon" })` + sync `setup(ctx)`).
@@ -36,12 +43,12 @@ Status values: `planned`, `active`, `done`, `empty`, `superseded`, `deferred`.
 
 | Phase | Slug | Prefix | Status | Depends on | Historical Spec / Artifacts |
 |---|---|---|---|---|---|
-| `E2.0` | `core-stabilization-and-steward-coexistence` | `CTL0` | `superseded` | — | `.planning/phases/core-stabilization-and-steward-coexistence/` (`engineering_verified`) |
-| `E2.1` | `human-coordination-cockpit-and-nl-steering` | `CTL1` | `superseded` | `E2.0` | `.planning/phases/human-coordination-cockpit-and-nl-steering/` (`engineering_verified`) |
-| `E2.2` | `cross-harness-handoff-and-acp-registry` | `CTL2` | `superseded` | `E2.0`, `E2.1` | `.planning/phases/cross-harness-handoff-and-acp-registry/` (`engineering_verified`) |
-| `E2.3` | `agent-code-and-test-intelligence` | `CTL3` | `superseded` | `E2.0` | `.planning/phases/agent-code-and-test-intelligence/` (`engineering_verified`) |
-| `E2.4` | `living-governance-kb-and-action-automation` | `CTL4` | `superseded` | `E2.1`, `E2.3` | `.planning/phases/living-governance-kb-and-action-automation/` (`engineering_verified`) |
-| `E2.5` | `hybrid-daemon-rrf-recall-and-tier2-harnesses` | `CTL5` | `superseded` | `E2.2`, `E2.3`, `E2.4` | `.planning/phases/hybrid-daemon-rrf-recall-and-tier2-harnesses/` (`engineering_verified`) |
+| `E2.0` | `core-stabilization-and-steward-coexistence` | `CTL0` | `superseded` | — | `.planning/archive/e2/phases/core-stabilization-and-steward-coexistence/` (`engineering_verified`) |
+| `E2.1` | `human-coordination-cockpit-and-nl-steering` | `CTL1` | `superseded` | `E2.0` | `.planning/archive/e2/phases/human-coordination-cockpit-and-nl-steering/` (`engineering_verified`) |
+| `E2.2` | `cross-harness-handoff-and-acp-registry` | `CTL2` | `superseded` | `E2.0`, `E2.1` | `.planning/archive/e2/phases/cross-harness-handoff-and-acp-registry/` (`engineering_verified`) |
+| `E2.3` | `agent-code-and-test-intelligence` | `CTL3` | `superseded` | `E2.0` | `.planning/archive/e2/phases/agent-code-and-test-intelligence/` (`engineering_verified`) |
+| `E2.4` | `living-governance-kb-and-action-automation` | `CTL4` | `superseded` | `E2.1`, `E2.3` | `.planning/archive/e2/phases/living-governance-kb-and-action-automation/` (`engineering_verified`) |
+| `E2.5` | `hybrid-daemon-rrf-recall-and-tier2-harnesses` | `CTL5` | `superseded` | `E2.2`, `E2.3`, `E2.4` | `.planning/archive/e2/phases/hybrid-daemon-rrf-recall-and-tier2-harnesses/` (`engineering_verified`) |
 
 ---
 
@@ -49,9 +56,9 @@ Status values: `planned`, `active`, `done`, `empty`, `superseded`, `deferred`.
 
 | Phase | Slug | Prefix | Status | Depends on | Historical Spec |
 |---|---|---|---|---|---|
-| `E1.1` | `trajectory-working-memory` | `TWM` | `superseded` | none | `.planning/phases/trajectory-working-memory/SPEC.md` |
-| `E1.2` | `codebase-structural-graph` | `CSG` | `superseded` | `E1.1` | `.planning/phases/codebase-structural-graph/SPEC.md` |
-| `E1.3` | `viewport-synthesis-compaction` | `VSC` | `superseded` | `E1.1`, `E1.2` | `.planning/phases/viewport-synthesis-compaction/SPEC.md` |
+| `E1.1` | `trajectory-working-memory` | `TWM` | `superseded` | none | `.planning/archive/e1/phases/trajectory-working-memory/SPEC.md` |
+| `E1.2` | `codebase-structural-graph` | `CSG` | `superseded` | `E1.1` | `.planning/archive/e1/phases/codebase-structural-graph/SPEC.md` |
+| `E1.3` | `viewport-synthesis-compaction` | `VSC` | `superseded` | `E1.1`, `E1.2` | `.planning/archive/e1/phases/viewport-synthesis-compaction/SPEC.md` |
 
 ---
 

@@ -12,7 +12,7 @@ date: 2026-12-04
 - **Status:** `accepted` (settled via `DEC-03` Option A + `RF-SUB-08` hybrid ACP Registry synthesis; grounded in `registry@main`, `../hivemind-steward-oc-devin-dev`, `prototype/human-cockpit/`, `prototype/agent-intel-daemon/`)
 - **Date:** 2026-12-04
 - **Spec Linkage:** [`.planning/SPEC.md`](../SPEC.md) (`REQ-CTL-07`, `REQ-CTL-11`) · [`CONTROL-PLANE-BLUEPRINT.md`](./CONTROL-PLANE-BLUEPRINT.md)
-- **Evidence:** [`RF-SUB-08`](../research/RF-SUB-08-acp-registry-vs-steward.md), [`RF-SUB-05`](../research/RF-SUB-05-external-ecosystem-sdk-acp-t3-benchmarks.md), [`RF-SUB-07`](../research/RF-SUB-07-four-layer-substrate-architecture-and-directives.md), [`prototype/human-cockpit/registry.ts`](../../prototype/human-cockpit/registry.ts), [`prototype/agent-intel-daemon/acp-registry-spike.ts`](../../prototype/agent-intel-daemon/acp-registry-spike.ts)
+- **Evidence:** [`RF-SUB-08`](../archive/e2/research/RF-SUB-08-acp-registry-vs-steward.md), [`RF-SUB-05`](../archive/e2/research/RF-SUB-05-external-ecosystem-sdk-acp-t3-benchmarks.md), [`RF-SUB-07`](../archive/e2/research/RF-SUB-07-four-layer-substrate-architecture-and-directives.md), [`prototype/human-cockpit/registry.ts`](../../prototype/human-cockpit/registry.ts), [`prototype/agent-intel-daemon/acp-registry-spike.ts`](../../prototype/agent-intel-daemon/acp-registry-spike.ts)
 
 ## Context
 
