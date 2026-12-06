@@ -3,7 +3,7 @@ id: STATE
 kind: state
 uri: hm://coding-projects/hivemind-substrate/state
 title: "State — hivemind-substrate"
-status: EPIC_E3_FULLY_ALIGNED_READY_FOR_TEAMWORK
+status: E3_WAVE3_CUTOVER_CODE_VERIFIED
 updated: 2026-12-06
 ---
 
@@ -13,20 +13,16 @@ Updated: 2026-12-06. Rewritten in place (`<= 60` lines strict).
 
 ## Position
 
-- **Epic / phase:** `E3` (`E3.0` `done`; `E3.1`–`E3.3` `planned`, zero open decisions, ready for `/to-tickets` + Waves 1–3 execution)
-- **Status:** `EPIC_E3_FULLY_ALIGNED_READY_FOR_TEAMWORK`
-- **Git anchors:** `main` (clean working tree) · Wave 0 `9995c7d` · rollback refs `archive/e2-baseline` (`e00d212`) & `archive/e2-gui-wip` (`1150534`)
-- **Frontier:** Slice `SPEC-E3-01` & `CONTROL-PLANE-BLUEPRINT.md` into `E31`, `E32`, `E33` tickets and execute Waves 1–3 (`VS-1..VS-4`)
+- **Epic / phase:** `E3` (`E3.0`, `E3.1`, `E3.2` `done`; `E3.3` code/cutover complete, awaiting `R5` global-user wiring & `/verify-work`)
+- **Status:** `E3_WAVE3_CUTOVER_CODE_VERIFIED`
+- **Git anchors:** `main` (`2187d9c` + Wave 3 cutover) · rollback refs `archive/e2-baseline` (`e00d212`) & `archive/e2-gui-wip` (`1150534`)
+- **Frontier:** Review `E33-03` cutover diff, execute scoped `R5` global-user wiring + live smoke checks, and close Wave 3 into `UAT.md` (`ENGINEERING_VERIFIED` + `UAT_PENDING`)
 
-## Last Landed & Aligned Governance Suite
+## Last Landed & Verification Snapshot
 
-- Decisions `#1..23` (`D1`–`D6` + `D7-1`–`D7-6` fully signed off: Wave 3 MVP `mod+shift+h`/shortcuts, bundled `skills/hivemind-project-init/SKILL.md` + `hivemind setup-skills`, auto-Stage-A cold-repo `hivemind_orient`, `dependency-cruiser@18.9.0` waiver for `E31-01`)
-- Aligned E3 suite committed atomically: [`.planning/SPEC.md`](./SPEC.md), [`.planning/UI-SPEC.md`](./UI-SPEC.md), [`CONTROL-PLANE-BLUEPRINT.md`](./architecture/CONTROL-PLANE-BLUEPRINT.md), [`RF-SUB-10`](./research/RF-SUB-10-e3-architecture-remediation-and-patterns.md), `ADR-001..008`, [`GLOSSARY.md`](../GLOSSARY.md) (`38` terms / `66` lines), [`STRUCTURE.md`](../STRUCTURE.md), [`PROJECT.md`](./PROJECT.md), [`ROADMAP.md`](./ROADMAP.md), `docs/agents/*`, and `AGENTS.md` hierarchy (`6/6` `PASS` in `verify.sh`)
-
-## Clean Pre-Wave 1 Baseline
-
-- Clean `main`: `100` active TS/TSX files (`39,483` LOC); `test/` `30` TS (`29,117` LOC, `34` total); `prototype/` `17` TS (`6,127` LOC); `scripts/`+`bin/` `4` (`1,166` LOC)
-- Uncommitted residual: **`0` dirty code/test/config files** (`39` pre-E3 WIP files archived at `archive/e2-gui-wip` `1150534`; `16` protected untracked owner/forensic artifacts untouched on disk)
+- **Wave 1 (`E31-01..05`) & Wave 2 (`E32-01..04`):** Pure browser-safe `core`, `16`-table + `hivemind_fts` SQLite `store`, polyglot `git-intel`, read-only `observers` (`>= 95%` Steward FK join), loopback HTTP/MCP/SSE `daemon`, `hivemind` CLI + `mcp-stdio`, and cache-safe `src/surfaces/opencode.ts` (`12` legacy backend dirs/files + `25` legacy tests deleted).
+- **Wave 3 (`E33-01..03` code cutover):** `Ipc.define("hivemind-substrate.daemon")` + `main(ctx)` bridge, Solid-DOM Desktop Control Center (`1:Hub`, `2:Graph & DB`, `3:Setup & Harnesses`, `Dialog`, `ComposerPill`), dual bundle `scripts/build.ts` (`dist/session-archive.ts` + `dist/gui-experimental.cjs`), `package.json`/`tsconfig.json`/`bin/install.mjs` cutover (zero `@opentui/*`), `17` legacy UI files deleted, `.dependency-cruiser.cjs` at `ACTIVE_WAVE = 3`, global `test/boundaries.test.ts` + strict window-sandbox eval green.
+- **Post-cutover codebase:** `81` active TS/TSX files (`25,292` LOC) across `packages/acp-contract/` + 7 acyclic depth-2 modules (`0` cycles, `0` files `>= 1,000` LOC, `0` legacy dirs).
 
 ## Blockers & Human Gates
 
@@ -35,4 +31,4 @@ Updated: 2026-12-06. Rewritten in place (`<= 60` lines strict).
 
 ## Next Action
 
-- Run `/to-tickets` over `.planning/SPEC.md` and `.planning/architecture/CONTROL-PLANE-BLUEPRINT.md` to generate `E31`/`E32`/`E33` tickets, then execute Wave 1 (`E31-01` `.dependency-cruiser.cjs` ratchet + `core`/`store`/`git-intel`/`cli`), Wave 2 (`observers`/`daemon`/`surfaces/opencode.ts` + 12 backend deletes), and Wave 3 (`surfaces/gui.tsx` + 4 UI deletes) cleanly to `ENGINEERING_VERIFIED` + `UAT_PENDING` (owner: `orchestrator` / `planner` + `executor` + `reviewer`).
+- Complete `E33-03` review, run scoped `R5` global-user CLI/skills/standalone-MCP wiring + `local-build.mjs build` + live daemon smoke checks, author Wave 3 `UAT.md`, and run `/verify-work` to reach `ENGINEERING_VERIFIED` + `UAT_PENDING`.

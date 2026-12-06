@@ -1,33 +1,25 @@
 {
-  "commitSha": "2da8929aac9c62b6ec05dacab86b83d16411924d",
-  "fileCount": 327,
-  "loc": 74972,
-  "timestamp": 1796510130807,
-  "mode": "committed",
+  "commitSha": "2187d9c90321112ef145fb9a197d9155a9183098",
+  "fileCount": 311,
+  "loc": 65253,
+  "timestamp": 1796520338029,
+  "mode": "wave3-cutover",
   "agentsFiles": [
     {
       "path": "AGENTS.md",
-      "lines": 62
+      "lines": 59
     },
     {
       "path": "prototype/agent-intel-daemon/AGENTS.md",
-      "lines": 29
+      "lines": 28
     },
     {
       "path": "prototype/human-cockpit/AGENTS.md",
-      "lines": 31
+      "lines": 30
     },
     {
       "path": "src/daemon/AGENTS.md",
       "lines": 27
-    },
-    {
-      "path": "src/honeycomb/AGENTS.md",
-      "lines": 26
-    },
-    {
-      "path": "src/viewports/AGENTS.md",
-      "lines": 26
     }
   ]
 }
