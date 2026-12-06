@@ -1,8 +1,12 @@
 import { describe, expect, test } from "bun:test"
+import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { builtinModules } from "node:module"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import { pathToFileURL } from "node:url"
 import ts from "typescript"
+import { checkpointAndClose, openControlPlaneStore } from "../src/store/index.ts"
 
 export const HARD_LOC_CEILING = 1000
 
@@ -13,7 +17,7 @@ export const LEGACY_MONOLITH_ALLOWLIST: Readonly<Record<string, string>> = {}
 export const LEGACY_READONLY_ALLOWLIST: Readonly<Record<string, string>> = {}
 
 export type BoundaryRuleId =
-  | "tui-forbidden-import"
+  | "gui-forbidden-import"
   | "readonly-writable-db-import"
   | "non-opencode-runtime-import"
   | "plugin-opencode-type-only"
@@ -188,7 +192,7 @@ export function extractModuleReferences(relPath: string, content: string): reado
 
 export function collectActiveSourceFiles(repoRoot: string): SourceFileSnapshot[] {
   const results: SourceFileSnapshot[] = []
-  for (const rootFile of ["index.ts", "tui.tsx"]) {
+  for (const rootFile of ["index.ts"]) {
     const abs = path.join(repoRoot, rootFile)
     if (existsSync(abs) && statSync(abs).isFile()) {
       results.push({ relPath: rootFile, content: readFileSync(abs, "utf8") })
@@ -212,8 +216,8 @@ export function collectActiveSourceFiles(repoRoot: string): SourceFileSnapshot[]
   return results.sort((a, b) => a.relPath.localeCompare(b.relPath))
 }
 
-function isUiFile(relPath: string): boolean {
-  return relPath === "tui.tsx" || relPath.startsWith("src/tui/") || relPath.startsWith("src/ui/")
+function isGuiFile(relPath: string): boolean {
+  return relPath === "src/surfaces/gui.tsx" || relPath.startsWith("src/surfaces/lib/gui/")
 }
 
 function isReadonlyQueryFile(relPath: string): boolean {
@@ -222,7 +226,6 @@ function isReadonlyQueryFile(relPath: string): boolean {
 
 function isHostFreeRuntimeFile(relPath: string): boolean {
   return (
-    relPath.startsWith("src/control/") ||
     relPath.startsWith("src/core/") ||
     relPath.startsWith("src/store/") ||
     relPath.startsWith("src/git-intel/") ||
@@ -248,18 +251,27 @@ function forbiddenOpenCodeSurfaceReason(ref: ModuleReference): string | null {
   return null
 }
 
-function forbiddenUiImportReason(ref: ModuleReference): string | null {
+function forbiddenGuiImportReason(relPath: string, ref: ModuleReference): string | null {
   if (ref.specifier === "bun:sqlite") return "bun:sqlite"
+  if (ref.specifier === "electron" || ref.specifier.startsWith("electron/")) return ref.specifier
+  if (ref.specifier === "@opentui/core" || ref.specifier === "@opentui/solid" || ref.specifier.startsWith("@opentui/")) {
+    return ref.specifier
+  }
+  if (ref.specifier.startsWith("effect/")) return `effect subpath (${ref.specifier})`
   if (ref.specifier === "hivemind-substrate" || ref.specifier === "hivemind-substrate/server") {
     return `root package self-import (${ref.specifier})`
+  }
+  if (ref.specifier.startsWith("node:")) {
+    if (relPath !== "src/surfaces/lib/gui/main-bridge.ts" || ref.kind !== "require") {
+      return `non-lazy node builtin (${ref.specifier})`
+    }
   }
   const resolved = ref.resolvedPath
   if (resolved === null) return null
   if (resolved === "." || /^index(?:\.[cm]?[jt]s)?$/.test(resolved)) return `root index barrel (${resolved})`
-  if (resolved === "src/store" || resolved.startsWith("src/store/")) return resolved
-  if (resolved === "src/observers" || resolved.startsWith("src/observers/")) return resolved
-  if (resolved === "src/git-intel" || resolved.startsWith("src/git-intel/")) return resolved
-  if (/^src\/surfaces\/opencode(?:\.[cm]?[jt]s)?$/.test(resolved)) return resolved
+  if (/^src\/(?:store|git-intel|observers|daemon|cli)(?:\/|$)/.test(resolved)) return resolved
+  if (/^src\/core\/crypto(?:\.[cm]?[jt]s)?$/.test(resolved)) return resolved
+  if (/^src\/surfaces\/(?:opencode(?:\.[cm]?[jt]s)?|lib\/opencode(?:\/|$))/.test(resolved)) return resolved
   return null
 }
 
@@ -324,15 +336,15 @@ export function checkBoundaries(
 
     const refs = extractModuleReferences(relPath, file.content)
 
-    if (isUiFile(relPath)) {
+    if (isGuiFile(relPath)) {
       for (const ref of refs) {
-        const reason = forbiddenUiImportReason(ref)
+        const reason = forbiddenGuiImportReason(relPath, ref)
         if (reason) {
           violations.push({
-            rule: "tui-forbidden-import",
+            rule: "gui-forbidden-import",
             file: relPath,
             line: ref.line,
-            detail: `UI module forbids importing ${reason} (via ${ref.kind} "${ref.specifier}")`,
+            detail: `GUI surface forbids importing ${reason} (via ${ref.kind} "${ref.specifier}")`,
           })
         }
       }
@@ -672,70 +684,82 @@ export function checkForbiddenPrivateStoreBoundaries(
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..")
 
-describe("CTL0-01 boundaries: Blueprint Section 5 negative-case enforcement (RED proof)", () => {
-  test("rejects bun:sqlite, src/store/**, src/observers/**, src/git-intel/**, and src/surfaces/opencode.ts imports from src/tui/**, src/ui/**, and tui.tsx", () => {
+describe("E33-03 boundaries: Blueprint Section 5 negative-case enforcement (RED proof)", () => {
+  test("rejects bun:sqlite, electron, @opentui/*, node:*, src/{store,observers,git-intel,daemon,cli}/, src/core/crypto.ts, and src/surfaces/opencode.ts imports from GUI surface files", () => {
     const synthetic: SourceFileSnapshot[] = [
       {
-        relPath: "src/tui/panel.tsx",
+        relPath: "src/surfaces/lib/gui/hub-tab.tsx",
         content: [
           'import { Database } from "bun:sqlite"',
-          'import { openControlPlaneStore } from "../store/index.ts"',
-          'import { observeOpenCodeDb } from "../observers/index.ts"',
-          'import plugin from "../surfaces/opencode.ts"',
+          'import { openControlPlaneStore } from "../../../store/index.ts"',
+          'import { observeOpenCodeDb } from "../../../observers/index.ts"',
+          'import plugin from "../../opencode.ts"',
+          'import fs from "node:fs"',
+          'import { Box } from "@opentui/solid"',
         ].join("\n"),
       },
       {
-        relPath: "src/ui/app.tsx",
-        content: 'const mod = await import("bun:sqlite")\nexport * from "../git-intel/index.ts"\n',
+        relPath: "src/surfaces/gui.tsx",
+        content: [
+          'const mod = await import("bun:sqlite")',
+          'export * from "../git-intel/index.ts"',
+          'import { ipcMain } from "electron"',
+          'import { startControlPlaneDaemon } from "../daemon/index.ts"',
+          'import { sha256Hex } from "../core/crypto.ts"',
+          'import { runCli } from "../cli/index.ts"',
+        ].join("\n"),
       },
       {
-        relPath: "tui.tsx",
-        content: 'import type { Plugin } from "./src/surfaces/opencode.ts"\n',
+        relPath: "src/surfaces/lib/gui/main-bridge.ts",
+        content: [
+          'import fs from "node:fs"',
+          'export function main() { return require("node:path") }',
+        ].join("\n"),
       },
     ]
 
     const violations = checkBoundaries(synthetic, { monolithAllowlist: {}, readonlyAllowlist: {} })
-    const tuiViolations = violations.filter((v) => v.rule === "tui-forbidden-import")
-    expect(tuiViolations.length).toBe(7)
-    expect(tuiViolations.some((v) => v.file === "src/tui/panel.tsx" && v.detail.includes("bun:sqlite"))).toBe(true)
-    expect(tuiViolations.some((v) => v.file === "src/tui/panel.tsx" && v.detail.includes("src/store"))).toBe(true)
-    expect(tuiViolations.some((v) => v.file === "src/tui/panel.tsx" && v.detail.includes("src/observers"))).toBe(true)
-    expect(tuiViolations.some((v) => v.file === "src/tui/panel.tsx" && v.detail.includes("src/surfaces/opencode.ts"))).toBe(true)
-    expect(tuiViolations.some((v) => v.file === "src/ui/app.tsx" && v.detail.includes("bun:sqlite"))).toBe(true)
-    expect(tuiViolations.some((v) => v.file === "src/ui/app.tsx" && v.detail.includes("src/git-intel"))).toBe(true)
-    expect(tuiViolations.some((v) => v.file === "tui.tsx" && v.detail.includes("src/surfaces/opencode.ts"))).toBe(true)
+    const guiViolations = violations.filter((v) => v.rule === "gui-forbidden-import")
+    expect(guiViolations.length).toBe(13)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/hub-tab.tsx" && v.detail.includes("bun:sqlite"))).toBe(true)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/hub-tab.tsx" && v.detail.includes("src/store"))).toBe(true)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/hub-tab.tsx" && v.detail.includes("src/observers"))).toBe(true)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/hub-tab.tsx" && v.detail.includes("src/surfaces/opencode.ts"))).toBe(true)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/hub-tab.tsx" && v.detail.includes("non-lazy node builtin"))).toBe(true)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/hub-tab.tsx" && v.detail.includes("@opentui/solid"))).toBe(true)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/gui.tsx" && v.detail.includes("electron"))).toBe(true)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/gui.tsx" && v.detail.includes("src/daemon"))).toBe(true)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/gui.tsx" && v.detail.includes("src/core/crypto"))).toBe(true)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/gui.tsx" && v.detail.includes("src/cli"))).toBe(true)
+    // main-bridge.ts allows lazy require("node:path") (line 2), rejects top-level import "node:fs" (line 1)
+    expect(guiViolations.filter((v) => v.file === "src/surfaces/lib/gui/main-bridge.ts").map((v) => v.line)).toEqual([1])
   })
 
-  test("rejects root index barrel and bare package self-imports from tui.tsx, src/tui/**, and src/ui/**", () => {
+  test("rejects root index barrel and bare package self-imports from src/surfaces/gui.tsx and src/surfaces/lib/gui/**", () => {
     const synthetic: SourceFileSnapshot[] = [
       {
-        relPath: "tui.tsx",
+        relPath: "src/surfaces/gui.tsx",
         content: [
-          'import plugin from "./index.ts"',
-          'import * as rootBarrel from "."',
+          'import plugin from "../../index.ts"',
+          'import * as rootBarrel from "../.."',
           'import { createSubstratePlugin } from "hivemind-substrate"',
+          'import { Schema } from "effect/Schema"',
         ].join("\n"),
       },
       {
-        relPath: "src/tui/panel.tsx",
+        relPath: "src/surfaces/lib/gui/dialog.tsx",
         content: [
-          'import rootDefault from "../../index"',
-          'import * as rootDir from "../../"',
+          'import rootDefault from "../../../../index"',
           'import server from "hivemind-substrate/server"',
         ].join("\n"),
       },
-      {
-        relPath: "src/ui/cockpit.tsx",
-        content: 'const rootMod = await import("../../index.ts")\n',
-      },
     ]
 
     const violations = checkBoundaries(synthetic, { monolithAllowlist: {}, readonlyAllowlist: {} })
-    const tuiViolations = violations.filter((v) => v.rule === "tui-forbidden-import")
-    expect(tuiViolations.length).toBe(7)
-    expect(tuiViolations.filter((v) => v.file === "tui.tsx").length).toBe(3)
-    expect(tuiViolations.filter((v) => v.file === "src/tui/panel.tsx").length).toBe(3)
-    expect(tuiViolations.filter((v) => v.file === "src/ui/cockpit.tsx").length).toBe(1)
+    const guiViolations = violations.filter((v) => v.rule === "gui-forbidden-import")
+    expect(guiViolations.length).toBe(6)
+    expect(guiViolations.filter((v) => v.file === "src/surfaces/gui.tsx").length).toBe(4)
+    expect(guiViolations.filter((v) => v.file === "src/surfaces/lib/gui/dialog.tsx").length).toBe(2)
   })
 
   test("rejects writable store imports in read-only query/observer modules and catches stale readonly allowlist entries", () => {
@@ -777,7 +801,7 @@ describe("CTL0-01 boundaries: Blueprint Section 5 negative-case enforcement (RED
     ])
   })
 
-  test("rejects any runtime @opencode/* imports in backend modules and src/control/** while allowing statement-level import type", () => {
+  test("rejects any runtime @opencode/* imports in backend modules while allowing statement-level import type", () => {
     const synthetic: SourceFileSnapshot[] = [
       {
         relPath: "src/observers/lib/acp-registry.ts",
@@ -787,7 +811,7 @@ describe("CTL0-01 boundaries: Blueprint Section 5 negative-case enforcement (RED
         ].join("\n"),
       },
       {
-        relPath: "src/control/intent-router.ts",
+        relPath: "src/cli/lib/commands-init.ts",
         content: [
           'import type { Plugin } from "@opencode/plugin"',
           'import type { OpenCodeClient } from "@opencode/client"',
@@ -805,16 +829,17 @@ describe("CTL0-01 boundaries: Blueprint Section 5 negative-case enforcement (RED
     expect(runtimeViolations.map((v) => `${v.file}:${v.line}`)).toEqual([
       "src/observers/lib/acp-registry.ts:1",
       "src/observers/lib/acp-registry.ts:2",
-      "src/control/intent-router.ts:3",
+      "src/cli/lib/commands-init.ts:3",
       "src/daemon/lib/bad-daemon.ts:1",
     ])
   })
 
-  test("collectActiveSourceFiles scans .ts, .tsx, .mts, and .cts under src/", () => {
+  test("collectActiveSourceFiles scans .ts, .tsx, .mts, and .cts under src/ and index.ts", () => {
     const tempRoot = mkdtempSync(path.join(tmpdir(), "substrate-boundaries-ext-"))
     try {
-      const srcDir = path.join(tempRoot, "src", "control")
+      const srcDir = path.join(tempRoot, "src", "core")
       mkdirSync(srcDir, { recursive: true })
+      writeFileSync(path.join(tempRoot, "index.ts"), "export const root = 1\n")
       writeFileSync(path.join(srcDir, "a.ts"), "export const a = 1\n")
       writeFileSync(path.join(srcDir, "b.tsx"), "export const b = 2\n")
       writeFileSync(path.join(srcDir, "c.mts"), "export const c = 3\n")
@@ -823,10 +848,11 @@ describe("CTL0-01 boundaries: Blueprint Section 5 negative-case enforcement (RED
 
       const collected = collectActiveSourceFiles(tempRoot).map((f) => f.relPath)
       expect(collected).toEqual([
-        "src/control/a.ts",
-        "src/control/b.tsx",
-        "src/control/c.mts",
-        "src/control/d.cts",
+        "index.ts",
+        "src/core/a.ts",
+        "src/core/b.tsx",
+        "src/core/c.mts",
+        "src/core/d.cts",
       ])
     } finally {
       rmSync(tempRoot, { recursive: true, force: true })
@@ -904,10 +930,10 @@ describe("CTL0-01 boundaries: Blueprint Section 5 negative-case enforcement (RED
   test("ignores comments and string literals mentioning forbidden module names", () => {
     const synthetic: SourceFileSnapshot[] = [
       {
-        relPath: "src/tui/panel.tsx",
+        relPath: "src/surfaces/lib/gui/hub-tab.tsx",
         content: [
           '// import { Database } from "bun:sqlite"',
-          '/* import plugin from "../surfaces/opencode.ts" */',
+          '/* import plugin from "../../opencode.ts" */',
           'export const msg = \'import { Database } from "bun:sqlite"\'',
         ].join("\n"),
       },
@@ -924,12 +950,12 @@ describe("CTL0-01 boundaries: Blueprint Section 5 negative-case enforcement (RED
   })
 })
 
-describe("CTL0-01 boundaries: live repository structural enforcement", () => {
+describe("E33-03 boundaries: live repository structural enforcement", () => {
   const activeFiles = collectActiveSourceFiles(REPO_ROOT)
   const liveViolations = checkBoundaries(activeFiles)
 
-  test("Rule 1: src/tui/**, src/ui/**, and tui.tsx have zero forbidden imports", () => {
-    expect(liveViolations.filter((v) => v.rule === "tui-forbidden-import")).toEqual([])
+  test("Rule 1: src/surfaces/gui.tsx and src/surfaces/lib/gui/** have zero forbidden imports", () => {
+    expect(liveViolations.filter((v) => v.rule === "gui-forbidden-import")).toEqual([])
   })
 
   test("Rule 2: read-only query/observer modules have zero writable DB init imports and zero stale allowlist entries", () => {
@@ -938,7 +964,7 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
     ).toEqual([])
   })
 
-  test("Rule 3: backend modules and src/control/** have zero @opencode/* runtime imports", () => {
+  test("Rule 3: backend modules have zero @opencode/* runtime imports", () => {
     expect(liveViolations.filter((v) => v.rule === "non-opencode-runtime-import")).toEqual([])
   })
 
@@ -948,28 +974,17 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
     ).toEqual([])
   })
 
-  test("Rule 5: active TS/TSX files enforce < 1,000 LOC ceiling matching exact LEGACY_MONOLITH_ALLOWLIST", () => {
+  test("Rule 5: active TS/TSX files enforce < 1,000 LOC ceiling with empty legacy allowlists", () => {
     expect(
       liveViolations.filter((v) => v.rule === "loc-ceiling-exceeded" || v.rule === "stale-monolith-allowlist"),
     ).toEqual([])
+    expect(LEGACY_MONOLITH_ALLOWLIST).toEqual({})
+    expect(LEGACY_READONLY_ALLOWLIST).toEqual({})
     const currentMonoliths = activeFiles
       .filter((f) => countLoc(f.content) >= HARD_LOC_CEILING)
       .map((f) => f.relPath)
       .sort()
-    expect(currentMonoliths).toEqual(Object.keys(LEGACY_MONOLITH_ALLOWLIST).sort())
-  })
-
-  test("CTL1-01: src/rpc.ts and all src/control/** files stay < 600 LOC with zero bun:sqlite imports", () => {
-    const controlFiles = activeFiles.filter((f) => f.relPath === "src/rpc.ts" || f.relPath.startsWith("src/control/"))
-    expect(controlFiles.map((f) => f.relPath)).toContain("src/rpc.ts")
-    expect(controlFiles.map((f) => f.relPath)).toContain("src/control/cockpit-state.ts")
-    expect(controlFiles.map((f) => f.relPath)).toContain("src/control/intent-router.ts")
-    expect(controlFiles.map((f) => f.relPath)).toContain("src/control/action-dispatch.ts")
-    for (const file of controlFiles) {
-      expect(countLoc(file.content)).toBeLessThan(600)
-      const refs = extractModuleReferences(file.relPath, file.content)
-      expect(refs.some((r) => r.specifier === "bun:sqlite")).toBe(false)
-    }
+    expect(currentMonoliths).toEqual([])
   })
 
   test("CTL2-01: packages/acp-contract/** has 0 external or escaping deps and stays < 600 LOC", () => {
@@ -990,20 +1005,32 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
     }
   })
 
-  test("CTL1-02: tui.tsx and all src/tui/*.tsx stay < 600 LOC with zero forbidden imports", () => {
-    expect(liveViolations.filter((v) => v.rule === "tui-forbidden-import")).toEqual([])
-    const tuiFiles = activeFiles.filter((f) => f.relPath === "tui.tsx" || f.relPath.startsWith("src/tui/"))
-    expect(tuiFiles.map((f) => f.relPath)).toContain("tui.tsx")
-    expect(tuiFiles.map((f) => f.relPath)).toContain("src/tui/cockpit-view.tsx")
-    for (const file of tuiFiles) {
-      expect(countLoc(file.content)).toBeLessThan(600)
+  test("E33-03 hard-delete verification: all legacy E2/UI dirs/files and stale dist artifacts are removed", () => {
+    const retiredPaths = [
+      "tui.tsx",
+      "src/tui",
+      "src/control",
+      "src/rpc.ts",
+      "src/archive",
+      "src/changes",
+      "src/honeycomb",
+      "src/spine",
+      "src/viewports",
+      "src/governance",
+      "src/kb",
+      "src/registry",
+      "src/opencode",
+      "src/daemon/adapters",
+      "src/plugin.ts",
+      "src/cli.ts",
+      "src/cli-renderers.ts",
+      "scripts/trace-live.ts",
+      "dist/tui.tsx",
+      "dist/src",
+    ]
+    for (const rel of retiredPaths) {
+      expect(existsSync(path.join(REPO_ROOT, rel))).toBe(false)
     }
-  })
-
-  test("CTL2-02: src/control/handoff.ts stays < 600 LOC (Wave 3 UI boundary preserved)", () => {
-    const handoffFile = activeFiles.find((f) => f.relPath === "src/control/handoff.ts")
-    expect(handoffFile).toBeDefined()
-    expect(countLoc(handoffFile!.content)).toBeLessThan(600)
   })
 
   test("E32-04 bundle isolation: dist/session-archive.ts excludes daemon server, bun:sqlite, store, observers, git-intel & native engines", () => {
@@ -1023,6 +1050,161 @@ describe("CTL0-01 boundaries: live repository structural enforcement", () => {
       "sqlite-vec",
     ]) {
       expect(bundleContent).not.toContain(banned)
+    }
+  })
+
+  test("E33-03 GUI bundle strict window-sandbox eval: zero top-level node:*/electron, zero dynamic import, lazy node:* only inside main(ctx)", async () => {
+    const guiBundlePath = path.join(REPO_ROOT, "dist/gui-experimental.cjs")
+    expect(existsSync(guiBundlePath)).toBe(true)
+    const guiCode = readFileSync(guiBundlePath, "utf8")
+
+    const guiModulesUrl = pathToFileURL(path.join(REPO_ROOT, "node_modules/@opencode/plugin/dist/gui/modules.js")).href
+    const guiModuleLists = (await import(guiModulesUrl)) as {
+      readonly pluginSharedModules: readonly string[]
+      readonly pluginWindowModules: readonly string[]
+    }
+    const allowedGuiModules = new Set<string>([
+      ...guiModuleLists.pluginSharedModules,
+      ...guiModuleLists.pluginWindowModules,
+    ])
+
+    // AST check: 0 dynamic import(), 0 disallowed require(...)
+    const sf = ts.createSourceFile("dist/gui-experimental.cjs", guiCode, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+    const astRequires: string[] = []
+    const astDynamicImports: string[] = []
+    const visitAst = (node: ts.Node): void => {
+      if (ts.isCallExpression(node)) {
+        const firstArg = node.arguments[0]
+        if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+          astDynamicImports.push(firstArg && ts.isStringLiteralLike(firstArg) ? firstArg.text : "<dynamic>")
+        } else if (ts.isIdentifier(node.expression) && node.expression.text === "require") {
+          astRequires.push(firstArg && ts.isStringLiteralLike(firstArg) ? firstArg.text : "<non-literal>")
+        }
+      }
+      ts.forEachChild(node, visitAst)
+    }
+    visitAst(sf)
+    expect(astDynamicImports).toEqual([])
+    const disallowed = astRequires.filter(
+      (spec) => !allowedGuiModules.has(spec) && spec !== "electron" && !builtinModules.includes(spec) && !spec.startsWith("node:"),
+    )
+    expect(disallowed).toEqual([])
+    expect(astRequires.some((spec) => spec === "electron" || spec.startsWith("@opentui/"))).toBe(false)
+
+    // Load real browser Solid-DOM & @opencode/plugin/gui runtime (ZERO node:* or electron stubs!)
+    const loadCjs = <T,>(filePath: string, reqFn: (id: string) => unknown): T => {
+      const m = { exports: {} as T }
+      new Function("require", "module", "exports", readFileSync(filePath, "utf8"))(reqFn, m, m.exports)
+      return m.exports
+    }
+    const solid = loadCjs<unknown>(path.join(REPO_ROOT, "node_modules/solid-js/dist/solid.cjs"), () => ({}))
+    const solidStore = loadCjs<unknown>(path.join(REPO_ROOT, "node_modules/solid-js/store/dist/store.cjs"), (id) => {
+      if (id === "solid-js") return solid
+      throw new Error(`Unexpected solid-js/store require: ${id}`)
+    })
+    const solidWeb = loadCjs<unknown>(path.join(REPO_ROOT, "node_modules/solid-js/web/dist/web.cjs"), (id) => {
+      if (id === "solid-js") return solid
+      throw new Error(`Unexpected solid-js/web require: ${id}`)
+    })
+    const effect = await import("effect")
+    const sdkBuild = await Bun.build({
+      entrypoints: [path.join(REPO_ROOT, "node_modules/@opencode/plugin/dist/gui/index.js")],
+      target: "browser",
+      format: "cjs",
+      external: ["effect", "solid-js", "solid-js/store"],
+    })
+    expect(sdkBuild.success).toBe(true)
+    const sdkMod = { exports: {} as Record<string, unknown> }
+    new Function("require", "module", "exports", await sdkBuild.outputs[0]!.text())(
+      (id: string) => {
+        if (id === "solid-js") return solid
+        if (id === "solid-js/store") return solidStore
+        if (id === "effect") return effect
+        throw new Error(`Unexpected gui SDK require: ${id}`)
+      },
+      sdkMod,
+      sdkMod.exports,
+    )
+
+    const hostOnlyModules: Record<string, unknown> = {
+      effect,
+      "solid-js": solid,
+      "solid-js/web": solidWeb,
+      "solid-js/store": solidStore,
+      "@opencode/plugin/gui": sdkMod.exports,
+      "@opencode/plugin/gui/main": sdkMod.exports,
+    }
+
+    let inMain = false
+    const topLevelRequires: string[] = []
+    const lazyNodeRequires: string[] = []
+    const sandboxRequire = (id: string): unknown => {
+      if (!inMain) topLevelRequires.push(id)
+      if (id in hostOnlyModules) return hostOnlyModules[id]
+      if (allowedGuiModules.has(id)) return {}
+      if (inMain && id.startsWith("node:")) {
+        lazyNodeRequires.push(id)
+        return require(id)
+      }
+      throw new Error(`Window sandbox forbids require("${id}") (inMain=${inMain})`)
+    }
+
+    const prevWindowDesc = Object.getOwnPropertyDescriptor(globalThis, "window")
+    const prevDocumentDesc = Object.getOwnPropertyDescriptor(globalThis, "document")
+    const minimalDoc = { addEventListener() {}, removeEventListener() {} }
+    Object.defineProperty(globalThis, "document", { value: minimalDoc, configurable: true, writable: true })
+    Object.defineProperty(globalThis, "window", { value: { document: minimalDoc }, configurable: true, writable: true })
+
+    const evalMod = {
+      exports: {} as {
+        default?: {
+          setup?: (ctx: unknown) => unknown
+          main?: (ctx: unknown) => unknown
+        }
+      },
+    }
+    try {
+      new Function("require", "module", "exports", guiCode)(sandboxRequire, evalMod, evalMod.exports)
+    } finally {
+      if (prevWindowDesc) Object.defineProperty(globalThis, "window", prevWindowDesc)
+      else Reflect.deleteProperty(globalThis, "window")
+      if (prevDocumentDesc) Object.defineProperty(globalThis, "document", prevDocumentDesc)
+      else Reflect.deleteProperty(globalThis, "document")
+    }
+
+    expect(topLevelRequires.some((id) => id.startsWith("node:") || id === "electron")).toBe(false)
+    expect(topLevelRequires.every((id) => allowedGuiModules.has(id))).toBe(true)
+    expect(typeof evalMod.exports.default?.setup).toBe("function")
+    expect(typeof evalMod.exports.default?.main).toBe("function")
+
+    // Verify lazy require("node:*") runs ONLY when def.main(mockMainCtx) executes
+    const tempHome = mkdtempSync(path.join(tmpdir(), "hm-sandbox-main-"))
+    const prevHome = process.env.HIVEMIND_HOME
+    const cleanups: Array<() => unknown> = []
+    try {
+      process.env.HIVEMIND_HOME = tempHome
+      inMain = true
+      const mockMainCtx = {
+        id: "hivemind-substrate",
+        onCleanup(fn: () => unknown) {
+          cleanups.push(fn)
+        },
+        provide() {
+          return {
+            changed() {},
+            emit() {},
+            dispose() {},
+          }
+        },
+      }
+      evalMod.exports.default!.main!(mockMainCtx)
+      expect(lazyNodeRequires.sort()).toEqual(["node:child_process", "node:fs", "node:os", "node:path"])
+    } finally {
+      inMain = false
+      for (const fn of cleanups.reverse()) await fn()
+      if (prevHome === undefined) delete process.env.HIVEMIND_HOME
+      else process.env.HIVEMIND_HOME = prevHome
+      rmSync(tempHome, { recursive: true, force: true })
     }
   })
 
@@ -1473,9 +1655,8 @@ export function checkE3DocConsistency(docs: E3DocInputs): readonly BoundaryViola
   return violations
 }
 
-describe("E32-04 Wave 2 E3 structural gates (RED proof + live checks)", () => {
+describe("E33-03 Global Wave 3 E3 structural gates (RED proof + live global checks)", () => {
   const e3AllFiles = collectActiveE3SourceFiles(REPO_ROOT)
-  const wave2Files = e3AllFiles.filter((f) => isWave2E3Module(f.relPath))
 
   test("Tarjan SCC synthetic negative proof: rejects file-level and directory-level import cycles in active E3 modules", () => {
     const cyclic: SourceFileSnapshot[] = [
@@ -1581,18 +1762,40 @@ describe("E32-04 Wave 2 E3 structural gates (RED proof + live checks)", () => {
     expect(badViolations.some((v) => v.file.includes("ADR-008") && v.detail.includes(":42"))).toBe(true)
   })
 
-  test("Live Wave 2 E3 gate: zero import cycles, zero bare empty catch {}, zero Steward credential leaks, and GLOSSARY/schema docs consistent", () => {
-    expect(wave2Files.some((f) => f.relPath === "packages/acp-contract/steward-kv.ts")).toBe(true)
-    expect(wave2Files.some((f) => f.relPath === "src/observers/index.ts")).toBe(true)
-    expect(wave2Files.some((f) => f.relPath === "src/daemon/index.ts")).toBe(true)
-    expect(wave2Files.some((f) => f.relPath === "src/surfaces/opencode.ts")).toBe(true)
-    expect(checkE3ImportCycles(wave2Files)).toEqual([])
-    expect(checkE3EmptyCatchBlocks(wave2Files)).toEqual([])
-    expect(checkObserverReadonlySqliteBoundaries(wave2Files)).toEqual([])
+  test("Live Global Wave 3 E3 gate: zero import cycles, zero bare empty catch {}, exact 17-object SQLite schema, GLOSSARY/schema docs, and packaging/snapshot parity", () => {
+    expect(e3AllFiles.some((f) => f.relPath === "packages/acp-contract/steward-kv.ts")).toBe(true)
+    expect(e3AllFiles.some((f) => f.relPath === "src/observers/index.ts")).toBe(true)
+    expect(e3AllFiles.some((f) => f.relPath === "src/daemon/index.ts")).toBe(true)
+    expect(e3AllFiles.some((f) => f.relPath === "src/surfaces/opencode.ts")).toBe(true)
+    expect(e3AllFiles.some((f) => f.relPath === "src/surfaces/gui.tsx")).toBe(true)
+
+    // Global Tarjan SCC file + dir cycle check (zero cycles across ALL active files)
+    expect(checkE3ImportCycles(e3AllFiles)).toEqual([])
+    // Global empty catch {} AST ban
+    expect(checkE3EmptyCatchBlocks(e3AllFiles)).toEqual([])
+    expect(checkObserverReadonlySqliteBoundaries(e3AllFiles)).toEqual([])
     expect(checkStewardCredentialBoundaries(e3AllFiles)).toEqual([])
 
-    const gitIntelLibs = wave2Files.filter((f) => f.relPath.startsWith("src/git-intel/lib/"))
+    const gitIntelLibs = e3AllFiles.filter((f) => f.relPath.startsWith("src/git-intel/lib/"))
     expect(gitIntelLibs.every((f) => countLoc(f.content) < 400)).toBe(true)
+
+    // Exact 16 relational tables + hivemind_fts sqlite_master check through src/store/index.ts
+    const tempDbDir = mkdtempSync(path.join(tmpdir(), "hm-schema-gate-"))
+    try {
+      const db = openControlPlaneStore(path.join(tempDbDir, "control-plane.sqlite"))
+      try {
+        const rows = db
+          .query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'hivemind_fts_%' ORDER BY name",
+          )
+          .all() as Array<{ name: string }>
+        expect(rows.map((r) => r.name)).toEqual([...CANONICAL_E3_SCHEMA_OBJECTS])
+      } finally {
+        checkpointAndClose(db)
+      }
+    } finally {
+      rmSync(tempDbDir, { recursive: true, force: true })
+    }
 
     const storeDdlPath = path.join(REPO_ROOT, "src/store/lib/ddl.ts")
     const docViolations = checkE3DocConsistency({
@@ -1604,5 +1807,60 @@ describe("E32-04 Wave 2 E3 structural gates (RED proof + live checks)", () => {
       ...(existsSync(storeDdlPath) ? { storeDdl: readFileSync(storeDdlPath, "utf8") } : {}),
     })
     expect(docViolations).toEqual([])
+
+    // Packaging & snapshot parity check
+    const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as {
+      exports?: Record<string, string>
+      bin?: Record<string, string>
+      files?: string[]
+      scripts?: Record<string, string>
+      peerDependencies?: Record<string, string>
+      devDependencies?: Record<string, string>
+      overrides?: Record<string, unknown>
+    }
+    expect(pkg.exports?.["."]).toBe("./index.ts")
+    expect(pkg.exports?.["./server"]).toBe("./index.ts")
+    expect(pkg.exports?.["./gui-experimental"]).toBe("./dist/gui-experimental.cjs")
+    expect(pkg.exports?.["./acp-contract"]).toBe("./packages/acp-contract/index.ts")
+    expect(pkg.exports?.["./tui"]).toBeUndefined()
+    expect(pkg.exports?.["./rpc"]).toBeUndefined()
+    expect(pkg.bin?.hivemind).toBe("src/cli/index.ts")
+    expect(pkg.bin?.["hivemind-substrate"]).toBe("bin/install.mjs")
+    expect(pkg.files).toContain("dist/session-archive.ts")
+    expect(pkg.files).toContain("dist/gui-experimental.cjs")
+    expect(pkg.files).toContain("skills")
+    expect(pkg.files).not.toContain("tui.tsx")
+    expect(pkg.scripts?.typecheck).toContain("tsc -p tsconfig.gui.json --noEmit")
+    expect(pkg.scripts?.prepublishOnly).toContain("typecheck")
+    expect(pkg.scripts?.prepublishOnly).toContain("lint:boundaries")
+    expect(pkg.scripts?.prepublishOnly).toContain("build")
+    expect(pkg.scripts?.prepublishOnly).toContain("test")
+    expect(pkg.peerDependencies?.["@opentui/core"]).toBeUndefined()
+    expect(pkg.peerDependencies?.["@opentui/solid"]).toBeUndefined()
+    expect(pkg.devDependencies?.["@opentui/core"]).toBeUndefined()
+    expect(pkg.devDependencies?.["@opentui/solid"]).toBeUndefined()
+    expect(pkg.overrides).toBeUndefined()
+
+    const tsconfig = JSON.parse(readFileSync(path.join(REPO_ROOT, "tsconfig.json"), "utf8")) as {
+      compilerOptions?: { jsxImportSource?: string }
+      include?: string[]
+      exclude?: string[]
+    }
+    expect(tsconfig.compilerOptions?.jsxImportSource).toBeUndefined()
+    expect(tsconfig.include).not.toContain("tui.tsx")
+    expect(tsconfig.exclude).toContain("src/surfaces/gui.tsx")
+    expect(tsconfig.exclude).toContain("src/surfaces/lib/gui")
+
+    const depcruiseSrc = readFileSync(path.join(REPO_ROOT, ".dependency-cruiser.cjs"), "utf8")
+    expect(depcruiseSrc).toContain("const ACTIVE_WAVE = 3;")
+
+    const localBuildOut = execFileSync("node", ["scripts/local-build.mjs", "list"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    })
+    const localBuildJson = JSON.parse(localBuildOut) as { sources?: string[]; missing?: string[] }
+    expect(localBuildJson.missing).toBeUndefined()
+    expect(localBuildJson.sources).toContain("dist/gui-experimental.cjs")
+    expect(localBuildJson.sources).toContain("dist/session-archive.ts")
   })
 })
