@@ -4,7 +4,7 @@ id: E33-01
 uri: hm://coding-projects/hivemind-substrate/tickets/E33-01
 phase: desktop-control-center-autosplit-and-cutover
 title: "GUI Build Config (effect@4.1.0, tsconfig.gui.json), Ipc.define(hivemind-substrate.daemon) & Electron main(ctx) Bridge"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -59,11 +59,11 @@ github_issue: null
 
 - **Automated command:** `bun test test/gui-ipc.test.ts && tsc -p tsconfig.gui.json --noEmit && bun run typecheck`
 - **Failing direction (RED):** Fails if `ipc-contract.ts` uses `effect/*` subpaths instead of `{ Schema } from "effect"`, or omits `runImpactedTests` / `stageHandoffPacket` / `getOrientChip` / optional `projectId?` on `getSetupReadiness`; if `main-bridge.ts` has top-level `node:*` imports or dynamic `import(...)`; if `main(ctx)` fails to re-read `~/.hivemind/{daemon.json,token}` on `401`/SSE drop/port rotation; or if `ctx.onCleanup` exceeds `3 s` or kills the daemon.
-- [ ] `REQ-E3-12`: `package.json`, `tsconfig.json`, `tsconfig.gui.json`, and `scripts/babel.d.ts` compile cleanly (`0` errors, `0 any`, `0` casts) while preserving pre-cutover `tsconfig.json` green checks.
-- [ ] `REQ-E3-10`: `ipc-contract.ts` defines `Ipc.define({ id: "hivemind-substrate.daemon" })` using `{ Schema } from "effect"` with all 9 methods (`getHub`, `queryGraph`, `runStageAInit`, `evaluateAutoSplit`, `startDaemon`, `getSetupReadiness`, `runImpactedTests`, `stageHandoffPacket`, `getOrientChip`).
-- [ ] `REQ-E3-10`: `main-bridge.ts` uses lazy `require("node:*")` strictly inside `main(ctx)`, streams Bearer SSE over Node `fetch`, recovers cleanly from `401`/port rotation, and finishes `ctx.onCleanup` in `<= 3 s` without killing the background daemon.
+- [x] `REQ-E3-12`: `package.json`, `tsconfig.json`, `tsconfig.gui.json`, and `scripts/babel.d.ts` compile cleanly (`0` errors, `0 any`, `0` casts) while preserving pre-cutover `tsconfig.json` green checks.
+- [x] `REQ-E3-10`: `ipc-contract.ts` defines `Ipc.define({ id: "hivemind-substrate.daemon" })` using `{ Schema } from "effect"` with all 9 methods (`getHub`, `queryGraph`, `runStageAInit`, `evaluateAutoSplit`, `startDaemon`, `getSetupReadiness`, `runImpactedTests`, `stageHandoffPacket`, `getOrientChip`).
+- [x] `REQ-E3-10`: `main-bridge.ts` uses lazy `require("node:*")` strictly inside `main(ctx)`, streams Bearer SSE over Node `fetch`, recovers cleanly from `401`/port rotation, and finishes `ctx.onCleanup` in `<= 3 s` without killing the background daemon.
 
 ## Runtime / UAT
 
 - **Real journey:** Electron Desktop main process bridges `oc://renderer` cleanly to the loopback daemon over authenticated SSE without leaking Node globals into renderer code.
-- **Gate status:** `todo`.
+- **Gate status:** `engineering_verified` (`bun test test/gui-ipc.test.ts` -> `30 pass, 0 fail`, `209 expect()`; `bun run typecheck` -> `tsc --noEmit && tsc -p tsconfig.gui.json --noEmit` exit `0`; `bun run lint:boundaries` -> `0` violations across `125` modules / `531` dependencies; `node scripts/local-build.mjs list` -> exit `0`).
