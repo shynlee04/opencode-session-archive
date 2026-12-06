@@ -78,6 +78,12 @@
   color: var(--text-interactive-base);
 }
 
+.hm-badge[data-tone="neutral"] {
+  background: var(--surface-raised-base);
+  border-color: var(--border-weak-base);
+  color: var(--text-weak);
+}
+
 .hm-tabs {
   display: flex;
   flex-wrap: wrap;
@@ -92,7 +98,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 8px;
+  padding: 4px 10px;
   border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
@@ -147,6 +153,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .hm-card-title {
@@ -237,16 +244,42 @@
   color: var(--text-weak);
 }
 
-.hm-table-counts {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-  gap: 6px;
-}
-
-.hm-graph-grid {
+.hm-workstream-tree {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.hm-tree-branch {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-left: 10px;
+  border-left: 2px solid var(--border-weak-base);
+}
+
+.hm-tree-summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hm-lane-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.hm-notice {
+  font-size: 11.5px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--surface-interactive-weak, var(--surface-raised-base));
+  border: 1px solid var(--border-weak-base);
+  color: var(--text-weak);
 }
 
 .hm-harness-list {

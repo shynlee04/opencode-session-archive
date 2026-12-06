@@ -1,40 +1,24 @@
 /** @jsxImportSource solid-js */
 import {
-  Command,
-  ComposerPill,
-  MenuItem,
-  Panel,
-  Plugin,
-  Slot,
-  Style,
-  TitlebarItem,
-  createKeyed,
-  createLatest,
-  type Context,
-  type IpcClient,
-  type MenuItem as MenuItemDef,
-  type PanelProps,
-  type PanelTab,
-  type TitlebarItem as TitlebarItemDef,
+  Command, ComposerPill, MenuItem, Panel, Plugin, Slot, Style, TitlebarItem, createKeyed, createLatest,
+  type Context, type IpcClient, type MenuItem as MenuItemDef, type PanelProps, type PanelTab, type TitlebarItem as TitlebarItemDef,
 } from "@opencode/plugin/gui"
 import { Show, createMemo, createSignal, onCleanup } from "solid-js"
 import { sanitizeActionCopy, sanitizeHumanText } from "../core/index.ts"
 import { createHivemindComposerPill } from "./lib/gui/composer-pill.tsx"
 import { MultiProjectHubDialog } from "./lib/gui/dialog.tsx"
-import { GraphTab } from "./lib/gui/graph-tab.tsx"
-import { HubTab } from "./lib/gui/hub-tab.tsx"
+import { HubTab, type HubBusyAction } from "./lib/gui/hub-tab.tsx"
 import { DaemonIpc, type DaemonBridgeState, type HubResponse } from "./lib/gui/ipc-contract.ts"
 import { createDaemonMainBridge } from "./lib/gui/main-bridge.ts"
 import { SetupTab } from "./lib/gui/setup-tab.tsx"
 import stylesCss from "./lib/gui/styles.css"
 
-type ControlCenterTab = "hub" | "graph" | "setup"
+type ControlCenterTab = "workstreams" | "setup"
 
 const CONTROL_PANEL_ID = "control-center"
 const TAB_ITEMS: ReadonlyArray<readonly [ControlCenterTab, string, string]> = [
-  ["hub", "1:Hub", "tab-btn-hub"],
-  ["graph", "2:Graph & DB", "tab-btn-graph"],
-  ["setup", "3:Setup & Harnesses", "tab-btn-setup"],
+  ["workstreams", "1:Workstreams", "tab-btn-workstreams"],
+  ["setup", "2:Setup & Harnesses", "tab-btn-setup"],
 ]
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
@@ -84,15 +68,14 @@ function ControlCenterPanelBody(props: {
   readonly setSelectedProjectId: (id: string | null) => void
   readonly refreshTick: () => number
   readonly bumpRefresh: () => void
+  readonly onFocusPanel: (session: PanelProps["session"]) => void
   readonly onHubLoaded: (directory: string, hub: HubResponse) => void
 }) {
-  const [activeTab, setActiveTab] = createSignal<ControlCenterTab>("hub")
+  const [activeTab, setActiveTab] = createSignal<ControlCenterTab>("workstreams")
   const [userSelectedTab, setUserSelectedTab] = createSignal(false)
-  const [graphQuery, setGraphQuery] = createSignal("")
-  const [graphNodeId, setGraphNodeId] = createSignal<string | null>(null)
-  const [graphDepth, setGraphDepth] = createSignal<1 | 2>(1)
   const [stagedHandoffMarkdown, setStagedHandoffMarkdown] = createSignal<string | null>(null)
-  const [actionBusy, setActionBusy] = createSignal(false)
+  const [stagedBundlePath, setStagedBundlePath] = createSignal<string | null>(null)
+  const [busyAction, setBusyAction] = createSignal<HubBusyAction>(null)
   const [actionMessage, setActionMessage] = createSignal<string | null>(null)
   const [actionError, setActionError] = createSignal<string | null>(null)
 
@@ -102,11 +85,12 @@ function ControlCenterPanelBody(props: {
   createKeyed(
     () => props.panelProps.session.key,
     (sessionKey) => {
-      const savedTab = tabBySession.get(sessionKey) ?? "hub"
+      const savedTab = tabBySession.get(sessionKey) ?? "workstreams"
       const savedLatch = userLatchBySession.get(sessionKey) ?? false
       setActiveTab(savedTab)
       setUserSelectedTab(savedLatch)
       setStagedHandoffMarkdown(null)
+      setStagedBundlePath(null)
       setActionMessage(null)
       setActionError(null)
     },
@@ -123,21 +107,11 @@ function ControlCenterPanelBody(props: {
   const bridgeState = createMemo<DaemonBridgeState | undefined>(() => props.ipc?.state())
 
   const hubState = createLatest(
-    () =>
-      props.desktopAvailable && props.ipc
-        ? `${props.selectedProjectId() ?? ""}\u0000${props.panelProps.session.directory}\u0000${props.refreshTick()}`
-        : undefined,
+    () => (props.desktopAvailable && props.ipc ? `${props.selectedProjectId() ?? ""}\u0000${props.panelProps.session.directory}\u0000${props.refreshTick()}` : undefined),
     async (_key, signal) => {
       if (!props.ipc) throw new Error("Desktop IPC unavailable")
-      const res = await fetchHubForSessionDirectory(
-        props.ipc,
-        props.selectedProjectId(),
-        props.panelProps.session.directory,
-        signal,
-      )
-      if (res.ok) {
-        props.onHubLoaded(props.panelProps.session.directory, res)
-      }
+      const res = await fetchHubForSessionDirectory(props.ipc, props.selectedProjectId(), props.panelProps.session.directory, signal)
+      if (res.ok) props.onHubLoaded(props.panelProps.session.directory, res)
       return res
     },
   )
@@ -157,45 +131,19 @@ function ControlCenterPanelBody(props: {
     return first ? readStr(first, "project_id") || null : null
   })
 
-  const graphState = createLatest(
-    () =>
-      props.desktopAvailable && props.ipc && activeTab() === "graph"
-        ? `${activeProjectId() ?? ""}\u0000${graphQuery()}\u0000${graphNodeId() ?? ""}\u0000${graphDepth()}\u0000${props.refreshTick()}`
-        : undefined,
-    async (_key, signal) => {
-      if (!props.ipc) throw new Error("Desktop IPC unavailable")
-      return await props.ipc.queryGraph(
-        {
-          projectId: activeProjectId(),
-          ...(graphQuery().trim() ? { query: graphQuery().trim() } : {}),
-          ...(graphNodeId() ? { nodeId: graphNodeId() } : {}),
-          depth: graphDepth(),
-        },
-        { signal },
-      )
-    },
-  )
-
   const setupState = createLatest(
-    () =>
-      props.desktopAvailable && props.ipc && activeTab() === "setup"
-        ? `${activeProjectId() ?? ""}\u0000${props.refreshTick()}`
-        : undefined,
+    () => (props.desktopAvailable && props.ipc && activeTab() === "setup" ? `${activeProjectId() ?? ""}\u0000${props.refreshTick()}` : undefined),
     async (_key, signal) => {
       if (!props.ipc) throw new Error("Desktop IPC unavailable")
       return await props.ipc.getSetupReadiness({ projectId: activeProjectId() }, { signal })
     },
   )
 
-  const projectOptions = createMemo(() => {
-    const list = hubState.latest?.projects ?? []
-    return list
-      .map((p) => ({
-        value: readStr(p, "project_id"),
-        label: sanitizeHumanText(readStr(p, "name"), readStr(p, "project_id") || "repository"),
-      }))
-      .filter((o) => Boolean(o.value))
-  })
+  const projectOptions = createMemo(() =>
+    (hubState.latest?.projects ?? [])
+      .map((p) => ({ value: readStr(p, "project_id"), label: sanitizeHumanText(readStr(p, "name"), readStr(p, "project_id") || "repository") }))
+      .filter((o) => Boolean(o.value)),
+  )
 
   const branchHeadLabel = createMemo(() => {
     const proj = hubState.latest?.project
@@ -224,16 +172,22 @@ function ControlCenterPanelBody(props: {
   const errMessage = (err: unknown, fallback: string): string =>
     sanitizeActionCopy(err instanceof Error ? err.message : String(err), fallback)
 
-  const runPanelAction = async (fn: () => Promise<void>, fallbackErr: string): Promise<void> => {
-    setActionBusy(true)
+  const runPanelAction = async (kind: Exclude<HubBusyAction, null>, toastTitle: string, fn: () => Promise<string | null>, fallbackErr: string): Promise<void> => {
+    setBusyAction(kind)
     setActionError(null)
     setActionMessage(null)
     try {
-      await fn()
+      const okMsg = await fn()
+      if (okMsg) {
+        setActionMessage(okMsg)
+        props.ctx.toast.show({ title: toastTitle, description: sanitizeHumanText(okMsg), variant: "success" })
+      }
     } catch (err) {
-      setActionError(errMessage(err, fallbackErr))
+      const clean = errMessage(err, fallbackErr)
+      setActionError(clean)
+      props.ctx.toast.show({ title: `${toastTitle} failed`, description: clean, variant: "error" })
     } finally {
-      setActionBusy(false)
+      setBusyAction(null)
     }
   }
 
@@ -243,95 +197,93 @@ function ControlCenterPanelBody(props: {
   }
 
   const handleStartDaemon = () =>
-    runPanelAction(async () => {
-      if (!props.ipc) return
+    runPanelAction("daemon", "Start Daemon", async () => {
+      if (!props.ipc) return null
       const res = await props.ipc.startDaemon()
-      if (!res.ok) {
-        setActionError(sanitizeActionCopy(res.error ?? "Failed to start daemon.", "Failed to start daemon."))
-        return
-      }
+      if (!res.ok) throw new Error(res.error ?? "Failed to start daemon.")
       props.bumpRefresh()
+      return `Daemon running on port ${res.port ?? "local"}.`
     }, "Failed to start daemon.")
 
+  const handleInitAtlas = () =>
+    runPanelAction("init", "Atlas refresh", async () => {
+      if (!props.ipc) return null
+      const res = await props.ipc.runStageAInit({ repoPath: resolvedProjectDir(), ...(activeProjectId() ? { projectId: activeProjectId()! } : {}) })
+      if (!res.ok) throw new Error(res.error ?? "Atlas refresh failed.")
+      props.bumpRefresh()
+      return `Atlas ready: ${res.modules ?? 0} modules, ${res.commits_indexed ?? 0} commits.`
+    }, "Atlas refresh failed.")
+
   const handleFreshSession = () =>
-    runPanelAction(async () => {
+    runPanelAction("fresh_session", "Fresh Session", async () => {
       const session = props.panelProps.session
       const created = await session.server.client.session.create({ location: { directory: resolvedProjectDir() } })
       props.ctx.tabs.open({ server: session.server.id, id: created.id }, { focus: true })
-      setActionMessage("Opened fresh linked session.")
+      return "Opened fresh linked session."
     }, "Failed to open fresh session.")
 
-  const handleAttachOrientChip = () =>
-    runPanelAction(async () => {
+  const handleAttachWarmup = () =>
+    runPanelAction("warmup", "Attach Warm-Up", async () => {
       const pid = activeProjectId()
-      if (!props.ipc || !pid) {
-        setActionError("Initialize or select a project before attaching an Orient Chip.")
-        return
-      }
+      if (!props.ipc || !pid) throw new Error("Initialize or select a repository before attaching warm-up.")
       const chip = await props.ipc.getOrientChip({ projectId: pid })
-      if (!chip.ok || !chip.markdown) {
-        setActionError(sanitizeActionCopy(chip.error ?? "Failed to generate Orient Chip.", "Failed to generate Orient Chip."))
-        return
-      }
+      if (!chip.ok || !chip.markdown) throw new Error(chip.error ?? "Failed to generate warm-up summary.")
       props.panelProps.screen.composer.attach({
-        type: "note",
-        origin: props.ctx.id,
-        commentID: `hm-orient-${Date.now()}`,
-        label: "Orient Chip",
-        title: "Repository orientation",
-        subtitle: sanitizeHumanText(chip.repo ?? "repository"),
-        icon: "status",
-        subject: sanitizeHumanText(chip.markdown),
-        comment: "",
+        type: "note", origin: props.ctx.id, commentID: `hm-warmup-${Date.now()}`, label: "Warm-Up",
+        title: "Repository warm-up", subtitle: sanitizeHumanText(chip.repo ?? "repository"),
+        icon: "status", subject: sanitizeHumanText(chip.markdown), comment: "",
       })
-      setActionMessage("Attached Orient Chip to composer.")
-    }, "Failed to attach Orient Chip.")
+      return "Attached repository warm-up to composer."
+    }, "Failed to attach warm-up.")
 
   const handleRunImpactedTests = (paths: readonly string[]) =>
-    runPanelAction(async () => {
+    runPanelAction("tests", "Impacted Tests", async () => {
       const pid = activeProjectId()
-      if (!props.ipc || !pid) {
-        setActionError("Initialize or select a project before running verification tests.")
-        return
-      }
+      if (!props.ipc || !pid) throw new Error("Initialize or select a repository before running tests.")
       const res = await props.ipc.runImpactedTests({ projectId: pid, paths: [...paths] })
-      if (!res.ok) setActionError(sanitizeActionCopy(res.error ?? "Impacted test run failed.", "Impacted test run failed."))
-      else setActionMessage("Impacted tests passed and verification receipt recorded.")
       props.bumpRefresh()
+      if (!res.ok) throw new Error(res.error ?? "Impacted test run failed.")
+      return "Impacted tests passed and verification receipt recorded."
     }, "Impacted test run failed.")
 
-  const handleStageHandoff = (sourceRunId: string | null) =>
-    runPanelAction(async () => {
+  const handleStageHandoff = (sourceRunId: string | null, workstreamId: string | null) =>
+    runPanelAction("handoff", "Stage Handoff Bundle", async () => {
       const pid = activeProjectId()
-      if (!props.ipc || !pid) {
-        setActionError("Initialize or select a project before staging a handoff packet.")
-        return
-      }
+      if (!props.ipc || !pid) throw new Error("Initialize or select a repository before staging a handoff bundle.")
       const res = await props.ipc.stageHandoffPacket({
-        projectId: pid,
-        createSuccessorRun: false,
+        projectId: pid, createSuccessorRun: false,
+        ...(workstreamId ? { workstreamId } : {}),
         ...(sourceRunId ? { sourceRunId } : {}),
       })
-      if (!res.ok || !res.packet || typeof res.packet.markdown !== "string") {
-        setActionError(sanitizeActionCopy(res.error ?? "Failed to stage handoff packet.", "Failed to stage handoff packet."))
-        return
-      }
-      setStagedHandoffMarkdown(sanitizeHumanText(res.packet.markdown))
-      setActionMessage("Staged fresh handoff packet.")
-    }, "Failed to stage handoff packet.")
+      const rawManifest = typeof res.manifest_markdown === "string" && res.manifest_markdown.trim().length > 0
+        ? res.manifest_markdown
+        : res.packet && typeof res.packet.markdown === "string" ? res.packet.markdown : null
+      if (!res.ok || !rawManifest) throw new Error(res.error ?? "Failed to stage handoff bundle.")
+      setStagedHandoffMarkdown(rawManifest)
+      setStagedBundlePath(res.bundle_path ?? null)
+      return "Staged raw-Markdown handoff bundle."
+    }, "Failed to stage handoff bundle.")
+
+  const handleReassignWorkstream = (runId: string, targetWorkstreamId: string) =>
+    runPanelAction("reassign", "Reassign Workstream", async () => {
+      const pid = activeProjectId()
+      if (!props.ipc || !pid) throw new Error("No repository selected for workstream reassignment.")
+      const res = await props.ipc.reassignWorkstream({ projectId: pid, runId, targetWorkstreamId })
+      if (!res.ok) throw new Error(res.error ?? "Failed to reassign workstream.")
+      props.bumpRefresh()
+      return `Assigned run to ${res.canonical_namespace ?? targetWorkstreamId}.`
+    }, "Failed to reassign workstream.")
 
   const handleOpenDraftWithText = (text: string) => {
     props.ctx.layout.draft({ server: props.panelProps.session.server.id, directory: resolvedProjectDir(), prompt: text })
+    props.ctx.toast.show({ title: "Opened fresh draft", description: "Staged handoff manifest in draft composer.", variant: "success" })
   }
 
   return (
     <div data-component="hivemind-control-center" data-user-selected-tab={userSelectedTab() ? "true" : "false"}>
       <div class="hm-header">
         <div class="hm-header-row">
-          <Show
-            when={projectOptions().length > 0}
-            fallback={<span class="hm-title">Hivemind Control Center</span>}
-          >
+          <Show when={projectOptions().length > 0} fallback={<span class="hm-title">Hivemind Control Center</span>}>
             <props.ctx.ui.Select
               label="Project switcher"
               options={projectOptions()}
@@ -371,74 +323,47 @@ function ControlCenterPanelBody(props: {
       >
         <div class="hm-tabs" role="tablist">
           {TAB_ITEMS.map(([tabId, label, testId]) => (
-            <button
-              type="button"
-              class="hm-tab-btn"
-              data-testid={testId}
-              data-active={activeTab() === tabId ? "true" : "false"}
-              onClick={() => selectTab(tabId)}
-            >
+            <button type="button" class="hm-tab-btn" data-testid={testId} data-active={activeTab() === tabId ? "true" : "false"} onClick={() => selectTab(tabId)}>
               {label}
             </button>
           ))}
         </div>
 
-        <Show when={activeTab() === "hub"}>
+        <Show when={activeTab() === "workstreams"}>
           <HubTab
-            ctx={props.ctx}
-            hub={hubState.latest}
-            loading={hubState.loading}
-            error={hubState.error}
-            bridgeState={bridgeState()}
-            stagedHandoffMarkdown={stagedHandoffMarkdown()}
-            actionBusy={actionBusy()}
-            actionMessage={actionMessage()}
-            actionError={actionError()}
-            onRetry={() => props.bumpRefresh()}
-            onStartDaemon={() => void handleStartDaemon()}
-            onOpenSetup={() => selectTab("setup")}
-            onFreshSession={() => void handleFreshSession()}
-            onAttachOrientChip={() => void handleAttachOrientChip()}
-            onRunImpactedTests={(paths) => void handleRunImpactedTests(paths)}
-            onStageHandoff={(runId) => void handleStageHandoff(runId)}
+            ctx={props.ctx} hub={hubState.latest} loading={hubState.loading} error={hubState.error}
+            bridgeState={bridgeState()} stagedHandoffMarkdown={stagedHandoffMarkdown()} stagedBundlePath={stagedBundlePath()}
+            busyAction={busyAction()} actionMessage={actionMessage()} actionError={actionError()}
+            onRetry={() => props.bumpRefresh()} onStartDaemon={() => void handleStartDaemon()} onOpenSetup={() => selectTab("setup")}
+            onInitAtlas={() => void handleInitAtlas()} onFreshSession={() => void handleFreshSession()}
+            onAttachWarmup={() => void handleAttachWarmup()} onRunImpactedTests={(paths) => void handleRunImpactedTests(paths)}
+            onStageHandoff={(runId, wsId) => void handleStageHandoff(runId, wsId)}
+            onReassignWorkstream={(runId, wsId) => void handleReassignWorkstream(runId, wsId)}
             onOpenDraftWithText={(txt) => handleOpenDraftWithText(txt)}
-            onCopyText={(txt) => void props.ctx.system.copy(txt)}
-          />
-        </Show>
-
-        <Show when={activeTab() === "graph"}>
-          <GraphTab
-            ctx={props.ctx}
-            graph={graphState.latest}
-            loading={graphState.loading}
-            error={graphState.error}
-            searchQuery={graphQuery()}
-            selectedNodeId={graphNodeId()}
-            depth={graphDepth()}
-            onSearchChange={(q) => setGraphQuery(q)}
-            onDepthChange={(d) => setGraphDepth(d)}
-            onSelectNode={(id) => setGraphNodeId(id)}
-            onRetry={() => props.bumpRefresh()}
+            onCopyText={(txt) => {
+              void props.ctx.system.copy(txt)
+              props.ctx.toast.show({ title: "Copied handoff manifest", variant: "success" })
+            }}
           />
         </Show>
 
         <Show when={activeTab() === "setup"}>
           <SetupTab
-            ctx={props.ctx}
-            setup={setupState.latest}
-            project={hubState.latest?.project ?? null}
-            sessionDirectory={props.panelProps.session.directory}
-            server={props.panelProps.session.server}
-            bridgeState={bridgeState()}
-            loading={setupState.loading}
-            error={setupState.error}
-            onRetry={() => props.bumpRefresh()}
-            onStartDaemon={() => handleStartDaemon()}
-            onStageAInitComplete={() => props.bumpRefresh()}
-            runStageAInit={async (repoPath, projectId) => {
-              if (!props.ipc) return { ok: false, error: "Desktop IPC unavailable" }
-              return await props.ipc.runStageAInit({ repoPath, ...(projectId ? { projectId } : {}) })
-            }}
+            ctx={props.ctx} setup={setupState.latest} project={hubState.latest?.project ?? null}
+            sessionDirectory={props.panelProps.session.directory} server={props.panelProps.session.server}
+            bridgeState={bridgeState()} loading={setupState.loading} error={setupState.error}
+            onRetry={() => props.bumpRefresh()} onStartDaemon={() => handleStartDaemon()}
+            onFocusPanel={() => props.onFocusPanel(props.panelProps.session)} onSetupMutated={() => props.bumpRefresh()}
+            runStageAInit={async (repoPath, projectId) =>
+              props.ipc ? await props.ipc.runStageAInit({ repoPath, ...(projectId ? { projectId } : {}) }) : { ok: false, error: "Desktop IPC unavailable" }}
+            runInstallSkills={async (scope, projectDir, projectId) =>
+              props.ipc ? await props.ipc.installSkills({ scope, projectDir, ...(projectId ? { projectId } : {}) }) : { ok: false, error: "Desktop IPC unavailable", scope, installed_count: 0, skills: [] }}
+            runWireHarnesses={async (scope, projectDir, projectId) =>
+              props.ipc ? await props.ipc.wireHarnesses({ scope, projectDir, ...(projectId ? { projectId } : {}) }) : { ok: false, error: "Desktop IPC unavailable", updated_count: 0, targets: [] }}
+            runEcosystemDiagnostics={async (projectId) =>
+              props.ipc
+                ? await props.ipc.getEcosystemDiagnostics({ ...(projectId ? { projectId } : {}), strict: true })
+                : { ok: false, error: "Desktop IPC unavailable", healthy: false, total_objects: 0, checks: [], summary: "Unavailable", report: null }}
           />
         </Show>
       </Show>
@@ -462,9 +387,22 @@ export default Plugin.define({
     const [refreshTick, setRefreshTick] = createSignal(0)
     const [selectedProjectId, setSelectedProjectId] = createSignal<string | null>(null)
     const [bottomCollapsed, setBottomCollapsed] = createSignal(false)
+    const [bottomStartBusy, setBottomStartBusy] = createSignal(false)
     const [hubByDirectory, setHubByDirectory] = createSignal<Readonly<Record<string, HubResponse>>>({})
 
     const bumpRefresh = () => setRefreshTick((n) => n + 1)
+
+    // Active directory switch overrides any prior explicit [Focus] selection
+    let lastObservedDir: string | undefined = undefined
+    createKeyed(
+      () => ctx.sessions.current()?.directory ?? "",
+      (dir) => {
+        if (lastObservedDir !== undefined && dir !== lastObservedDir) {
+          setSelectedProjectId(null)
+        }
+        lastObservedDir = dir
+      },
+    )
 
     if (ipc) {
       const stopSse = ipc.on("hubUpdated", () => {
@@ -472,7 +410,6 @@ export default Plugin.define({
       })
       onCleanup(stopSse)
 
-      // Keep ComposerPill reactive to active session directory even when side panel is closed
       createLatest(
         () => {
           const cur = ctx.sessions.current()
@@ -519,6 +456,15 @@ export default Plugin.define({
       openHubDialog()
     }
 
+    const focusPanel = (session: PanelProps["session"]) => {
+      ctx.layout.open(panelKey(), session)
+      ctx.toast.show({
+        title: "Focused Hivemind Control Center",
+        description: sanitizeHumanText(session.directory),
+        variant: "success",
+      })
+    }
+
     ctx.add(TitlebarItem, (): TitlebarItemDef | undefined => {
       if (!desktopAvailable) return { id: "hivemind-pulse", label: "Hivemind · Web Mode", icon: "status", run: openHubDialog }
       const st = ipc?.state()
@@ -526,7 +472,7 @@ export default Plugin.define({
       if (st.status === "reconnecting") return { id: "hivemind-pulse", label: "Hivemind · Reconnecting", icon: "status", busy: true, run: openHubDialog }
       if (st.status === "error") return { id: "hivemind-pulse", label: "Hivemind · Daemon Error", icon: "warning", run: openHubDialog }
       const repoNoun = st.repoCount === 1 ? "repo" : "repos"
-      return { id: "hivemind-pulse", label: `Hivemind · ${st.repoCount} ${repoNoun} · ${st.runningCount} running`, icon: "status", run: openHubDialog }
+      return { id: "hivemind-pulse", label: `Hivemind · ${st.repoCount} ${repoNoun} · ${st.runningCount} active`, icon: "status", run: openHubDialog }
     })
 
     ctx.add(Slot, {
@@ -540,7 +486,7 @@ export default Plugin.define({
               <Show when={!bottomCollapsed()} fallback={<span class="hm-muted">Hivemind pulse collapsed</span>}>
                 <span>
                   <Show when={st()?.status === "running"} fallback={st()?.status === "reconnecting" ? "Hivemind · Reconnecting" : "Hivemind · Daemon Off"}>
-                    {`Hivemind · ${st()?.repoCount ?? 0} repos · ${st()?.runningCount ?? 0} running · ${st()?.attentionCount ?? 0} attention`}
+                    {`Hivemind · ${st()?.repoCount ?? 0} repos · ${st()?.runningCount ?? 0} active · ${st()?.attentionCount ?? 0} attention`}
                   </Show>
                 </span>
               </Show>
@@ -551,11 +497,34 @@ export default Plugin.define({
                   <ctx.ui.Button
                     variant="contrast"
                     size="small"
+                    busy={bottomStartBusy()}
+                    disabled={bottomStartBusy()}
                     onClick={() => {
                       if (!ipc) return
+                      setBottomStartBusy(true)
                       void ipc.startDaemon().then(
-                        () => bumpRefresh(),
-                        () => bumpRefresh(),
+                        (res) => {
+                          setBottomStartBusy(false)
+                          if (res.ok) {
+                            ctx.toast.show({ title: "Hivemind daemon started", variant: "success" })
+                          } else {
+                            ctx.toast.show({
+                              title: "Daemon start failed",
+                              description: sanitizeActionCopy(res.error ?? "Failed to start daemon.", "Failed to start daemon."),
+                              variant: "error",
+                            })
+                          }
+                          bumpRefresh()
+                        },
+                        (err) => {
+                          setBottomStartBusy(false)
+                          ctx.toast.show({
+                            title: "Daemon start failed",
+                            description: sanitizeActionCopy(err instanceof Error ? err.message : String(err), "Failed to start daemon."),
+                            variant: "error",
+                          })
+                          bumpRefresh()
+                        },
                       )
                     }}
                   >
@@ -657,6 +626,7 @@ export default Plugin.define({
             setSelectedProjectId={setSelectedProjectId}
             refreshTick={refreshTick}
             bumpRefresh={bumpRefresh}
+            onFocusPanel={focusPanel}
             onHubLoaded={(directory, hub) => {
               setHubByDirectory((prev) => ({ ...prev, [directory]: hub }))
             }}

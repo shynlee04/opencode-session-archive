@@ -3,12 +3,12 @@ import { createLatest, type Context, type DialogHandle, type IpcClient } from "@
 import { For, Show, createMemo, createSignal } from "solid-js"
 import {
   formatFreshnessPillHuman,
-  formatReceiptBadgeHuman,
+  formatReceiptHealthBadgeHuman,
   sanitizeActionCopy,
   sanitizeHumanText,
-  type StalenessVerdict,
+  type MultiFactorStalenessVerdict,
 } from "../../../core/index.ts"
-import type { DaemonIpc } from "./ipc-contract.ts"
+import type { DaemonIpc, HubResponse } from "./ipc-contract.ts"
 
 export interface HubDialogProps {
   readonly ctx: Context
@@ -27,31 +27,33 @@ interface DialogProjectRow {
   readonly rawCanonicalRoot: string
   readonly canonicalRoot: string
   readonly branchHead: string
-  readonly activeRunsCount: number
+  readonly activeCount: number
+  readonly activeWorkstreamsCount: number
   readonly receiptBadge: string
-  readonly freshnessPill: string
+  readonly activeStaleness: string
   readonly initStage: string
 }
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v)
-}
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
+const readStr = (obj: Record<string, unknown>, key: string): string => (typeof obj[key] === "string" ? obj[key] : "")
+const readNum = (obj: Record<string, unknown>, key: string): number =>
+  typeof obj[key] === "number" && Number.isFinite(obj[key]) ? obj[key] : 0
 
-function readStr(obj: Record<string, unknown>, key: string): string {
-  const v = obj[key]
-  return typeof v === "string" ? v : ""
-}
-
-function readNum(obj: Record<string, unknown>, key: string): number {
-  const v = obj[key]
-  return typeof v === "number" && Number.isFinite(v) ? v : 0
-}
-
-function parseStalenessVerdict(raw: string): StalenessVerdict | null {
-  if (raw === "VALID" || raw === "BEHIND_CLEAN" || raw === "PARTIAL_DRIFT" || raw === "SUPERSEDED") {
+function parseVerdict(raw: string): MultiFactorStalenessVerdict | null {
+  if (
+    raw === "VALID" ||
+    raw === "BEHIND_CLEAN" ||
+    raw === "PARTIAL_DRIFT" ||
+    raw === "PRECEDENT_INVALIDATED" ||
+    raw === "SUPERSEDED"
+  ) {
     return raw
   }
   return null
+}
+
+function isActiveRunStatus(status: string): boolean {
+  return status === "running" || status === "waiting_human" || status === "compacting"
 }
 
 function resolveProjectReceiptBadge(
@@ -59,57 +61,64 @@ function resolveProjectReceiptBadge(
   hubFallbackReceipt?: Record<string, unknown> | null,
   hubFallbackBadge?: string,
   hubCloseoutGate?: Record<string, unknown> | null,
+  hubReceiptHealth?: Record<string, unknown> | null,
 ): string {
-  const latest = isRecord(proj.latest_receipt) ? proj.latest_receipt : hubFallbackReceipt
-  if (hubCloseoutGate && isRecord(hubCloseoutGate) && hubCloseoutGate.verified === false && latest) {
-    return "Outdated"
-  }
-  const raw = (readStr(proj, "receipt_badge") || hubFallbackBadge || "").trim()
-  if (raw === "Outdated" || raw === "STALE") return formatReceiptBadgeHuman("STALE")
-  if (latest && isRecord(latest)) {
-    const rawOutcome = readStr(latest, "outcome")
-    const outcome =
-      rawOutcome === "pass" || rawOutcome === "fail" || rawOutcome === "timeout" || rawOutcome === "cancelled"
-        ? rawOutcome
-        : "fail"
-    return formatReceiptBadgeHuman({
-      exit_code: readNum(latest, "exit_code"),
-      is_stale: readNum(latest, "is_stale") === 0 ? 0 : 1,
-      outcome,
-      git_head_sha: readStr(latest, "git_head_sha"),
+  if (hubReceiptHealth && isRecord(hubReceiptHealth)) {
+    return formatReceiptHealthBadgeHuman({
+      status: readStr(hubReceiptHealth, "status"),
+      outcome: readStr(hubReceiptHealth, "outcome"),
+      freshness: readStr(hubReceiptHealth, "freshness"),
+      dominantScope: readStr(hubReceiptHealth, "dominantScope"),
+      gitHeadSha: readStr(hubReceiptHealth, "gitHeadSha") || null,
     })
   }
-  if (raw === "PASS") return formatReceiptBadgeHuman("PASS", readStr(proj, "head_sha") || readStr(proj, "last_head_sha"))
-  if (raw === "NO_RECEIPT" || !raw) return formatReceiptBadgeHuman("NO_RECEIPT")
+  const latest = isRecord(proj.latest_receipt) ? proj.latest_receipt : hubFallbackReceipt
+  if (latest && isRecord(latest)) {
+    const rawOutcome = readStr(latest, "outcome").toLowerCase()
+    const rawFreshness = readStr(latest, "freshness_state").toLowerCase()
+    const scope = readStr(latest, "receipt_scope")
+    const gateFailed = hubCloseoutGate && isRecord(hubCloseoutGate) && hubCloseoutGate.verified === false
+    const isStale = readNum(latest, "is_stale") !== 0 || gateFailed
+    return formatReceiptHealthBadgeHuman({
+      outcome: rawOutcome || undefined,
+      freshness: rawFreshness || undefined,
+      dominantScope: scope || undefined,
+      gitHeadSha: readStr(latest, "git_head_sha") || readStr(proj, "head_sha") || readStr(proj, "last_head_sha") || null,
+      exit_code: readNum(latest, "exit_code"),
+      is_stale: isStale && rawOutcome === "pass" ? 1 : 0,
+    })
+  }
+  const raw = (readStr(proj, "receipt_badge") || hubFallbackBadge || "").trim()
+  if (!raw || raw === "NO_RECEIPT") return "No receipt"
+  if (raw === "STALE" || raw === "Outdated") return "Stale (new edits/commits)"
+  if (raw === "PASS") {
+    return formatReceiptHealthBadgeHuman("PASS", readStr(proj, "head_sha") || readStr(proj, "last_head_sha"))
+  }
   return sanitizeHumanText(raw, "No receipt")
 }
 
-function resolveProjectFreshness(
+function resolveActiveProjectStaleness(
   proj: Record<string, unknown>,
-  projectRuns: readonly Record<string, unknown>[],
-  activeRunsCount: number,
+  activeRuns: readonly Record<string, unknown>[],
+  activeCount: number,
+  hubActiveStaleness?: string,
 ): string {
+  const explicit = readStr(proj, "active_staleness").trim()
+  if (explicit) return sanitizeHumanText(explicit)
+  if (hubActiveStaleness && hubActiveStaleness.trim()) return sanitizeHumanText(hubActiveStaleness.trim())
+  if (activeCount <= 0) {
+    return "Up to date"
+  }
   const rawVerdict =
-    parseStalenessVerdict(readStr(proj, "worst_staleness_verdict")) ??
-    parseStalenessVerdict(readStr(proj, "staleness_verdict"))
+    parseVerdict(readStr(proj, "worst_staleness_verdict")) ??
+    parseVerdict(readStr(proj, "staleness_verdict"))
   if (rawVerdict) return formatFreshnessPillHuman(rawVerdict)
-  const rawPill = readStr(proj, "freshness_pill").trim()
-  if (rawPill) return sanitizeHumanText(rawPill)
-  const topRun = projectRuns[0]
-  if (topRun) {
-    const staleness = isRecord(topRun.staleness) ? topRun.staleness : null
-    const runVerdict = staleness ? parseStalenessVerdict(readStr(staleness, "verdict")) : null
-    if (runVerdict) return formatFreshnessPillHuman(runVerdict)
-    const runPill = readStr(topRun, "freshness_pill").trim()
-    if (runPill) return sanitizeHumanText(runPill)
+  for (const r of activeRuns) {
+    const staleness = isRecord(r.staleness) ? r.staleness : null
+    const runVerdict = parseVerdict((staleness ? readStr(staleness, "verdict") : "") || readStr(r, "staleness_verdict"))
+    if (runVerdict && runVerdict !== "VALID") return formatFreshnessPillHuman(runVerdict)
   }
-  if (projectRuns.length === 0 && activeRunsCount === 0) {
-    return "No runs"
-  }
-  if (activeRunsCount > 0) {
-    return "Active"
-  }
-  return "Idle"
+  return "Up to date"
 }
 
 function pickDefaultServerId(ctx: Context): string | null {
@@ -123,7 +132,7 @@ function pickDefaultServerId(ctx: Context): string | null {
 
 export function MultiProjectHubDialog(props: HubDialogProps) {
   const [localRefresh, setLocalRefresh] = createSignal(0)
-  const [busyAction, setBusyAction] = createSignal(false)
+  const [busyKey, setBusyKey] = createSignal<string | null>(null)
   const [notice, setNotice] = createSignal<string | null>(null)
   const [actionError, setActionError] = createSignal<string | null>(null)
 
@@ -166,6 +175,10 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
       const rid = readStr(r, "run_id")
       return Boolean(rid) && !foreignIds.has(rid)
     })
+    const activeWorkstreamsCount = (latest?.workstreams ?? []).filter((w) => {
+      const st = readStr(w, "status")
+      return st !== "done" && st !== "superseded"
+    }).length
 
     return projects.map((p): DialogProjectRow => {
       const projectId = readStr(p, "project_id")
@@ -174,13 +187,9 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
       const sha = (readStr(p, "head_sha") || readStr(p, "last_head_sha")).slice(0, 7)
       const branchHead = sha ? `${sanitizeHumanText(branch)}@${sha}` : sanitizeHumanText(branch)
       const matchingRuns = dedupedRuns.filter((r) => readStr(r, "project_id") === projectId)
+      const activeRuns = matchingRuns.filter((r) => isActiveRunStatus(readStr(r, "status")))
       const hasExplicitRunsCount = typeof p.active_runs_count === "number" && Number.isFinite(p.active_runs_count)
-      const activeRunsCount = hasExplicitRunsCount
-        ? readNum(p, "active_runs_count")
-        : matchingRuns.filter((r) => {
-            const st = readStr(r, "status")
-            return st === "running" || st === "waiting_human" || st === "compacting"
-          }).length
+      const activeCount = hasExplicitRunsCount ? readNum(p, "active_runs_count") : activeRuns.length
       const isActiveHubProj = Boolean(projectId) && projectId === activeProjId
 
       return {
@@ -189,58 +198,78 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
         rawCanonicalRoot,
         canonicalRoot: sanitizeHumanText(rawCanonicalRoot),
         branchHead,
-        activeRunsCount,
+        activeCount: isActiveHubProj && typeof latest?.active_count === "number" ? latest.active_count : activeCount,
+        activeWorkstreamsCount: isActiveHubProj ? activeWorkstreamsCount : readNum(p, "active_workstreams_count"),
         receiptBadge: resolveProjectReceiptBadge(
           p,
           isActiveHubProj ? latest?.latest_receipt : undefined,
           isActiveHubProj ? latest?.receipt_badge : undefined,
           isActiveHubProj ? latest?.closeout_gate : undefined,
+          isActiveHubProj ? latest?.receipt_health : undefined,
         ),
-        freshnessPill: resolveProjectFreshness(p, matchingRuns, activeRunsCount),
+        activeStaleness: resolveActiveProjectStaleness(
+          p,
+          activeRuns,
+          activeCount,
+          isActiveHubProj ? latest?.active_staleness : undefined,
+        ),
         initStage: readStr(p, "init_stage") === "B_enriched" ? "Stage B enriched" : "Stage A deterministic",
       }
     })
   })
 
   const worktrees = createMemo(() => hubState.latest?.worktrees ?? [])
+  const anyBusy = createMemo(() => busyKey() !== null)
 
   const runStartDaemon = async () => {
     if (!props.ipc) return
-    setBusyAction(true)
+    setBusyKey("daemon")
     setActionError(null)
     try {
       const res = await props.ipc.startDaemon()
       if (!res.ok) {
-        setActionError(sanitizeActionCopy(res.error ?? "Failed to start daemon.", "Failed to start daemon."))
+        const msg = sanitizeActionCopy(res.error ?? "Failed to start daemon.", "Failed to start daemon.")
+        setActionError(msg)
+        props.ctx.toast.show({ title: "Daemon start failed", description: msg, variant: "error" })
         return
       }
+      props.ctx.toast.show({ title: "Hivemind daemon started", description: `Listening on port ${res.port ?? "local"}.`, variant: "success" })
       setLocalRefresh((n) => n + 1)
       props.onTriggerRefresh()
     } catch (err) {
-      setActionError(sanitizeActionCopy(err instanceof Error ? err.message : String(err), "Failed to start daemon."))
+      const msg = sanitizeActionCopy(err instanceof Error ? err.message : String(err), "Failed to start daemon.")
+      setActionError(msg)
+      props.ctx.toast.show({ title: "Daemon start failed", description: msg, variant: "error" })
     } finally {
-      setBusyAction(false)
+      setBusyKey(null)
     }
   }
 
   const runInitForRepo = async (repoPath: string, projectId?: string) => {
     if (!props.ipc) return
-    setBusyAction(true)
+    const key = `init:${projectId ?? repoPath}`
+    setBusyKey(key)
     setActionError(null)
     setNotice(null)
     try {
       const res = await props.ipc.runStageAInit({ repoPath, ...(projectId ? { projectId } : {}) })
       if (!res.ok) {
-        setActionError(sanitizeActionCopy(res.error ?? "Deterministic init failed.", "Deterministic init failed."))
+        const msg = sanitizeActionCopy(res.error ?? "Atlas init failed.", "Atlas init failed.")
+        setActionError(msg)
+        props.ctx.toast.show({ title: "Atlas refresh failed", description: msg, variant: "error" })
         return
       }
-      setNotice(`Initialized ${sanitizeHumanText(res.name ?? repoPath)}.`)
+      const desc = `Indexed ${res.modules ?? 0} modules, ${res.commits_indexed ?? 0} commits.`
+      setNotice(`Initialized ${sanitizeHumanText(res.name ?? repoPath)}. ${desc}`)
+      props.ctx.toast.show({ title: `Atlas ready: ${sanitizeHumanText(res.name ?? repoPath)}`, description: desc, variant: "success" })
       setLocalRefresh((n) => n + 1)
       props.onTriggerRefresh()
     } catch (err) {
-      setActionError(sanitizeActionCopy(err instanceof Error ? err.message : String(err), "Deterministic init failed."))
+      const msg = sanitizeActionCopy(err instanceof Error ? err.message : String(err), "Atlas init failed.")
+      setActionError(msg)
+      props.ctx.toast.show({ title: "Atlas refresh failed", description: msg, variant: "error" })
     } finally {
-      setBusyAction(false)
+      setBusyKey(null)
     }
   }
 
@@ -255,7 +284,9 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
   const openDraftForRepo = (row: DialogProjectRow) => {
     const serverId = pickDefaultServerId(props.ctx)
     if (!serverId) {
-      setActionError("No OpenCode server available to open draft.")
+      const msg = "No OpenCode server available to open draft."
+      setActionError(msg)
+      props.ctx.toast.show({ title: "Draft unavailable", description: msg, variant: "error" })
       return
     }
     props.ctx.layout.draft({
@@ -263,13 +294,14 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
       directory: row.rawCanonicalRoot,
       prompt: `Orient on ${row.name} (${row.branchHead}) — ${row.receiptBadge}.`,
     })
+    props.ctx.toast.show({ title: "Opened draft session", description: row.name, variant: "success" })
     props.dialog.close()
   }
 
   return (
     <props.ctx.ui.Dialog
       title="Hivemind Multi-Project Control Center"
-      description="Cross-repository trajectories, verification receipts, and worktree handoffs."
+      description="Cross-repository workstreams, verification receipts, and worktree handoffs."
       size="x-large"
       footer={
         <div class="hm-quick-actions">
@@ -278,7 +310,7 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
               <props.ctx.ui.Button
                 variant="neutral"
                 size="small"
-                disabled={busyAction()}
+                disabled={anyBusy()}
                 onClick={() => void pickAndInitFolder()}
               >
                 Add Repository Folder
@@ -330,7 +362,8 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
                 <props.ctx.ui.Button
                   variant="contrast"
                   size="small"
-                  busy={busyAction()}
+                  busy={busyKey() === "daemon"}
+                  disabled={anyBusy()}
                   onClick={() => void runStartDaemon()}
                 >
                   Start Daemon
@@ -377,9 +410,12 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
                     </div>
                     <div class="hm-muted hm-mono">{row.canonicalRoot}</div>
                     <div class="hm-badges">
-                      <span class="hm-badge">{row.freshnessPill}</span>
+                      <span class="hm-badge">{row.activeStaleness}</span>
                       <span class="hm-badge">{row.receiptBadge}</span>
-                      <span class="hm-badge">{row.activeRunsCount} running</span>
+                      <span class="hm-badge">{row.activeCount} active</span>
+                      <Show when={row.activeWorkstreamsCount > 0}>
+                        <span class="hm-badge">{row.activeWorkstreamsCount} workstreams</span>
+                      </Show>
                       <span class="hm-badge">{row.initStage}</span>
                     </div>
                   </div>
@@ -388,6 +424,7 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
                       <props.ctx.ui.Button
                         variant="contrast"
                         size="small"
+                        disabled={anyBusy()}
                         onClick={() => openDraftForRepo(row)}
                       >
                         Open Draft
@@ -397,10 +434,11 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
                       <props.ctx.ui.Button
                         variant="neutral"
                         size="small"
-                        disabled={busyAction() || daemonStopped()}
+                        busy={busyKey() === `init:${row.projectId}`}
+                        disabled={anyBusy() || daemonStopped()}
                         onClick={() => void runInitForRepo(row.rawCanonicalRoot, row.projectId)}
                       >
-                        Run Deterministic Init
+                        Init / Refresh Atlas
                       </props.ctx.ui.Button>
                     </span>
                     <span data-testid={`dialog-select-${row.projectId}`}>
@@ -409,6 +447,7 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
                         size="small"
                         onClick={() => {
                           props.onSelectProject(row.projectId)
+                          props.ctx.toast.show({ title: "Focused repository", description: row.name, variant: "success" })
                           props.dialog.close()
                         }}
                       >

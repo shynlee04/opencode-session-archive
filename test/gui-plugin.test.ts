@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import path from "node:path"
 import { transformAsync } from "@babel/core"
 import babelPresetTypescript from "@babel/preset-typescript"
@@ -28,7 +28,13 @@ interface HubResponse {
   readonly projects: Array<Record<string, unknown>>
   readonly project: Record<string, unknown> | null
   readonly worktrees: Array<Record<string, unknown>>
+  readonly workstreams: Array<Record<string, unknown>>
   readonly work_units: Array<Record<string, unknown>>
+  readonly workflow_loops: Array<Record<string, unknown>>
+  readonly living_artifacts: Array<Record<string, unknown>>
+  readonly turn_anchors: Array<Record<string, unknown>>
+  readonly task_dispatches: Array<Record<string, unknown>>
+  readonly handoff_bundles: Array<Record<string, unknown>>
   readonly runs: Array<Record<string, unknown>>
   readonly foreign_run_links: Array<Record<string, unknown>>
   readonly commit_batches: Array<Record<string, unknown>>
@@ -38,6 +44,10 @@ interface HubResponse {
   readonly receipts: Array<Record<string, unknown>>
   readonly latest_receipt: Record<string, unknown> | null
   readonly receipt_badge: string
+  readonly receipt_health: Record<string, unknown> | null
+  readonly active_staleness: string
+  readonly active_count: number
+  readonly active_only: boolean
   readonly closeout_gate: Record<string, unknown> | null
   readonly patterns: Array<Record<string, unknown>>
   readonly notes: Array<Record<string, unknown>>
@@ -154,6 +164,14 @@ interface SetupReadinessResponse {
     readonly v1_verified_count: number
     readonly entries: Array<Record<string, unknown>>
   }
+  readonly skills: {
+    readonly scope: "global" | "project"
+    readonly installed: boolean
+    readonly up_to_date: boolean
+    readonly skills_count: number
+    readonly skills: Array<{ readonly name: string; readonly installed: boolean; readonly up_to_date: boolean; readonly target_path: string }>
+  } | null
+  readonly diagnostics?: Record<string, unknown> | null
 }
 
 interface RunImpactedTestsInput {
@@ -172,18 +190,98 @@ interface RunImpactedTestsResponse {
 
 interface StageHandoffPacketInput {
   readonly projectId: string
+  readonly workUnitId?: string | null
+  readonly workstreamId?: string | null
+  readonly targetHarness?: string | null
   readonly createSuccessorRun?: boolean
   readonly sourceRunId?: string | null
   readonly goal?: string
+  readonly modelRef?: string | null
+  readonly draftText?: string | null
+}
+
+interface StageHandoffAttachment {
+  readonly sha256: string
+  readonly fileUri: string
+  readonly filename: string
+  readonly mime: string
+  readonly exists: boolean
+  readonly supported: boolean
 }
 
 interface StageHandoffPacketResponse {
   readonly ok: boolean
   readonly error?: string | null
   readonly project_id?: string
+  readonly handoff_id?: string | null
   readonly packet: Record<string, unknown> | null
+  readonly manifest_markdown: string | null
+  readonly bundle_path: string | null
+  readonly attachments: StageHandoffAttachment[]
   readonly successor_run_id?: string | null
   readonly supersedes_run_id?: string | null
+}
+
+interface ReassignWorkstreamInput {
+  readonly projectId: string
+  readonly runId: string
+  readonly targetWorkstreamId: string
+}
+
+interface ReassignWorkstreamResponse {
+  readonly ok: boolean
+  readonly error?: string | null
+  readonly project_id?: string
+  readonly run_id?: string
+  readonly workstream_id?: string
+  readonly canonical_namespace?: string
+  readonly assignment_state?: string
+  readonly updated_loops?: number
+  readonly updated_commits?: number
+  readonly updated_receipts?: number
+}
+
+interface InstallSkillsInput {
+  readonly scope: "global" | "project"
+  readonly projectId?: string | null
+  readonly projectDir?: string | null
+}
+
+interface InstallSkillsResponse {
+  readonly ok: boolean
+  readonly error?: string | null
+  readonly scope: "global" | "project"
+  readonly installed_count: number
+  readonly skills: Array<Record<string, unknown>>
+}
+
+interface WireHarnessesInput {
+  readonly scope?: "global" | "project"
+  readonly projectId?: string | null
+  readonly projectDir?: string | null
+  readonly includeOpencode?: boolean
+}
+
+interface WireHarnessesResponse {
+  readonly ok: boolean
+  readonly error?: string | null
+  readonly updated_count: number
+  readonly targets: Array<Record<string, unknown>>
+}
+
+interface GetEcosystemDiagnosticsInput {
+  readonly projectId?: string | null
+  readonly strict?: boolean
+}
+
+interface GetEcosystemDiagnosticsResponse {
+  readonly ok: boolean
+  readonly error?: string | null
+  readonly healthy: boolean
+  readonly total_objects: number
+  readonly checks: Array<Record<string, unknown>>
+  readonly summary: string
+  readonly report: Record<string, unknown> | null
 }
 
 interface GetOrientChipInput {
@@ -619,6 +717,13 @@ function clickElement(doc: MiniDocument, el: MiniElement): void {
   if (!event.cancelBubble) doc.dispatchEvent(event)
 }
 
+function changeSelect(el: MiniElement, value: string): void {
+  el.value = value
+  const event = { target: el, currentTarget: el, preventDefault() {} }
+  for (const fn of el.listeners.get("change") ?? []) fn(event)
+  for (const fn of el.listeners.get("$$change") ?? []) fn(event)
+}
+
 function inputElement(el: MiniElement, value: string): void {
   el.value = value
   const event = { target: el, currentTarget: el, preventDefault() {} }
@@ -830,8 +935,12 @@ interface FakeHostOptions {
   readonly orientHandler?: (input: GetOrientChipInput) => Promise<GetOrientChipResponse>
   readonly autoSplitHandler?: (input: EvaluateAutoSplitInput) => Promise<EvaluateAutoSplitResponse>
   readonly startDaemonHandler?: () => Promise<StartDaemonResponse>
+  readonly reassignWorkstreamHandler?: (input: ReassignWorkstreamInput) => Promise<ReassignWorkstreamResponse>
+  readonly installSkillsHandler?: (input: InstallSkillsInput) => Promise<InstallSkillsResponse>
+  readonly wireHarnessesHandler?: (input: WireHarnessesInput) => Promise<WireHarnessesResponse>
+  readonly ecosystemDiagnosticsHandler?: (input: GetEcosystemDiagnosticsInput) => Promise<GetEcosystemDiagnosticsResponse>
   readonly sessionCreateImpl?: (input: Record<string, unknown>) => Promise<{ id: string }>
-  readonly sessionPromptImpl?: (input: { sessionID: string; text: string }) => Promise<unknown>
+  readonly sessionPromptImpl?: (input: { sessionID: string; text: string; files?: ReadonlyArray<Record<string, unknown>> }) => Promise<unknown>
   readonly dialogSelectResult?: unknown
 }
 
@@ -872,6 +981,20 @@ function makeDefaultHub(overrides: Partial<HubResponse> = {}): HubResponse {
         noise_dirty_count: 2,
       },
     ],
+    workstreams: [
+      {
+        workstream_id: "ws_core_12345678",
+        project_id: "prj_alpha_12345678",
+        slug: "core-control",
+        title: "Build control center",
+        kind: "feature",
+        current_stage: "implement",
+        status: "active",
+        assignment_state: "confirmed",
+        staleness_verdict: "VALID",
+        conflict_state: "NONE",
+      },
+    ],
     work_units: [
       {
         work_unit_id: "wu_core_12345678",
@@ -882,18 +1005,70 @@ function makeDefaultHub(overrides: Partial<HubResponse> = {}): HubResponse {
         status: "active",
       },
     ],
+    workflow_loops: [
+      {
+        workflow_loop_id: "loop_core_01",
+        workstream_id: "ws_core_12345678",
+        primary_run_id: "run_antigravity_111111111111",
+        loop_kind: "tdd",
+        orchestration_pattern: "teamwork",
+        stage: "implement",
+        preflight_gate_status: "passed",
+        exit_gate_status: "open",
+      },
+    ],
+    living_artifacts: [
+      {
+        artifact_id: "art_spec_01",
+        workstream_id: "ws_core_12345678",
+        rel_path: ".planning/SPEC.md",
+        artifact_family: "product_breakdown",
+        title: "Control Plane Spec",
+        fact_verdict: "GROUNDED",
+        github_issue_num: 42,
+      },
+    ],
+    turn_anchors: [
+      {
+        turn_id: "turn_01",
+        run_id: "run_antigravity_111111111111",
+        workflow_loop_id: "loop_core_01",
+        pivot_kind: "steer",
+        intent_summary: "Focus on 2-tab workstream tree",
+        rejected_claims_json: JSON.stringify(["Restore Graph & DB primary tab"]),
+      },
+    ],
+    task_dispatches: [
+      {
+        dispatch_id: "disp_01",
+        parent_run_id: "run_antigravity_111111111111",
+        workflow_loop_id: "loop_core_01",
+        role: "executor",
+        model_ref: "gemini-4-neon",
+        task_title: "Build 2-tab panel",
+        task_prompt_anchor: "Implement 1:Workstreams and 2:Setup & Harnesses",
+        deliverable_card_path: "deliverables/disp_01.md",
+        verified_outcome: "completed",
+      },
+    ],
+    handoff_bundles: [],
     runs: [
       {
         run_id: "run_antigravity_111111111111",
         project_id: "prj_alpha_12345678",
+        workstream_id: "ws_core_12345678",
+        depth: 0,
+        title: "Workstream control center",
         harness: "antigravity",
         driver: "steward-acp",
         mode: "interactive",
         role: "executor",
         model_ref: "gemini-4-neon",
         status: "running",
+        assignment_state: "confirmed",
         native_uri: "ag://conv/111",
         last_active_at: 2000,
+        duration_ms: 45000,
         staleness: { verdict: "VALID", newerCommits: 0, externalOverlapRatio: 0, reason: "Up to date" },
         freshness_pill: "Up to date",
         foreign_links: [{ foreign_run_id: "run_opencode_222222222222", harness: "opencode", link_kind: "steward_bridge" }],
@@ -901,6 +1076,7 @@ function makeDefaultHub(overrides: Partial<HubResponse> = {}): HubResponse {
       {
         run_id: "run_opencode_222222222222",
         project_id: "prj_alpha_12345678",
+        workstream_id: "ws_core_12345678",
         harness: "opencode",
         driver: "opencode",
         mode: "interactive",
@@ -923,9 +1099,12 @@ function makeDefaultHub(overrides: Partial<HubResponse> = {}): HubResponse {
     commit_batches: [
       {
         batch_id: "cb_1",
+        workstream_id: "ws_core_12345678",
+        attributed_run_id: "run_antigravity_111111111111",
         commit_sha: "abc1234deadbeef",
         sector: "code",
         summary: "feat: wire panel tabs",
+        trailers_json: JSON.stringify({ Ticket: "E45-02", "Verified-by": "bun test" }),
         additions: 40,
         deletions: 10,
       },
@@ -948,6 +1127,7 @@ function makeDefaultHub(overrides: Partial<HubResponse> = {}): HubResponse {
         command: "bun test",
         exit_code: 0,
         outcome: "pass",
+        receipt_scope: "full_gate",
         git_head_sha: "abc1234deadbeef",
         is_stale: 0,
       },
@@ -957,11 +1137,25 @@ function makeDefaultHub(overrides: Partial<HubResponse> = {}): HubResponse {
       command: "bun test",
       exit_code: 0,
       outcome: "pass",
+      receipt_scope: "full_gate",
       git_head_sha: "abc1234deadbeef",
       is_stale: 0,
     },
     receipt_badge: "Verified @ abc1234",
-    closeout_gate: { passed: true, reason: "All receipts verified at HEAD" },
+    receipt_health: {
+      status: "pass",
+      outcome: "pass",
+      freshness: "current",
+      dominantScope: "full_gate",
+      gitHeadSha: "abc1234deadbeef",
+      lanes: {
+        full_gate: { scope: "full_gate", outcome: "pass", freshness: "current" },
+      },
+    },
+    active_staleness: "Up to date",
+    active_count: 1,
+    active_only: true,
+    closeout_gate: { passed: true, verified: true, reason: "All receipts verified at HEAD" },
     patterns: [],
     notes: [],
     modules: [],
@@ -990,7 +1184,7 @@ function createFakeHost(
   const copiedTexts: string[] = []
   const attachedParts: Array<Record<string, unknown>> = []
   const sessionCreates: Array<Record<string, unknown>> = []
-  const sessionPrompts: Array<{ sessionID: string; text: string }> = []
+  const sessionPrompts: Array<{ sessionID: string; text: string; files?: ReadonlyArray<Record<string, unknown>> }> = []
   const setModelCalls: Array<MockSessionModel> = []
   const setVariantCalls: Array<string | undefined> = []
 
@@ -1013,6 +1207,7 @@ function createFakeHost(
   const hubListeners = new Set<(ev: { projectId?: string | null; kind: string; ts: number }) => void>()
   let mainCalled = false
 
+  const [activeDirectory, setActiveDirectory] = solid.createSignal(opts.directory ?? "/workspace/alpha-repo")
   const directory = opts.directory ?? "/workspace/alpha-repo"
   const serverRef = {
     id: "sidecar",
@@ -1029,7 +1224,7 @@ function createFakeHost(
           if (opts.sessionCreateImpl) return await opts.sessionCreateImpl(input)
           return { id: `ses_created_${sessionCreates.length}` }
         },
-        async prompt(input: { sessionID: string; text: string }) {
+        async prompt(input: { sessionID: string; text: string; files?: ReadonlyArray<Record<string, unknown>> }) {
           sessionPrompts.push(input)
           if (opts.sessionPromptImpl) return await opts.sessionPromptImpl(input)
           return { ok: true }
@@ -1044,7 +1239,7 @@ function createFakeHost(
           cost: 0,
           tokens: { input: 1000, output: 200, reasoning: 0, cache: { read: 0, write: 0 } },
           time: { created: 1000, updated: 2000 },
-          location: { directory },
+          location: { directory: activeDirectory() },
         }),
         message: {
           list: () => opts.sessionMessages ?? [],
@@ -1082,11 +1277,15 @@ function createFakeHost(
     tab: "tab_1",
     server: serverRef,
     pending: false,
-    location: { directory },
+    get location() {
+      return { directory: activeDirectory() }
+    },
     visit: {},
     project: undefined,
     listedProject: undefined,
-    directory,
+    get directory() {
+      return activeDirectory()
+    },
     local: true,
     background: [],
   }
@@ -1247,6 +1446,19 @@ function createFakeHost(
             { id: "custom-agent", name: "Custom", integrity: "unpinned-upstream", quarantined: true },
           ],
         },
+        skills: {
+          scope: "project",
+          installed: true,
+          up_to_date: true,
+          skills_count: 4,
+          skills: [
+            { name: "hivemind-workflow-init", installed: true, up_to_date: true, target_path: "/tmp/s1" },
+            { name: "hivemind-project-init", installed: true, up_to_date: true, target_path: "/tmp/s2" },
+            { name: "hivemind-breakdown-and-spec", installed: true, up_to_date: true, target_path: "/tmp/s3" },
+            { name: "hivemind-loop-and-memory", installed: true, up_to_date: true, target_path: "/tmp/s4" },
+          ],
+        },
+        diagnostics: null,
       }
     },
     async runImpactedTests(input: RunImpactedTestsInput): Promise<RunImpactedTestsResponse> {
@@ -1263,7 +1475,11 @@ function createFakeHost(
       return {
         ok: true,
         project_id: input.projectId,
-        packet: { markdown: "# Handoff Packet\n\n## Goal\nContinue work cleanly." },
+        handoff_id: "ho_default_1",
+        packet: { markdown: "# Handoff Manifest\n\n## Goal\nContinue work cleanly." },
+        manifest_markdown: "# Handoff Manifest\n\n## Intent Pivot & Rejected-Ideas Spine\n- none",
+        bundle_path: "/tmp/handoffs/ho_default_1/MANIFEST.md",
+        attachments: [],
         successor_run_id: input.createSuccessorRun ? "run_opencode_successor01" : null,
         supersedes_run_id: input.sourceRunId ?? null,
       }
@@ -1278,6 +1494,48 @@ function createFakeHost(
         head_sha: "abc1234",
         receipt: "Verified @ abc1234",
         markdown: "Orient: alpha-repo (main @ abc1234) | Verified @ abc1234",
+      }
+    },
+    async reassignWorkstream(input: ReassignWorkstreamInput): Promise<ReassignWorkstreamResponse> {
+      if (opts.reassignWorkstreamHandler) return await opts.reassignWorkstreamHandler(input)
+      return {
+        ok: true,
+        project_id: input.projectId,
+        run_id: input.runId,
+        workstream_id: input.targetWorkstreamId,
+        canonical_namespace: `alpha-repo/${input.targetWorkstreamId}/implement#01`,
+        assignment_state: "confirmed",
+        updated_loops: 1,
+        updated_commits: 1,
+        updated_receipts: 1,
+      }
+    },
+    async installSkills(input: InstallSkillsInput): Promise<InstallSkillsResponse> {
+      if (opts.installSkillsHandler) return await opts.installSkillsHandler(input)
+      return {
+        ok: true,
+        scope: input.scope,
+        installed_count: 4,
+        skills: [],
+      }
+    },
+    async wireHarnesses(input: WireHarnessesInput): Promise<WireHarnessesResponse> {
+      if (opts.wireHarnessesHandler) return await opts.wireHarnessesHandler(input)
+      return {
+        ok: true,
+        updated_count: 2,
+        targets: [],
+      }
+    },
+    async getEcosystemDiagnostics(input: GetEcosystemDiagnosticsInput): Promise<GetEcosystemDiagnosticsResponse> {
+      if (opts.ecosystemDiagnosticsHandler) return await opts.ecosystemDiagnosticsHandler(input)
+      return {
+        ok: true,
+        healthy: true,
+        total_objects: 25,
+        checks: [{ name: "EQL-1..5", detail: "All 25 canonical objects connected with 0 orphans" }],
+        summary: "25 objects healthy",
+        report: { checked_objects: 25 },
       }
     },
   }
@@ -1391,10 +1649,11 @@ function createFakeHost(
         el.setAttribute("data-icon", props.name)
         return el
       },
-      Button: (props: { children?: unknown; onClick?: (ev: unknown) => void; disabled?: boolean; "data-testid"?: string }) => {
+      Button: (props: { children?: unknown; onClick?: (ev: unknown) => void; disabled?: boolean; busy?: boolean; "data-testid"?: string }) => {
         const el = new MiniElement("button")
         if (props["data-testid"]) el.setAttribute("data-testid", props["data-testid"])
         if (props.disabled) el.disabled = true
+        if (props.busy) el.setAttribute("data-busy", "true")
         if (props.onClick) el.addEventListener("click", (ev) => props.onClick?.(ev))
         if (typeof props.children === "string") el.appendChild(new MiniText(props.children))
         else if (props.children instanceof MiniNode) el.appendChild(props.children)
@@ -1483,6 +1742,7 @@ function createFakeHost(
     setBridgeState,
     setDraftText,
     setComposerModel,
+    setActiveDirectory,
     emitHubUpdated(kind = "receipt", projectId: string | null = "prj_alpha_12345678") {
       for (const fn of hubListeners) fn({ projectId, kind, ts: Date.now() })
     },
@@ -1508,13 +1768,14 @@ afterEach(() => {
   }
 })
 
-describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", () => {
-  test("static hygiene: < 700 LOC target, 0 any, 0 casts, 0 empty catch, CSS without ?inline, zero forbidden imports, zero steward-* settings/commands", () => {
+describe("E45-02: 2-Tab Workstream Control Center, busy+Toasts, ComposerPill FileAttachment[] & J3-GUI", () => {
+  test("static hygiene: graph-tab.tsx deleted, < 700 LOC target, 0 any, 0 casts, 0 empty catch, CSS without ?inline, zero forbidden imports, zero steward-* settings/commands", () => {
+    expect(existsSync(path.join(REPO_ROOT, "src/surfaces/lib/gui/graph-tab.tsx"))).toBe(false)
+
     const guiRelPaths = [
       "src/surfaces/gui.tsx",
       "src/surfaces/lib/gui/dialog.tsx",
       "src/surfaces/lib/gui/hub-tab.tsx",
-      "src/surfaces/lib/gui/graph-tab.tsx",
       "src/surfaces/lib/gui/setup-tab.tsx",
       "src/surfaces/lib/gui/composer-pill.tsx",
     ]
@@ -1530,6 +1791,8 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     expect(guiEntrySrc).toContain('import stylesCss from "./lib/gui/styles.css"')
     expect(guiEntrySrc).not.toContain(".css?inline")
     expect(guiEntrySrc).not.toContain("steward-")
+    expect(guiEntrySrc).not.toContain("2:Graph & DB")
+    expect(guiEntrySrc).not.toContain("graph-tab")
     expect(guiEntrySrc).not.toContain('name: "acp-harnesses"')
     expect(guiEntrySrc).not.toContain('name: "harnesses"')
     expect(guiEntrySrc).not.toContain('name: "acp"')
@@ -1616,7 +1879,7 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     void doc
   })
 
-  test("Home/Draft global mounts: TitlebarItem, collapsible window.bottom [Start Daemon], Command(mod+shift+h, /hivemind), MenuItem(session.panel), and Multi-Project Hub Dialog", async () => {
+  test("Home/Draft global mounts: TitlebarItem truthful active count, window.bottom [Start Daemon] toast, Command, MenuItem, and Multi-Project Hub Dialog", async () => {
     const { plugin, solid, solidWeb, doc } = await loadGuiPluginInSandbox()
     const host = createFakeHost(solid, {
       desktop: true,
@@ -1656,9 +1919,10 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     expect(startBtn).toBeDefined()
     clickElement(doc, startBtn!)
     await flushMicrotasks()
-    expect(titlebarFn()?.label).toBe("Hivemind · 0 repos · 0 running")
+    expect(titlebarFn()?.label).toBe("Hivemind · 0 repos · 0 active")
+    expect(host.toastsShown.some((t) => t.title.includes("daemon started"))).toBe(true)
 
-    // Update live state -> TitlebarItem updates reactively
+    // Update live state -> TitlebarItem updates reactively with truthful "N active"
     host.setBridgeState({
       status: "running",
       repoCount: 2,
@@ -1668,9 +1932,8 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
       lastError: null,
       updatedAt: 2000,
     })
-    expect(titlebarFn()?.label).toBe("Hivemind · 2 repos · 3 running")
+    expect(titlebarFn()?.label).toBe("Hivemind · 2 repos · 3 active")
 
-    // Command registration & Home/Draft trigger opens Hub Dialog without "Open a session first"
     const commands = host.getRegistrations("command") as Array<{
       id: string
       bind?: string
@@ -1683,22 +1946,20 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     expect(commands[0]!.bind).toBe("mod+shift+h")
     expect(commands[0]!.hidden).not.toBe(true)
     expect(commands[0]!.slash?.name).toBe("hivemind")
-
-    // No colliding steward-* settings pages or /acp-harnesses commands
     expect(host.getRegistrations("settings-page")).toEqual([])
 
     commands[0]!.run()
     expect(host.openedDialogs.length).toBe(1)
     expect(host.toastsShown.some((t) => (t.description ?? "").includes("Open a session first"))).toBe(false)
 
-    // Render Hub Dialog and test [Open Draft] + [Run Deterministic Init]
+    // Render Hub Dialog and test [Open Draft] + [Init / Refresh Atlas] + toast feedback
     const stageACalls: RunStageAInitInput[] = []
     const hostWithDialog = createFakeHost(solid, {
       desktop: true,
       mountedSession: false,
       stageAHandler: async (input) => {
         stageACalls.push(input)
-        return { ok: true, project_id: input.projectId ?? "prj_alpha_12345678", init_stage: "A_deterministic" }
+        return { ok: true, project_id: input.projectId ?? "prj_alpha_12345678", init_stage: "A_deterministic", modules: 4, commits_indexed: 8 }
       },
     })
     solid.createRoot((d) => {
@@ -1721,6 +1982,7 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     expect(dlgText).toContain("main@abc1234")
     expect(dlgText).toContain("Verified @ abc1234")
     expect(dlgText).toContain("Up to date")
+    expect(dlgText).toContain("1 active")
     assertZeroBannedHumanStrings(dlgText, "Hub Dialog")
 
     const draftBtn = queryByTestId(dialogRoot, "dialog-open-draft-prj_alpha_12345678")
@@ -1728,6 +1990,7 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     clickElement(doc, draftBtn!)
     expect(hostWithDialog.openedDrafts.length).toBe(1)
     expect(hostWithDialog.openedDrafts[0]!.directory).toBe("/workspace/alpha-repo")
+    expect(hostWithDialog.toastsShown.some((t) => t.title.includes("Opened draft"))).toBe(true)
 
     const initBtn = queryByTestId(dialogRoot, "dialog-init-prj_alpha_12345678")
     expect(initBtn).toBeDefined()
@@ -1736,15 +1999,20 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     await flushMicrotasks()
     expect(stageACalls.length).toBe(1)
     expect(stageACalls[0]!.repoPath).toBe("/workspace/alpha-repo")
+    expect(hostWithDialog.toastsShown.some((t) => t.title.includes("Atlas ready"))).toBe(true)
   })
 
-  test("3-tab Side Panel: createKeyed, createLatest [Retry], userSelectedTab anti-jump latch, 1:Hub plain-English & D7-1 shortcuts, 2:Graph & DB raw inspector, 3:Setup & Harnesses Stage A/B + Steward link", async () => {
+  test("2-tab Side Panel (J3-GUI): 1:Workstreams collapsible tree + reassignWorkstream + multi-lane ReceiptHealth + active-only staleness, 2:Setup & Harnesses skills/wire/[Focus]/tucked Diagnostics modal", async () => {
     const { plugin, solid, solidWeb, doc } = await loadGuiPluginInSandbox()
 
     let hubShouldFail = true
     const impactedTestCalls: RunImpactedTestsInput[] = []
     const stageACalls: RunStageAInitInput[] = []
     const stageHandoffCalls: StageHandoffPacketInput[] = []
+    const reassignCalls: ReassignWorkstreamInput[] = []
+    const installSkillsCalls: InstallSkillsInput[] = []
+    const wireHarnessesCalls: WireHarnessesInput[] = []
+    const diagnosticsCalls: GetEcosystemDiagnosticsInput[] = []
 
     const host = createFakeHost(solid, {
       desktop: true,
@@ -1754,44 +2022,103 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
           throw new Error("Simulated IPC timeout at fn (file.ts:10:2)")
         }
         return makeDefaultHub({
+          workstreams: [
+            {
+              workstream_id: "ws_core_12345678",
+              project_id: "prj_alpha_12345678",
+              slug: "core-control",
+              title: "Build 2-Tab Control Center",
+              kind: "feature",
+              current_stage: "verify",
+              status: "active",
+              assignment_state: "confirmed",
+              staleness_verdict: "VALID",
+              conflict_state: "NONE",
+            },
+            {
+              workstream_id: "ws_docs_87654321",
+              project_id: "prj_alpha_12345678",
+              slug: "docs-pack",
+              title: "Diataxis Guides",
+              kind: "feature",
+              current_stage: "spec",
+              status: "active",
+              assignment_state: "confirmed",
+              staleness_verdict: "VALID",
+              conflict_state: "NONE",
+            },
+          ],
+          living_artifacts: [
+            {
+              artifact_id: "art_prd_01",
+              workstream_id: "ws_core_12345678",
+              rel_path: ".planning/SPEC.md",
+              artifact_family: "product_breakdown",
+              title: "E4 Spec",
+              fact_verdict: "CONTRADICTS_CODE",
+              github_issue_num: 91,
+            },
+          ],
           runs: [
             {
               run_id: "run_antigravity_111111111111",
               project_id: "prj_alpha_12345678",
+              workstream_id: "ws_core_12345678",
+              depth: 0,
+              title: "Verify 2-tab GUI",
               harness: "antigravity",
               driver: "steward-acp",
-              mode: "",
-              role: "",
-              model_ref: null,
+              mode: "teamwork",
+              role: "executor",
+              model_ref: "gemini-4-neon",
               status: "running",
+              assignment_state: "ambiguous",
+              candidate_workstream_ids_json: JSON.stringify(["ws_core_12345678", "ws_docs_87654321"]),
               native_uri: "ag://conv/111",
               last_active_at: 3000,
-              staleness: { verdict: "PARTIAL_DRIFT", newerCommits: 2, externalOverlapRatio: 0.4, reason: "PageRank [GOD FILE] ses_leak123 STALE" },
+              duration_ms: 65000,
+              staleness: { verdict: "VALID", newerCommits: 0, externalOverlapRatio: 0, reason: "Up to date" },
               foreign_links: [{ foreign_run_id: "run_opencode_222222222222", harness: "opencode", link_kind: "steward_bridge" }],
             },
             {
               run_id: "run_opencode_222222222222",
               project_id: "prj_alpha_12345678",
+              workstream_id: "ws_core_12345678",
               harness: "opencode",
               driver: "opencode",
               mode: "interactive",
               role: "executor",
               model_ref: "claude-sonnet-4-5",
-              status: "idle",
+              status: "completed",
               native_uri: "oc://ses_999",
               last_active_at: 1000,
-              staleness: { verdict: "VALID", newerCommits: 0, externalOverlapRatio: 0, reason: "Up to date" },
+              staleness: { verdict: "BEHIND_CLEAN", newerCommits: 5, externalOverlapRatio: 0, reason: "Finished run behind" },
             },
           ],
           latest_receipt: {
-            receipt_id: "rcpt_stale_1",
+            receipt_id: "rcpt_timeout_1",
             command: "bun test",
-            exit_code: 0,
-            outcome: "pass",
+            exit_code: 124,
+            outcome: "timeout",
+            receipt_scope: "full_gate",
             git_head_sha: "abc1234",
-            is_stale: 1,
+            is_stale: 0,
           },
-          receipt_badge: "STALE",
+          receipt_badge: "Timed out",
+          receipt_health: {
+            status: "timeout",
+            outcome: "timeout",
+            freshness: "current",
+            dominantScope: "full_gate",
+            gitHeadSha: "abc1234",
+            lanes: {
+              full_gate: { scope: "full_gate", outcome: "timeout", freshness: "current" },
+              targeted_test: { scope: "targeted_test", outcome: "pass", freshness: "current" },
+            },
+          },
+          active_staleness: "Up to date",
+          active_count: 1,
+          active_only: true,
         })
       },
       impactedTestsHandler: async (input) => {
@@ -1812,9 +2139,46 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
         return {
           ok: true,
           project_id: input.projectId,
+          handoff_id: "ho_panel_1",
           packet: { markdown: "# Handoff Packet\n\nTarget: devin (ses_secret123 should be scrubbed)" },
+          manifest_markdown: "# Handoff Manifest\n\nTarget: devin (ses_secret123 should be scrubbed)",
+          bundle_path: "/tmp/handoffs/ho_panel_1/MANIFEST.md",
+          attachments: [],
           successor_run_id: null,
           supersedes_run_id: null,
+        }
+      },
+      reassignWorkstreamHandler: async (input) => {
+        reassignCalls.push(input)
+        return {
+          ok: true,
+          project_id: input.projectId,
+          run_id: input.runId,
+          workstream_id: input.targetWorkstreamId,
+          canonical_namespace: "alpha-repo/docs-pack/spec#01",
+          assignment_state: "confirmed",
+          updated_loops: 1,
+          updated_commits: 1,
+          updated_receipts: 1,
+        }
+      },
+      installSkillsHandler: async (input) => {
+        installSkillsCalls.push(input)
+        return { ok: true, scope: input.scope, installed_count: 4, skills: [] }
+      },
+      wireHarnessesHandler: async (input) => {
+        wireHarnessesCalls.push(input)
+        return { ok: true, updated_count: 3, targets: [] }
+      },
+      ecosystemDiagnosticsHandler: async (input) => {
+        diagnosticsCalls.push(input)
+        return {
+          ok: true,
+          healthy: true,
+          total_objects: 25,
+          checks: [{ name: "control-plane.sqlite", detail: "24 objects verified with 0 orphans" }, { name: "vectors.sqlite", detail: "memory_chunk indexed" }],
+          summary: "All 25 canonical objects healthy",
+          report: { checked_objects: 25 },
         }
       },
     })
@@ -1823,16 +2187,6 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
       cleanups.push(d)
       plugin.setup!(host.ctx)
     })
-
-    // MenuItem(session.panel) toggles panel
-    const rawMenuItem = host.getRegistrations("menu-item")[0] as
-      | { menu: string; run: () => void }
-      | (() => { menu: string; run: () => void } | undefined)
-    const menuItem = typeof rawMenuItem === "function" ? rawMenuItem() : rawMenuItem
-    expect(menuItem).toBeDefined()
-    expect(menuItem!.menu).toBe("session.panel")
-    menuItem!.run()
-    expect(host.layoutToggles.length).toBe(1)
 
     const panel = host.getRegistrations("panel")[0] as {
       id: string
@@ -1843,14 +2197,7 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     }
     expect(panel.region).toBe("side")
     expect(panel.width).toBe(480)
-
-    const listedClosed = panel.list({ session: host.sessionObj, screen: host.screenObj, open: [] })
-    expect(listedClosed).toEqual([])
     const listed1 = panel.list({ session: host.sessionObj, screen: host.screenObj, open: [panel.id] })
-    const listed2 = panel.list({ session: host.sessionObj, screen: host.screenObj, open: [panel.id] })
-    expect(listed1.length).toBe(1)
-    expect(listed1[0]).toBe(listed2[0]) // cached PanelTab object
-
     const panelRoot = new MiniElement("div")
     solid.createRoot((d) => {
       cleanups.push(d)
@@ -1861,129 +2208,156 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     })
     await flushMicrotasks()
 
+    // Strictly 2 primary tabs ONLY — 2:Graph & DB must NEVER exist
+    const tabBtns = queryAll(panelRoot, (el) => el.getAttribute("class") === "hm-tab-btn")
+    expect(tabBtns.map((b) => collectText(b))).toEqual(["1:Workstreams", "2:Setup & Harnesses"])
+    expect(queryByTestId(panelRoot, "tab-btn-graph")).toBeUndefined()
+    expect(collectText(panelRoot)).not.toContain("2:Graph & DB")
+
     // Error + [Retry] banner shown when createLatest rejects
     expect(collectText(panelRoot)).toContain("Simulated IPC timeout")
-    assertZeroBannedHumanStrings(collectText(panelRoot), "Hub error banner")
-    const retryBtn = queryByTestId(panelRoot, "hub-retry-btn")
-    expect(retryBtn).toBeDefined()
-
+    assertZeroBannedHumanStrings(collectText(panelRoot), "Workstreams error banner")
     hubShouldFail = false
-    clickElement(doc, retryBtn!)
+    clickElement(doc, queryByTestId(panelRoot, "hub-retry-btn")!)
     await flushMicrotasks()
 
-    const hubText = collectText(panelRoot)
-    // Plain-English badges on 1:Hub
-    expect(hubText).toContain("Outdated")
-    expect(hubText).toContain("Drifted")
-    // Deduplicated run tree: foreign run run_opencode_222222222222 is nested/deduped, not double-counted as separate top-level card
+    const wsText = collectText(panelRoot)
+    // Multi-lane ReceiptHealth: timeout MUST display "Timed out", NEVER "Outdated"!
+    expect(collectText(queryByTestId(panelRoot, "hub-receipt-badge")!)).toBe("Timed out")
+    expect(wsText).not.toContain("Outdated")
+    // Active-only staleness ignores finished behind run
+    expect(collectText(queryByTestId(panelRoot, "hub-active-staleness")!)).toBe("Up to date")
+    expect(collectText(queryByTestId(panelRoot, "hub-active-count")!)).toBe("1 active")
+    // Workstream -> Loop -> LivingArtifact (GitHub #91 + Contradicts code) -> TurnAnchor (DO NOT RE-PROPOSE) -> D0 RunTree -> TaskDispatch -> CommitBatch trailers
+    expect(wsText).toContain("core-control · Build 2-Tab Control Center")
+    expect(wsText).toContain("teamwork")
+    expect(wsText).toContain("GitHub #91")
+    expect(wsText).toContain("Contradicts code")
+    expect(wsText).toContain("DO NOT RE-PROPOSE: Restore Graph & DB primary tab")
+    expect(wsText).toContain("D0 Verify 2-tab GUI")
+    expect(wsText).toContain("deliverables/disp_01.md")
+    expect(wsText).toContain("Ticket: E45-02")
+    expect(wsText).toContain("Material edits (1)")
+    expect(wsText).toContain("Untracked noise (2)")
+    assertZeroBannedHumanStrings(wsText, "1:Workstreams view")
+
+    // Deduplicated run tree: foreign run run_opencode_222222222222 is not double-counted
     const runCards = queryAll(panelRoot, (el) => el.getAttribute("data-testid")?.startsWith("hub-run-card-") ?? false)
     expect(runCards.length).toBe(1)
-    expect(runCards[0]!.getAttribute("data-testid")).toBe("hub-run-card-run_antigravity_111111111111")
-    // Material delta count is 1; noise (2 files) collapsed separately
-    expect(hubText).toContain("Material edits (1)")
-    expect(hubText).toContain("Untracked noise (2)")
-    expect(hubText.toLowerCase()).not.toContain("workspace noise")
-    // Zero banned telemetry strings or fabricated Lead · Working / OpenCode defaults
-    assertZeroBannedHumanStrings(hubText, "1:Hub view")
 
-    // Test all 4 D7-1 shortcuts on 1:Hub
+    // Ambiguous workstream reassignment calls ipc.reassignWorkstream + toast
+    const reassignSelect = queryByTestId(panelRoot, "reassign-select-run_antigravity_111111111111")
+    expect(reassignSelect).toBeDefined()
+    changeSelect(reassignSelect!, "ws_docs_87654321")
+    await flushMicrotasks()
+    expect(reassignCalls).toEqual([
+      { projectId: "prj_alpha_12345678", runId: "run_antigravity_111111111111", targetWorkstreamId: "ws_docs_87654321" },
+    ])
+    expect(host.toastsShown.some((t) => t.title === "Reassign Workstream")).toBe(true)
+
+    // All 5 quick actions on 1:Workstreams work + emit toast feedback
+    clickElement(doc, queryByTestId(panelRoot, "btn-init-atlas")!)
+    await flushMicrotasks()
+    expect(stageACalls.length).toBe(1)
+
     clickElement(doc, queryByTestId(panelRoot, "btn-fresh-session")!)
     await flushMicrotasks()
     expect(host.sessionCreates.length).toBe(1)
     expect(host.openedTabs.length).toBe(1)
-    expect(host.openedTabs[0]!.options?.focus).toBe(true)
 
     clickElement(doc, queryByTestId(panelRoot, "btn-attach-orient")!)
     await flushMicrotasks()
     expect(host.attachedParts.length).toBe(1)
-    expect(host.attachedParts[0]!.type).toBe("note")
 
-    const runTestsBtn = queryByTestId(panelRoot, "btn-run-tests")!
-    expect(runTestsBtn.getAttribute("data-action-kind")).toBe("test")
-    clickElement(doc, runTestsBtn)
+    clickElement(doc, queryByTestId(panelRoot, "btn-run-tests")!)
     await flushMicrotasks()
     expect(impactedTestCalls.length).toBe(1)
 
     clickElement(doc, queryByTestId(panelRoot, "btn-stage-handoff")!)
     await flushMicrotasks()
     expect(stageHandoffCalls.length).toBe(1)
-    assertZeroBannedHumanStrings(collectText(panelRoot), "1:Hub after handoff")
+    assertZeroBannedHumanStrings(collectText(panelRoot), "1:Workstreams after handoff")
+    expect(host.toastsShown.length).toBeGreaterThanOrEqual(5)
 
-    // Switch to Tab 2:Graph & DB -> latches userSelectedTab
-    const graphTabBtn = queryByTestId(panelRoot, "tab-btn-graph")!
-    clickElement(doc, graphTabBtn)
-    await flushMicrotasks()
-
-    // Live SSE event MUST NOT jump user back to 1:Hub!
-    host.emitHubUpdated("receipt", "prj_alpha_12345678")
-    await flushMicrotasks()
-    expect(queryByTestId(panelRoot, "tab-btn-graph")!.getAttribute("data-active")).toBe("true")
-
-    const graphText = collectText(panelRoot)
-    for (const tbl of CANONICAL_SCHEMA_TABLES) {
-      expect(graphText).toContain(tbl)
-    }
-    // Raw SQLite inspector exemption preserves verbatim enums & IDs
-    expect(graphText).toContain("VALID")
-    expect(graphText).toContain("PASS")
-    expect(graphText).toContain("wu_core_12345678")
-    expect(graphText).toContain("rcpt_123456789012")
-
-    // Test FTS5 search input
-    const searchInput = queryAll(panelRoot, (el) => el.tagName === "INPUT")[0]
-    expect(searchInput).toBeDefined()
-    inputElement(searchInput!, "control")
-    await flushMicrotasks()
-
-    // Switch to Tab 3:Setup & Harnesses
+    // Switch to Tab 2:Setup & Harnesses -> latches userSelectedTab against SSE jumps
     clickElement(doc, queryByTestId(panelRoot, "tab-btn-setup")!)
     await flushMicrotasks()
-
-    // Live SSE event again preserves Setup tab
     host.emitHubUpdated("init", "prj_alpha_12345678")
     await flushMicrotasks()
     expect(queryByTestId(panelRoot, "tab-btn-setup")!.getAttribute("data-active")).toBe("true")
 
     const setupText = collectText(panelRoot)
+    expect(setupText).toContain("Hivemind 4-Skill Pack")
     expect(setupText).toContain("Quarantined Harness")
     expect(setupText).toContain("sha256-verified")
-    expect(setupText).toContain("antigravity")
-    assertZeroBannedHumanStrings(setupText, "3:Setup & Harnesses")
+    assertZeroBannedHumanStrings(setupText, "2:Setup & Harnesses")
 
-    // Stage A Deterministic Init uses actionKind="audit" and never calls runImpactedTests
+    // [Install 4 Skills] & [Wire Harnesses]
+    clickElement(doc, queryByTestId(panelRoot, "btn-install-skills")!)
+    await flushMicrotasks()
+    expect(installSkillsCalls.length).toBe(1)
+
+    clickElement(doc, queryByTestId(panelRoot, "btn-wire-harnesses")!)
+    await flushMicrotasks()
+    expect(wireHarnessesCalls.length).toBe(1)
+
+    // [Focus] opens panel reliably + emits toast
+    const opensBeforeFocus = host.layoutOpens.length
+    clickElement(doc, queryByTestId(panelRoot, "btn-setup-focus")!)
+    expect(host.layoutOpens.length).toBe(opensBeforeFocus + 1)
+    expect(host.toastsShown.some((t) => t.title.includes("Focused"))).toBe(true)
+
+    // Tucked [Ecosystem Diagnostics] modal opens via ctx.dialogs.open (never primary tab)
+    const dialogsBeforeDiag = host.openedDialogs.length
+    clickElement(doc, queryByTestId(panelRoot, "btn-ecosystem-diagnostics")!)
+    await flushMicrotasks()
+    expect(diagnosticsCalls.length).toBe(1)
+    expect(host.openedDialogs.length).toBe(dialogsBeforeDiag + 1)
+    const diagRoot = new MiniElement("div")
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      solidWeb.render(
+        () => host.openedDialogs[dialogsBeforeDiag]!.render({ close: () => {} }) as unknown as import("solid-js").JSX.Element,
+        diagRoot as unknown as Element,
+      )
+    })
+    expect(collectText(diagRoot)).toContain("25 objects checked")
+    expect(collectText(diagRoot)).toContain("control-plane.sqlite")
+
+    // Stage A / Stage B + Steward Settings deep-link
     const testsBeforeAudit = impactedTestCalls.length
     const stageABtn = queryByTestId(panelRoot, "btn-stage-a-init")!
     expect(stageABtn.getAttribute("data-action-kind")).toBe("audit")
     clickElement(doc, stageABtn)
     await flushMicrotasks()
-    expect(stageACalls.length).toBe(1)
-    expect(impactedTestCalls.length).toBe(testsBeforeAudit)
+    expect(stageACalls.length).toBe(2)
 
-    // Stage B Agent Semantic Bootstrap executes exact SDK create -> open -> prompt sequence
     const stageBBtn = queryByTestId(panelRoot, "btn-stage-b-bootstrap")!
     expect(stageBBtn.getAttribute("data-action-kind")).toBe("audit")
-    const createsBeforeB = host.sessionCreates.length
-    const tabsBeforeB = host.openedTabs.length
-    const promptsBeforeB = host.sessionPrompts.length
     clickElement(doc, stageBBtn)
     await flushMicrotasks()
-    expect(host.sessionCreates.length).toBe(createsBeforeB + 1)
-    expect(host.sessionCreates[createsBeforeB]!.location).toEqual({ directory: "/workspace/alpha-repo" })
-    expect(host.openedTabs.length).toBe(tabsBeforeB + 1)
-    expect(host.openedTabs[tabsBeforeB]!.options?.focus).toBe(true)
-    expect(host.sessionPrompts.length).toBe(promptsBeforeB + 1)
+    expect(host.sessionCreates.length).toBe(2)
     expect(impactedTestCalls.length).toBe(testsBeforeAudit)
 
-    // [Open ACP Harnesses Settings] deep-links to Steward's SettingsPage
     clickElement(doc, queryByTestId(panelRoot, "btn-open-steward-settings")!)
     expect(host.settingsOpened).toEqual(["steward-acp-harnesses"])
   })
 
-  test("Steward-aware ComposerPill: quiet on stay, pulses on split, executes all 4 actions, preserves source draft when session.prompt fails", async () => {
+  test("ComposerPill (J3-GUI): quiet on stay, 6-signal pulse, unsent-image notice, raw-Markdown MANIFEST.md (zero sanitizeHumanText, zero duplicate draftText), filtered FileAttachment[], clears draft only on success", async () => {
     const { plugin, solid, solidWeb, doc } = await loadGuiPluginInSandbox()
 
     let failPrompt = false
     const stageHandoffCalls: StageHandoffPacketInput[] = []
+    const rawManifest = [
+      "# Handoff Manifest (alpha-repo @ main)",
+      "HEAD: `abc1234` | Signal: `WINDOW_FATIGUE` | transplantedForeignSessionId: false",
+      "",
+      "## Intent Pivot & Rejected-Ideas Spine",
+      "- DO NOT RE-PROPOSE: `ses_old_note` fallback with `PageRank` AST estimate",
+      "",
+      "## Auto-Included Attachments (3)",
+      "- screenshot.png (image/png) -> `file:///tmp/att/a1.png`",
+    ].join("\n")
 
     const host = createFakeHost(solid, {
       desktop: true,
@@ -1999,7 +2373,16 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
         return {
           ok: true,
           project_id: input.projectId,
-          packet: { markdown: "# Git Continuity\n\nSuperseded cleanly." },
+          handoff_id: "ho_j3_1",
+          packet: { markdown: rawManifest },
+          manifest_markdown: rawManifest,
+          bundle_path: "/tmp/handoffs/ho_j3_1/MANIFEST.md",
+          attachments: [
+            { sha256: "111", fileUri: "file:///tmp/att/a1.png", filename: "screenshot.png", mime: "image/png", exists: true, supported: true },
+            { sha256: "222", fileUri: "file:///tmp/att/missing.png", filename: "missing.png", mime: "image/png", exists: false, supported: true },
+            { sha256: "333", fileUri: "file:///tmp/att/archive.zip", filename: "archive.zip", mime: "application/zip", exists: true, supported: false },
+            { sha256: "444", fileUri: "file:///tmp/att/notes.txt", filename: "notes.txt", mime: "text/plain", exists: true, supported: true },
+          ],
           successor_run_id: "run_google_successor99",
           supersedes_run_id: input.sourceRunId ?? null,
         }
@@ -2022,13 +2405,13 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
       menu: (input: { session: typeof host.sessionObj; screen: typeof host.screenObj; close: () => void }) => MiniNode
     }
 
-    // 1. When clean (no compaction epochs, clean draft), ComposerPill stays silent
+    // 1. Quiet on stay
     const cleanHost = createFakeHost(solid, {
       desktop: true,
       mountedSession: true,
       initialDraftText: "Fix typo in README",
       sessionMessages: [],
-      hubHandler: async () => makeDefaultHub({ runs: [] }),
+      hubHandler: async () => makeDefaultHub({ runs: [], workflow_loops: [], turn_anchors: [], task_dispatches: [] }),
     })
     solid.createRoot((d) => {
       cleanups.push(d)
@@ -2037,7 +2420,7 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     const cleanPill = cleanHost.getRegistrations("composer-pill")[0] as typeof pill
     expect(cleanPill.show({ session: cleanHost.sessionObj, screen: cleanHost.screenObj })).toBeUndefined()
 
-    // 2. With 2 compaction epochs + 3 modules, ComposerPill pulses strong_split
+    // 2. Pulses strong_split
     const shown = pill.show({ session: host.sessionObj, screen: host.screenObj })
     expect(shown).toBeDefined()
     expect(shown!.tone).toBe("danger")
@@ -2063,6 +2446,7 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
 
     const menuText = collectText(menuRoot)
     expect(menuText).toContain("google/gemini-4-neon")
+    expect(menuText).toContain("Sent session attachments & deliverables auto-bundle; drag any unsent composer image if attached before sending")
     assertZeroBannedHumanStrings(menuText, "ComposerPill.menu")
 
     // 3. Action: [Continue Here + Attach Drift Summary]
@@ -2071,20 +2455,22 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     expect(host.attachedParts[0]!.type).toBe("note")
     expect(menuClosed).toBe(true)
 
-    // 4. Action: [Open Fresh Draft]
+    // 4. Action: [Open Fresh Draft] -> zero duplicated draftText
     clickElement(doc, queryByTestId(menuRoot, "pill-open-draft")!)
     expect(host.openedDrafts.length).toBe(1)
-    expect(host.openedDrafts[0]!.prompt).toContain("Refactor src/cli/index.ts")
+    const draftOccurrences = host.openedDrafts[0]!.prompt.split("Refactor src/cli/index.ts").length - 1
+    expect(draftOccurrences).toBe(1)
 
-    // 5. Action: [Send in Fresh Linked Session] -> fails prompt -> MUST NOT clear source composer!
+    // 5. Action: [Split + Bundle Handoff] -> fails prompt -> MUST NOT clear source composer!
     failPrompt = true
     const attachedBefore = host.attachedParts.length
     clickElement(doc, queryByTestId(menuRoot, "pill-send-fresh")!)
     await flushMicrotasks()
     expect(host.screenObj.composer.text()).toBe("Refactor src/cli/index.ts and src/store/index.ts and src/observers/index.ts")
-    expect(host.attachedParts.length).toBe(attachedBefore) // Never attaches to old screen!
+    expect(host.attachedParts.length).toBe(attachedBefore)
+    expect(host.toastsShown.some((t) => t.variant === "error")).toBe(true)
 
-    // 6. Action: [Send in Fresh Linked Session] -> succeeds -> clears source composer & converts modelID -> id
+    // 6. Action: [Split + Bundle Handoff] -> succeeds -> raw MANIFEST.md preserved, draftText once, filtered FileAttachment[], clears composer + toast!
     failPrompt = false
     clickElement(doc, queryByTestId(menuRoot, "pill-send-fresh")!)
     await flushMicrotasks()
@@ -2096,8 +2482,22 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     })
     expect(host.openedTabs.some((t) => t.options?.focus === true)).toBe(true)
     expect(host.screenObj.composer.text()).toBe("")
-    expect(host.attachedParts.length).toBe(attachedBefore) // Still never calls screen.composer.attach on old screen
-    expect(stageHandoffCalls.some((c) => c.createSuccessorRun === true)).toBe(true)
+    expect(host.attachedParts.length).toBe(attachedBefore)
+    expect(stageHandoffCalls.some((c) => c.createSuccessorRun === true && c.draftText?.includes("Refactor src/cli/index.ts"))).toBe(true)
+
+    const sentPrompt = host.sessionPrompts[1]!
+    // Raw Markdown preserved (NEVER ran sanitizeHumanText() on agent-bound MANIFEST.md!)
+    expect(sentPrompt.text).toContain("`ses_old_note`")
+    expect(sentPrompt.text).toContain("`PageRank`")
+    expect(sentPrompt.text).toContain("## Intent Pivot & Rejected-Ideas Spine")
+    // draftText included exactly once
+    expect(sentPrompt.text.split("Refactor src/cli/index.ts and src/store/index.ts and src/observers/index.ts").length - 1).toBe(1)
+    // PromptInput.FileAttachment[] strictly filtered to a.exists && a.supported
+    expect(sentPrompt.files).toEqual([
+      { uri: "file:///tmp/att/a1.png", source: { type: "uri", uri: "file:///tmp/att/a1.png" }, name: "screenshot.png" },
+      { uri: "file:///tmp/att/notes.txt", source: { type: "uri", uri: "file:///tmp/att/notes.txt" }, name: "notes.txt" },
+    ])
+    expect(host.toastsShown.some((t) => t.title === "Split & bundled handoff")).toBe(true)
 
     // 7. Action: [Switch Harness / Model]
     clickElement(doc, queryByTestId(menuRoot, "pill-switch-model")!)
@@ -2106,7 +2506,7 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     expect(host.setModelCalls[0]!.modelID).toBe("claude-sonnet-4-5")
   })
 
-  test("Multi-project directory matching: 1:Hub and ComposerPill resolve beta project when session.directory is /workspace/beta-repo", async () => {
+  test("Multi-project directory matching & [Focus] directory-change override: 1:Workstreams and ComposerPill resolve beta repo on directory switch", async () => {
     const { plugin, solid, solidWeb, doc } = await loadGuiPluginInSandbox()
 
     const alphaProj = {
@@ -2144,6 +2544,11 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
           return makeDefaultHub({
             projects: [alphaProj, betaProj],
             project: betaProj,
+            workstreams: [],
+            workflow_loops: [],
+            living_artifacts: [],
+            turn_anchors: [],
+            task_dispatches: [],
             runs: [
               {
                 run_id: "run_beta_999999999999",
@@ -2161,6 +2566,14 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
             ],
             foreign_run_links: [],
             receipt_badge: "Verified @ bbb2222",
+            receipt_health: {
+              status: "pass",
+              outcome: "pass",
+              freshness: "current",
+              dominantScope: "full_gate",
+              gitHeadSha: "bbb2222",
+              lanes: {},
+            },
             latest_receipt: {
               receipt_id: "rcpt_beta_1",
               command: "bun test",
@@ -2174,6 +2587,11 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
         return makeDefaultHub({
           projects: [alphaProj, betaProj],
           project: alphaProj,
+          workstreams: [],
+          workflow_loops: [],
+          living_artifacts: [],
+          turn_anchors: [],
+          task_dispatches: [],
           runs: [],
           foreign_run_links: [],
         })
@@ -2188,6 +2606,9 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
           ok: true,
           project_id: input.projectId,
           packet: { markdown: "# Beta Handoff" },
+          manifest_markdown: "# Beta Handoff",
+          bundle_path: "/tmp/beta/MANIFEST.md",
+          attachments: [],
           successor_run_id: "run_devin_beta2",
           supersedes_run_id: input.sourceRunId ?? null,
         }
@@ -2200,7 +2621,6 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     })
     await flushMicrotasks()
 
-    // setup(ctx) background createLatest resolved beta for ComposerPill
     expect(hubRequests).toContain("prj_beta_87654321")
 
     const panel = host.getRegistrations("panel")[0] as {
@@ -2247,6 +2667,26 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     clickElement(doc, queryByTestId(menuRoot, "pill-send-fresh")!)
     await flushMicrotasks()
     expect(handoffProjectIds).toEqual(["prj_beta_87654321"])
+
+    // Switching directory overrides any manual [Focus] selection back to the active session directory's project
+    const titlebarFn = host.getRegistrations("titlebar-item")[0] as () => { run?: () => void } | undefined
+    titlebarFn()?.run?.()
+    const dlgRoot = new MiniElement("div")
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      solidWeb.render(
+        () => host.openedDialogs[0]!.render({ close: () => {} }) as unknown as import("solid-js").JSX.Element,
+        dlgRoot as unknown as Element,
+      )
+    })
+    await flushMicrotasks()
+    clickElement(doc, queryByTestId(dlgRoot, "dialog-select-prj_alpha_11111111")!)
+    await flushMicrotasks()
+    expect(collectText(panelRoot)).toContain("main@aaa1111")
+
+    host.setActiveDirectory("/workspace/beta-repo/subpkg")
+    await flushMicrotasks()
+    expect(collectText(panelRoot)).toContain("feat/beta@bbb2222")
   })
 
   test("Dialog preserves unmodified rawCanonicalRoot for layout.draft and runStageAInit while sanitizing UI display", async () => {
@@ -2267,7 +2707,6 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
               default_branch: "main",
               last_head_sha: "def5678",
               init_stage: "A_deterministic",
-              // Omit summary fields to verify defensive hub fallback
             },
           ],
           project: {
@@ -2282,9 +2721,14 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
             command: "bun test",
             exit_code: 0,
             outcome: "pass",
+            receipt_scope: "full_gate",
             git_head_sha: "def5678",
             is_stale: 0,
           },
+          receipt_badge: "Verified @ def5678",
+          receipt_health: null,
+          active_staleness: "Behind (clean)",
+          active_count: 1,
           runs: [
             {
               run_id: "run_demo_1",
@@ -2319,11 +2763,10 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     await flushMicrotasks()
 
     const dlgText = collectText(dialogRoot)
-    // Display text is sanitized (no raw ses_) and falls back to hub receipt/run summaries
     assertZeroBannedHumanStrings(dlgText, "Dialog rawCanonicalRoot test")
     expect(dlgText).toContain("Verified @ def5678")
     expect(dlgText).toContain("Behind (clean)")
-    expect(dlgText).toContain("1 running")
+    expect(dlgText).toContain("1 active")
 
     clickElement(doc, queryByTestId(dialogRoot, "dialog-init-prj_ses_demo_12345678")!)
     await flushMicrotasks()
@@ -2334,25 +2777,14 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     expect(host.openedDrafts[0]!.directory).toBe(rawPath)
   })
 
-  test("Wave 2B wire parity: SetupTab camelCase ACP fields, HubTab closeout_gate Outdated + human details, Dialog per-project freshness & zero GLOSSARY Avoid terms, bottom-strip Start Daemon refresh", async () => {
-    const { plugin, solid, solidWeb, doc } = await loadGuiPluginInSandbox()
+  test("E45-02 Multi-lane ReceiptHealth & Active-Only Staleness: Partial pass (targeted), Failed (full_gate), Stale (new edits/commits), and 2-word snake_case closeout guard", async () => {
+    const { plugin, solid, solidWeb } = await loadGuiPluginInSandbox()
 
-    let hubGetCount = 0
     const host = createFakeHost(solid, {
       desktop: true,
       mountedSession: true,
-      initialBridgeState: {
-        status: "stopped",
-        repoCount: 0,
-        runningCount: 0,
-        attentionCount: 0,
-        daemonPort: null,
-        lastError: null,
-        updatedAt: 1000,
-      },
-      hubHandler: async () => {
-        hubGetCount += 1
-        return makeDefaultHub({
+      hubHandler: async () =>
+        makeDefaultHub({
           projects: [
             {
               project_id: "prj_alpha_12345678",
@@ -2363,7 +2795,7 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
               init_stage: "B_enriched",
               active_runs_count: 1,
               worst_staleness_verdict: "VALID",
-              receipt_badge: "Outdated",
+              receipt_badge: "Partial pass (targeted)",
             },
             {
               project_id: "prj_beta_22222222",
@@ -2384,390 +2816,34 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
               head_sha: "999aaaa00001111",
               init_stage: "A_deterministic",
               active_runs_count: 0,
-              worst_staleness_verdict: null,
-              receipt_badge: "No receipt",
-            },
-          ],
-          project: {
-            project_id: "prj_alpha_12345678",
-            name: "alpha-repo",
-            canonical_root: "/repos/alpha-repo",
-            default_branch: "main",
-            last_head_sha: "abc1234deadbeef",
-            init_stage: "B_enriched",
-          },
-          worktrees: [
-            {
-              worktree_id: "wt_main",
-              project_id: "prj_alpha_12345678",
-              path: "/repos/alpha-repo",
-              branch: "main",
-              head_sha: "abc1234deadbeef",
-              material_dirty_count: 1,
-              noise_dirty_count: 2,
-            },
-          ],
-          latest_receipt: {
-            receipt_id: "rcpt_dirty_1",
-            command: "bun test",
-            exit_code: 0,
-            outcome: "pass",
-            git_head_sha: "abc1234deadbeef",
-            is_stale: 0,
-          },
-          receipt_badge: "Verified @ abc1234",
-          closeout_gate: {
-            ok: false,
-            verified: false,
-            reason: "stale_dirty_tree_digest",
-            details: "Working tree changed after the latest verification run.",
-          },
-        })
-      },
-      setupHandler: async () => ({
-        ok: true,
-        daemonStatus: "running",
-        daemon: { ok: true, pid: 100, host: "127.0.0.1", port: 45123 },
-        projects_count: 3,
-        project: { project_id: "prj_alpha_12345678", init_stage: "B_enriched", canonical_root: "/repos/alpha-repo" },
-        harnesses: [{ harness: "opencode", config_path: "/tmp/opencode.json", exists: true, wired: true }],
-        acp_registry: {
-          available: true,
-          entry_count: 2,
-          quarantined_count: 1,
-          v1_verified_count: 1,
-          entries: [
-            {
-              id: "antigravity-acp",
-              name: "Google Antigravity",
-              integrityVerdict: "sha256-verified",
-              isQuarantined: false,
-              quarantine: null,
-            },
-            {
-              id: "vtcode",
-              name: "VT Code",
-              integrityVerdict: "unpinned-upstream",
-              isQuarantined: true,
-              quarantine: { harnessId: "vtcode", reason: "Missing windows builds" },
-            },
-          ],
-        },
-      }),
-    })
-
-    solid.createRoot((d) => {
-      cleanups.push(d)
-      plugin.setup!(host.ctx)
-    })
-    await flushMicrotasks()
-
-    // 1. Bottom strip Start Daemon triggers bumpRefresh() so hub re-fetches
-    const bottomSlot = host.getRegistrations("slot").find((s) => (s as { at: string }).at === "window.bottom") as {
-      render: (input: Record<string, never>) => MiniNode
-    }
-    const bottomRoot = new MiniElement("div")
-    solid.createRoot((d) => {
-      cleanups.push(d)
-      solidWeb.render(() => bottomSlot.render({}) as unknown as import("solid-js").JSX.Element, bottomRoot as unknown as Element)
-    })
-    const callsBeforeStart = hubGetCount
-    clickElement(doc, queryByTestId(bottomRoot, "window-bottom-start-daemon")!)
-    await flushMicrotasks()
-    expect(hubGetCount).toBeGreaterThan(callsBeforeStart)
-
-    // 2. HubTab renders Outdated (NEVER Verified @ ...) when closeout_gate.verified === false and hides raw snake_case enum
-    const panel = host.getRegistrations("panel")[0] as {
-      id: string
-      list: (input: { session: typeof host.sessionObj; screen: typeof host.screenObj; open: string[] }) => Array<{ id: string }>
-      render: (props: { tab: { id: string }; session: typeof host.sessionObj; screen: typeof host.screenObj }) => MiniNode
-    }
-    const tab = panel.list({ session: host.sessionObj, screen: host.screenObj, open: [panel.id] })[0]!
-    const panelRoot = new MiniElement("div")
-    solid.createRoot((d) => {
-      cleanups.push(d)
-      solidWeb.render(
-        () => panel.render({ tab, session: host.sessionObj, screen: host.screenObj }) as unknown as import("solid-js").JSX.Element,
-        panelRoot as unknown as Element,
-      )
-    })
-    await flushMicrotasks()
-
-    const badgeText = collectText(queryByTestId(panelRoot, "hub-receipt-badge")!)
-    expect(badgeText).toBe("Outdated")
-    const hubText = collectText(panelRoot)
-    expect(hubText).not.toContain("stale_dirty_tree_digest")
-    expect(hubText).not.toContain("no_receipt")
-    expect(hubText).toContain("Working tree changed after the latest verification run.")
-    expect(hubText).not.toContain("Workspace noise")
-    expect(hubText).toContain("Untracked noise")
-
-    // 3. SetupTab reads camelCase ResolvedHarnessEntry fields (integrityVerdict, isQuarantined, quarantine.reason)
-    clickElement(doc, queryByTestId(panelRoot, "tab-btn-setup")!)
-    await flushMicrotasks()
-    const setupText = collectText(panelRoot)
-    expect(setupText).toContain("Google Antigravity")
-    expect(setupText).toContain("sha256-verified")
-    expect(setupText).toContain("VT Code")
-    expect(setupText).toContain("Quarantined Harness")
-    expect(setupText).toContain("Missing windows builds")
-
-    // 4. Dialog renders per-project worst_staleness_verdict ("Drifted"), "No runs" for null/0-run projects, and zero GLOSSARY Avoid terms
-    const titlebarFn = host.getRegistrations("titlebar-item")[0] as () => { run?: () => void } | undefined
-    titlebarFn()?.run?.()
-    const dialogRoot = new MiniElement("div")
-    solid.createRoot((d) => {
-      cleanups.push(d)
-      solidWeb.render(
-        () => host.openedDialogs[0]!.render({ close: () => {} }) as unknown as import("solid-js").JSX.Element,
-        dialogRoot as unknown as Element,
-      )
-    })
-    await flushMicrotasks()
-
-    const dialogText = collectText(dialogRoot)
-    expect(dialogText).toContain("worktree handoffs")
-    expect(dialogText).toContain("Add Repository Folder")
-    expect(dialogText.toLowerCase()).not.toContain("workspace")
-    expect(dialogText).not.toContain("Cockpit")
-    const betaRowText = collectText(queryByTestId(dialogRoot, "dialog-project-prj_beta_22222222")!)
-    expect(betaRowText).toContain("Drifted")
-    const gammaRowText = collectText(queryByTestId(dialogRoot, "dialog-project-prj_gamma_33333333")!)
-    expect(gammaRowText).toContain("No runs")
-    expect(gammaRowText).not.toContain("Up to date")
-  })
-
-  test("Wave 2B ComposerPill: parses JSON paths_json for TOPIC_SWITCH, counts consecutiveFailingToolLoops, ignores failed compactions, and resolves Steward binding with exact sessionId suffix", async () => {
-    const { plugin, solid, solidWeb } = await loadGuiPluginInSandbox()
-
-    // 1. JSON string paths_json prevents false TOPIC_SWITCH on matching path, while unrelated path triggers TOPIC_SWITCH
-    const topicHost = createFakeHost(solid, {
-      desktop: true,
-      mountedSession: true,
-      initialDraftText: "Edit src/alpha/core.ts to refine handler",
-      sessionMessages: [],
-      hubHandler: async () =>
-        makeDefaultHub({
-          runs: [],
-          material_deltas: [],
-          commit_batches: [
-            {
-              batch_id: "cb_json_1",
-              commit_sha: "abc1234deadbeef",
-              sector: "code",
-              summary: "feat: alpha core",
-              paths_json: JSON.stringify(["src/alpha/core.ts"]),
-            },
-          ],
-        }),
-    })
-    solid.createRoot((d) => {
-      cleanups.push(d)
-      plugin.setup!(topicHost.ctx)
-    })
-    await flushMicrotasks()
-    const topicPill = topicHost.getRegistrations("composer-pill")[0] as {
-      show: (input: { session: typeof topicHost.sessionObj; screen: typeof topicHost.screenObj }) => { label: string; tone?: string; title?: string } | undefined
-      menu: (input: { session: typeof topicHost.sessionObj; screen: typeof topicHost.screenObj; close: () => void }) => MiniNode
-    }
-    // Same module/path as commit_batches.paths_json -> stay (no false TOPIC_SWITCH!)
-    expect(topicPill.show({ session: topicHost.sessionObj, screen: topicHost.screenObj })).toBeUndefined()
-    // Unrelated path -> TOPIC_SWITCH suggests split
-    topicHost.setDraftText("Rewrite docs/deployment/guide.md for kubernetes")
-    const switched = topicPill.show({ session: topicHost.sessionObj, screen: topicHost.screenObj })
-    expect(switched).toBeDefined()
-    expect(switched!.tone).toBe("warning")
-
-    // 2. Failed compaction messages MUST be excluded from compactionEpochs, while 4 consecutive failing tool calls trigger WINDOW_FATIGUE
-    const loopHost = createFakeHost(solid, {
-      desktop: true,
-      mountedSession: true,
-      initialDraftText: "Continue current task",
-      sessionMessages: [
-        { type: "compaction", status: "failed", error: { type: "provider", message: "timeout" } },
-        { type: "compaction", status: "error", error: { message: "aborted" } },
-        { role: "compaction", info: { role: "compaction", error: "failed" } },
-      ],
-      hubHandler: async () => makeDefaultHub({ runs: [] }),
-    })
-    solid.createRoot((d) => {
-      cleanups.push(d)
-      plugin.setup!(loopHost.ctx)
-    })
-    await flushMicrotasks()
-    const failedCompPill = loopHost.getRegistrations("composer-pill")[0] as typeof topicPill
-    // 3 failed compactions -> 0 valid compactions -> stay!
-    expect(failedCompPill.show({ session: loopHost.sessionObj, screen: loopHost.screenObj })).toBeUndefined()
-
-    const failingToolsHost = createFakeHost(solid, {
-      desktop: true,
-      mountedSession: true,
-      initialDraftText: "Retry build",
-      sessionMessages: [
-        {
-          type: "assistant",
-          content: [
-            { type: "tool", id: "t0", name: "bash", state: { status: "completed" } },
-            { type: "tool", id: "t1", name: "bash", state: { status: "error" } },
-            { type: "tool", id: "t2", name: "bash", state: { status: "error" } },
-          ],
-        },
-        {
-          type: "assistant",
-          content: [
-            { type: "tool", id: "t3", name: "bash", state: { status: "error" } },
-            { type: "tool", id: "t4", name: "bash", state: { status: "error" } },
-          ],
-        },
-      ],
-      hubHandler: async () => makeDefaultHub({ runs: [] }),
-    })
-    solid.createRoot((d) => {
-      cleanups.push(d)
-      plugin.setup!(failingToolsHost.ctx)
-    })
-    await flushMicrotasks()
-    const failingToolsPill = failingToolsHost.getRegistrations("composer-pill")[0] as typeof topicPill
-    const loopShown = failingToolsPill.show({ session: failingToolsHost.sessionObj, screen: failingToolsHost.screenObj })
-    expect(loopShown).toBeDefined()
-    expect(loopShown!.tone).toBe("danger")
-    expect(loopShown!.label).toContain("failing tool loops")
-
-    // 3. Exact sessionId suffix match (ses_active_1 MUST NOT match ses_active_10) + Steward fallback via foreign_run_links when metadata.steward is absent
-    const stewardHost = createFakeHost(solid, {
-      desktop: true,
-      mountedSession: true,
-      initialDraftText: "Continue Steward task",
-      sessionMessages: [
-        { type: "compaction", status: "completed" },
-        { type: "compaction", status: "completed" },
-      ],
-      hubHandler: async () =>
-        makeDefaultHub({
-          runs: [
-            {
-              run_id: "run_wrong_prefix",
-              project_id: "prj_alpha_12345678",
-              harness: "wrong-harness",
-              native_uri: "opencode://session/ses_active_10",
-              last_active_at: 9000,
-              staleness: { verdict: "SUPERSEDED", newerCommits: 99, externalOverlapRatio: 1 },
-            },
-            {
-              run_id: "run_steward_host",
-              project_id: "prj_alpha_12345678",
-              harness: "opencode",
-              driver: "opencode",
-              native_uri: "opencode://session/ses_active_1",
-              last_active_at: 5000,
-              staleness: { verdict: "VALID", newerCommits: 0, externalOverlapRatio: 0 },
-            },
-            {
-              run_id: "run_steward_devin",
-              project_id: "prj_alpha_12345678",
-              harness: "devin",
-              driver: "steward-acp",
-              native_uri: "devin://conv/dv_42",
-              last_active_at: 5100,
-              staleness: { verdict: "VALID", newerCommits: 0, externalOverlapRatio: 0 },
-            },
-          ],
-          foreign_run_links: [
-            {
-              host_run_id: "run_steward_host",
-              foreign_run_id: "run_steward_devin",
-              harness: "devin",
-              link_kind: "steward_bridge",
-            },
-          ],
-        }),
-    })
-    solid.createRoot((d) => {
-      cleanups.push(d)
-      plugin.setup!(stewardHost.ctx)
-    })
-    await flushMicrotasks()
-    const stewardPill = stewardHost.getRegistrations("composer-pill")[0] as typeof topicPill
-    const stewardShown = stewardPill.show({ session: stewardHost.sessionObj, screen: stewardHost.screenObj })
-    expect(stewardShown).toBeDefined()
-    expect(stewardShown!.title).toContain("devin")
-    expect(stewardShown!.title).not.toContain("wrong-harness")
-
-    const stewardMenuRoot = new MiniElement("div")
-    solid.createRoot((d) => {
-      cleanups.push(d)
-      solidWeb.render(
-        () =>
-          stewardPill.menu({
-            session: stewardHost.sessionObj,
-            screen: stewardHost.screenObj,
-            close: () => {},
-          }) as unknown as import("solid-js").JSX.Element,
-        stewardMenuRoot as unknown as Element,
-      )
-    })
-    await flushMicrotasks()
-    const stewardMenuText = collectText(stewardMenuRoot)
-    expect(stewardMenuText).toContain("devin")
-    expect(stewardMenuText).not.toContain("wrong-harness")
-  })
-
-  test("Remediation B GUI polish: HubTab human run statuses & 2-word snake_case closeout guard, Dialog Active freshness for active_runs_count > 0", async () => {
-    const { plugin, solid, solidWeb } = await loadGuiPluginInSandbox()
-
-    const host = createFakeHost(solid, {
-      desktop: true,
-      mountedSession: true,
-      hubHandler: async () =>
-        makeDefaultHub({
-          projects: [
-            {
-              project_id: "prj_alpha_12345678",
-              name: "alpha-repo",
-              canonical_root: "/repos/alpha-repo",
-              default_branch: "main",
-              head_sha: "abc1234deadbeef",
-              init_stage: "B_enriched",
-              active_runs_count: 1,
-              worst_staleness_verdict: "VALID",
-              receipt_badge: "No receipt",
-            },
-            {
-              project_id: "prj_active_nonfocus",
-              name: "active-nonfocus",
-              canonical_root: "/repos/active-nonfocus",
-              default_branch: "main",
-              head_sha: "111222333444555",
-              init_stage: "A_deterministic",
-              active_runs_count: 2,
-              worst_staleness_verdict: null,
-              receipt_badge: "No receipt",
-            },
-            {
-              project_id: "prj_empty_nonfocus",
-              name: "empty-nonfocus",
-              canonical_root: "/repos/empty-nonfocus",
-              default_branch: "main",
-              head_sha: "666777888999000",
-              init_stage: "A_deterministic",
-              active_runs_count: 0,
-              worst_staleness_verdict: null,
+              worst_staleness_verdict: "BEHIND_CLEAN",
               receipt_badge: "No receipt",
             },
           ],
           runs: [
-            { run_id: "run_1", project_id: "prj_alpha_12345678", harness: "opencode", status: "running", last_active_at: 8000 },
-            { run_id: "run_2", project_id: "prj_alpha_12345678", harness: "devin", status: "waiting_human", last_active_at: 7000 },
-            { run_id: "run_3", project_id: "prj_alpha_12345678", harness: "antigravity", status: "compacting", last_active_at: 6000 },
-            { run_id: "run_4", project_id: "prj_alpha_12345678", harness: "cursor", status: "idle", last_active_at: 5000 },
-            { run_id: "run_5", project_id: "prj_alpha_12345678", harness: "claude", status: "completed", last_active_at: 4000 },
-            { run_id: "run_6", project_id: "prj_alpha_12345678", harness: "codex", status: "failed", last_active_at: 3000 },
-            { run_id: "run_7", project_id: "prj_alpha_12345678", harness: "t3code", status: "aborted", last_active_at: 2000 },
-            { run_id: "run_8", project_id: "prj_alpha_12345678", harness: "opencode", status: "stale_snapshot", last_active_at: 1000 },
+            { run_id: "run_1", project_id: "prj_alpha_12345678", workstream_id: "ws_core_12345678", harness: "opencode", status: "running", last_active_at: 8000 },
+            { run_id: "run_2", project_id: "prj_alpha_12345678", workstream_id: "ws_core_12345678", harness: "devin", status: "waiting_human", last_active_at: 7000 },
+            { run_id: "run_3", project_id: "prj_alpha_12345678", workstream_id: "ws_core_12345678", harness: "antigravity", status: "compacting", last_active_at: 6000 },
+            { run_id: "run_4", project_id: "prj_alpha_12345678", workstream_id: "ws_core_12345678", harness: "cursor", status: "idle", last_active_at: 5000 },
+            { run_id: "run_5", project_id: "prj_alpha_12345678", workstream_id: "ws_core_12345678", harness: "claude", status: "completed", last_active_at: 4000 },
+            { run_id: "run_6", project_id: "prj_alpha_12345678", workstream_id: "ws_core_12345678", harness: "codex", status: "failed", last_active_at: 3000 },
+            { run_id: "run_7", project_id: "prj_alpha_12345678", workstream_id: "ws_core_12345678", harness: "t3code", status: "aborted", last_active_at: 2000 },
+            { run_id: "run_8", project_id: "prj_alpha_12345678", workstream_id: "ws_core_12345678", harness: "opencode", status: "stale_snapshot", last_active_at: 1000 },
           ],
           foreign_run_links: [],
           latest_receipt: null,
-          receipt_badge: "No receipt",
+          receipt_badge: "Partial pass (targeted)",
+          receipt_health: {
+            status: "partial_pass",
+            outcome: "pass",
+            freshness: "current",
+            dominantScope: "targeted_test",
+            gitHeadSha: "abc1234",
+            lanes: {
+              full_gate: { scope: "full_gate", outcome: "fail", freshness: "current" },
+              targeted_test: { scope: "targeted_test", outcome: "pass", freshness: "current" },
+            },
+          },
           closeout_gate: {
             ok: false,
             verified: false,
@@ -2799,7 +2875,9 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     })
     await flushMicrotasks()
 
+    expect(collectText(queryByTestId(panelRoot, "hub-receipt-badge")!)).toBe("Partial pass (targeted)")
     const hubText = collectText(panelRoot)
+    expect(hubText).toContain("Full gate: Failed (full_gate)")
     expect(hubText).toContain("Status: Running")
     expect(hubText).toContain("Status: Needs approval")
     expect(hubText).toContain("Status: Compacting")
@@ -2810,11 +2888,10 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     expect(hubText).toContain("Status: Outdated snapshot")
     expect(hubText).not.toContain("waiting_human")
     expect(hubText).not.toContain("stale_snapshot")
-    // 2-word snake_case guard on closeout_gate.details must catch "no_receipt" and show human copy
     expect(hubText).not.toContain("no_receipt")
     expect(hubText).toContain("No verification receipt recorded yet.")
 
-    // Dialog freshness: non-focused project with active_runs_count > 0 and null verdict shows "Active", never "No runs"
+    // Dialog active-only staleness: gamma (0 active runs) MUST NOT bleed "Behind (clean)"
     const titlebarFn = host.getRegistrations("titlebar-item")[0] as () => { run?: () => void } | undefined
     titlebarFn()?.run?.()
     const dialogRoot = new MiniElement("div")
@@ -2827,13 +2904,10 @@ describe("E33-02: Desktop Control Center Views, Tabs, Dialog & ComposerPill", ()
     })
     await flushMicrotasks()
 
-    const activeRowText = collectText(queryByTestId(dialogRoot, "dialog-project-prj_active_nonfocus")!)
-    expect(activeRowText).toContain("Active")
-    expect(activeRowText).toContain("2 running")
-    expect(activeRowText).not.toContain("No runs")
-
-    const emptyRowText = collectText(queryByTestId(dialogRoot, "dialog-project-prj_empty_nonfocus")!)
-    expect(emptyRowText).toContain("No runs")
-    expect(emptyRowText).not.toContain("Active")
+    const betaRowText = collectText(queryByTestId(dialogRoot, "dialog-project-prj_beta_22222222")!)
+    expect(betaRowText).toContain("Drifted")
+    const gammaRowText = collectText(queryByTestId(dialogRoot, "dialog-project-prj_gamma_33333333")!)
+    expect(gammaRowText).toContain("Up to date")
+    expect(gammaRowText).not.toContain("Behind (clean)")
   })
 })

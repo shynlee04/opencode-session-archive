@@ -1037,10 +1037,15 @@ describe("E33-03 boundaries: live repository structural enforcement", () => {
       "scripts/trace-live.ts",
       "dist/tui.tsx",
       "dist/src",
+      "src/surfaces/lib/gui/graph-tab.tsx",
     ]
     for (const rel of retiredPaths) {
       expect(existsSync(path.join(REPO_ROOT, rel))).toBe(false)
     }
+    const guiEntry = readFileSync(path.join(REPO_ROOT, "src/surfaces/gui.tsx"), "utf8")
+    expect(guiEntry).toContain("1:Workstreams")
+    expect(guiEntry).toContain("2:Setup & Harnesses")
+    expect(guiEntry).not.toContain("2:Graph & DB")
   })
 
   test("E44-03 bundle isolation: dist/session-archive.ts excludes daemon server, bun:sqlite, store, observers, git-intel, ONNX/tokenizers & native engines", () => {

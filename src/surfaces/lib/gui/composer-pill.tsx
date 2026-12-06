@@ -1,8 +1,11 @@
 /** @jsxImportSource solid-js */
 import type { ComposerPill, ComposerPillMenuProps, ComposerPillProps, ComposerPillView, Context, IpcClient } from "@opencode/plugin/gui"
 import { For, Show, createMemo, createSignal } from "solid-js"
-import { evaluateAutoSplit, sanitizeActionCopy, sanitizeHumanText, type AutoSplitEvaluation } from "../../../core/index.ts"
-import type { DaemonIpc, HubResponse } from "./ipc-contract.ts"
+import {
+  evaluateStageBoundaryAutoSplit, sanitizeActionCopy, sanitizeHumanText,
+  type E4AutoSplitEvaluation, type HandoffAttachmentRef, type HandoffDeliverableItem, type PivotKind,
+} from "../../../core/index.ts"
+import type { DaemonIpc, HubResponse, StageHandoffAttachment } from "./ipc-contract.ts"
 
 export interface CreateComposerPillOptions {
   readonly ctx: Context
@@ -13,12 +16,15 @@ export interface CreateComposerPillOptions {
 
 interface MatchedRunInfo {
   readonly runId: string | null
+  readonly workstreamId: string | null
   readonly harness: string
   readonly driver: string
   readonly role: string
   readonly modelRef: string
+  readonly stepCount: number
   readonly newerCommits: number
   readonly externalOverlapRatio: number
+  readonly precedentInvalidated: boolean
 }
 
 interface ModelPickChoice {
@@ -27,19 +33,19 @@ interface ModelPickChoice {
   readonly variant?: string
 }
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === "object" && v !== null && !Array.isArray(v)
+interface PromptFileAttachment {
+  readonly uri: string
+  readonly source: {
+    readonly type: "uri"
+    readonly uri: string
+  }
+  readonly name: string
 }
 
-function readStr(obj: Record<string, unknown>, key: string): string {
-  const v = obj[key]
-  return typeof v === "string" ? v : ""
-}
-
-function readNum(obj: Record<string, unknown>, key: string): number {
-  const v = obj[key]
-  return typeof v === "number" && Number.isFinite(v) ? v : 0
-}
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
+const readStr = (obj: Record<string, unknown>, key: string): string => (typeof obj[key] === "string" ? obj[key] : "")
+const readNum = (obj: Record<string, unknown>, key: string): number =>
+  typeof obj[key] === "number" && Number.isFinite(obj[key]) ? obj[key] : 0
 
 function readJsonStrArray(obj: Record<string, unknown>, key: string): string[] {
   const v = obj[key]
@@ -105,20 +111,12 @@ function resolveStewardHarnessFromLinks(
 function resolveMatchedRun(hub: HubResponse | undefined, sessionId: string, metadata: unknown): MatchedRunInfo {
   const metaRec = isRecord(metadata) ? metadata : null
   const metaSteward = metaRec && isRecord(metaRec.steward) ? metaRec.steward : null
-  const metaHarness =
-    (metaSteward ? readStr(metaSteward, "harness") : "") || (metaRec ? readStr(metaRec, "harness") : "")
-
-  if (!hub) {
-    return {
-      runId: null,
-      harness: metaHarness,
-      driver: "",
-      role: "",
-      modelRef: "",
-      newerCommits: 0,
-      externalOverlapRatio: 0,
-    }
-  }
+  const metaHarness = (metaSteward ? readStr(metaSteward, "harness") : "") || (metaRec ? readStr(metaRec, "harness") : "")
+  const emptyInfo = (workstreamId: string | null): MatchedRunInfo => ({
+    runId: null, workstreamId, harness: metaHarness, driver: "", role: "", modelRef: "",
+    stepCount: 0, newerCommits: 0, externalOverlapRatio: 0, precedentInvalidated: false,
+  })
+  if (!hub) return emptyInfo(null)
 
   const runById = new Map<string, Record<string, unknown>>()
   for (const r of hub.runs) {
@@ -130,37 +128,22 @@ function resolveMatchedRun(hub: HubResponse | undefined, sessionId: string, meta
     const runId = readStr(r, "run_id")
     const foreignLinks = Array.isArray(r.foreign_links) ? r.foreign_links.filter(isRecord) : []
     const matchedDirect = matchesRunSession(r, sessionId)
-    const matchedForeign = foreignLinks.some((fl) => {
-      if (matchesRunSession(fl, sessionId)) return true
-      const fr = isRecord(fl.foreign_run) ? fl.foreign_run : null
-      return fr ? matchesRunSession(fr, sessionId) : false
-    })
+    const matchedForeign = foreignLinks.some((fl) => matchesRunSession(fl, sessionId) || (isRecord(fl.foreign_run) && matchesRunSession(fl.foreign_run, sessionId)))
     if (matchedDirect || matchedForeign) {
       const staleness = isRecord(r.staleness) ? r.staleness : null
-      const harness =
-        resolveStewardHarnessFromLinks(runId, readStr(r, "harness"), foreignLinks, hub.foreign_run_links, runById) ||
-        metaHarness
+      const verdict = (staleness ? readStr(staleness, "verdict") : "") || readStr(r, "staleness_verdict")
       return {
         runId: runId || null,
-        harness,
-        driver: readStr(r, "driver"),
-        role: readStr(r, "role"),
-        modelRef: readStr(r, "model_ref"),
-        newerCommits: staleness ? readNum(staleness, "newerCommits") : 0,
+        workstreamId: readStr(r, "workstream_id") || readStr(r, "work_unit_id") || null,
+        harness: resolveStewardHarnessFromLinks(runId, readStr(r, "harness"), foreignLinks, hub.foreign_run_links, runById) || metaHarness,
+        driver: readStr(r, "driver"), role: readStr(r, "role"), modelRef: readStr(r, "model_ref"), stepCount: readNum(r, "step_count"),
+        newerCommits: staleness ? readNum(staleness, "newerCommits") : readNum(r, "newer_commits"),
         externalOverlapRatio: staleness ? readNum(staleness, "externalOverlapRatio") : 0,
+        precedentInvalidated: verdict === "PRECEDENT_INVALIDATED",
       }
     }
   }
-
-  return {
-    runId: null,
-    harness: metaHarness,
-    driver: "",
-    role: "",
-    modelRef: "",
-    newerCommits: 0,
-    externalOverlapRatio: 0,
-  }
+  return emptyInfo(hub.workstreams[0] ? readStr(hub.workstreams[0], "workstream_id") || null : null)
 }
 
 function isFailedStatusRecord(rec: Record<string, unknown>): boolean {
@@ -251,9 +234,7 @@ function readSessionContext(props: ComposerPillProps): {
   try {
     const messages = data.session.message.list(sessionId)
     for (const m of messages) {
-      if (isCompactionMessage(m)) {
-        compactionEpochs += 1
-      }
+      if (isCompactionMessage(m)) compactionEpochs += 1
     }
     consecutiveFailingToolLoops = countConsecutiveFailingToolLoops(messages)
   } catch {
@@ -279,11 +260,18 @@ function readSessionContext(props: ComposerPillProps): {
   return { contextLimit, liveTokens, compactionEpochs, consecutiveFailingToolLoops, agent, metadata }
 }
 
+function parsePivotKind(raw: string): PivotKind | undefined {
+  if (raw === "initial" || raw === "refine" || raw === "pivot" || raw === "reject" || raw === "approve" || raw === "steer") {
+    return raw
+  }
+  return undefined
+}
+
 function evaluateSessionSplit(
   props: ComposerPillProps,
   hub: HubResponse | undefined,
 ): {
-  readonly evaluation: AutoSplitEvaluation
+  readonly evaluation: E4AutoSplitEvaluation
   readonly matched: MatchedRunInfo
   readonly projectId: string | null
   readonly repoName: string
@@ -308,37 +296,118 @@ function evaluateSessionSplit(
     .map((p) => readStr(p, "fix_rule"))
     .filter(Boolean)
 
+  const wsRec = (hub?.workstreams ?? []).find((w) => readStr(w, "workstream_id") === matched.workstreamId) ?? hub?.workstreams[0]
+  const wsSlug = wsRec ? readStr(wsRec, "slug") : ""
+  const stageFrom = wsRec ? readStr(wsRec, "current_stage") || "implement" : "implement"
+
+  const runTurns = matched.runId
+    ? (hub?.turn_anchors ?? []).filter((t) => readStr(t, "run_id") === matched.runId)
+    : (hub?.turn_anchors ?? [])
+  const latestTurn = runTurns.at(-1)
+  const latestPivot = latestTurn ? parsePivotKind(readStr(latestTurn, "pivot_kind")) : undefined
+  const rejectedClaims = runTurns.flatMap((t) => readJsonStrArray(t, "rejected_claims_json")).slice(-4)
+  const intentPivots = runTurns
+    .filter((t) => {
+      const pk = readStr(t, "pivot_kind")
+      return pk === "pivot" || pk === "reject" || pk === "steer"
+    })
+    .map((t) => readStr(t, "intent_summary"))
+    .filter(Boolean)
+    .slice(-3)
+
+  const completedDispatches = (hub?.task_dispatches ?? []).filter(
+    (d) => (!matched.runId || readStr(d, "parent_run_id") === matched.runId) && readStr(d, "verified_outcome") === "completed",
+  )
+  const deliverables: HandoffDeliverableItem[] = completedDispatches.slice(0, 4).map((d) => ({
+    dispatchId: readStr(d, "dispatch_id"),
+    role: readStr(d, "role") || "subagent",
+    modelRef: readStr(d, "model_ref") || null,
+    taskTitle: readStr(d, "task_title"),
+    promptAnchor: readStr(d, "task_prompt_anchor"),
+    cardPath: readStr(d, "deliverable_card_path") || "deliverables/summary.md",
+    verdict: readStr(d, "verified_outcome") || undefined,
+  }))
+
+  const passedLoop = (hub?.workflow_loops ?? []).some(
+    (l) => (!matched.runId || readStr(l, "primary_run_id") === matched.runId) && readStr(l, "exit_gate_status") === "passed",
+  )
+  const healthStatus = hub?.receipt_health && isRecord(hub.receipt_health) ? readStr(hub.receipt_health, "status") : ""
+  const hasPassingGateReceipt =
+    healthStatus === "pass" ||
+    Boolean(hub?.closeout_gate && isRecord(hub.closeout_gate) && hub.closeout_gate.verified === true)
+
+  const attachments: HandoffAttachmentRef[] = []
   const draftText = props.screen.composer.text()
   const compModel = props.screen.composer.model()
   const modelLabel = compModel
     ? `${compModel.providerID}/${compModel.modelID}${compModel.variant ? `#${compModel.variant}` : ""}`
     : matched.modelRef || "Model unset"
 
-  const evaluation = evaluateAutoSplit({
+  const evaluation = evaluateStageBoundaryAutoSplit({
     repoName,
     branch,
     headSha,
-    targetHarnessId: matched.harness || undefined,
+    workstreamNamespace: wsSlug ? `${repoName}/${wsSlug}/${stageFrom}` : null,
+    stageFrom,
+    stageTo: stageFrom,
     goal: draftText.trim() || `Continue active work on ${repoName}`,
+    mode: "interactive",
+    turnIdle: false,
+    atomicCommitCount: 0,
+    materialDirtyCount: deltaPaths.length,
+    hasPassingGateReceipt,
+    majorLoopExitPassed: passedLoop,
+    completedDeliverableCount: completedDispatches.length,
+    stepCount: matched.stepCount,
+    pivotKind: latestPivot,
     newerCommits: matched.newerCommits,
     externalOverlapRatio: matched.externalOverlapRatio,
+    precedentInvalidated: matched.precedentInvalidated || (wsRec ? readStr(wsRec, "staleness_verdict") === "PRECEDENT_INVALIDATED" : false),
     compactionEpochs: sCtx.compactionEpochs,
     liveTokens: sCtx.liveTokens,
     activeModelContextLimit: sCtx.contextLimit,
     consecutiveFailingToolLoops: sCtx.consecutiveFailingToolLoops,
     draftText,
     sessionAndCochangePaths: [...deltaPaths, ...commitPaths],
+    intentPivots,
+    rejectedClaims,
+    deliverables,
     recentCommits,
+    unverifiedFiles: deltaPaths,
     pitfalls,
+    attachments,
   })
 
-  return {
-    evaluation,
-    matched,
-    projectId,
-    repoName,
-    modelLabel,
+  return { evaluation, matched, projectId, repoName, modelLabel }
+}
+
+/**
+ * Combines raw MANIFEST.md with draftText exactly once.
+ * Never calls sanitizeHumanText() on agent-bound MANIFEST.md or draftText.
+ */
+export function buildRawHandoffPromptText(rawManifest: string, draftText: string): string {
+  const trimmedDraft = draftText.trim()
+  if (!trimmedDraft) return rawManifest
+  if (
+    rawManifest.includes(`## Next Turn Draft\n\n${trimmedDraft}`) ||
+    rawManifest.endsWith(trimmedDraft)
+  ) {
+    return rawManifest
   }
+  return `${rawManifest.trimEnd()}\n\n${trimmedDraft}`
+}
+
+export function filterVerifiedFileAttachments(
+  attachments: readonly StageHandoffAttachment[] | undefined,
+): PromptFileAttachment[] {
+  if (!attachments || attachments.length === 0) return []
+  return attachments
+    .filter((a) => a.exists === true && a.supported === true && a.fileUri.trim().length > 0)
+    .map((a) => ({
+      uri: a.fileUri,
+      source: { type: "uri", uri: a.fileUri },
+      name: a.filename,
+    }))
 }
 
 function ComposerPillMenuBody(props: {
@@ -356,13 +425,7 @@ function ComposerPillMenuBody(props: {
     return evaluateSessionSplit(props.menuProps, hub)
   })
 
-  const buildPromptPayload = (draftText: string, packetMarkdown: string): string => {
-    const cleanPacket = sanitizeHumanText(packetMarkdown)
-    const trimmedDraft = draftText.trim()
-    return trimmedDraft ? `${cleanPacket}\n\n${trimmedDraft}` : cleanPacket
-  }
-
-  const handleSendFreshLinked = async () => {
+  const handleSplitAndBundle = async () => {
     const snap = snapshot()
     const screen = props.menuProps.screen
     const session = props.menuProps.session
@@ -373,27 +436,33 @@ function ComposerPillMenuBody(props: {
     setBusy(true)
     setActionError(null)
     try {
-      let packetMarkdown = snap.evaluation.gitContinuityPacket.markdown
+      let rawManifest = snap.evaluation.handoffManifest.manifestMarkdown
+      let fileAttachments: PromptFileAttachment[] = []
       let successorRunId: string | null = null
 
       if (props.ipc && snap.projectId) {
         try {
           const handoff = await props.ipc.stageHandoffPacket({
             projectId: snap.projectId,
+            ...(snap.matched.workstreamId ? { workstreamId: snap.matched.workstreamId } : {}),
             createSuccessorRun: true,
             ...(snap.matched.runId ? { sourceRunId: snap.matched.runId } : {}),
             ...(snap.matched.harness ? { targetHarness: snap.matched.harness } : {}),
             goal: draftText.trim() || `Continue active work on ${snap.repoName}`,
+            ...(draftText ? { draftText } : {}),
             ...(compModel ? { modelRef: `${compModel.providerID}/${compModel.modelID}` } : {}),
           })
-          if (handoff.ok && handoff.packet && typeof handoff.packet.markdown === "string") {
-            packetMarkdown = handoff.packet.markdown
-          }
-          if (handoff.successor_run_id) {
-            successorRunId = handoff.successor_run_id
+          if (handoff.ok) {
+            if (typeof handoff.manifest_markdown === "string" && handoff.manifest_markdown.trim().length > 0) {
+              rawManifest = handoff.manifest_markdown
+            } else if (handoff.packet && typeof handoff.packet.markdown === "string") {
+              rawManifest = handoff.packet.markdown
+            }
+            fileAttachments = filterVerifiedFileAttachments(handoff.attachments)
+            if (handoff.successor_run_id) successorRunId = handoff.successor_run_id
           }
         } catch {
-          // intentional: local gitContinuityPacket still allows fresh linked session creation
+          // intentional: local handoffManifest still enables fresh linked split when daemon staging errors
         }
       }
 
@@ -401,6 +470,7 @@ function ComposerPillMenuBody(props: {
         hivemind_linked: true,
         hivemind_verdict: snap.evaluation.verdict,
         ...(snap.projectId ? { hivemind_project_id: snap.projectId } : {}),
+        ...(snap.matched.workstreamId ? { hivemind_workstream_id: snap.matched.workstreamId } : {}),
         ...(snap.matched.runId ? { hivemind_supersedes_run_id: snap.matched.runId } : {}),
         ...(successorRunId ? { hivemind_run_id: successorRunId } : {}),
       }
@@ -424,16 +494,23 @@ function ComposerPillMenuBody(props: {
 
       await session.server.client.session.prompt({
         sessionID: created.id,
-        text: buildPromptPayload(draftText, packetMarkdown),
+        text: buildRawHandoffPromptText(rawManifest, draftText),
+        ...(fileAttachments.length > 0 ? { files: fileAttachments } : {}),
       })
 
-      // Clear source draft ONLY after session.prompt succeeds
+      // Clear source composer ONLY after session.prompt succeeds
       screen.composer.setText("")
+      props.ctx.toast.show({
+        title: "Split & bundled handoff",
+        description: fileAttachments.length > 0 ? `Attached ${fileAttachments.length} verified artifact(s).` : "Started fresh linked session.",
+        variant: "success",
+      })
       props.onRefresh()
       props.menuProps.close()
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      setActionError(sanitizeActionCopy(msg, "Failed to start fresh linked session; draft preserved."))
+      const msg = sanitizeActionCopy(err instanceof Error ? err.message : String(err), "Failed to start fresh linked session; draft preserved.")
+      setActionError(msg)
+      props.ctx.toast.show({ title: "Split handoff failed", description: msg, variant: "error" })
     } finally {
       setBusy(false)
     }
@@ -445,25 +522,27 @@ function ComposerPillMenuBody(props: {
     props.ctx.layout.draft({
       server: props.menuProps.session.server.id,
       directory: props.menuProps.session.directory,
-      prompt: buildPromptPayload(draftText, snap.evaluation.gitContinuityPacket.markdown),
+      prompt: buildRawHandoffPromptText(snap.evaluation.handoffManifest.manifestMarkdown, draftText),
     })
+    props.ctx.toast.show({ title: "Opened fresh draft", description: "Raw handoff manifest staged for review.", variant: "success" })
     props.menuProps.close()
   }
 
   const handleContinueHereAttach = () => {
     const snap = snapshot()
-    const summaryText = sanitizeHumanText(snap.evaluation.gitContinuityPacket.markdown)
+    const summaryText = sanitizeHumanText(snap.evaluation.handoffManifest.manifestMarkdown)
     props.menuProps.screen.composer.attach({
       type: "note",
       origin: props.ctx.id,
       commentID: `hm-drift-${Date.now()}`,
       label: "Drift Summary",
-      title: "Repository drift summary",
-      subtitle: "Git continuity",
+      title: "Workstream drift summary",
+      subtitle: "Trajectory continuity",
       icon: "split",
       subject: summaryText,
       comment: "",
     })
+    props.ctx.toast.show({ title: "Attached drift summary", description: "Added continuity note to current composer.", variant: "success" })
     props.menuProps.close()
   }
 
@@ -483,7 +562,7 @@ function ComposerPillMenuBody(props: {
         },
       }))
     } catch {
-      // intentional: empty model catalog falls back to settings or toast
+      // intentional: empty model catalog falls back to settings
     }
 
     if (options.length === 0) {
@@ -492,13 +571,11 @@ function ComposerPillMenuBody(props: {
       return
     }
 
-    const picked = await props.ctx.dialogs.select({
-      title: "Switch Harness / Model",
-      options,
-    })
+    const picked = await props.ctx.dialogs.select({ title: "Switch Harness / Model", options })
     if (picked) {
       screen.composer.setModel(picked)
       screen.composer.setVariant(picked.variant)
+      props.ctx.toast.show({ title: "Switched model", description: `${picked.providerID}/${picked.modelID}`, variant: "success" })
     }
   }
 
@@ -522,49 +599,32 @@ function ComposerPillMenuBody(props: {
         </div>
       </Show>
 
+      <div class="hm-notice" data-testid="pill-unsent-image-notice">
+        Sent session attachments &amp; deliverables auto-bundle; drag any unsent composer image if attached before sending
+      </div>
+
       <Show when={actionError()}>
         {(msg) => <div class="hm-error-banner">{msg()}</div>}
       </Show>
 
       <div class="hm-quick-actions">
         <span data-testid="pill-send-fresh">
-          <props.ctx.ui.Button
-            variant="contrast"
-            size="small"
-            busy={busy()}
-            disabled={busy()}
-            onClick={() => void handleSendFreshLinked()}
-          >
-            Send in Fresh Linked Session
+          <props.ctx.ui.Button variant="contrast" size="small" busy={busy()} disabled={busy()} onClick={() => void handleSplitAndBundle()}>
+            Split + Bundle Handoff
           </props.ctx.ui.Button>
         </span>
         <span data-testid="pill-open-draft">
-          <props.ctx.ui.Button
-            variant="neutral"
-            size="small"
-            disabled={busy()}
-            onClick={() => handleOpenFreshDraft()}
-          >
+          <props.ctx.ui.Button variant="neutral" size="small" disabled={busy()} onClick={() => handleOpenFreshDraft()}>
             Open Fresh Draft
           </props.ctx.ui.Button>
         </span>
         <span data-testid="pill-continue-attach">
-          <props.ctx.ui.Button
-            variant="neutral"
-            size="small"
-            disabled={busy()}
-            onClick={() => handleContinueHereAttach()}
-          >
+          <props.ctx.ui.Button variant="neutral" size="small" disabled={busy()} onClick={() => handleContinueHereAttach()}>
             Continue Here + Attach Drift Summary
           </props.ctx.ui.Button>
         </span>
         <span data-testid="pill-switch-model">
-          <props.ctx.ui.Button
-            variant="neutral"
-            size="small"
-            disabled={busy()}
-            onClick={() => void handleSwitchHarnessOrModel()}
-          >
+          <props.ctx.ui.Button variant="neutral" size="small" disabled={busy()} onClick={() => void handleSwitchHarnessOrModel()}>
             Switch Harness / Model
           </props.ctx.ui.Button>
         </span>
@@ -584,7 +644,7 @@ export function createHivemindComposerPill(options: CreateComposerPillOptions): 
         return undefined
       }
       const firstReason = sanitizeHumanText(
-        evaluated.evaluation.reasons[0] ?? "Context or repository drift recommends a fresh session.",
+        evaluated.evaluation.reasons[0] ?? "Context or stage boundary recommends a fresh session.",
       )
       const isStrong = evaluated.evaluation.verdict === "strong_split"
       return {
