@@ -75,6 +75,23 @@ export function upsertFtsEntry(db: Database, entry: FtsIndexEntry): void {
   ).run(entry.entityId, entry.entityKind, entry.projectId, entry.title, entry.body, entry.paths)
 }
 
+export function upsertFtsEntriesBatch(db: Database, entries: readonly FtsIndexEntry[]): void {
+  if (entries.length === 0) return
+  const delStmt = db.prepare("DELETE FROM hivemind_fts WHERE entity_id = ? AND entity_kind = ?")
+  const insStmt = db.prepare(
+    "INSERT INTO hivemind_fts (entity_id, entity_kind, project_id, title, body, paths) VALUES (?, ?, ?, ?, ?, ?)",
+  )
+  try {
+    for (const entry of entries) {
+      delStmt.run(entry.entityId, entry.entityKind)
+      insStmt.run(entry.entityId, entry.entityKind, entry.projectId, entry.title, entry.body, entry.paths)
+    }
+  } finally {
+    delStmt.finalize()
+    insStmt.finalize()
+  }
+}
+
 export function deleteFtsEntry(db: Database, entityId: string, entityKind?: FtsEntityKind): void {
   if (entityKind) {
     db.query("DELETE FROM hivemind_fts WHERE entity_id = ? AND entity_kind = ?").run(entityId, entityKind)

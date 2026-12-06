@@ -27,7 +27,7 @@ import {
 } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
 import { EXPECTED_TABLE_COLUMNS, type CanonicalSchemaObject } from "./ddl.ts"
-import { upsertFtsEntry } from "./fts.ts"
+import { upsertFtsEntriesBatch, upsertFtsEntry, type FtsIndexEntry } from "./fts.ts"
 import { listTableRowCountsFromDb, type TableRowCountsResult } from "./queries.ts"
 import { writeMarkdownViews } from "./views.ts"
 import {
@@ -188,12 +188,58 @@ export function upsertCommitBatch(db: Database, r: CommitBatchRecord): void {
   })
 }
 
+export function upsertCommitBatchesBatch(db: Database, records: readonly CommitBatchRecord[]): void {
+  if (records.length === 0) return
+  runImmediate(db, () => {
+    const stmt = db.prepare(getUpsertSql("commit_batch", ["batch_id"]))
+    const ftsEntries: FtsIndexEntry[] = []
+    try {
+      for (const r of records) {
+        stmt.run(
+          r.batch_id, r.project_id, r.work_unit_id, r.commit_sha, r.parent_shas_json, r.tree_sha, r.patch_id,
+          r.seq_order, r.sector, r.module_id, r.author_name, r.author_email, r.pr_number, r.trailers_json,
+          r.attributed_harness, r.attributed_run_id, r.file_count, r.additions, r.deletions, r.paths_json,
+          r.summary, r.is_reachable, r.superseded_by_sha, r.committed_at,
+        )
+        ftsEntries.push({
+          entityId: r.batch_id,
+          entityKind: "commit_batch",
+          projectId: r.project_id,
+          title: `${r.commit_sha.slice(0, 12)} ${r.summary}`.trim(),
+          body: [r.sector, r.attributed_harness, r.author_name, r.summary, r.trailers_json].join(" "),
+          paths: joinJsonArray(r.paths_json),
+        })
+      }
+    } finally {
+      stmt.finalize()
+    }
+    upsertFtsEntriesBatch(db, ftsEntries)
+  })
+}
+
 export function upsertGitFileEvent(db: Database, r: GitFileEventRecord): void {
   runImmediate(db, () => {
     db.query(getUpsertSql("git_file_event", ["project_id", "rel_path", "commit_sha"])).run(
       r.project_id, r.rel_path, r.commit_sha, r.op, r.old_path, r.sector,
       r.module_id, r.additions, r.deletions, r.committed_at,
     )
+  })
+}
+
+export function upsertGitFileEventsBatch(db: Database, records: readonly GitFileEventRecord[]): void {
+  if (records.length === 0) return
+  runImmediate(db, () => {
+    const stmt = db.prepare(getUpsertSql("git_file_event", ["project_id", "rel_path", "commit_sha"]))
+    try {
+      for (const r of records) {
+        stmt.run(
+          r.project_id, r.rel_path, r.commit_sha, r.op, r.old_path, r.sector,
+          r.module_id, r.additions, r.deletions, r.committed_at,
+        )
+      }
+    } finally {
+      stmt.finalize()
+    }
   })
 }
 
@@ -234,6 +280,33 @@ export function upsertRepoDoc(db: Database, r: RepoDocRecord): void {
   })
 }
 
+export function upsertRepoDocsBatch(db: Database, records: readonly RepoDocRecord[]): void {
+  if (records.length === 0) return
+  runImmediate(db, () => {
+    const stmt = db.prepare(getUpsertSql("repo_doc", ["doc_id"]))
+    const ftsEntries: FtsIndexEntry[] = []
+    try {
+      for (const r of records) {
+        stmt.run(
+          r.doc_id, r.project_id, r.rel_path, r.inferred_kind, r.title, r.headings_json, r.summary_1line,
+          r.content_sha256, r.last_commit_sha, r.linked_modules_json, r.freshness_state, r.updated_at,
+        )
+        ftsEntries.push({
+          entityId: r.doc_id,
+          entityKind: "repo_doc",
+          projectId: r.project_id,
+          title: r.title,
+          body: [r.inferred_kind, r.freshness_state, r.summary_1line, joinJsonArray(r.headings_json)].join(" "),
+          paths: [r.rel_path, joinJsonArray(r.linked_modules_json)].filter(Boolean).join(" "),
+        })
+      }
+    } finally {
+      stmt.finalize()
+    }
+    upsertFtsEntriesBatch(db, ftsEntries)
+  })
+}
+
 export function upsertCoChangeEdge(db: Database, r: CoChangeEdgeRecord): void {
   if (!(r.path_a < r.path_b)) {
     throw new ValidationError(
@@ -245,6 +318,30 @@ export function upsertCoChangeEdge(db: Database, r: CoChangeEdgeRecord): void {
     db.query(getUpsertSql("cochange_edge", ["project_id", "path_a", "path_b"])).run(
       r.project_id, r.path_a, r.path_b, r.co_commits, r.prob_a_given_b, r.prob_b_given_a, r.updated_at,
     )
+  })
+}
+
+export function upsertCoChangeEdgesBatch(db: Database, records: readonly CoChangeEdgeRecord[]): void {
+  if (records.length === 0) return
+  for (const r of records) {
+    if (!(r.path_a < r.path_b)) {
+      throw new ValidationError(
+        `cochange_edge requires canonical ordering path_a < path_b (got "${r.path_a}" vs "${r.path_b}")`,
+        "path_a",
+      )
+    }
+  }
+  runImmediate(db, () => {
+    const stmt = db.prepare(getUpsertSql("cochange_edge", ["project_id", "path_a", "path_b"]))
+    try {
+      for (const r of records) {
+        stmt.run(
+          r.project_id, r.path_a, r.path_b, r.co_commits, r.prob_a_given_b, r.prob_b_given_a, r.updated_at,
+        )
+      }
+    } finally {
+      stmt.finalize()
+    }
   })
 }
 
@@ -508,8 +605,8 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
         for (const wt of entry.worktrees ?? []) upsertWorktree(db, wt)
         for (const mod of entry.modules ?? []) upsertModuleNode(db, mod)
         for (const wu of entry.workUnits ?? []) upsertWorkUnit(db, wu)
-        for (const doc of entry.docs ?? []) upsertRepoDoc(db, doc)
-        for (const ce of entry.cochangeEdges ?? []) upsertCoChangeEdge(db, ce)
+        if (entry.docs?.length) upsertRepoDocsBatch(db, entry.docs)
+        if (entry.cochangeEdges?.length) upsertCoChangeEdgesBatch(db, entry.cochangeEdges)
 
         allRuns.push(...(entry.runs ?? []))
         allForeignLinks.push(...(entry.foreignRunLinks ?? []))
@@ -531,8 +628,8 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
       for (const link of allForeignLinks) upsertForeignRunLink(db, link)
 
       for (const entry of projectInputs) {
-        for (const cb of entry.commitBatches ?? []) upsertCommitBatch(db, cb)
-        for (const ev of entry.gitFileEvents ?? []) upsertGitFileEvent(db, ev)
+        if (entry.commitBatches?.length) upsertCommitBatchesBatch(db, entry.commitBatches)
+        if (entry.gitFileEvents?.length) upsertGitFileEventsBatch(db, entry.gitFileEvents)
         for (const delta of entry.workingTreeDeltas ?? []) upsertWorkingTreeDelta(db, delta)
       }
 

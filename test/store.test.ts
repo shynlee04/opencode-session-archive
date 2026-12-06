@@ -56,16 +56,20 @@ import {
   resolveHivemindHome,
   runImmediate,
   upsertCoChangeEdge,
+  upsertCoChangeEdgesBatch,
   upsertCommitBatch,
+  upsertCommitBatchesBatch,
   upsertCompactionEpoch,
   upsertExecutionRun,
   upsertForeignRunLink,
   upsertGitFileEvent,
+  upsertGitFileEventsBatch,
   upsertGraphEdge,
   upsertLearnedPattern,
   upsertModuleNode,
   upsertProject,
   upsertRepoDoc,
+  upsertRepoDocsBatch,
   upsertRetrospectiveNote,
   upsertVerificationReceipt,
   upsertWorkUnit,
@@ -913,5 +917,86 @@ describe("E31-03 src/store/: out-of-repo 16-table + hivemind_fts WAL store, view
 
     // Confirm markdown views were regenerated
     expect(rebuildResult.viewsWritten.length).toBeGreaterThanOrEqual(4)
+  })
+
+  test("batch upsert helpers persist rows and FTS5 entries atomically with prepared statements and validate invariants", () => {
+    const dir = makeTempDir()
+    const dbPath = path.join(dir, "control-plane.sqlite")
+    const repoRoot = path.join(dir, "repo")
+    const db = openControlPlaneStore(dbPath)
+    const data = buildSampleDataset(repoRoot)
+
+    try {
+      runImmediate(db, () => {
+        upsertProject(db, data.project)
+        upsertWorktree(db, data.worktree)
+        upsertModuleNode(db, data.moduleNode)
+        upsertWorkUnit(db, data.workUnit)
+        upsertExecutionRun(db, data.runs[0])
+      })
+
+      // Empty batches are clean no-ops
+      upsertGitFileEventsBatch(db, [])
+      upsertCommitBatchesBatch(db, [])
+      upsertCoChangeEdgesBatch(db, [])
+      upsertRepoDocsBatch(db, [])
+
+      const batch2: CommitBatchRecord = {
+        ...data.commitBatch,
+        batch_id: mintCommitBatchId(sha256Hex("batch-2").slice(0, 12)),
+        commit_sha: "f".repeat(40),
+        seq_order: 2,
+        summary: "perf(store): prepared statement batch upserts",
+        paths_json: JSON.stringify(["src/store/lib/rebuild.ts"]),
+      }
+      const event2: GitFileEventRecord = {
+        ...data.gitFileEvent,
+        commit_sha: batch2.commit_sha,
+        rel_path: "src/store/lib/rebuild.ts",
+      }
+      const doc2: RepoDocRecord = {
+        ...data.repoDoc,
+        doc_id: mintDocId(sha256Hex("doc-2").slice(0, 12)),
+        rel_path: "docs/BATCHING.md",
+        title: "Prepared Statement Batching",
+        summary_1line: "Batch writes execute inside a single BEGIN IMMEDIATE transaction.",
+      }
+      const edge2: CoChangeEdgeRecord = {
+        ...data.cochangeEdge,
+        path_a: "src/store/index.ts",
+        path_b: "src/store/lib/rebuild.ts",
+        co_commits: 7,
+      }
+
+      upsertCommitBatchesBatch(db, [data.commitBatch, batch2])
+      upsertGitFileEventsBatch(db, [data.gitFileEvent, event2])
+      upsertRepoDocsBatch(db, [data.repoDoc, doc2])
+      upsertCoChangeEdgesBatch(db, [data.cochangeEdge, edge2])
+
+      // Invalid path ordering rejects the whole batch atomically
+      expect(() =>
+        upsertCoChangeEdgesBatch(db, [
+          { ...edge2, path_a: "a.ts", path_b: "b.ts", co_commits: 99 },
+          { ...edge2, path_a: "z.ts", path_b: "a.ts" },
+        ]),
+      ).toThrow(ValidationError)
+
+      const counts = listTableRowCounts(db)
+      expect(counts.tables.commit_batch).toBe(2)
+      expect(counts.tables.git_file_event).toBe(2)
+      expect(counts.tables.repo_doc).toBe(2)
+      expect(counts.tables.cochange_edge).toBe(2)
+
+      const hits = searchFts5(db, { query: "Prepared Statement Batching", projectId: data.project.project_id })
+      expect(hits.map((h) => h.entityId)).toContain(doc2.doc_id)
+      const commitHits = searchFts5(db, {
+        query: "batch upserts",
+        projectId: data.project.project_id,
+        kinds: ["commit_batch"],
+      })
+      expect(commitHits.map((h) => h.entityId)).toContain(batch2.batch_id)
+    } finally {
+      checkpointAndClose(db)
+    }
   })
 })
