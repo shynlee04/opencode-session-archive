@@ -4,7 +4,7 @@ id: E33-03
 uri: hm://coding-projects/hivemind-substrate/tickets/E33-03
 phase: desktop-control-center-autosplit-and-cutover
 title: "Wave 3 Cutover (scripts/build.ts, package.json, bin/install.mjs), Hard-Delete Remaining Legacy UI, Global .dependency-cruiser.cjs, R5 Global-User Wiring & Docs Refresh"
-status: todo
+status: engineering_verified
 type: refactor
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -70,11 +70,11 @@ github_issue: null
 
 - **Automated command:** `bun run prepublishOnly && tsc -p tsconfig.gui.json --noEmit && node scripts/local-build.mjs list && node scripts/local-build.mjs build`
 - **Failing direction (RED):** Fails if any legacy OpenTUI (`tui.tsx`, `src/tui/*`), `src/control/*`, or `src/rpc.ts` survives; if `dist/gui-experimental.cjs` fails strict window-sandbox `new Function(...)` load without Node stubs; if `bun run lint:boundaries` (`ACTIVE_WAVE = 3`) detects any cycle or boundary leak; if `node scripts/local-build.mjs list` exits non-zero; or if `R5` global-user CLI/skills/MCP wiring smoke checks fail.
-- [ ] `REQ-E3-10` / `REQ-E3-12`: `scripts/build.ts` builds single-chunk CJS `dist/gui-experimental.cjs` passing strict window-sandbox `new Function(...)` evaluation (`0` top-level `node:*`, `0` dynamic `import`, host allowlist clean); `package.json`, `tsconfig.json`, and `bin/install.mjs` cut over cleanly with all 17 legacy UI files deleted.
-- [ ] `REQ-E3-12`: `.dependency-cruiser.cjs` (`ACTIVE_WAVE = 3`) and `test/boundaries.test.ts` pass globally across all 7 depth-2 modules + `packages/acp-contract/` (`0` cycles, `0` files `>= 1,000` LOC, `0` unexempt empty `catch {}`), and docs (`AGENTS.md`, `STRUCTURE.md`, `.planning/STATE.md`, `.agents/deep-init.json`) match the as-built tree.
-- [ ] `REQ-E3-08` / `REQ-E3-09` (`R5`): `hivemind` PATH bin, `hivemind setup-skills --global`, `hivemind setup` (`.bak` preserved, parent/global `opencode.json` & Steward untouched), `local-build.mjs build`, `bin/install.mjs` isolated temp check, and live daemon `GET /health` + `POST /mcp` smoke checks all pass; `UAT.md` is authored at `ENGINEERING_VERIFIED` + `UAT_PENDING`.
+- [x] `REQ-E3-10` / `REQ-E3-12`: `scripts/build.ts` builds single-chunk CJS `dist/gui-experimental.cjs` passing strict window-sandbox `new Function(...)` evaluation (`0` top-level `node:*`, `0` dynamic `import`, host allowlist clean); `package.json`, `tsconfig.json`, and `bin/install.mjs` cut over cleanly with all 17 legacy UI files deleted.
+- [x] `REQ-E3-12`: `.dependency-cruiser.cjs` (`ACTIVE_WAVE = 3`) and `test/boundaries.test.ts` pass globally across all 7 depth-2 modules + `packages/acp-contract/` (`0` cycles, `0` files `>= 1,000` LOC, `0` unexempt empty `catch {}`), and docs (`AGENTS.md`, `STRUCTURE.md`, `.planning/STATE.md`, `.agents/deep-init.json`) match the as-built tree.
+- [x] `REQ-E3-08` / `REQ-E3-09` (`R5`): `hivemind` PATH bin, `hivemind setup-skills --global`, `hivemind setup` (`.bak` preserved, parent/global `opencode.json` & Steward untouched), `local-build.mjs build`, `bin/install.mjs` isolated temp check, and live daemon `GET /health` + `POST /mcp` smoke checks all pass; `UAT.md` is authored at `ENGINEERING_VERIFIED` + `UAT_PENDING`.
 
 ## Runtime / UAT
 
 - **Real journey:** Complete end-to-end Epic E3 stack (`hivemind` CLI, daemon, HTTP/stdio MCP, standalone harness configs, `dist/session-archive.ts`, `dist/gui-experimental.cjs`) is installed, snapshot-verified, and ready for human OpenCode Desktop click-through UAT.
-- **Gate status:** `todo`.
+- **Gate status:** `engineering_verified` (`bun run prepublishOnly` -> `123 pass, 1 skip, 0 fail` / `2005` expects; `ARCHIVE_REAL_DB=1 bun test test/realdb.test.ts` -> `1 pass, 0 fail` / `3072` expects / `97.85%` Steward FK join / `0` `-shm`/`-wal` sidecars; `agentmd-deep-init/scripts/verify.sh` -> `0 FAIL`; `R5` global CLI + `setup-skills --global --check` + `setup --global --check --json` all `up_to_date: true` & `opencode_untouched: true`; snapshot `.local-builds/64bca69110b93f0c05cb19b4727308e29c93a3259057feb91599e1bded2ee41a` verified; `UAT.md` authored at `ENGINEERING_VERIFIED` + `UAT_PENDING`).

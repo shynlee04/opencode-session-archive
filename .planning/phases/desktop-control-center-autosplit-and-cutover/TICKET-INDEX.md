@@ -3,7 +3,7 @@ id: TICKET-INDEX-E33
 kind: ticket-index
 uri: hm://coding-projects/hivemind-substrate/phases/desktop-control-center-autosplit-and-cutover/TICKET-INDEX
 title: "Ticket Index: Phase E3.3 — desktop-control-center-autosplit-and-cutover"
-status: planned
+status: engineering_verified
 phase: desktop-control-center-autosplit-and-cutover
 date: 2026-12-06
 ---
@@ -32,4 +32,4 @@ graph TD
 |---|---|---|---|---|---|---|
 | [`E33-01`](./tickets/E33-01-gui-build-config-ipc-contract-and-main-bridge.md) | GUI Build Config (`effect@4.1.0`, `tsconfig.gui.json`), `Ipc.define("hivemind-substrate.daemon")` & Electron `main(ctx)` Bridge | `REQ-E3-10`, `REQ-E3-12` | `E32-04` | `package.json`, `tsconfig.json`, `tsconfig.gui.json`, `scripts/babel.d.ts`, `src/surfaces/lib/gui/{css.d.ts,styles.css,ipc-contract.ts,main-bridge.ts}`, `test/gui-ipc.test.ts` | `bun test test/gui-ipc.test.ts && tsc -p tsconfig.gui.json --noEmit && bun run typecheck` | `engineering_verified` |
 | [`E33-02`](./tickets/E33-02-desktop-control-center-views-tabs-dialog-and-composer-pill.md) | Desktop Control Center Views (`src/surfaces/gui.tsx`, `1:Hub`, `2:Graph & DB`, `3:Setup & Harnesses`, `Dialog`, `ComposerPill`, `D7-1` Shortcuts) | `REQ-E3-10`, `REQ-E3-11` | `E33-01` | `src/surfaces/gui.tsx`, `src/surfaces/lib/gui/{dialog,hub-tab,graph-tab,setup-tab,composer-pill}.tsx`, `test/gui-plugin.test.ts` | `bun test test/gui-plugin.test.ts && tsc -p tsconfig.gui.json --noEmit` | `engineering_verified` |
-| [`E33-03`](./tickets/E33-03-wave3-cutover-legacy-ui-delete-global-depcruise-r5-and-docs.md) | Wave 3 Cutover (`scripts/build.ts`, `package.json`, `bin/install.mjs`), Hard-Delete Remaining Legacy UI, Global `.dependency-cruiser.cjs`, `R5` Global-User Wiring & Docs Refresh | `REQ-E3-08`, `REQ-E3-09`, `REQ-E3-10`, `REQ-E3-12`, `R5` | `E33-02` | `scripts/build.ts`, `package.json`, `tsconfig.json`, `bin/install.mjs`, `.dependency-cruiser.cjs`, `test/boundaries.test.ts`, +docs +17 legacy UI files deleted | `bun run prepublishOnly && tsc -p tsconfig.gui.json --noEmit && node scripts/local-build.mjs list && node scripts/local-build.mjs build` | `todo` |
+| [`E33-03`](./tickets/E33-03-wave3-cutover-legacy-ui-delete-global-depcruise-r5-and-docs.md) | Wave 3 Cutover (`scripts/build.ts`, `package.json`, `bin/install.mjs`), Hard-Delete Remaining Legacy UI, Global `.dependency-cruiser.cjs`, `R5` Global-User Wiring & Docs Refresh | `REQ-E3-08`, `REQ-E3-09`, `REQ-E3-10`, `REQ-E3-12`, `R5` | `E33-02` | `scripts/build.ts`, `package.json`, `tsconfig.json`, `bin/install.mjs`, `.dependency-cruiser.cjs`, `test/boundaries.test.ts`, +docs +17 legacy UI files deleted | `bun run prepublishOnly && tsc -p tsconfig.gui.json --noEmit && node scripts/local-build.mjs list && node scripts/local-build.mjs build` | `engineering_verified` |
