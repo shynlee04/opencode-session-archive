@@ -58,7 +58,8 @@ const tsxTranspiler = new Bun.Transpiler({ loader: "tsx" })
 
 function scanFileImports(relPath: string, content: string) {
   const t = relPath.endsWith(".tsx") ? tsxTranspiler : tsTranspiler
-  return t.scanImports(content)
+  const sanitized = content.startsWith("#!") ? content.replace(/^#![^\r\n]*(?:\r?\n|$)/, "") : content
+  return t.scanImports(sanitized)
 }
 
 export function estimateTokens(text: string): number {

@@ -4,7 +4,6 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { builtinModules } from "node:module"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { pathToFileURL } from "node:url"
 import ts from "typescript"
 import { checkpointAndClose, openControlPlaneStore } from "../src/store/index.ts"
 
@@ -31,6 +30,7 @@ export type BoundaryRuleId =
   | "e3-empty-catch"
   | "steward-credential-path-forbidden"
   | "doc-consistency-violation"
+  | "test-non-literal-dynamic-import"
 
 export interface BoundaryViolation {
   readonly rule: BoundaryRuleId
@@ -1058,8 +1058,7 @@ describe("E33-03 boundaries: live repository structural enforcement", () => {
     expect(existsSync(guiBundlePath)).toBe(true)
     const guiCode = readFileSync(guiBundlePath, "utf8")
 
-    const guiModulesUrl = pathToFileURL(path.join(REPO_ROOT, "node_modules/@opencode/plugin/dist/gui/modules.js")).href
-    const guiModuleLists = (await import(guiModulesUrl)) as {
+    const guiModuleLists = (await import("../node_modules/@opencode/plugin/dist/gui/modules.js")) as {
       readonly pluginSharedModules: readonly string[]
       readonly pluginWindowModules: readonly string[]
     }
@@ -1862,5 +1861,89 @@ describe("E33-03 Global Wave 3 E3 structural gates (RED proof + live global chec
     expect(localBuildJson.missing).toBeUndefined()
     expect(localBuildJson.sources).toContain("dist/gui-experimental.cjs")
     expect(localBuildJson.sources).toContain("dist/session-archive.ts")
+  })
+})
+
+export function collectTestSourceFiles(repoRoot: string): SourceFileSnapshot[] {
+  const results: SourceFileSnapshot[] = []
+  const testRoot = path.join(repoRoot, "test")
+  if (!existsSync(testRoot)) return results
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const abs = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(abs)
+      } else if (entry.isFile() && /\.(?:[cm]?ts|tsx)$/.test(entry.name)) {
+        const relPath = normalizePosix(path.relative(repoRoot, abs))
+        results.push({ relPath, content: readFileSync(abs, "utf8") })
+      }
+    }
+  }
+  walk(testRoot)
+  return results.sort((a, b) => a.relPath.localeCompare(b.relPath))
+}
+
+export function checkTestDynamicImportBoundaries(
+  files: readonly SourceFileSnapshot[],
+): readonly BoundaryViolation[] {
+  const violations: BoundaryViolation[] = []
+
+  for (const file of files) {
+    const relPath = normalizePosix(file.relPath)
+    const scriptKind = relPath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+    const sf = ts.createSourceFile(relPath, file.content, ts.ScriptTarget.Latest, true, scriptKind)
+    const lineOf = (node: ts.Node): number => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+        const arg = node.arguments[0]
+        if (!arg || (!ts.isStringLiteral(arg) && !ts.isNoSubstitutionTemplateLiteral(arg))) {
+          violations.push({
+            rule: "test-non-literal-dynamic-import",
+            file: relPath,
+            line: lineOf(node),
+            detail: `Non-literal dynamic import(${arg ? arg.getText(sf) : ""}) is forbidden in test/ because it bypasses .dependency-cruiser.cjs`,
+          })
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+
+    visit(sf)
+  }
+
+  return violations
+}
+
+describe("PLAN-E33-STAB-01 boundary hardening: ban non-literal dynamic import() in test/", () => {
+  test("synthetic negative proof (RED): rejects import(pathToFileURL(...)), variable, and interpolated template dynamic imports while allowing static string literals", () => {
+    const synthetic: SourceFileSnapshot[] = [
+      {
+        relPath: "test/bad-bypass.test.ts",
+        content: [
+          'const url = pathToFileURL("../src/surfaces/lib/gui/main-bridge.ts").href',
+          "const a = await import(url)",
+          'const b = await import(pathToFileURL("../src/core/lib/ids.ts").href)',
+          'const c = await import(`../src/${mod}/index.ts`)',
+          'const ok1 = await import("../src/core/index.ts")',
+          "const ok2 = await import(`../src/store/index.ts`)",
+          'type OkType = import("solid-js").JSX.Element',
+        ].join("\n"),
+      },
+    ]
+
+    const violations = checkTestDynamicImportBoundaries(synthetic)
+    expect(violations.map((v) => `${v.file}:${v.line}`)).toEqual([
+      "test/bad-bypass.test.ts:2",
+      "test/bad-bypass.test.ts:3",
+      "test/bad-bypass.test.ts:4",
+    ])
+    expect(violations.every((v) => v.rule === "test-non-literal-dynamic-import")).toBe(true)
+  })
+
+  test("live test/**/*.ts suite has zero non-literal dynamic import(...) calls", () => {
+    const testFiles = collectTestSourceFiles(REPO_ROOT)
+    expect(testFiles.length).toBeGreaterThan(0)
+    expect(checkTestDynamicImportBoundaries(testFiles)).toEqual([])
   })
 })

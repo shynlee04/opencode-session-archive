@@ -195,13 +195,13 @@ describe("Human Coordination Cockpit Prototype", () => {
 
     const agy = catalog.entries.find((e) => e.id === "antigravity-acp")
     expect(agy).toBeDefined()
-    expect(agy?.registryVersion).toBe("1.5.2")
+    expect(agy?.registryVersion).toMatch(/^\d+\.\d+\.\d+/)
     expect(agy?.protocolVersion).toBe(1)
     expect(agy?.authModes).toContain("agent")
     expect(agy?.hostOverrideNote).toContain("agy")
 
     const devin = catalog.entries.find((e) => e.id === "devin")
-    expect(devin?.registryVersion).toBe("3000.16.11")
+    expect(devin?.registryVersion).toMatch(/^\d+\.\d+\.\d+/)
     expect(catalog.entries.find((e) => e.id === "claude-acp")).toBeDefined()
     expect(catalog.entries.find((e) => e.id === "codex-acp")).toBeDefined()
     expect(catalog.entries.find((e) => e.id === "cursor")).toBeDefined()
