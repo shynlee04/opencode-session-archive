@@ -2910,4 +2910,154 @@ describe("E45-02: 2-Tab Workstream Control Center, busy+Toasts, ComposerPill Fil
     expect(gammaRowText).toContain("Up to date")
     expect(gammaRowText).not.toContain("Behind (clean)")
   })
+
+  test("ComposerPill Signal 1 (COMMIT_STAGE_CLOSED): fires on idle/completed run + attributed commit + clean tree + closeout gate, and suppresses on mid-burst TDD: red", async () => {
+    const { plugin, solid, solidWeb } = await loadGuiPluginInSandbox()
+
+    // 1. COMMIT_STAGE_CLOSED fires when matched run is completed, attributed commit present, clean tree, passing closeout gate
+    const closedHost = createFakeHost(solid, {
+      desktop: true,
+      mountedSession: true,
+      initialDraftText: "Proceed to next slice",
+      sessionMessages: [],
+      hubHandler: async () =>
+        makeDefaultHub({
+          runs: [
+            {
+              run_id: "run_closed_111111111111",
+              project_id: "prj_alpha_12345678",
+              workstream_id: "ws_core_12345678",
+              depth: 0,
+              title: "Completed turn",
+              harness: "opencode",
+              driver: "opencode",
+              mode: "interactive",
+              role: "executor",
+              model_ref: "anthropic/claude-sonnet-4-5",
+              status: "completed",
+              native_uri: "opencode://session/ses_test_gui_1",
+              last_active_at: 3000,
+              staleness: { verdict: "VALID", newerCommits: 0, externalOverlapRatio: 0, reason: "Up to date" },
+            },
+          ],
+          workflow_loops: [
+            {
+              workflow_loop_id: "loop_closed_01",
+              workstream_id: "ws_core_12345678",
+              primary_run_id: "run_closed_111111111111",
+              loop_kind: "tdd",
+              stage: "commit",
+              exit_gate_status: "passed",
+            },
+          ],
+          commit_batches: [
+            {
+              batch_id: "cb_closed_1",
+              workstream_id: "ws_core_12345678",
+              attributed_run_id: "run_closed_111111111111",
+              commit_sha: "abc1234deadbeef",
+              sector: "code",
+              summary: "feat: finish slice",
+              trailers_json: JSON.stringify({ Ticket: "E45-02", "Verified-by": "bun test" }),
+            },
+          ],
+          material_deltas: [],
+          deltas: [],
+          task_dispatches: [],
+          closeout_gate: { passed: true, verified: true, reason: "verified" },
+        }),
+    })
+
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      plugin.setup!(closedHost.ctx)
+    })
+    await flushMicrotasks()
+
+    const closedPill = closedHost.getRegistrations("composer-pill")[0] as {
+      show: (input: { session: typeof closedHost.sessionObj; screen: typeof closedHost.screenObj }) => { label: string; tone?: string } | undefined
+      menu: (input: { session: typeof closedHost.sessionObj; screen: typeof closedHost.screenObj; close: () => void }) => MiniNode
+    }
+    const closedView = closedPill.show({ session: closedHost.sessionObj, screen: closedHost.screenObj })
+    expect(closedView).toBeDefined()
+    expect(closedView!.tone).toBe("danger")
+    expect(closedView!.label).toContain("Turn idle after 1 atomic commit(s)")
+
+    const closedMenuRoot = new MiniElement("div")
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      solidWeb.render(
+        () => closedPill.menu({ session: closedHost.sessionObj, screen: closedHost.screenObj, close: () => {} }) as unknown as import("solid-js").JSX.Element,
+        closedMenuRoot as unknown as Element,
+      )
+    })
+    await flushMicrotasks()
+    expect(queryByTestId(closedMenuRoot, "composer-pill-menu")!.getAttribute("data-verdict")).toBe("strong_split")
+
+    // 2. Mid-burst TDD: red (loop_kind === "tdd", exit_gate_status === "failed", dirty material_deltas, unverified closeout_gate) suppresses COMMIT_STAGE_CLOSED -> stay
+    const tddRedHost = createFakeHost(solid, {
+      desktop: true,
+      mountedSession: true,
+      initialDraftText: "Fix implementation after red test",
+      sessionMessages: [],
+      hubHandler: async () =>
+        makeDefaultHub({
+          runs: [
+            {
+              run_id: "run_red_111111111111",
+              project_id: "prj_alpha_12345678",
+              workstream_id: "ws_core_12345678",
+              depth: 0,
+              title: "TDD red turn",
+              harness: "opencode",
+              driver: "opencode",
+              mode: "interactive",
+              role: "executor",
+              model_ref: "anthropic/claude-sonnet-4-5",
+              status: "idle",
+              native_uri: "opencode://session/ses_test_gui_1",
+              last_active_at: 3000,
+              staleness: { verdict: "VALID", newerCommits: 0, externalOverlapRatio: 0, reason: "Up to date" },
+            },
+          ],
+          workflow_loops: [
+            {
+              workflow_loop_id: "loop_tdd_red_01",
+              workstream_id: "ws_core_12345678",
+              primary_run_id: "run_red_111111111111",
+              loop_kind: "tdd",
+              stage: "implement",
+              exit_gate_status: "failed",
+            },
+          ],
+          commit_batches: [
+            {
+              batch_id: "cb_red_1",
+              workstream_id: "ws_core_12345678",
+              attributed_run_id: "run_red_111111111111",
+              commit_sha: "abc1234deadbeef",
+              sector: "test",
+              summary: "test(red): add failing regression",
+              trailers_json: JSON.stringify({ TDD: "red", Ticket: "E45-02" }),
+            },
+          ],
+          material_deltas: [
+            { worktree_id: "wt_main", rel_path: "src/surfaces/lib/gui/composer-pill.tsx", op: "M", sector: "code", materiality: "material" },
+          ],
+          task_dispatches: [],
+          receipt_health: null,
+          latest_receipt: null,
+          closeout_gate: { passed: false, verified: false, reason: "non_pass_outcome" },
+        }),
+    })
+
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      plugin.setup!(tddRedHost.ctx)
+    })
+    await flushMicrotasks()
+
+    const tddRedPill = tddRedHost.getRegistrations("composer-pill")[0] as typeof closedPill
+    expect(tddRedPill.show({ session: tddRedHost.sessionObj, screen: tddRedHost.screenObj })).toBeUndefined()
+  })
 })
