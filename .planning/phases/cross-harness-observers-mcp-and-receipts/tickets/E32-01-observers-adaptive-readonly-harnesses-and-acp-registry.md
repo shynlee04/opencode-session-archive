@@ -4,7 +4,7 @@ id: E32-01
 uri: hm://coding-projects/hivemind-substrate/tickets/E32-01
 phase: cross-harness-observers-mcp-and-receipts
 title: "src/observers/ Adaptive Read-Only Opener, OpenCode/Antigravity/T3/Tier-2 Observers & Hybrid ACP Registry"
-status: todo
+status: engineering_verified
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md
@@ -57,12 +57,12 @@ github_issue: null
 
 - **Automated command:** `bun test test/observers.test.ts && bun run typecheck`
 - **Failing direction (RED):** Fails if `readonly-sqlite.ts` uses `encodeURI()` instead of `pathToFileURL`, creates `-shm`/`-wal` on a cleanly closed DB, or fails under concurrent WAL writer (`50` trials); if any external DB open omits `{ readonly: true }`; if Steward path allowlist permits reading OAuth/credential/auth-state files outside `accounts/*/*/antigravity-acp/{conversation_summaries.db,conversations/*.{db,meta},transcript.jsonl,scratch/teamwork/}`; if `step_type=23` corrupted protobufs throw instead of falling back to `<summary>`; if `opencode.db` schema drift fails silently instead of throwing `SessionPartSchemaDriftError`; or if `ADR-005` `quarantine.json` / 3-state `ArtifactIntegrityVerdict` regresses.
-- [ ] `REQ-E3-05`: `openExternalSqliteReadOnly` uses `node:url` `pathToFileURL` + `{ readonly: true }` with transient `SQLITE_CORRUPT`/`SQLITE_ERROR` single retry, creates `0` `-shm`/`-wal` sidecars on cleanly closed DBs, passes 50-trial concurrent WAL stress, and proves `SQLITE_READONLY` on write attempts.
-- [ ] `REQ-E3-05` / `REQ-E3-06`: `opencode-db`, `antigravity-db`, `antigravity-checkpoint`, `t3code-db`, and `tier2-hooks` enforce `assertExternalPathAllowed` (strict Steward allowlist + banned private stores), fail loudly on `v2.4.4` `session_part` schema drift, resolve multi-level Antigravity parent trees via `COALESCE(NULLIF(cs.parent_conversation_id, ''), cp.parent_id)`, and decode corrupted `step_type=23` protobufs fail-soft with `<summary>` fallback (`0` throws).
-- [ ] `REQ-E3-05` / `REQ-E3-09`: `acp-registry` and `dialect-router` preserve `ADR-005` (`quarantine.json`, `v1-verified` matrix caveat, 3-state `ArtifactIntegrityVerdict`, client-resolved `RegistryHarnessId` keying).
-- [ ] Verification: `bun test test/observers.test.ts && bun run typecheck` passes with 0 errors.
+- [x] `REQ-E3-05`: `openExternalSqliteReadOnly` uses `node:url` `pathToFileURL` + `{ readonly: true }` with transient `SQLITE_CORRUPT`/`SQLITE_ERROR` single retry, creates `0` `-shm`/`-wal` sidecars on cleanly closed DBs, passes 50-trial concurrent WAL stress, and proves `SQLITE_READONLY` on write attempts.
+- [x] `REQ-E3-05` / `REQ-E3-06`: `opencode-db`, `antigravity-db`, `antigravity-checkpoint`, `t3code-db`, and `tier2-hooks` enforce `assertExternalPathAllowed` (strict Steward allowlist + banned private stores), fail loudly on `v2.4.4` `session_part` schema drift, resolve multi-level Antigravity parent trees via `COALESCE(NULLIF(cs.parent_conversation_id, ''), cp.parent_id)`, and decode corrupted `step_type=23` protobufs fail-soft with `<summary>` fallback (`0` throws).
+- [x] `REQ-E3-05` / `REQ-E3-09`: `acp-registry` and `dialect-router` preserve `ADR-005` (`quarantine.json`, `v1-verified` matrix caveat, 3-state `ArtifactIntegrityVerdict`, client-resolved `RegistryHarnessId` keying).
+- [x] Verification: `bun test test/observers.test.ts && bun run typecheck` passes with 0 errors (`8 pass, 0 fail, 184 expect()`; `test/boundaries.test.ts` `37 pass`; `bun run lint:boundaries` `0` violations).
 
 ## Runtime / UAT
 
 - **Real journey:** Cross-harness runs from OpenCode, Steward ACP, standalone Antigravity, T3 Code, and Tier-2 hooks appear deduplicated without touching or corrupting any host DB.
-- **Gate status:** `todo`.
+- **Gate status:** `engineering_verified` (Reviewer `E32-01` `PASS`; live host smoke `441/451` = `97.78%` Steward Antigravity FK join, `323` `step_type=23` checkpoints, `0` warnings).
