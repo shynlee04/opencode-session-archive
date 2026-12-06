@@ -11,6 +11,7 @@ export type CliCommandName =
   | "impact"
   | "record"
   | "run"
+  | "workstream"
   | "setup-skills"
   | "mcp-stdio"
   | "daemon"
@@ -43,6 +44,7 @@ export interface ParsedCliArgs {
   readonly host?: string
   readonly runId?: string
   readonly workUnitId?: string
+  readonly workstreamId?: string
   readonly paths: readonly string[]
   readonly nodeId?: string
   readonly query?: string
@@ -76,6 +78,7 @@ const KNOWN_COMMANDS = new Set<string>([
   "impact",
   "record",
   "run",
+  "workstream",
   "setup-skills",
   "mcp-stdio",
   "daemon",
@@ -94,7 +97,10 @@ const VALUE_FLAGS = new Set<string>([
   "--port",
   "--host",
   "--run-id",
+  "--run",
   "--work-unit-id",
+  "--workstream",
+  "--workstream-id",
   "--paths",
   "--node-id",
   "--query",
@@ -364,8 +370,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     list: bools.has("--list"),
     port,
     host: getLast("--host"),
-    runId: getLast("--run-id"),
+    runId: getLast("--run-id") ?? getLast("--run"),
     workUnitId: getLast("--work-unit-id"),
+    workstreamId: getLast("--workstream") ?? getLast("--workstream-id"),
     paths: getAllCsv("--paths"),
     nodeId: getLast("--node-id"),
     query: getLast("--query"),
@@ -483,6 +490,11 @@ const SUBCOMMAND_HELP: Readonly<Record<string, string>> = {
     "",
     "Run the JSON-RPC 2.0 MCP stdio bridge (auto-starts the loopback daemon when stopped).",
   ].join("\n"),
+  workstream: [
+    "Usage: hivemind workstream reassign --run <id> --workstream <id> [--repo <path>] [--home <dir>] [--json]",
+    "",
+    "Confirm or reassign a run (and its loops/commits/receipts) to a target Workstream.",
+  ].join("\n"),
 }
 
 export function renderHelpText(topic?: string): string {
@@ -505,7 +517,8 @@ export function renderHelpText(topic?: string): string {
     "  hivemind orient [--repo <path>] [--run-id <id>] [--paths <p1,p2>] [--max-tokens <n>] [--home <dir>] [--json]",
     "  hivemind traverse [--repo <path>] [--node-id <id> | --query <q>] [--depth <1|2>] [--kinds <k1,k2>] [--max-tokens <n>] [--json]",
     "  hivemind impact [--repo <path>] --paths <p1,p2> [--max-tokens <n>] [--json]",
-    "  hivemind record [--repo <path>] --kind <checkpoint|decision|pattern|receipt|retro|work_unit> [--payload <json> | --stdin] [--json]",
+    "  hivemind record [--repo <path>] --kind <checkpoint|decision|pattern|receipt|retro|work_unit|workstream|loop_gate|workstream_reassign|workflow_init> [--payload <json> | --stdin] [--json]",
+    "  hivemind workstream reassign --run <id> --workstream <id> [--repo <path>] [--json]",
     "  hivemind run [--repo <path>] [--work-unit-id <id>] [--run-id <id>] [--covered <p1,p2>] [--json] -- <cmd...>",
     "  hivemind daemon <start|stop|status> [--foreground] [--port <n>] [--home <dir>] [--json]",
     "  hivemind hook <antigravity|claude|cursor|codex> [--repo <path>] [--home <dir>] [--json]",

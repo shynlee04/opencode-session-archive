@@ -29,9 +29,12 @@ import {
   observeT3CodeDb,
   safeRealpath,
   type AntigravityCachedEntry,
+  type DistilledTurnAnchor,
   type FileStatStamp,
+  type ObservedAttachmentRef,
   type ObservedCommandEvent,
   type ObservedRunBundle,
+  type ObservedTaskDispatch,
   type StewardBindingLink,
 } from "../../observers/index.ts"
 import {
@@ -51,6 +54,12 @@ import {
   refreshProjectViewsFromDb,
   setBoundedMapEntry,
 } from "./poller-autoreg.ts"
+import {
+  distillEngineBInTx,
+  reassignWorkstreamInTx,
+  refreshEngineBProjectViews,
+  stageHandoffBundleInTx,
+} from "./poller-loops.ts"
 import type { SseBroker } from "./sse.ts"
 
 export {
@@ -58,7 +67,10 @@ export {
   isPortableEnabledForRepo,
   persistObservedBundles,
   readFileHeadShaFast,
+  reassignWorkstreamInTx,
+  refreshEngineBProjectViews,
   refreshProjectViewsFromDb,
+  stageHandoffBundleInTx,
 }
 
 export interface DaemonPollerOptions {
@@ -505,7 +517,12 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
         runImmediate(options.db, () => {
           invalidateStaleReceiptsInTx(options.db, canonicalRoot, scan.project.project_id, liveHead, digest.dirtyTreeDigest)
         })
-        refreshProjectViewsFromDb(options.db, options.homeDir, scan.project.project_id, canonicalRoot, false)
+        distillEngineBInTx(options.db, options.homeDir, {
+          turnAnchors: [],
+          taskDispatches: [],
+          commandEvents: [],
+        })
+        refreshEngineBProjectViews(options.db, options.homeDir, scan.project.project_id, canonicalRoot, false)
         options.sse.publish("hubUpdated", {
           projectId: scan.project.project_id,
           kind: "git_watch",
@@ -620,6 +637,9 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
         .map((r) => r.native_uri.slice("opencode://session/".length))
 
       const bundles: ObservedRunBundle[] = []
+      const observedTurnAnchors: DistilledTurnAnchor[] = []
+      const observedTaskDispatches: ObservedTaskDispatch[] = []
+      const userUploadsBySessionId = new Map<string, ObservedAttachmentRef[]>()
 
       try {
         const oc = observeOpenCodeDb(options.opencodeDbPath, {
@@ -643,6 +663,8 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
             )
           }
           bundles.push(oc)
+          if (oc.turnAnchors.length > 0) observedTurnAnchors.push(...oc.turnAnchors)
+          if (oc.taskDispatches.length > 0) observedTaskDispatches.push(...oc.taskDispatches)
         }
       } catch (err) {
         console.warn(`[hivemind-daemon] OpenCode observer warning: ${err instanceof Error ? err.message : String(err)}`)
@@ -666,9 +688,24 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
           agy.runs.length > 0 ||
           agy.foreignRunLinks.length > 0 ||
           agy.compactionEpochs.length > 0 ||
+          agy.turnAnchors.length > 0 ||
+          agy.taskDispatches.length > 0 ||
           (agy.commandEvents?.length ?? 0) > 0
         ) {
           bundles.push(agy)
+        }
+        if (agy.turnAnchors.length > 0) observedTurnAnchors.push(...agy.turnAnchors)
+        if (agy.taskDispatches.length > 0) observedTaskDispatches.push(...agy.taskDispatches)
+        for (const [convId, paths] of agy.userUploadsByConversationId) {
+          if (paths.length === 0) continue
+          const refs: ObservedAttachmentRef[] = paths.map((p) => ({
+            name: path.basename(p),
+            mime: null,
+            path: p,
+          }))
+          userUploadsBySessionId.set(convId, refs)
+          const mappedRunId = agy.conversationRunIds.get(convId)
+          if (mappedRunId) userUploadsBySessionId.set(mappedRunId, refs)
         }
       } catch (err) {
         console.warn(`[hivemind-daemon] Antigravity observer warning: ${err instanceof Error ? err.message : String(err)}`)
@@ -719,19 +756,61 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
 
       if (isClosed()) return { updated: false, runsPersisted: 0 }
 
-      const { runsPersisted, receiptsPersisted, orphansReconciled } = await options.runSerialWrite(() => {
-        if (isClosed()) return { runsPersisted: 0, receiptsPersisted: 0, orphansReconciled: 0 }
-        const runsCount = bundles.length > 0 ? persistObservedBundles(options.db, bundles, persistedRunDigestById) : 0
-        const orphans = reconcileOrphanRunningRunsInTx(options.db, Date.now(), refreshedActiveRunIds)
-        const rcptRes = observedCommandEvents.length > 0
-          ? persistObservedCommandEventsInTx(options.db, observedCommandEvents, snapshotsByProjectId)
-          : { receiptsPersisted: 0, patternsSynthesized: 0 }
-        if (shouldRunMaintenance) runStoreMaintenance(options.db)
-        return { runsPersisted: runsCount, receiptsPersisted: rcptRes.receiptsPersisted, orphansReconciled: orphans }
-      })
-      const updated = autoRegistered.length > 0 || runsPersisted > 0 || receiptsPersisted > 0 || orphansReconciled > 0
+      const { runsPersisted, receiptsPersisted, orphansReconciled, distilledCount, handoffsStaged, affectedProjectIds } =
+        await options.runSerialWrite(() => {
+          if (isClosed()) {
+            return {
+              runsPersisted: 0,
+              receiptsPersisted: 0,
+              orphansReconciled: 0,
+              distilledCount: 0,
+              handoffsStaged: 0,
+              affectedProjectIds: [] as readonly string[],
+            }
+          }
+          const runsCount = bundles.length > 0 ? persistObservedBundles(options.db, bundles, persistedRunDigestById) : 0
+          const orphans = reconcileOrphanRunningRunsInTx(options.db, Date.now(), refreshedActiveRunIds)
+          const rcptRes = observedCommandEvents.length > 0
+            ? persistObservedCommandEventsInTx(options.db, observedCommandEvents, snapshotsByProjectId)
+            : { receiptsPersisted: 0, patternsSynthesized: 0 }
+          const distilled = distillEngineBInTx(options.db, options.homeDir, {
+            turnAnchors: observedTurnAnchors,
+            taskDispatches: observedTaskDispatches,
+            commandEvents: observedCommandEvents,
+            userUploadsBySessionId,
+            snapshotsByProjectId,
+          })
+          for (const projId of distilled.affectedProjectIds) {
+            const root = projects.find((p) => p.project_id === projId)?.canonical_root
+            if (root) refreshEngineBProjectViews(options.db, options.homeDir, projId, root, false)
+          }
+          if (shouldRunMaintenance) runStoreMaintenance(options.db)
+          return {
+            runsPersisted: runsCount,
+            receiptsPersisted: rcptRes.receiptsPersisted,
+            orphansReconciled: orphans,
+            distilledCount: distilled.distilledCount,
+            handoffsStaged: distilled.handoffsStaged,
+            affectedProjectIds: distilled.affectedProjectIds,
+          }
+        })
+      const updated =
+        autoRegistered.length > 0 ||
+        runsPersisted > 0 ||
+        receiptsPersisted > 0 ||
+        orphansReconciled > 0 ||
+        distilledCount > 0 ||
+        handoffsStaged > 0
       if (updated) {
-        options.sse.publish("hubUpdated", { kind: "observer_poll", runsPersisted, receiptsPersisted, orphansReconciled })
+        options.sse.publish("hubUpdated", {
+          kind: "observer_poll",
+          runsPersisted,
+          receiptsPersisted,
+          orphansReconciled,
+          distilledCount,
+          handoffsStaged,
+          affectedProjectIds,
+        })
       }
       return { updated, runsPersisted }
     } finally {

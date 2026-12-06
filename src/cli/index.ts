@@ -4,7 +4,7 @@ import path from "node:path"
 import { runDaemonCommand } from "./lib/commands-daemon.ts"
 import { runHookCommand } from "./lib/commands-hook.ts"
 import { runDoctorCommand, runIgnoreCommand, runInitCommand, runIngestMapCommand, runRebuildCommand } from "./lib/commands-init.ts"
-import { runImpactCommand, runOrientCommand, runTraverseCommand } from "./lib/commands-query.ts"
+import { runImpactCommand, runOrientCommand, runTraverseCommand, runWorkstreamCommand } from "./lib/commands-query.ts"
 import { runRecordCommand, runVerifyCommand } from "./lib/commands-record.ts"
 import { buildMcpStdioServerConfig, runMcpStdioCommand } from "./lib/mcp-stdio.ts"
 import { parseCliArgs, renderHelpText } from "./lib/parse.ts"
@@ -76,6 +76,8 @@ export async function runCli(
         return await runRecordCommand(args, options.stdinText, options.hivemindHome)
       case "run":
         return await runVerifyCommand(args, options.hivemindHome)
+      case "workstream":
+        return await runWorkstreamCommand(args, options.hivemindHome)
       case "setup-skills":
         return runSetupSkillsCommand(args, options.homeDir)
       case "mcp-stdio":

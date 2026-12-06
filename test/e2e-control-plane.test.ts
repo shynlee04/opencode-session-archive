@@ -16,16 +16,20 @@ import babelPresetTypescript from "@babel/preset-typescript"
 import babelPresetSolid from "babel-preset-solid"
 import type { Cleanup, IpcProvider, IpcSpec, MainContext } from "@opencode/plugin/gui/main"
 import { runCli } from "../src/cli/index.ts"
-import type { CompactionEpochRecord, ExecutionRunRecord } from "../src/core/index.ts"
+import { estimateTokens, type CompactionEpochRecord, type ExecutionRunRecord } from "../src/core/index.ts"
+import { callMcpTool, fetchDaemonApi } from "../src/daemon/client.ts"
 import { startControlPlaneDaemon, type ControlPlaneDaemonHandle } from "../src/daemon/index.ts"
 import { runStageADeterministicScan } from "../src/git-intel/index.ts"
 import {
   checkpointAndClose,
   openControlPlaneStore,
+  resolveProjectViewDirName,
   runImmediate,
   upsertCompactionEpoch,
   upsertExecutionRun,
 } from "../src/store/index.ts"
+import { closeReadOnlyControlPlane, openReadOnlyControlPlane } from "../src/store/readonly.ts"
+import { addProject, addSession, addStewardKv, makeDbFile } from "./helpers.ts"
 import {
   DaemonIpc,
   createDaemonMainBridge,
@@ -1535,5 +1539,424 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     const resyncPayload = JSON.parse(resyncMatch![1]!) as { reason: string; dropped: number }
     expect(resyncPayload.reason).toBe("queue_overflow")
     expect(resyncPayload.dropped).toBeGreaterThan(0)
+  })
+
+  test("6. E43-05 J2: Zero-commit OpenCode debate (3 screenshots, 3 subagent audits, 2 rejections) -> Antigravity Continue with... continuation", async () => {
+    const { repoDir, headSha } = createTempGitRepo("hm-e43-j2-repo-")
+    const homeDir = makeTempDir("hm-e43-j2-home-")
+    const ocDir = makeTempDir("hm-e43-j2-oc-")
+    const geminiDir = makeTempDir("hm-e43-j2-agy-")
+    mkdirSync(geminiDir, { recursive: true })
+    const { db: ocDb, dbPath: ocDbPath } = makeDbFile(ocDir)
+    const now = Date.now()
+
+    const shotPaths: string[] = []
+    for (let i = 1; i <= 3; i += 1) {
+      const p = path.join(ocDir, `debate-shot-${i}.png`)
+      writeFileSync(p, Buffer.from(`FAKE_PNG_BYTES_${i}_${"x".repeat(64)}`))
+      shotPaths.push(p)
+    }
+
+    addProject(ocDb, "oc_j2_proj", repoDir)
+    addSession(ocDb, {
+      id: "ses_j2_debate",
+      project_id: "oc_j2_proj",
+      directory: repoDir,
+      title: "Architecture debate on src/alpha.ts concurrency & polling",
+      time_created: now - 30_000,
+      time_updated: now - 5_000,
+    })
+
+    // Turn 1: initial debate + 3 screenshots + rejection 1
+    ocDb
+      .query("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        "msg_j2_u1",
+        "ses_j2_debate",
+        "user",
+        1,
+        now - 28_000,
+        now - 28_000,
+        JSON.stringify({
+          metadata: {
+            displayText: "Audit src/alpha.ts concurrency model; reject coarse mutex locking across requests",
+            agent: "architect",
+            attachments: shotPaths.map((p, idx) => ({
+              name: `debate-shot-${idx + 1}.png`,
+              mime: "image/png",
+              path: p,
+            })),
+          },
+          agents: ["architect"],
+        }),
+      )
+    ocDb
+      .query("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        "msg_j2_a1",
+        "ses_j2_debate",
+        "assistant",
+        2,
+        now - 20_000,
+        now - 20_000,
+        JSON.stringify({ text: "Ran 3 parallel audits and rejected coarse mutex + 10ms SQLite polling." }),
+      )
+
+    // Turn 2: explicit rejection 2
+    ocDb
+      .query("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        "msg_j2_u2",
+        "ses_j2_debate",
+        "user",
+        3,
+        now - 15_000,
+        now - 15_000,
+        JSON.stringify({
+          metadata: {
+            displayText: "Reject polling SQLite every 10ms — no use wasting CPU; pivot to event-driven FTS5 & views",
+            agent: "architect",
+          },
+        }),
+      )
+
+    // 3 completed subagent audits on Turn 1/2
+    const audits = [
+      { id: "call_j2_1", role: "planner", title: "Audit src/alpha.ts ownership seams", prompt: "Map module ownership boundaries", out: "Ownership mapped to src/alpha.ts" },
+      { id: "call_j2_2", role: "researcher", title: "Compare lock-free WAL read patterns", prompt: "Inspect readonly WAL benchmarks", out: "Verified read-only snapshot safety" },
+      { id: "call_j2_3", role: "reviewer", title: "Review screenshot topology & regressions", prompt: "Check debate screenshots against spec", out: "Confirmed 2 rejected paths recorded" },
+    ]
+    for (const [idx, a] of audits.entries()) {
+      ocDb
+        .query("INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(
+          "msg_j2_a1",
+          "ses_j2_debate",
+          idx + 1,
+          "tool",
+          a.id,
+          now - 25_000 + idx * 1000,
+          now - 21_000 + idx * 1000,
+          JSON.stringify({
+            name: "task",
+            state: {
+              status: "completed",
+              input: { description: a.title, prompt: a.prompt, subagent_type: a.role },
+              output: a.out,
+            },
+          }),
+        )
+    }
+    ocDb.close()
+
+    const daemon = await startControlPlaneDaemon({
+      homeDir,
+      port: 0,
+      pollIntervalMs: 60_000,
+      opencodeDbPath: ocDbPath,
+      geminiDirs: [geminiDir],
+      stewardAccountsDir: path.join(homeDir, "no-steward"),
+      t3DbPath: path.join(homeDir, "no-t3.sqlite"),
+    })
+    activeDaemons.push(daemon)
+
+    // First poll: OpenCode zero-commit debate auto-distilled WITHOUT any hivemind_record call!
+    const poll1 = await daemon.pollObserversNow()
+    expect(poll1.updated).toBe(true)
+    expect(runGit(repoDir, ["rev-parse", "HEAD"])).toBe(headSha)
+    expect(runGit(repoDir, ["status", "--porcelain"])).toBe("")
+
+    const projList = await fetchDaemonApi<{ projects: Array<{ project_id: string; canonical_root: string }> }>("/api/projects", { homeDir })
+    const matchedProj = projList.projects.find((p) => p.canonical_root === realpathSync(repoDir))!
+    expect(matchedProj).toBeDefined()
+
+    const hub1 = await fetchDaemonApi<{
+      project: {
+        project_id: string
+        canonical_root: string
+        name: string
+        git_remote_fp: string | null
+        default_branch: string
+        init_stage: "A_deterministic" | "B_enriched"
+        last_head_sha: string | null
+        updated_at: number
+      }
+      workstreams: Array<{ workstream_id: string; slug: string; assignment_state: string }>
+      workflow_loops: Array<{ workflow_loop_id: string; workstream_id: string | null }>
+      turn_anchors: Array<{ turn_id: string; rejected_claims_json: string }>
+      task_dispatches: Array<{ dispatch_id: string; deliverable_card_path: string | null }>
+    }>(`/api/projects/${encodeURIComponent(matchedProj.project_id)}/hub`, { homeDir })
+
+    expect(hub1.workstreams.length).toBe(1)
+    const ws = hub1.workstreams[0]!
+    expect(hub1.workflow_loops.length).toBeGreaterThanOrEqual(1)
+    expect(hub1.task_dispatches.length).toBe(3)
+    const allRejected = hub1.turn_anchors.flatMap((t) => JSON.parse(t.rejected_claims_json) as string[])
+    expect(allRejected.length).toBeGreaterThanOrEqual(2)
+    expect(allRejected.some((r) => r.toLowerCase().includes("coarse mutex"))).toBe(true)
+    expect(allRejected.some((r) => r.toLowerCase().includes("polling sqlite every 10ms"))).toBe(true)
+
+    const viewDir = path.join(homeDir, "projects", resolveProjectViewDirName(hub1.project))
+    const wsCard = path.join(viewDir, "workstreams", `${ws.slug}.md`)
+    expect(existsSync(wsCard)).toBe(true)
+    expect(estimateTokens(readFileSync(wsCard, "utf8"))).toBeLessThanOrEqual(500)
+    for (const d of hub1.task_dispatches) {
+      expect(d.deliverable_card_path).toMatch(/^deliverables\/.+\.md$/)
+      const cardPath = path.join(viewDir, d.deliverable_card_path!)
+      expect(existsSync(cardPath)).toBe(true)
+      expect(estimateTokens(readFileSync(cardPath, "utf8"))).toBeLessThanOrEqual(400)
+    }
+
+    // Verify all 3 screenshots rescued into content-addressed SHA-256 attachments/
+    const stageRes = await fetchDaemonApi<{
+      ok: boolean
+      tokens: number
+      manifest_path: string
+      attachments: Array<{ sha256: string; durablePath: string }>
+    }>("/api/handoffs/stage", {
+      homeDir,
+      method: "POST",
+      body: { project_id: hub1.project.project_id, workstream_id: ws.workstream_id, trigger_signal: "STAGE_TRANSITION" },
+    })
+    expect(stageRes.attachments.length).toBe(3)
+    expect(stageRes.tokens).toBeLessThanOrEqual(800)
+
+    // Now fresh Antigravity session arrives with prompt "Continue with..." on the same repo (still 0 commits!)
+    writeFileSync(
+      path.join(geminiDir, "transcript.jsonl"),
+      JSON.stringify({
+        conversation_id: "agy_j2_continue",
+        cwd: repoDir,
+        title: "Continue with...",
+        updated_at: now + 5_000,
+        mode: "interactive",
+        model: "gemini-4-neon",
+      }) + "\n",
+      "utf8",
+    )
+
+    const poll2 = await daemon.pollObserversNow()
+    expect(poll2.updated).toBe(true)
+
+    const hub2 = await fetchDaemonApi<{
+      workstreams: Array<{ workstream_id: string }>
+      runs: Array<{ run_id: string; harness: string }>
+    }>(`/api/projects/${encodeURIComponent(hub1.project.project_id)}/hub`, { homeDir })
+    expect(hub2.workstreams.length).toBe(1) // Continued into SAME workstream!
+    expect(hub2.runs.some((r) => r.harness === "antigravity")).toBe(true)
+
+    const roDb = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
+    try {
+      const agyRun = roDb
+        .query("SELECT workstream_id, assignment_state FROM execution_run WHERE project_id = ? AND harness = 'antigravity' LIMIT 1")
+        .get(hub1.project.project_id) as { workstream_id: string | null; assignment_state: string } | null
+      expect(agyRun?.workstream_id).toBe(ws.workstream_id)
+      expect(agyRun?.assignment_state).toBe("confirmed")
+    } finally {
+      closeReadOnlyControlPlane(roDb)
+    }
+
+    // Fresh Antigravity querying hivemind orient & traverse picks up prior IDs, rejections, deliverables, and jump paths
+    const orientCli = await runCli(["orient", "--repo", repoDir, "--home", homeDir, "--json"])
+    expect(orientCli.exitCode).toBe(0)
+    const orientJson = JSON.parse(orientCli.stdout) as { active_work_units: Array<{ id: string }> }
+    expect(orientJson.active_work_units.some((u) => u.id === ws.workstream_id)).toBe(true)
+
+    const travCli = await runCli(["traverse", "--repo", repoDir, "--query", "coarse mutex", "--home", homeDir, "--json"])
+    expect(travCli.exitCode).toBe(0)
+    expect(travCli.stdout).toContain("coarse mutex")
+    expect(runGit(repoDir, ["rev-parse", "HEAD"])).toBe(headSha)
+  })
+
+  test("7. E43-05 J3 (Backend): multi-stage audit->implement->verify, mid-burst TDD: red protection, /atomic-git-commit trailers (>= 90%), HandoffBundle & strict Layer 2 Doctor", async () => {
+    const { repoDir } = createTempGitRepo("hm-e43-j3-repo-")
+    writeFileSync(path.join(repoDir, "AGENTS.md"), "# J3 Agent Guide\n\nPrimary module `src/alpha.ts`.\n", "utf8")
+    writeFileSync(path.join(repoDir, "README.md"), "# J3 Spec & Architecture\n\nPrimary module `src/alpha.ts`.\n", "utf8")
+    writeFileSync(path.join(repoDir, "src", "alpha.ts"), "export const alpha = () => 43\n", "utf8")
+    writeFileSync(
+      path.join(repoDir, "test", "alpha.test.ts"),
+      'import { expect, test } from "bun:test"\nimport { alpha } from "../src/alpha.ts"\ntest("alpha", () => { expect(alpha()).toBe(43) })\n',
+      "utf8",
+    )
+    runGit(repoDir, ["add", "."])
+    runGit(repoDir, ["commit", "-m", "docs(spec): seed living doc and co-change pair"])
+
+    const homeDir = makeTempDir("hm-e43-j3-home-")
+    const ocDir = makeTempDir("hm-e43-j3-oc-")
+    const geminiDir = makeTempDir("hm-e43-j3-agy-")
+    mkdirSync(geminiDir, { recursive: true })
+    const { db: ocDb, dbPath: ocDbPath } = makeDbFile(ocDir)
+    const now = Date.now()
+
+    const screenshotPath = path.join(ocDir, "j3-verify-screen.png")
+    writeFileSync(screenshotPath, Buffer.from("J3_VERIFY_PNG_BYTES"))
+
+    // Seed dirty WIP delta so working_tree_delta has live row during init before commits clear it
+    writeFileSync(path.join(repoDir, "src", "wip-temp.ts"), "export const tmpWip = true\n", "utf8")
+    const initCli = await runCli(["init", "--repo", repoDir, "--home", homeDir, "--json"])
+    expect(initCli.exitCode).toBe(0)
+    const initPayload = JSON.parse(initCli.stdout) as { project_id: string }
+
+    addProject(ocDb, "oc_j3_proj", repoDir)
+    addSession(ocDb, {
+      id: "ses_j3_impl",
+      project_id: "oc_j3_proj",
+      directory: repoDir,
+      title: "Implement parser milestone src/alpha.ts",
+      time_created: now - 30_000,
+      time_updated: now - 2_000,
+    })
+    ocDb
+      .query("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        "msg_j3_u1",
+        "ses_j3_impl",
+        "user",
+        1,
+        now - 25_000,
+        now - 25_000,
+        JSON.stringify({
+          metadata: {
+            displayText: "Implement src/alpha.ts parser & verify with bun test",
+            agent: "executor",
+            attachments: [{ name: "j3-verify-screen.png", mime: "image/png", path: screenshotPath }],
+          },
+        }),
+      )
+    ocDb
+      .query("INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        "msg_j3_u1",
+        "ses_j3_impl",
+        1,
+        "tool",
+        "call_j3_1",
+        now - 24_000,
+        now - 20_000,
+        JSON.stringify({
+          name: "task",
+          state: {
+            status: "completed",
+            input: { description: "Implement parser", prompt: "Write parser + red/green tests", subagent_type: "executor" },
+            output: "Parser tests written",
+          },
+        }),
+      )
+    addStewardKv(ocDb, {
+      logicalKey: "bindings/ses_j3_impl",
+      value: {
+        foreignSessionID: "agy_j3_link",
+        harness: "antigravity",
+        model: "gemini-4-neon",
+        observedAt: now - 10_000,
+      },
+    })
+    ocDb.close()
+
+    writeFileSync(
+      path.join(geminiDir, "transcript.jsonl"),
+      JSON.stringify({
+        conversation_id: "agy_j3_link",
+        cwd: repoDir,
+        title: "Implement parser milestone src/alpha.ts",
+        updated_at: now - 8_000,
+        mode: "subagent",
+        model: "gemini-4-neon",
+      }) + "\n",
+      "utf8",
+    )
+
+    const daemon = await startControlPlaneDaemon({
+      homeDir,
+      port: 0,
+      pollIntervalMs: 60_000,
+      opencodeDbPath: ocDbPath,
+      geminiDirs: [geminiDir],
+      stewardAccountsDir: path.join(homeDir, "no-steward"),
+      t3DbPath: path.join(homeDir, "no-t3.sqlite"),
+    })
+    activeDaemons.push(daemon)
+    await daemon.pollObserversNow()
+
+    const hub1 = await fetchDaemonApi<{
+      workstreams: Array<{ workstream_id: string; slug: string }>
+      runs: Array<{ run_id: string }>
+      handoff_bundles: Array<{ handoff_id: string }>
+    }>(`/api/projects/${encodeURIComponent(initPayload.project_id)}/hub`, { homeDir })
+    const ws = hub1.workstreams[0]!
+    const primaryRunId = hub1.runs[0]!.run_id
+
+    // Seed checkpoint + decision + failing->passing receipt chain to populate Layer 2 tables organically
+    await callMcpTool("hivemind_record", { repo: repoDir, kind: "checkpoint", run_id: primaryRunId, payload: { summary_md: "Audit stage complete", kind: "checkpoint" } }, { homeDir })
+    await callMcpTool("hivemind_record", { repo: repoDir, kind: "decision", run_id: primaryRunId, payload: { summary: "Use deterministic parser state machine", target_ref: "src/alpha.ts" } }, { homeDir })
+    await callMcpTool("hivemind_record", { repo: repoDir, kind: "receipt", run_id: primaryRunId, payload: { command: "bun test", exit_code: 1, outcome: "fail", output_excerpt: "TypeError: expected 99", covered_paths: ["src/alpha.ts"] } }, { homeDir })
+
+    // Mid-burst TDD: red commit (MUST NOT split or materialize HandoffBundle!)
+    writeFileSync(path.join(repoDir, "test", "alpha.test.ts"), 'import { expect, test } from "bun:test"\nimport { alpha } from "../src/alpha.ts"\ntest("alpha", () => { expect(alpha()).toBe(99) })\n', "utf8")
+    runGit(repoDir, ["add", "test/alpha.test.ts"])
+    runGit(repoDir, ["commit", "-m", "test(alpha): red regression for 99", "-m", `TDD: red\nTicket: E43-05\nWorkstream: ${ws.slug}`])
+
+    await daemon.pollObserversNow()
+    const midSplit = await fetchDaemonApi<{ verdict: string; autoFork: boolean }>(
+      `/api/projects/${encodeURIComponent(initPayload.project_id)}/autosplit`,
+      {
+        homeDir,
+        method: "POST",
+        body: { stage_boundary: true, mode: "afk", turnIdle: true, atomicCommitCount: 1, hasClosureSignal: true, hasMidBurstTddRed: true, goal: "Mid burst red" },
+      },
+    )
+    expect(midSplit.autoFork).toBe(false)
+    const hubMid = await fetchDaemonApi<{ handoff_bundles: Array<{ handoff_id: string }> }>(
+      `/api/projects/${encodeURIComponent(initPayload.project_id)}/hub`,
+      { homeDir },
+    )
+    expect(hubMid.handoff_bundles.length).toBe(0)
+
+    // Multi-commit /atomic-git-commit green wave (18 attributed commits across implement->verify vs 2 setup commits => >= 90% attribution!) + passing receipt + docs(state) closure
+    for (let step = 1; step <= 18; step += 1) {
+      writeFileSync(path.join(repoDir, "src", "alpha.ts"), `export const alpha = () => ${99 + step}\n`, "utf8")
+      runGit(repoDir, ["add", "src/alpha.ts", ...(step === 1 ? ["src/wip-temp.ts"] : [])])
+      runGit(repoDir, ["commit", "-m", `feat(alpha): implement slice step ${step}`, "-m", `TDD: green\nTicket: E43-05\nWorkstream: ${ws.slug}`])
+    }
+    await callMcpTool("hivemind_record", { repo: repoDir, kind: "receipt", run_id: primaryRunId, payload: { command: "bun test", exit_code: 0, outcome: "pass", covered_paths: ["src/alpha.ts"] } }, { homeDir })
+
+    runGit(repoDir, ["commit", "--allow-empty", "-m", "docs(state): verify parser milestone complete", "-m", `Verified-By: bun test\nTicket: E43-05\nWorkstream: ${ws.slug}`])
+    await daemon.pollObserversNow()
+
+    const hubClosed = await fetchDaemonApi<{
+      project: {
+        project_id: string
+        canonical_root: string
+        name: string
+        git_remote_fp: string | null
+        default_branch: string
+        init_stage: "A_deterministic" | "B_enriched"
+        last_head_sha: string | null
+        updated_at: number
+      }
+      commit_batches: Array<{ commit_sha: string; workstream_id?: string | null; attribution_method?: string }>
+      handoff_bundles: Array<{ handoff_id: string; trigger_signal: string; manifest_path: string }>
+    }>(`/api/projects/${encodeURIComponent(initPayload.project_id)}/hub`, { homeDir })
+
+    const attributed = hubClosed.commit_batches.filter((c) => c.workstream_id === ws.workstream_id)
+    expect(attributed.length / hubClosed.commit_batches.length).toBeGreaterThanOrEqual(0.9)
+    expect(hubClosed.handoff_bundles.length).toBeGreaterThanOrEqual(1)
+    const hb = hubClosed.handoff_bundles[0]!
+    expect(hb.trigger_signal).toBe("COMMIT_STAGE_CLOSED")
+
+    const viewDir = path.join(homeDir, "projects", resolveProjectViewDirName(hubClosed.project))
+    const manifestAbs = path.join(viewDir, hb.manifest_path)
+    expect(existsSync(manifestAbs)).toBe(true)
+    const manifestMd = readFileSync(manifestAbs, "utf8")
+    expect(estimateTokens(manifestMd)).toBeLessThanOrEqual(800)
+    expect(manifestMd).toContain("j3-verify-screen.png")
+
+    // Staged E4.3 Doctor audit (--ecosystem --strict --stage layer2) MUST exit 0 with 0 runtime violations!
+    const doctorOutcome = await runCli(["doctor", "--ecosystem", "--strict", "--stage", "layer2", "--home", homeDir, "--json"])
+    const doctorJson = JSON.parse(doctorOutcome.stdout) as { ok: boolean; stage: string; runtime_violations: unknown[] }
+    expect(doctorJson.runtime_violations).toEqual([])
+    expect(doctorOutcome.exitCode).toBe(0)
+    expect(doctorJson.ok).toBe(true)
+    expect(doctorJson.stage).toBe("layer2")
   })
 })

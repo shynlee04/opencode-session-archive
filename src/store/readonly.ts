@@ -28,10 +28,32 @@ import {
 import { resolveControlPlaneDbPath } from "./lib/wal.ts"
 
 export {
+  evaluateEcosystemStaleness,
   evaluateProjectRunsStaleness,
+  type EcosystemStalenessResult,
+  type EvaluateEcosystemStalenessInput,
   type EvaluateProjectRunsStalenessInput,
   type ProjectRunStaleness,
 } from "./lib/staleness.ts"
+
+export {
+  explainHotLoopQueries,
+  getHandoffBundleById,
+  getTaskDispatchById,
+  getTurnAnchorById,
+  getWorkflowLoopById,
+  getWorkstreamById,
+  getWorkstreamBySlug,
+  queryClassificationTagsByEntity,
+  queryClassificationTagsByFacet,
+  queryEcosystemEdgesByDirection,
+  queryHandoffBundlesIndexed,
+  queryTaskDispatchesIndexed,
+  queryTurnAnchorsIndexed,
+  queryWorkflowLoopSuccessors,
+  queryWorkflowLoopTree,
+  queryWorkstreamsByProject,
+} from "./lib/queries-loops.ts"
 
 export {
   queryBlobParseCacheBatch,

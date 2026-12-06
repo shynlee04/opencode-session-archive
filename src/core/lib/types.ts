@@ -523,3 +523,155 @@ export interface RetrospectiveNoteRecord {
   readonly status: RetrospectiveNoteStatus
   readonly updated_at: number
 }
+
+// --- E4 Engine B Domain Records (Workstream, WorkflowLoop, TurnAnchor, TaskDispatch, HandoffBundle) ---
+
+export type WorkstreamKind = WorkUnitKind | "investigation" | "feature" | "bug" | "refactor"
+export type WorkstreamStatus = WorkUnitStatus
+export type AssignmentState = "confirmed" | "ambiguous"
+export type PivotKind = "initial" | "refine" | "pivot" | "reject" | "approve" | "steer"
+export type WorkflowLoopPreflightStatus = "none" | "pending" | "passed" | "failed" | "waived"
+export type WorkflowLoopExitStatus =
+  | "open"
+  | "passed"
+  | "failed"
+  | "blocked"
+  | "changes_requested"
+  | "uat_pending"
+  | "closed"
+
+export type E4AutoSplitSignalKind =
+  | "COMMIT_STAGE_CLOSED"
+  | "STAGE_TRANSITION"
+  | "INTENT_PIVOT"
+  | "STALE_RESUMPTION"
+  | "WINDOW_FATIGUE"
+  | "MULTI_SLICE_SPLIT"
+
+export type StalenessFactorName =
+  | "temporal_validity"
+  | "git_ancestry_delta"
+  | "structural_drift"
+  | "precedent_causality"
+  | "hierarchy_propagation"
+  | "concurrent_conflict"
+
+export interface StalenessFactorReason {
+  readonly factor: StalenessFactorName
+  readonly triggered: boolean
+  readonly verdictContribution: MultiFactorStalenessVerdict
+  readonly conflictContribution: ConflictVerdict
+  readonly reason: string
+}
+
+export interface WorkstreamRecord {
+  readonly workstream_id: string
+  readonly project_id: string
+  readonly parent_workstream_id: string | null
+  readonly slug: string
+  readonly title: string
+  readonly kind: WorkstreamKind
+  readonly external_ref: string | null
+  readonly current_stage: DevelopmentStage
+  readonly status: WorkstreamStatus
+  readonly assignment_state: AssignmentState
+  readonly candidate_workstream_ids_json: string
+  readonly branch: string | null
+  readonly base_commit_sha: string | null
+  readonly latest_commit_sha: string | null
+  readonly target_modules_json: string
+  readonly staleness_verdict: MultiFactorStalenessVerdict
+  readonly conflict_state: ConflictVerdict
+  readonly started_at: number
+  readonly ended_at: number | null
+  readonly duration_ms: number
+  readonly last_active_at: number
+  readonly updated_at: number
+}
+
+export interface WorkflowLoopRecord {
+  readonly workflow_loop_id: string
+  readonly parent_loop_id: string | null
+  readonly root_loop_id: string
+  readonly preceding_loop_id: string | null
+  readonly depth: 0 | 1 | 2
+  readonly iteration_seq: number
+  readonly project_id: string
+  readonly workstream_id: string | null
+  readonly primary_run_id: string | null
+  readonly loop_kind: WorkflowLoopKind
+  readonly orchestration_pattern: OrchestrationPattern
+  readonly intent_class: IntentClass
+  readonly stage: DevelopmentStage
+  readonly primary_actor_role: string
+  readonly preflight_gate_status: WorkflowLoopPreflightStatus
+  readonly preflight_evidence_json: string
+  readonly exit_gate_status: WorkflowLoopExitStatus
+  readonly next_recommended_loop_kind: WorkflowLoopKind | null
+  readonly next_continuation_target: string | null
+  readonly staleness_verdict: MultiFactorStalenessVerdict
+  readonly conflict_state: ConflictVerdict
+  readonly started_at: number
+  readonly ended_at: number | null
+  readonly duration_ms: number
+  readonly updated_at: number
+}
+
+export interface TurnAnchorRecord {
+  readonly turn_id: string
+  readonly run_id: string
+  readonly project_id: string
+  readonly workflow_loop_id: string | null
+  readonly turn_seq: number
+  readonly pivot_kind: PivotKind
+  readonly intent_class: IntentClass
+  readonly intent_summary: string
+  readonly rejected_claims_json: string
+  readonly attachment_refs_json: string
+  readonly assistant_outcome_summary: string
+  readonly started_at: number
+  readonly ended_at: number | null
+  readonly duration_ms: number
+}
+
+export interface TaskDispatchRecord {
+  readonly dispatch_id: string
+  readonly project_id: string
+  readonly parent_run_id: string
+  readonly turn_seq: number
+  readonly child_run_id: string | null
+  readonly workflow_loop_id: string | null
+  readonly role: string
+  readonly model_ref: string | null
+  readonly task_title: string
+  readonly task_prompt_anchor: string
+  readonly scope_paths_json: string
+  readonly reported_outcome: string
+  readonly verified_outcome: string
+  readonly commit_shas_json: string
+  readonly deliverable_card_path: string | null
+  readonly started_at: number
+  readonly ended_at: number | null
+  readonly duration_ms: number
+}
+
+export interface HandoffBundleRecord {
+  readonly handoff_id: string
+  readonly project_id: string
+  readonly workstream_id: string
+  readonly source_run_id: string | null
+  readonly target_run_id: string | null
+  readonly source_loop_id: string | null
+  readonly target_loop_id: string | null
+  readonly trigger_signal: E4AutoSplitSignalKind | string
+  readonly stage_from: DevelopmentStage
+  readonly stage_to: DevelopmentStage
+  readonly delivery_status: "prepared" | "dispatched" | "bound" | "expired" | "cancelled"
+  readonly manifest_path: string
+  readonly attachments_json: string
+  readonly git_head_sha: string
+  readonly dirty_tree_digest: string
+  readonly created_at: number
+  readonly bound_at: number | null
+  readonly duration_ms: number
+}

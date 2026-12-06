@@ -4,12 +4,14 @@ import {
   ValidationError,
   buildHandoffPacket,
   evaluateAutoSplit,
+  evaluateStageBoundaryAutoSplit,
   formatFreshnessPillHuman,
   formatReceiptBadgeHuman,
   mintRunId,
   verifyCloseoutReceipts,
   type AutoSplitInput,
   type CompactionEpochRecord,
+  type E4AutoSplitInput,
   type ExecutionRunRecord,
   type ProjectRecord,
   type StalenessVerdict,
@@ -34,7 +36,10 @@ import {
 import { jsonResponse } from "./auth.ts"
 import {
   invalidateStaleReceiptsInTx,
+  reassignWorkstreamInTx,
+  refreshEngineBProjectViews,
   refreshProjectViewsFromDb,
+  stageHandoffBundleInTx,
 } from "./poller.ts"
 import type { McpToolContext } from "./record-ops.ts"
 import { inspectSetupReadiness } from "./setup-readiness.ts"
@@ -372,7 +377,12 @@ export async function handleGetHub(ctx: DaemonRouterContext, projectId: string):
     project,
     projects: snap.projects,
     worktrees: snap.worktrees,
+    workstreams: snap.workstreams,
     work_units: snap.workUnits,
+    workflow_loops: snap.workflowLoops,
+    turn_anchors: snap.turnAnchors,
+    task_dispatches: snap.taskDispatches,
+    handoff_bundles: snap.handoffBundles,
     runs: deduplicatedRuns,
     foreign_run_links: snap.foreignRunLinks,
     commit_batches: snap.commitBatches,
@@ -710,5 +720,148 @@ export async function handlePostAutoSplit(
       ? body.pitfalls.map(String)
       : snap.patterns.slice(0, 3).map((p) => p.fix_rule),
   }
-  return jsonResponse(200, evaluateAutoSplit(input))
+  const legacyEval = evaluateAutoSplit(input)
+  const hasStageBoundaryFields =
+    body.stage_boundary === true ||
+    body.e4 === true ||
+    typeof body.hasClosureSignal === "boolean" ||
+    typeof body.hasMidBurstTddRed === "boolean" ||
+    typeof body.atomicCommitCount === "number" ||
+    typeof body.majorLoopExitPassed === "boolean"
+  if (!hasStageBoundaryFields) {
+    return jsonResponse(200, legacyEval)
+  }
+  const e4Input: E4AutoSplitInput = {
+    ...(body as unknown as E4AutoSplitInput),
+    repoName: input.repoName,
+    branch: input.branch,
+    headSha: input.headSha,
+    goal: input.goal,
+    recentCommits: input.recentCommits,
+    pitfalls: input.pitfalls,
+  }
+  const stageEval = evaluateStageBoundaryAutoSplit(e4Input)
+  return jsonResponse(200, {
+    ...legacyEval,
+    ...(body.stage_boundary === true ? { verdict: stageEval.verdict, activeSignals: stageEval.activeSignals } : {}),
+    autoFork: stageEval.autoFork,
+    recommendedAction: stageEval.recommendedAction,
+    handoffManifest: stageEval.handoffManifest,
+    stage_boundary: stageEval,
+  })
+}
+
+function resolveProjectFromParamOrBody(
+  db: Database,
+  projectIdParam: string | undefined,
+  body: Record<string, unknown>,
+): ProjectRecord {
+  if (projectIdParam) return resolveProjectByIdOrThrow(db, projectIdParam)
+  if (typeof body.project_id === "string" && body.project_id.trim()) {
+    return resolveProjectByIdOrThrow(db, body.project_id.trim())
+  }
+  const rawRepo =
+    (typeof body.repo === "string" && body.repo.trim()) ||
+    (typeof body.repo_path === "string" && body.repo_path.trim()) ||
+    ""
+  if (rawRepo) {
+    const id = inspectRepositoryGitIdentity(rawRepo)
+    return resolveProjectByIdOrThrow(db, id.projectId)
+  }
+  const only = db.query("SELECT * FROM project ORDER BY last_active_at DESC LIMIT 2").all() as ProjectRecord[]
+  if (only.length === 1) return only[0]!
+  throw new ValidationError("project_id or repo is required", "project_id")
+}
+
+export async function handlePostStageHandoff(
+  ctx: DaemonRouterContext,
+  projectIdParam: string | undefined,
+  req: Request,
+): Promise<Response> {
+  const body = await readBoundedJsonObject(req)
+  const project = resolveProjectFromParamOrBody(ctx.db, projectIdParam, body)
+  const attachments = Array.isArray(body.attachments)
+    ? body.attachments
+        .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === "object"))
+        .map((a) => ({
+          name: String(a.name ?? a.originalName ?? "attachment"),
+          mime: typeof a.mime === "string" ? a.mime : typeof a.mimeType === "string" ? a.mimeType : null,
+          path: typeof a.path === "string" ? a.path : typeof a.sourcePath === "string" ? a.sourcePath : null,
+        }))
+    : []
+
+  const staged = await ctx.runSerialWrite(() => {
+    const res = stageHandoffBundleInTx(ctx.db, ctx.homeDir, {
+      projectId: project.project_id,
+      workstreamId:
+        typeof body.workstream_id === "string"
+          ? body.workstream_id.trim()
+          : typeof body.work_unit_id === "string"
+            ? body.work_unit_id.trim()
+            : null,
+      sourceRunId: typeof body.source_run_id === "string" ? body.source_run_id.trim() : typeof body.run_id === "string" ? body.run_id.trim() : null,
+      targetRunId: typeof body.target_run_id === "string" ? body.target_run_id.trim() : null,
+      sourceLoopId: typeof body.source_loop_id === "string" ? body.source_loop_id.trim() : null,
+      triggerSignal: typeof body.trigger_signal === "string" ? body.trigger_signal.trim() : null,
+      stageFrom: typeof body.stage_from === "string" ? body.stage_from.trim() : null,
+      stageTo: typeof body.stage_to === "string" ? body.stage_to.trim() : null,
+      gitHeadSha: typeof body.git_head_sha === "string" ? body.git_head_sha.trim() : null,
+      dirtyTreeDigest: typeof body.dirty_tree_digest === "string" ? body.dirty_tree_digest.trim() : null,
+      attachments,
+      draftText: typeof body.draft_text === "string" ? body.draft_text : typeof body.draftText === "string" ? body.draftText : null,
+    })
+    refreshEngineBProjectViews(ctx.db, ctx.homeDir, project.project_id, project.canonical_root, false)
+    return res
+  })
+
+  ctx.sse.publish("hubUpdated", {
+    projectId: project.project_id,
+    kind: "handoff_staged",
+    handoffId: staged.handoffBundle.handoff_id,
+  })
+  return jsonResponse(200, {
+    ok: true,
+    project_id: project.project_id,
+    handoff_id: staged.handoffBundle.handoff_id,
+    handoff_bundle: staged.handoffBundle,
+    manifest_path: staged.manifestPath,
+    rel_path: staged.relPath,
+    tokens: staged.tokens,
+    attachments: staged.attachments,
+  })
+}
+
+export async function handlePostReassignWorkstream(
+  ctx: DaemonRouterContext,
+  projectIdParam: string | undefined,
+  req: Request,
+): Promise<Response> {
+  const body = await readBoundedJsonObject(req)
+  const project = resolveProjectFromParamOrBody(ctx.db, projectIdParam, body)
+  const runId = typeof body.run_id === "string" ? body.run_id.trim() : ""
+  const workstreamId =
+    (typeof body.workstream_id === "string" && body.workstream_id.trim()) ||
+    (typeof body.work_unit_id === "string" && body.work_unit_id.trim()) ||
+    ""
+  if (!runId || !workstreamId) {
+    throw new ValidationError("run_id and workstream_id are required", "workstream_id")
+  }
+
+  const res = await ctx.runSerialWrite(() => {
+    const out = reassignWorkstreamInTx(ctx.db, ctx.homeDir, {
+      projectId: project.project_id,
+      runId,
+      workstreamId,
+    })
+    refreshEngineBProjectViews(ctx.db, ctx.homeDir, project.project_id, project.canonical_root, false)
+    return out
+  })
+
+  ctx.sse.publish("hubUpdated", {
+    projectId: project.project_id,
+    kind: "workstream_reassign",
+    runId: res.run_id,
+    workstreamId: res.workstream_id,
+  })
+  return jsonResponse(200, res)
 }

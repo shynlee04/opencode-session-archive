@@ -4,7 +4,7 @@ id: E43-03
 uri: hm://coding-projects/hivemind-substrate/tickets/E43-03
 phase: nested-loops-staleness-autosplit-and-handoff
 title: "src/observers/ TurnAnchor, TaskDispatch Prompt-to-Deliverable & Nested WorkflowLoopSynthesizer"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md

@@ -1,8 +1,22 @@
-import { chmodSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { Database } from "bun:sqlite"
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs"
 import path from "node:path"
+import { pathToFileURL } from "node:url"
 import {
   ValidationError,
   budgetPromptSection,
+  buildEvidenceFirstHandoffManifest,
   estimateTokens,
   formatReceiptBadgeHuman,
   isExcludedNoisePath,
@@ -11,19 +25,30 @@ import {
   type CoChangeEdgeRecord,
   type CompactionEpochRecord,
   type ForeignRunLinkRecord,
+  type HandoffAttachmentRef,
+  type HandoffBundleInput,
+  type HandoffManifestResult,
   type LearnedPatternRecord,
   type LivingArtifactRecord,
   type ModuleNodeRecord,
   type ProjectRecord,
-  type RetrospectiveNoteRecord,
   type VerificationReceiptRecord,
   type WorkUnitRecord,
   type WorkingTreeDeltaRecord,
   type WorktreeRecord,
 } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
-import type { WorkstreamRecord } from "./queries-artifacts.ts"
+import type {
+  HandoffBundleRecord,
+  TaskDispatchRecord,
+  TurnAnchorRecord,
+  WorkflowLoopRecord,
+  WorkstreamRecord,
+} from "./queries-artifacts.ts"
 import { resolveHivemindHome } from "./wal.ts"
+
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+export const DEFAULT_ATTACHMENT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 
 export interface MarkdownViewsSnapshot {
   readonly project: ProjectRecord
@@ -33,6 +58,11 @@ export interface MarkdownViewsSnapshot {
   readonly livingArtifacts?: readonly LivingArtifactRecord[]
   readonly workstreams?: readonly WorkstreamRecord[]
   readonly workUnits?: readonly WorkUnitRecord[]
+  readonly workflowLoops?: readonly WorkflowLoopRecord[]
+  readonly turnAnchors?: readonly TurnAnchorRecord[]
+  readonly taskDispatches?: readonly TaskDispatchRecord[]
+  readonly handoffBundles?: readonly HandoffBundleRecord[]
+  readonly handoffManifestInputs?: Readonly<Record<string, HandoffBundleInput>>
   readonly runs?: readonly {
     readonly run_id: string
     readonly harness: string
@@ -59,28 +89,72 @@ export interface WriteMarkdownViewsResult {
   readonly tokenCounts: Readonly<Record<string, number>>
 }
 
+export interface StoreAttachmentInput {
+  readonly originalName: string
+  readonly mimeType?: string
+  readonly content?: Uint8Array | string
+  readonly sourcePath?: string
+  readonly nowMs?: number
+}
+
+export interface StoredAttachmentResult extends HandoffAttachmentRef {
+  readonly deduplicated: boolean
+  readonly scrubbed: boolean
+}
+
+export interface PruneAttachmentsOptions {
+  readonly db?: Database
+  readonly referencedSha256s?: ReadonlySet<string>
+  readonly referencedPaths?: ReadonlySet<string>
+  readonly nowMs?: number
+}
+
+export interface PruneAttachmentsResult {
+  readonly scanned: number
+  readonly removed: number
+  readonly kept: number
+  readonly freedBytes: number
+  readonly removedPaths: readonly string[]
+}
+
+export interface WriteHandoffManifestResult {
+  readonly manifestPath: string
+  readonly relPath: string
+  readonly tokens: number
+  readonly result: HandoffManifestResult
+}
+
 const DEFAULT_VIEW_TOKEN_CAP = 450
 const MAX_VIEW_TOKEN_CAP = 800
 
-function sanitizeViewText(raw: string): string {
-  const scrubbed = scrubPortableText(raw, { allowSecretOnly: true })
-  return sanitizeHumanText(scrubbed)
+const TEXT_ATTACHMENT_EXTS = new Set([
+  ".txt", ".md", ".markdown", ".json", ".jsonl", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+  ".yml", ".yaml", ".toml", ".csv", ".log", ".sh", ".zsh", ".bash", ".sql", ".py", ".rs", ".go",
+  ".css", ".html", ".htm", ".xml", ".env", ".ini", ".cfg", ".conf", ".pbtxt", ".diff", ".patch",
+])
+
+const sanitizeViewText = (raw: string): string => sanitizeHumanText(scrubPortableText(raw, { allowSecretOnly: true }))
+
+function safeParseStringArray(rawJson: string): string[] {
+  try {
+    const parsed = JSON.parse(rawJson)
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : []
+  } catch {
+    // intentional: malformed JSON array falls back to empty list
+    return []
+  }
 }
 
-function filterNoiseJsonPaths(
-  rawJson: string,
-  canonicalRoot: string,
-  preserveRootDot = false,
-): string {
+function filterNoiseJsonPaths(rawJson: string, canonicalRoot: string, preserveRootDot = false): string {
   try {
     const parsed = JSON.parse(rawJson)
     if (!Array.isArray(parsed)) return rawJson
-    const filtered = parsed.filter((item): item is string => {
-      if (typeof item !== "string") return false
-      if (preserveRootDot && item.trim() === ".") return true
-      return !isExcludedNoisePath(item, canonicalRoot)
-    })
-    return JSON.stringify(filtered)
+    return JSON.stringify(
+      parsed.filter((item): item is string => {
+        if (typeof item !== "string") return false
+        return (preserveRootDot && item.trim() === ".") || !isExcludedNoisePath(item, canonicalRoot)
+      }),
+    )
   } catch {
     // intentional: non-JSON path strings fall back to sanitized text rendering
     return rawJson
@@ -99,41 +173,43 @@ function slugifyFileSegment(raw: string, fallback = "item"): string {
   return cleaned || fallback
 }
 
-function resolveWorkUnitFileSlug(wu: Pick<WorkUnitRecord, "slug" | "work_unit_id">): string {
-  return slugifyFileSegment(wu.slug, slugifyFileSegment(wu.work_unit_id, "item"))
-}
+const resolveWorkUnitFileSlug = (wu: Pick<WorkUnitRecord, "slug" | "work_unit_id">) =>
+  slugifyFileSegment(wu.slug, slugifyFileSegment(wu.work_unit_id, "item"))
 
-function resolveWorkstreamFileSlug(ws: Pick<WorkstreamRecord, "slug" | "workstream_id">): string {
-  return slugifyFileSegment(ws.slug, slugifyFileSegment(ws.workstream_id, "item"))
-}
+const resolveWorkstreamFileSlug = (ws: Pick<WorkstreamRecord, "slug" | "workstream_id">) =>
+  slugifyFileSegment(ws.slug, slugifyFileSegment(ws.workstream_id, "item"))
 
-function sanitizeEpochFileStem(epochId: string): string {
-  const cleaned = epochId
+function sanitizeSafeFileStem(rawId: string, fallbackPrefix = "item"): string {
+  const cleaned = rawId
     .trim()
     .replace(/[^A-Za-z0-9_-]+/g, "-")
     .replace(/-{2,}/g, "-")
     .replace(/^[-_]+|[-_]+$/g, "")
     .slice(0, 80)
-  return cleaned || `epoch-${sha256Hex(epochId).slice(0, 8)}`
+  return cleaned || `${fallbackPrefix}-${sha256Hex(rawId).slice(0, 8)}`
+}
+
+function extractRun8(runId: string): string {
+  const match = /^run_[a-z0-9-]+_([0-9a-f]{8,})$/.exec(runId.trim().toLowerCase())
+  return match ? match[1]!.slice(0, 8) : sha256Hex(runId).slice(0, 8)
 }
 
 export function resolveProjectViewDirName(project: ProjectRecord): string {
   const match = /^prj_([a-z0-9-]+)_([0-9a-f]{8})$/.exec(project.project_id)
-  if (match) {
-    return `${match[1]}-${match[2]}`
-  }
-  const slug = slugifyFileSegment(project.name, "project")
-  const sha8 = sha256Hex(project.canonical_root).slice(0, 8)
-  return `${slug}-${sha8}`
+  if (match) return `${match[1]}-${match[2]}`
+  return `${slugifyFileSegment(project.name, "project")}-${sha256Hex(project.canonical_root).slice(0, 8)}`
 }
 
-function writeFileAtomic(dstPath: string, content: string): void {
+export function resolveProjectAttachmentsDir(homeDirInput: string | undefined, project: ProjectRecord): string {
+  return path.join(resolveHivemindHome(homeDirInput), "projects", resolveProjectViewDirName(project), "attachments")
+}
+
+function writeFileAtomic(dstPath: string, content: string | Uint8Array): void {
   const dir = path.dirname(dstPath)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const nonce = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-  const tmpPath = path.join(dir, `.${path.basename(dstPath)}.tmp-${nonce}`)
+  const tmpPath = path.join(dir, `.${path.basename(dstPath)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
   try {
-    writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 })
+    writeFileSync(tmpPath, content, typeof content === "string" ? { encoding: "utf8", mode: 0o600 } : { mode: 0o600 })
     renameSync(tmpPath, dstPath)
   } catch (error) {
     try {
@@ -147,13 +223,219 @@ function writeFileAtomic(dstPath: string, content: string): void {
 
 function renderBudgetedMarkdown(lines: string[], maxTokens: number): string {
   const raw = lines.join("\n").trim()
-  const budgeted = budgetPromptSection(raw, maxTokens)
-  const candidate = budgeted.text.endsWith("\n") ? budgeted.text : `${budgeted.text}\n`
-  if (estimateTokens(candidate) <= maxTokens) {
-    return candidate
+  const candidate = budgetPromptSection(raw, maxTokens).text
+  const withNewline = candidate.endsWith("\n") ? candidate : `${candidate}\n`
+  if (estimateTokens(withNewline) <= maxTokens) return withNewline
+  const inner = budgetPromptSection(raw, Math.max(1, maxTokens - 1)).text
+  return inner.endsWith("\n") ? inner : `${inner}\n`
+}
+
+function sanitizeAttachmentExt(originalName: string): string {
+  const cleaned = path.extname(originalName.trim()).toLowerCase().replace(/[^.a-z0-9]/g, "")
+  return cleaned.length >= 2 && cleaned.length <= 12 && cleaned.startsWith(".") ? cleaned : ".bin"
+}
+
+function isTextAttachment(originalName: string, mimeType?: string): boolean {
+  const mime = (mimeType ?? "").trim().toLowerCase()
+  if (
+    mime.startsWith("text/") ||
+    mime === "application/json" ||
+    mime === "application/javascript" ||
+    mime === "application/typescript" ||
+    mime === "application/xml" ||
+    mime === "application/x-yaml"
+  ) {
+    return true
   }
-  const inner = budgetPromptSection(raw, Math.max(1, maxTokens - 1))
-  return inner.text.endsWith("\n") ? inner.text : `${inner.text}\n`
+  return TEXT_ATTACHMENT_EXTS.has(sanitizeAttachmentExt(originalName))
+}
+
+function touchFileMtime(filePath: string, nowSec: number): void {
+  try {
+    utimesSync(filePath, nowSec, nowSec)
+  } catch {
+    // intentional: best-effort LRU mtime update on attachment file
+  }
+}
+
+export function storeContentAddressedAttachment(
+  homeDirInput: string | undefined,
+  project: ProjectRecord,
+  input: StoreAttachmentInput,
+): StoredAttachmentResult {
+  const homeDir = resolveHivemindHome(homeDirInput)
+  mkdirSync(homeDir, { recursive: true, mode: 0o700 })
+  chmodSync(homeDir, 0o700)
+
+  let rawBytes: Uint8Array
+  if (input.content !== undefined) {
+    rawBytes = typeof input.content === "string" ? new TextEncoder().encode(input.content) : input.content
+  } else if (input.sourcePath) {
+    const st = statSync(input.sourcePath)
+    if (st.size > MAX_ATTACHMENT_BYTES) {
+      throw new ValidationError(`Attachment "${input.originalName}" exceeds 10 MB limit (${st.size} bytes)`, "content")
+    }
+    rawBytes = new Uint8Array(readFileSync(input.sourcePath))
+  } else {
+    throw new ValidationError("Attachment requires either content or sourcePath", "content")
+  }
+
+  if (rawBytes.byteLength > MAX_ATTACHMENT_BYTES) {
+    throw new ValidationError(`Attachment "${input.originalName}" exceeds 10 MB limit (${rawBytes.byteLength} bytes)`, "content")
+  }
+
+  let finalBytes = rawBytes
+  let scrubbed = false
+  if (isTextAttachment(input.originalName, input.mimeType)) {
+    const decoded = new TextDecoder("utf-8", { fatal: false }).decode(rawBytes)
+    const cleanText = scrubPortableText(decoded)
+    scrubbed = cleanText !== decoded
+    finalBytes = new TextEncoder().encode(cleanText)
+    if (finalBytes.byteLength > MAX_ATTACHMENT_BYTES) {
+      throw new ValidationError(`Scrubbed attachment "${input.originalName}" exceeds 10 MB limit`, "content")
+    }
+  }
+
+  const sha256 = sha256Hex(finalBytes)
+  const ext = sanitizeAttachmentExt(input.originalName)
+  const durablePath = path.join(resolveProjectAttachmentsDir(homeDir, project), `${sha256}${ext}`)
+  const nowSec = Math.floor((input.nowMs ?? Date.now()) / 1000)
+  const baseRef = {
+    sha256,
+    originalName: path.basename(input.originalName.trim() || `${sha256}${ext}`),
+    durablePath,
+    ...(input.mimeType ? { mimeType: input.mimeType } : {}),
+    bytes: finalBytes.byteLength,
+    scrubbed,
+  }
+
+  if (existsSync(durablePath)) {
+    touchFileMtime(durablePath, nowSec)
+    return { ...baseRef, deduplicated: true }
+  }
+  writeFileAtomic(durablePath, finalBytes)
+  touchFileMtime(durablePath, nowSec)
+  return { ...baseRef, deduplicated: false }
+}
+
+function collectReferencedAttachmentsFromManifests(
+  projectsDir: string,
+  referencedShas: Set<string>,
+  referencedShaPrefixes: Set<string>,
+  referencedPaths: Set<string>,
+): void {
+  if (!existsSync(projectsDir)) return
+  for (const projEntry of readdirSync(projectsDir, { withFileTypes: true })) {
+    if (!projEntry.isDirectory()) continue
+    const handoffsDir = path.join(projectsDir, projEntry.name, "handoffs")
+    if (!existsSync(handoffsDir)) continue
+    for (const hoEntry of readdirSync(handoffsDir, { withFileTypes: true })) {
+      if (!hoEntry.isDirectory()) continue
+      const manifestPath = path.join(handoffsDir, hoEntry.name, "MANIFEST.md")
+      if (!existsSync(manifestPath)) continue
+      const content = readFileSync(manifestPath, "utf8")
+      for (const m of content.matchAll(/attachments\/([0-9a-f]{64})(?:\.[a-z0-9]+)?/gi)) referencedShas.add(m[1]!.toLowerCase())
+      for (const m of content.matchAll(/sha256:\s*`?([0-9a-f]{12,64})`?/gi)) {
+        const tok = m[1]!.toLowerCase()
+        if (tok.length === 64) referencedShas.add(tok)
+        else referencedShaPrefixes.add(tok)
+      }
+      for (const m of content.matchAll(/`([^`\n]*attachments[^`\n]+)`/gi)) referencedPaths.add(path.resolve(m[1]!))
+    }
+  }
+}
+
+function collectReferencedAttachmentsFromDb(db: Database, referencedShas: Set<string>, referencedPaths: Set<string>): void {
+  const hbRows = db.query("SELECT attachments_json FROM handoff_bundle").all() as Array<{ attachments_json: string }>
+  for (const row of hbRows) {
+    try {
+      const parsed = JSON.parse(row.attachments_json)
+      if (!Array.isArray(parsed)) continue
+      for (const item of parsed) {
+        if (typeof item === "string") {
+          referencedPaths.add(path.resolve(item))
+        } else if (item && typeof item === "object") {
+          const obj = item as { sha256?: unknown; durablePath?: unknown }
+          if (typeof obj.sha256 === "string" && obj.sha256) referencedShas.add(obj.sha256.toLowerCase())
+          if (typeof obj.durablePath === "string" && obj.durablePath) referencedPaths.add(path.resolve(obj.durablePath))
+        }
+      }
+    } catch {
+      // intentional: skip malformed attachments_json during GC scan
+    }
+  }
+  const turnRows = db.query("SELECT attachment_refs_json FROM turn_anchor").all() as Array<{ attachment_refs_json: string }>
+  for (const row of turnRows) {
+    for (const ref of safeParseStringArray(row.attachment_refs_json)) referencedPaths.add(path.resolve(ref))
+  }
+}
+
+export function pruneStaleAttachments(
+  homeDirInput?: string,
+  maxAgeMs = DEFAULT_ATTACHMENT_MAX_AGE_MS,
+  options: PruneAttachmentsOptions = {},
+): PruneAttachmentsResult {
+  const homeDir = resolveHivemindHome(homeDirInput)
+  const projectsDir = path.join(homeDir, "projects")
+  if (!existsSync(projectsDir)) return { scanned: 0, removed: 0, kept: 0, freedBytes: 0, removedPaths: [] }
+
+  const referencedShas = new Set([...(options.referencedSha256s ?? [])].map((s) => s.toLowerCase()))
+  const referencedShaPrefixes = new Set<string>()
+  const referencedPaths = new Set([...(options.referencedPaths ?? [])].map((p) => path.resolve(p)))
+  collectReferencedAttachmentsFromManifests(projectsDir, referencedShas, referencedShaPrefixes, referencedPaths)
+
+  if (options.db) {
+    collectReferencedAttachmentsFromDb(options.db, referencedShas, referencedPaths)
+  } else {
+    const cpPath = path.join(homeDir, "control-plane.sqlite")
+    if (existsSync(cpPath)) {
+      let roDb: Database | null = null
+      try {
+        roDb = new Database(`${pathToFileURL(cpPath).href}?mode=ro&immutable=1`, { readonly: true })
+        collectReferencedAttachmentsFromDb(roDb, referencedShas, referencedPaths)
+      } catch {
+        // intentional: unreadable or uninitialized DB falls back to manifest-based GC references
+      } finally {
+        if (roDb) roDb.close(false)
+      }
+    }
+  }
+
+  const cutoffMs = (options.nowMs ?? Date.now()) - Math.max(0, maxAgeMs)
+  let scanned = 0
+  let removed = 0
+  let kept = 0
+  let freedBytes = 0
+  const removedPaths: string[] = []
+
+  for (const projEntry of readdirSync(projectsDir, { withFileTypes: true })) {
+    if (!projEntry.isDirectory()) continue
+    const attDir = path.join(projectsDir, projEntry.name, "attachments")
+    if (!existsSync(attDir)) continue
+    for (const fileEntry of readdirSync(attDir, { withFileTypes: true })) {
+      if (!fileEntry.isFile() || fileEntry.name.startsWith(".")) continue
+      scanned += 1
+      const absPath = path.resolve(path.join(attDir, fileEntry.name))
+      const sha = (/^([0-9a-f]{64})(?:\.|$)/i.exec(fileEntry.name)?.[1] ?? "").toLowerCase()
+      const isReferenced =
+        referencedPaths.has(absPath) ||
+        (sha.length === 64 && (referencedShas.has(sha) || [...referencedShaPrefixes].some((p) => sha.startsWith(p))))
+      if (isReferenced) {
+        kept += 1
+        continue
+      }
+      const st = statSync(absPath)
+      if (st.mtimeMs < cutoffMs) {
+        unlinkSync(absPath)
+        removed += 1
+        freedBytes += st.size
+        removedPaths.push(absPath)
+      } else {
+        kept += 1
+      }
+    }
+  }
+  return { scanned, removed, kept, freedBytes, removedPaths }
 }
 
 function buildIndexMarkdown(snapshot: MarkdownViewsSnapshot, maxTokens: number): string {
@@ -176,9 +458,6 @@ function buildIndexMarkdown(snapshot: MarkdownViewsSnapshot, maxTokens: number):
   const nonNoiseDeltas = (snapshot.deltas ?? []).filter(
     (d) => d.materiality !== "noise" && !isExcludedNoisePath(d.rel_path, project.canonical_root),
   )
-
-  const latestReceipt = receipts[0] ?? null
-  const receiptSummary = formatReceiptBadgeHuman(latestReceipt)
   const headShort = project.last_head_sha ? project.last_head_sha.slice(0, 12) : "unborn"
   const materialDirty =
     worktrees.length > 0
@@ -188,61 +467,44 @@ function buildIndexMarkdown(snapshot: MarkdownViewsSnapshot, maxTokens: number):
   const lines: string[] = [
     `# ${sanitizeViewText(project.name)} (${project.project_id})`,
     `Root: \`${scrubPortableText(project.canonical_root, { allowSecretOnly: true })}\` | Branch: \`${project.default_branch}\` | HEAD: \`${headShort}\``,
-    `Stage: ${project.init_stage} | Verification: ${receiptSummary} | Dirty: ${materialDirty} | Modules: ${modules.length} | Artifacts: ${artifacts.length}`,
+    `Stage: ${project.init_stage} | Verification: ${formatReceiptBadgeHuman(receipts[0] ?? null)} | Dirty: ${materialDirty} | Modules: ${modules.length} | Artifacts: ${artifacts.length}`,
     "",
     ...(workstreams.length > 0
       ? [
           `## Active Workstreams (${workstreams.length})`,
-          ...workstreams.slice(0, 6).map(
-            (ws) =>
-              `- [${ws.current_stage}/${ws.status}] ${sanitizeViewText(ws.title)} -> \`workstreams/${resolveWorkstreamFileSlug(ws)}.md\``,
-          ),
+          ...workstreams.slice(0, 5).map((ws) => `- [${ws.current_stage}/${ws.status}] ${sanitizeViewText(ws.title)} -> \`workstreams/${resolveWorkstreamFileSlug(ws)}.md\``),
         ]
       : [
           `## Active Work Units (${workUnits.length})`,
           ...(workUnits.length > 0
-            ? workUnits.slice(0, 6).map(
-                (wu) => `- [${wu.status}] ${sanitizeViewText(wu.title)} -> \`work-units/wu_${resolveWorkUnitFileSlug(wu)}.md\``,
-              )
+            ? workUnits.slice(0, 5).map((wu) => `- [${wu.status}] ${sanitizeViewText(wu.title)} -> \`work-units/wu_${resolveWorkUnitFileSlug(wu)}.md\``)
             : ["- none"]),
         ]),
     "",
     `## Recent Runs (${runs.length})`,
-    ...(runs.length > 0
-      ? runs.slice(0, 5).map((r) => `- ${r.harness} (${r.status}): ${sanitizeViewText(r.title || r.run_id)}`)
-      : ["- none"]),
+    ...(runs.length > 0 ? runs.slice(0, 4).map((r) => `- ${r.harness} (${r.status}): ${sanitizeViewText(r.title || r.run_id)}`) : ["- none"]),
     "",
     `## Decisions (${decisions.length}) & Patterns (${patterns.length})`,
-    ...(decisions.length > 0
-      ? decisions.slice(0, 3).map((d) => `- [${d.retro_id}] ${sanitizeViewText(d.summary)}`)
-      : ["- no active decisions"]),
+    ...(decisions.length > 0 ? decisions.slice(0, 2).map((d) => `- [${d.retro_id}] ${sanitizeViewText(d.summary)}`) : ["- no active decisions"]),
   ]
   return renderBudgetedMarkdown(lines, maxTokens)
 }
 
 function buildAtlasMarkdown(snapshot: MarkdownViewsSnapshot, maxTokens: number): string {
-  const { project } = snapshot
   const modules = snapshot.modules ?? []
   const artifacts = snapshot.livingArtifacts ?? []
-  const cochanges = snapshot.cochangeEdges ?? []
   const lines: string[] = [
-    `# Code Atlas: ${sanitizeViewText(project.name)}`,
-    `Modules: ${modules.length} | Living Artifacts: ${artifacts.length} | Co-change Edges: ${cochanges.length}`,
+    `# Code Atlas: ${sanitizeViewText(snapshot.project.name)}`,
+    `Modules: ${modules.length} | Living Artifacts: ${artifacts.length} | Co-change Edges: ${(snapshot.cochangeEdges ?? []).length}`,
     "",
     "## Modules",
     ...(modules.length > 0
-      ? modules.slice(0, 12).map(
-          (m) =>
-            `- \`${m.root_path}\` (${m.kind}/${m.language_primary}, ~${m.loc_approx} LOC) -> \`modules/${slugifyFileSegment(m.root_path, m.module_id)}.md\``,
-        )
+      ? modules.slice(0, 12).map((m) => `- \`${m.root_path}\` (${m.kind}/${m.language_primary}, ~${m.loc_approx} LOC) -> \`modules/${slugifyFileSegment(m.root_path, m.module_id)}.md\``)
       : ["- none"]),
     "",
     "## Living Artifacts",
     ...(artifacts.length > 0
-      ? artifacts.slice(0, 12).map(
-          (a) =>
-            `- [${a.artifact_family}/${a.fact_verdict}] \`${a.rel_path}\` -> \`artifacts/${slugifyFileSegment(a.artifact_id, "art")}.md\``,
-        )
+      ? artifacts.slice(0, 12).map((a) => `- [${a.artifact_family}/${a.fact_verdict}] \`${a.rel_path}\` -> \`artifacts/${slugifyFileSegment(a.artifact_id, "art")}.md\``)
       : ["- none"]),
   ]
   return renderBudgetedMarkdown(lines, maxTokens)
@@ -250,14 +512,13 @@ function buildAtlasMarkdown(snapshot: MarkdownViewsSnapshot, maxTokens: number):
 
 function buildModuleMarkdown(mod: ModuleNodeRecord, maxTokens: number, canonicalRoot: string): string {
   const entrypoints = filterNoiseJsonPaths(mod.entrypoints_json, canonicalRoot, true)
-  const testCommands = sanitizeViewText(mod.test_commands_json)
   const lines: string[] = [
     `# Module: ${sanitizeViewText(mod.name)} (${mod.module_id})`,
     `Root: \`${mod.root_path}\` | Kind: ${mod.kind} | Lang: ${mod.language_primary} | LOC: ${mod.loc_approx}`,
     ...(mod.manifest_path ? [`Manifest: \`${mod.manifest_path}\``] : []),
     ...(mod.owner_hint ? [`Owner: ${sanitizeViewText(mod.owner_hint)}`] : []),
     `Entrypoints: ${sanitizeViewText(entrypoints)}`,
-    `Tests: ${testCommands}`,
+    `Tests: ${sanitizeViewText(mod.test_commands_json)}`,
   ]
   return renderBudgetedMarkdown(lines, maxTokens)
 }
@@ -275,8 +536,14 @@ function buildArtifactMarkdown(art: LivingArtifactRecord, maxTokens: number): st
   return renderBudgetedMarkdown(lines, maxTokens)
 }
 
-function buildWorkstreamMarkdown(ws: WorkstreamRecord, maxTokens: number, canonicalRoot: string): string {
+function buildWorkstreamMarkdown(
+  ws: WorkstreamRecord,
+  maxTokens: number,
+  canonicalRoot: string,
+  loops: readonly WorkflowLoopRecord[],
+): string {
   const targetModules = filterNoiseJsonPaths(ws.target_modules_json, canonicalRoot, true)
+  const wsLoops = loops.filter((l) => l.workstream_id === ws.workstream_id).slice(0, 4)
   const lines: string[] = [
     `# Workstream: ${sanitizeViewText(ws.title)}`,
     `ID: \`${ws.workstream_id}\` | Kind: ${ws.kind} | Stage: ${ws.current_stage} | Status: ${ws.status}`,
@@ -284,6 +551,9 @@ function buildWorkstreamMarkdown(ws: WorkstreamRecord, maxTokens: number, canoni
     `Branch: \`${ws.branch ?? "detached"}\` | Base: \`${ws.base_commit_sha?.slice(0, 12) ?? "none"}\` | Latest: \`${ws.latest_commit_sha?.slice(0, 12) ?? "none"}\``,
     ...(ws.external_ref ? [`Ref: ${sanitizeViewText(ws.external_ref)}`] : []),
     `Target Modules: ${sanitizeViewText(targetModules)}`,
+    ...(wsLoops.length > 0
+      ? ["", "## Loops", ...wsLoops.map((l) => `- [${l.loop_kind}/${l.orchestration_pattern}] exit=${l.exit_gate_status} -> \`loops/${sanitizeSafeFileStem(l.workflow_loop_id, "loop")}.md\``)]
+      : []),
   ]
   return renderBudgetedMarkdown(lines, maxTokens)
 }
@@ -300,8 +570,37 @@ function buildWorkUnitMarkdown(wu: WorkUnitRecord, maxTokens: number, canonicalR
   return renderBudgetedMarkdown(lines, maxTokens)
 }
 
+function buildLoopMarkdown(loop: WorkflowLoopRecord, maxTokens: number): string {
+  const lines: string[] = [
+    `# Loop: ${loop.loop_kind} (${loop.orchestration_pattern}) #${loop.iteration_seq}`,
+    `ID: \`${loop.workflow_loop_id}\` | Root: \`${loop.root_loop_id}\` | Depth: ${loop.depth}`,
+    `Stage: ${loop.stage} | Intent: ${loop.intent_class} | Actor: ${loop.primary_actor_role}`,
+    `Preflight: ${loop.preflight_gate_status} | Exit: ${loop.exit_gate_status}`,
+    `Staleness: ${loop.staleness_verdict} | Conflict: ${loop.conflict_state}`,
+    `Workstream: \`${loop.workstream_id ?? "none"}\` | Run: \`${loop.primary_run_id ?? "none"}\``,
+    ...(loop.parent_loop_id ? [`Parent Loop: \`${loop.parent_loop_id}\``] : []),
+    ...(loop.preceding_loop_id ? [`Preceding Loop: \`${loop.preceding_loop_id}\``] : []),
+    ...(loop.next_recommended_loop_kind || loop.next_continuation_target
+      ? [`Next: ${loop.next_recommended_loop_kind ?? "none"} -> ${sanitizeViewText(loop.next_continuation_target ?? "")}`]
+      : []),
+  ]
+  return renderBudgetedMarkdown(lines, maxTokens)
+}
+
+function buildDeliverableMarkdown(td: TaskDispatchRecord, maxTokens: number, canonicalRoot: string): string {
+  const lines: string[] = [
+    `# Deliverable: ${sanitizeViewText(td.task_title || td.role)} (${td.dispatch_id})`,
+    `Role: ${td.role} | Model: ${td.model_ref ?? "unknown"} | Reported: ${td.reported_outcome} | Verified: ${td.verified_outcome}`,
+    `Parent Run: \`${td.parent_run_id}\` | Child Run: \`${td.child_run_id ?? "none"}\` | Turn: ${td.turn_seq} | Loop: \`${td.workflow_loop_id ?? "none"}\``,
+    "",
+    `Prompt Anchor: ${sanitizeViewText(td.task_prompt_anchor)}`,
+    `Scope Paths: ${sanitizeViewText(filterNoiseJsonPaths(td.scope_paths_json, canonicalRoot))}`,
+    `Commits: ${sanitizeViewText(td.commit_shas_json)}`,
+  ]
+  return renderBudgetedMarkdown(lines, maxTokens)
+}
+
 function buildEpochMarkdown(epoch: CompactionEpochRecord, maxTokens: number, canonicalRoot: string): string {
-  const touchedPaths = filterNoiseJsonPaths(epoch.touched_paths_json, canonicalRoot)
   const lines: string[] = [
     `# Epoch ${epoch.epoch_id} (seq ${epoch.seq}, ${epoch.kind})`,
     `Run: \`${epoch.run_id}\` | HEAD: \`${epoch.git_head_sha.slice(0, 12)}\` | Tree: \`${epoch.worktree_tree_sha.slice(0, 12)}\``,
@@ -309,7 +608,7 @@ function buildEpochMarkdown(epoch: CompactionEpochRecord, maxTokens: number, can
     "## Summary",
     sanitizeViewText(epoch.summary_md),
     "",
-    `Touched: ${sanitizeViewText(touchedPaths)}`,
+    `Touched: ${sanitizeViewText(filterNoiseJsonPaths(epoch.touched_paths_json, canonicalRoot))}`,
     `Decisions: ${sanitizeViewText(epoch.decisions_json)}`,
     `Blockers: ${sanitizeViewText(epoch.open_blockers_json)}`,
   ]
@@ -329,6 +628,84 @@ function buildPatternMarkdown(pattern: LearnedPatternRecord, maxTokens: number):
   return renderBudgetedMarkdown(lines, maxTokens)
 }
 
+function synthesizeHandoffInputFromRecord(hb: HandoffBundleRecord, snapshot: MarkdownViewsSnapshot): HandoffBundleInput {
+  const ws = (snapshot.workstreams ?? []).find((w) => w.workstream_id === hb.workstream_id)
+  const matchingTurns = (snapshot.turnAnchors ?? []).filter(
+    (t) => t.run_id === hb.source_run_id || (hb.source_loop_id && t.workflow_loop_id === hb.source_loop_id),
+  )
+  const matchingDispatches = (snapshot.taskDispatches ?? []).filter(
+    (d) => d.parent_run_id === hb.source_run_id || (hb.source_loop_id && d.workflow_loop_id === hb.source_loop_id),
+  )
+  let attachments: HandoffAttachmentRef[] = []
+  try {
+    const parsed = JSON.parse(hb.attachments_json)
+    if (Array.isArray(parsed)) {
+      attachments = parsed.filter(
+        (x): x is HandoffAttachmentRef => Boolean(x && typeof x === "object" && typeof (x as HandoffAttachmentRef).sha256 === "string"),
+      )
+    }
+  } catch {
+    // intentional: malformed attachments_json falls back to empty list
+  }
+  return {
+    repoName: snapshot.project.name,
+    branch: ws?.branch ?? snapshot.project.default_branch,
+    headSha: hb.git_head_sha,
+    workstreamNamespace: ws ? `${snapshot.project.name}/${ws.slug}/${hb.stage_to}#01` : null,
+    stageFrom: hb.stage_from,
+    stageTo: hb.stage_to,
+    triggerSignal: hb.trigger_signal,
+    intentPivots: matchingTurns.map((t) => `[${t.pivot_kind}] ${t.intent_summary}`).filter(Boolean),
+    rejectedClaims: matchingTurns.flatMap((t) => safeParseStringArray(t.rejected_claims_json)),
+    deliverables: matchingDispatches.map((d) => ({
+      dispatchId: d.dispatch_id,
+      role: d.role,
+      modelRef: d.model_ref,
+      taskTitle: d.task_title,
+      promptAnchor: d.task_prompt_anchor,
+      cardPath:
+        d.deliverable_card_path ??
+        `deliverables/${extractRun8(d.child_run_id ?? d.parent_run_id)}_${slugifyFileSegment(d.task_title || d.role, d.dispatch_id)}.md`,
+      verdict: d.verified_outcome,
+    })),
+    attachments,
+  }
+}
+
+export function writeHandoffManifestView(
+  homeDirInput: string | undefined,
+  project: ProjectRecord,
+  handoffId: string,
+  input: HandoffBundleInput,
+  options: WriteMarkdownViewsOptions = {},
+): WriteHandoffManifestResult {
+  const homeDir = resolveHivemindHome(homeDirInput)
+  mkdirSync(homeDir, { recursive: true, mode: 0o700 })
+  chmodSync(homeDir, 0o700)
+
+  const projectDir = path.resolve(path.join(homeDir, "projects", resolveProjectViewDirName(project)))
+  const relPath = path.join("handoffs", sanitizeSafeFileStem(handoffId, "ho"), "MANIFEST.md")
+  const manifestPath = path.resolve(projectDir, relPath)
+  const relCheck = path.relative(projectDir, manifestPath)
+  if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+    throw new ValidationError(`Handoff manifest path escapes project view directory: "${relPath}"`, "handoffId")
+  }
+
+  const maxTokens = Math.max(64, Math.min(800, Math.trunc(options.maxTokensPerView ?? 800)))
+  const result = buildEvidenceFirstHandoffManifest({ ...input, maxEvidenceTokenBudget: maxTokens })
+  // Raw Markdown invariant: NEVER run sanitizeHumanText() on agent-bound MANIFEST.md
+  const rawContent = result.manifestMarkdown.endsWith("\n") ? result.manifestMarkdown : `${result.manifestMarkdown}\n`
+  writeFileAtomic(manifestPath, rawContent)
+  return { manifestPath, relPath, tokens: estimateTokens(rawContent), result }
+}
+
+function claimUniqueFileName(used: Set<string>, baseStem: string, uniqueSeed: string): string {
+  let fileName = `${baseStem}.md`
+  if (used.has(fileName)) fileName = `${baseStem}-${sha256Hex(uniqueSeed).slice(0, 6)}.md`
+  used.add(fileName)
+  return fileName
+}
+
 export function writeMarkdownViews(
   homeDirInput: string | undefined,
   snapshot: MarkdownViewsSnapshot,
@@ -338,10 +715,13 @@ export function writeMarkdownViews(
   mkdirSync(homeDir, { recursive: true, mode: 0o700 })
   chmodSync(homeDir, 0o700)
 
-  const requestedCap = options.maxTokensPerView ?? DEFAULT_VIEW_TOKEN_CAP
-  const maxTokens = Math.max(80, Math.min(MAX_VIEW_TOKEN_CAP, Math.trunc(requestedCap)))
+  const maxTokens = Math.max(80, Math.min(MAX_VIEW_TOKEN_CAP, Math.trunc(options.maxTokensPerView ?? DEFAULT_VIEW_TOKEN_CAP)))
+  const indexMaxTokens = options.maxTokensPerView !== undefined ? maxTokens : 250
   const atlasMaxTokens = options.maxTokensPerView !== undefined ? maxTokens : 800
   const cardMaxTokens = options.maxTokensPerView !== undefined ? maxTokens : 400
+  const workstreamMaxTokens = options.maxTokensPerView !== undefined ? maxTokens : 500
+  const handoffMaxTokens = options.maxTokensPerView !== undefined ? maxTokens : 800
+
   const projectDir = path.join(homeDir, "projects", resolveProjectViewDirName(snapshot.project))
   const resolvedProjectDir = path.resolve(projectDir)
   const filesWritten: string[] = []
@@ -358,77 +738,57 @@ export function writeMarkdownViews(
     tokenCounts[relFile] = estimateTokens(content)
   }
 
-  recordWrite("00-INDEX.md", buildIndexMarkdown(snapshot, maxTokens))
-
+  recordWrite("00-INDEX.md", buildIndexMarkdown(snapshot, indexMaxTokens))
   if ((snapshot.modules?.length ?? 0) > 0 || (snapshot.livingArtifacts?.length ?? 0) > 0) {
     recordWrite("01-ATLAS.md", buildAtlasMarkdown(snapshot, atlasMaxTokens))
   }
 
   const usedModNames = new Set<string>()
   for (const mod of snapshot.modules ?? []) {
-    const baseSlug = slugifyFileSegment(mod.root_path === "." ? "root" : mod.root_path, "mod")
-    let fileName = `${baseSlug}.md`
-    if (usedModNames.has(fileName)) {
-      fileName = `${baseSlug}-${sha256Hex(mod.module_id).slice(0, 6)}.md`
-    }
-    usedModNames.add(fileName)
-    recordWrite(
-      path.join("modules", fileName),
-      buildModuleMarkdown(mod, cardMaxTokens, snapshot.project.canonical_root),
-    )
+    const stem = slugifyFileSegment(mod.root_path === "." ? "root" : mod.root_path, "mod")
+    recordWrite(path.join("modules", claimUniqueFileName(usedModNames, stem, mod.module_id)), buildModuleMarkdown(mod, cardMaxTokens, snapshot.project.canonical_root))
   }
-
   const usedArtNames = new Set<string>()
   for (const art of snapshot.livingArtifacts ?? []) {
-    const baseStem = slugifyFileSegment(art.artifact_id, "art")
-    let fileName = `${baseStem}.md`
-    if (usedArtNames.has(fileName)) {
-      fileName = `${baseStem}-${sha256Hex(art.rel_path).slice(0, 6)}.md`
-    }
-    usedArtNames.add(fileName)
-    recordWrite(path.join("artifacts", fileName), buildArtifactMarkdown(art, cardMaxTokens))
+    const stem = slugifyFileSegment(art.artifact_id, "art")
+    recordWrite(path.join("artifacts", claimUniqueFileName(usedArtNames, stem, art.rel_path)), buildArtifactMarkdown(art, cardMaxTokens))
   }
-
   for (const ws of snapshot.workstreams ?? []) {
-    const wsSlug = resolveWorkstreamFileSlug(ws)
-    recordWrite(
-      path.join("workstreams", `${wsSlug}.md`),
-      buildWorkstreamMarkdown(ws, maxTokens, snapshot.project.canonical_root),
-    )
+    recordWrite(path.join("workstreams", `${resolveWorkstreamFileSlug(ws)}.md`), buildWorkstreamMarkdown(ws, workstreamMaxTokens, snapshot.project.canonical_root, snapshot.workflowLoops ?? []))
   }
-
   for (const wu of snapshot.workUnits ?? []) {
-    const wuSlug = resolveWorkUnitFileSlug(wu)
-    recordWrite(
-      path.join("work-units", `wu_${wuSlug}.md`),
-      buildWorkUnitMarkdown(wu, maxTokens, snapshot.project.canonical_root),
-    )
+    recordWrite(path.join("work-units", `wu_${resolveWorkUnitFileSlug(wu)}.md`), buildWorkUnitMarkdown(wu, maxTokens, snapshot.project.canonical_root))
   }
-
+  const usedLoopNames = new Set<string>()
+  for (const loop of snapshot.workflowLoops ?? []) {
+    const stem = sanitizeSafeFileStem(loop.workflow_loop_id, "loop")
+    recordWrite(path.join("loops", claimUniqueFileName(usedLoopNames, stem, loop.workflow_loop_id)), buildLoopMarkdown(loop, cardMaxTokens))
+  }
+  const usedDelivNames = new Set<string>()
+  for (const td of snapshot.taskDispatches ?? []) {
+    const stem = `${extractRun8(td.child_run_id ?? td.parent_run_id)}_${slugifyFileSegment(td.task_title || td.role, slugifyFileSegment(td.dispatch_id, "task"))}`
+    recordWrite(path.join("deliverables", claimUniqueFileName(usedDelivNames, stem, td.dispatch_id)), buildDeliverableMarkdown(td, cardMaxTokens, snapshot.project.canonical_root))
+  }
+  for (const hb of snapshot.handoffBundles ?? []) {
+    const manifestInput = snapshot.handoffManifestInputs?.[hb.handoff_id] ?? synthesizeHandoffInputFromRecord(hb, snapshot)
+    const written = writeHandoffManifestView(homeDir, snapshot.project, hb.handoff_id, manifestInput, { maxTokensPerView: handoffMaxTokens })
+    filesWritten.push(written.manifestPath)
+    tokenCounts[written.relPath] = written.tokens
+  }
   const usedEpochNames = new Set<string>()
   for (const ep of snapshot.epochs ?? []) {
-    const baseStem = sanitizeEpochFileStem(ep.epoch_id)
-    let fileName = `${baseStem}.md`
-    if (usedEpochNames.has(fileName)) {
-      fileName = `${baseStem}-${sha256Hex(ep.epoch_id).slice(0, 6)}.md`
-    }
-    usedEpochNames.add(fileName)
-    recordWrite(
-      path.join("epochs", fileName),
-      buildEpochMarkdown(ep, maxTokens, snapshot.project.canonical_root),
-    )
+    const stem = sanitizeSafeFileStem(ep.epoch_id, "epoch")
+    recordWrite(path.join("epochs", claimUniqueFileName(usedEpochNames, stem, ep.epoch_id)), buildEpochMarkdown(ep, maxTokens, snapshot.project.canonical_root))
   }
-
   const usedPatternNames = new Set<string>()
   for (const pat of snapshot.patterns ?? []) {
     const baseSlug = slugifyFileSegment(pat.normalized_sig, "pattern")
     let fileName = `pat_${pat.category}_${baseSlug}.md`
     if (usedPatternNames.has(fileName)) {
-      const suffix = pat.pattern_id.split("_").pop()?.slice(0, 6) ?? "1"
-      fileName = `pat_${pat.category}_${baseSlug}-${suffix}.md`
+      fileName = `pat_${pat.category}_${baseSlug}-${pat.pattern_id.split("_").pop()?.slice(0, 6) ?? "1"}.md`
     }
     usedPatternNames.add(fileName)
-    recordWrite(path.join("patterns", fileName), buildPatternMarkdown(pat, maxTokens))
+    recordWrite(path.join("patterns", fileName), buildPatternMarkdown(pat, cardMaxTokens))
   }
 
   return { projectDir, filesWritten, tokenCounts }

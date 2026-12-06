@@ -14,7 +14,9 @@ import {
 import {
   checkpointAndClose,
   openControlPlaneStore,
+  propagateEcosystemStaleness,
   resolveHivemindHome,
+  runImmediate,
 } from "../../store/index.ts"
 import {
   closeReadOnlyControlPlane,
@@ -29,7 +31,7 @@ import {
   queryOrientData,
   queryWorktreeFileEntries,
 } from "../../store/readonly.ts"
-import { callMcpTool, discoverDaemon } from "../../daemon/client.ts"
+import { callMcpTool, discoverDaemon, fetchDaemonApi } from "../../daemon/client.ts"
 import { refreshProjectViews } from "./commands-init.ts"
 import type { ParsedCliArgs } from "./parse.ts"
 import {
@@ -144,6 +146,15 @@ export async function runOrientCommand(args: ParsedCliArgs, homeDirInput?: strin
   let stalenessMap = new Map<string, ReturnType<typeof evaluateProjectRunsStaleness> extends Map<string, infer V> ? V : never>()
   let liveHead = identity.headSha
   let deduplicatedRuns: ReturnType<typeof queryOrientData>["recentRuns"] = []
+  let activeWorkstreamsSummary: Array<{
+    id: string
+    slug: string
+    stage: string
+    assignment_state: string
+    jump_path: string
+  }> = []
+  let deliverablesSummary: Array<{ id: string; title: string; path: string | null }> = []
+  let rejectedClaimsSummary: string[] = []
   try {
     data = queryOrientData(roDb, {
       projectId: identity.projectId,
@@ -161,6 +172,32 @@ export async function runOrientCommand(args: ParsedCliArgs, homeDirInput?: strin
         epochs: data.recentEpochs,
         deltas: data.deltas,
       })
+      try {
+        const wsRows = roDb
+          .query("SELECT workstream_id, slug, current_stage, assignment_state FROM workstream WHERE project_id = ? AND status NOT IN ('done', 'superseded') ORDER BY last_active_at DESC LIMIT 4")
+          .all(identity.projectId) as Array<{ workstream_id: string; slug: string; current_stage: string; assignment_state: string }>
+        activeWorkstreamsSummary = wsRows.map((w) => ({
+          id: w.workstream_id,
+          slug: w.slug,
+          stage: w.current_stage,
+          assignment_state: w.assignment_state,
+          jump_path: `workstreams/${w.slug}.md`,
+        }))
+        const dispRows = roDb
+          .query("SELECT dispatch_id, task_title, deliverable_card_path FROM task_dispatch WHERE project_id = ? ORDER BY started_at DESC LIMIT 4")
+          .all(identity.projectId) as Array<{ dispatch_id: string; task_title: string; deliverable_card_path: string | null }>
+        deliverablesSummary = dispRows.map((d) => ({
+          id: d.dispatch_id,
+          title: sanitizeHumanText(d.task_title).slice(0, 60),
+          path: d.deliverable_card_path,
+        }))
+        const turnRows = roDb
+          .query("SELECT rejected_claims_json FROM turn_anchor WHERE project_id = ? AND rejected_claims_json != '[]' ORDER BY started_at DESC LIMIT 4")
+          .all(identity.projectId) as Array<{ rejected_claims_json: string }>
+        rejectedClaimsSummary = turnRows.flatMap((t) => safeParseArray(t.rejected_claims_json)).slice(0, 4)
+      } catch {
+        // intentional: legacy or cold stores without Layer 2 rows skip workstream/deliverable summaries
+      }
     }
   } finally {
     closeReadOnlyControlPlane(roDb)
@@ -251,6 +288,9 @@ export async function runOrientCommand(args: ParsedCliArgs, homeDirInput?: strin
     ...(siblingOverlapAlert ? { sibling_overlap_alert: siblingOverlapAlert } : {}),
     worktrees: worktreeSummary,
     active_work_units: activeWorkUnits,
+    ...(activeWorkstreamsSummary.length > 0 ? { active_workstreams: activeWorkstreamsSummary } : {}),
+    ...(deliverablesSummary.length > 0 ? { deliverables: deliverablesSummary } : {}),
+    ...(rejectedClaimsSummary.length > 0 ? { rejected_claims: rejectedClaimsSummary } : {}),
     recent_commits: recentCommits,
     recent_runs: recentRuns,
     active_patterns: activePatterns,
@@ -264,6 +304,9 @@ export async function runOrientCommand(args: ParsedCliArgs, homeDirInput?: strin
 
   if (args.json) {
     const { json } = serializeBudgetedJson(payload, maxTokens, [
+      () => (rejectedClaimsSummary.length > 0 ? (rejectedClaimsSummary.pop(), true) : false),
+      () => (deliverablesSummary.length > 0 ? (deliverablesSummary.pop(), true) : false),
+      () => (activeWorkstreamsSummary.length > 1 ? (activeWorkstreamsSummary.pop(), true) : false),
       () => (activeDecisions.length > 0 ? (activeDecisions.pop(), true) : false),
       () => (activePatterns.length > 0 ? (activePatterns.pop(), true) : false),
       () => (recentRuns.length > 1 ? (recentRuns.pop(), true) : false),
@@ -282,6 +325,9 @@ export async function runOrientCommand(args: ParsedCliArgs, homeDirInput?: strin
     `Verification: ${formatReceiptBadgeHuman(effectiveReceipt)} | Modules: ${data.modules.length} | Docs: ${data.docs.length} | Deltas: ${data.deltas.length}`,
     ...(siblingOverlapAlert ? [`Alert: ${siblingOverlapAlert}`] : []),
     ...activeWorkUnits.map((wu) => `WU [${wu.status}] ${wu.id}: ${wu.title}`),
+    ...activeWorkstreamsSummary.map((ws) => `WS [${ws.stage}/${ws.assignment_state}] ${ws.id} -> ${ws.jump_path}`),
+    ...deliverablesSummary.map((d) => `Deliverable ${d.id}: ${d.title}${d.path ? ` -> ${d.path}` : ""}`),
+    ...rejectedClaimsSummary.map((rej) => `Rejected: ${rej}`),
     ...recentCommits.map((c) => `Commit ${c.sha} [${c.sector}/${c.harness}]: ${c.summary}`),
     ...recentRuns.map((r) => `Run ${r.run_id} (${r.harness}/${r.status}): ${r.verdict}`),
     ...activePatterns.map((p) => `Pitfall ${p.id} (${p.category}): ${p.fix_rule}`),
@@ -716,4 +762,128 @@ export async function runImpactCommand(args: ParsedCliArgs, homeDirInput?: strin
   ]
   const rendered = renderBudgetedText(lines, maxTokens)
   return { exitCode: 0, stdout: rendered.text, stderr: "" }
+}
+
+export async function runWorkstreamCommand(args: ParsedCliArgs, homeDirInput?: string): Promise<CliCommandOutcome> {
+  const homeDir = resolveHivemindHome(args.hivemindHome ?? homeDirInput)
+  const subcommand = args.positionals[0]?.trim().toLowerCase() ?? ""
+  if (subcommand !== "reassign") {
+    throw new ValidationError(
+      `Unsupported workstream subcommand "${subcommand || "(none)"}". Expected: hivemind workstream reassign --run <id> --workstream <id>`,
+      "workstream",
+    )
+  }
+  const runId = args.runId?.trim() ?? ""
+  const workstreamId = (args.workstreamId ?? args.workUnitId)?.trim() ?? ""
+  if (!runId || !workstreamId) {
+    throw new ValidationError("workstream reassign requires --run <id> and --workstream <id>", "workstream")
+  }
+  const identity = inspectRepositoryGitIdentity(args.repo)
+  const liveDaemon = await discoverDaemon({ homeDir })
+  if (liveDaemon) {
+    const res = await fetchDaemonApi<{
+      ok: boolean
+      project_id: string
+      run_id: string
+      workstream_id: string
+      canonical_namespace: string
+      assignment_state: string
+      updated_loops: number
+      updated_commits: number
+      updated_receipts: number
+    }>("/api/workstreams/reassign", {
+      homeDir,
+      method: "POST",
+      body: {
+        repo: identity.canonicalRoot,
+        project_id: identity.projectId,
+        run_id: runId,
+        workstream_id: workstreamId,
+      },
+    })
+    if (args.json) return { exitCode: 0, stdout: `${JSON.stringify(res)}\n`, stderr: "" }
+    return {
+      exitCode: 0,
+      stdout: `Reassigned ${res.run_id} -> ${res.workstream_id} (${res.canonical_namespace}) [loops=${res.updated_loops}, commits=${res.updated_commits}]\n`,
+      stderr: "",
+    }
+  }
+
+  const db = openControlPlaneStore({ homeDir })
+  try {
+    const runRow = db
+      .query("SELECT run_id, root_run_id FROM execution_run WHERE run_id = ? AND project_id = ?")
+      .get(runId, identity.projectId) as { run_id: string; root_run_id: string | null } | null
+    if (!runRow) throw new ValidationError(`Unknown run_id "${runId}" for project ${identity.projectId}`, "run_id")
+
+    const wsRow = db
+      .query("SELECT workstream_id, slug, current_stage FROM workstream WHERE workstream_id = ? AND project_id = ?")
+      .get(workstreamId, identity.projectId) as { workstream_id: string; slug: string; current_stage: string } | null
+    if (!wsRow) {
+      throw new ValidationError(`Unknown workstream_id "${workstreamId}" for project ${identity.projectId}`, "workstream_id")
+    }
+
+    const now = Date.now()
+    const projSlug = identity.name.trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "project"
+    const canonicalNs = `${projSlug}/${wsRow.slug}/${wsRow.current_stage}#01`
+    let updatedLoops = 0
+    let updatedCommits = 0
+    let updatedReceipts = 0
+
+    runImmediate(db, () => {
+      db.query(
+        "UPDATE execution_run SET workstream_id = ?, assignment_state = 'confirmed', candidate_workstream_ids_json = ?, canonical_namespace = ? WHERE run_id = ?",
+      ).run(wsRow.workstream_id, JSON.stringify([wsRow.workstream_id]), canonicalNs, runRow.run_id)
+      db.query(
+        "UPDATE execution_run SET workstream_id = ?, assignment_state = 'confirmed', candidate_workstream_ids_json = ? WHERE root_run_id = ? AND project_id = ?",
+      ).run(wsRow.workstream_id, JSON.stringify([wsRow.workstream_id]), runRow.root_run_id || runRow.run_id, identity.projectId)
+      updatedLoops = Number(
+        db
+          .query("UPDATE workflow_loop SET workstream_id = ?, updated_at = ? WHERE primary_run_id = ? AND project_id = ?")
+          .run(wsRow.workstream_id, now, runRow.run_id, identity.projectId).changes ?? 0,
+      )
+      updatedCommits = Number(
+        db
+          .query("UPDATE commit_batch SET workstream_id = ? WHERE attributed_run_id = ? AND project_id = ?")
+          .run(wsRow.workstream_id, runRow.run_id, identity.projectId).changes ?? 0,
+      )
+      updatedReceipts = Number(
+        db
+          .query("UPDATE verification_receipt SET workstream_id = ? WHERE run_id = ? AND project_id = ?")
+          .run(wsRow.workstream_id, runRow.run_id, identity.projectId).changes ?? 0,
+      )
+      db.query("UPDATE workstream SET last_active_at = ?, updated_at = ? WHERE workstream_id = ?").run(
+        now,
+        now,
+        wsRow.workstream_id,
+      )
+      propagateEcosystemStaleness(db, {
+        projectId: identity.projectId,
+        currentHeadSha: identity.headSha,
+        respectRejectPivots: true,
+        persist: true,
+      })
+    })
+    refreshProjectViews(db, homeDir, identity.projectId, identity.canonicalRoot, args.portable)
+
+    const out = {
+      ok: true,
+      project_id: identity.projectId,
+      run_id: runRow.run_id,
+      workstream_id: wsRow.workstream_id,
+      canonical_namespace: canonicalNs,
+      assignment_state: "confirmed",
+      updated_loops: updatedLoops,
+      updated_commits: updatedCommits,
+      updated_receipts: updatedReceipts,
+    }
+    if (args.json) return { exitCode: 0, stdout: `${JSON.stringify(out)}\n`, stderr: "" }
+    return {
+      exitCode: 0,
+      stdout: `Reassigned ${out.run_id} -> ${out.workstream_id} (${out.canonical_namespace}) [loops=${updatedLoops}, commits=${updatedCommits}]\n`,
+      stderr: "",
+    }
+  } finally {
+    checkpointAndClose(db)
+  }
 }

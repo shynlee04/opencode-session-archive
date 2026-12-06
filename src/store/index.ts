@@ -90,18 +90,54 @@ export {
 } from "./lib/fts.ts"
 
 export {
+  DEFAULT_ATTACHMENT_MAX_AGE_MS,
+  MAX_ATTACHMENT_BYTES,
+  pruneStaleAttachments,
+  resolveProjectAttachmentsDir,
   resolveProjectViewDirName,
+  storeContentAddressedAttachment,
+  writeHandoffManifestView,
   writeMarkdownViews,
   type MarkdownViewsSnapshot,
+  type PruneAttachmentsOptions,
+  type PruneAttachmentsResult,
+  type StoreAttachmentInput,
+  type StoredAttachmentResult,
+  type WriteHandoffManifestResult,
   type WriteMarkdownViewsOptions,
   type WriteMarkdownViewsResult,
 } from "./lib/views.ts"
 
 export {
+  evaluateEcosystemStaleness,
   evaluateProjectRunsStaleness,
+  propagateEcosystemStaleness,
+  type EcosystemStalenessResult,
+  type EvaluateEcosystemStalenessInput,
   type EvaluateProjectRunsStalenessInput,
   type ProjectRunStaleness,
+  type PropagateEcosystemStalenessInput,
+  type PropagateEcosystemStalenessResult,
 } from "./lib/staleness.ts"
+
+export {
+  explainHotLoopQueries,
+  getHandoffBundleById,
+  getTaskDispatchById,
+  getTurnAnchorById,
+  getWorkflowLoopById,
+  getWorkstreamById,
+  getWorkstreamBySlug,
+  queryClassificationTagsByEntity,
+  queryClassificationTagsByFacet,
+  queryEcosystemEdgesByDirection,
+  queryHandoffBundlesIndexed,
+  queryTaskDispatchesIndexed,
+  queryTurnAnchorsIndexed,
+  queryWorkflowLoopSuccessors,
+  queryWorkflowLoopTree,
+  queryWorkstreamsByProject,
+} from "./lib/queries-loops.ts"
 
 export {
   runEcosystemConnectivityCheck,
@@ -167,7 +203,13 @@ export {
 } from "./lib/rebuild-atlas.ts"
 
 export {
+  deleteWorkflowLoop,
+  deleteWorkstream,
   rebuildControlPlane,
+  updateHandoffBundleDelivery,
+  updateLivingArtifactStaleness,
+  updateWorkflowLoopStaleness,
+  updateWorkstreamStaleness,
   upsertClassificationTag,
   upsertClassificationTagsBatch,
   upsertCompactionEpoch,
@@ -177,14 +219,19 @@ export {
   upsertForeignRunLink,
   upsertGraphEdge,
   upsertHandoffBundle,
+  upsertHandoffBundlesBatch,
   upsertLearnedPattern,
   upsertRetrospectiveNote,
   upsertTaskDispatch,
+  upsertTaskDispatchesBatch,
   upsertTurnAnchor,
+  upsertTurnAnchorsBatch,
   upsertVerificationReceipt,
   upsertWorkUnit,
   upsertWorkflowLoop,
+  upsertWorkflowLoopsBatch,
   upsertWorkstream,
+  upsertWorkstreamsBatch,
   type CompactionEpochE4Input,
   type ExecutionRunE4Input,
   type ForeignRunLinkE4Input,

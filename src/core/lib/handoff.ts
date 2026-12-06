@@ -1,8 +1,10 @@
 import { ValidationError, budgetPromptSection, estimateTokens, normalizeRepoPath } from "./errors.ts"
 import { sanitizeHumanText } from "./sanitize.ts"
+import type { DevelopmentStage, E4AutoSplitSignalKind } from "./types.ts"
 
 export const MAX_CONTINUITY_PACKET_TOKENS = 600
 export const MAX_HANDOFF_PACKET_TOKENS = 1200
+export const MAX_HANDOFF_MANIFEST_TOKENS = 800
 
 const FOREIGN_SESSION_RE = /\b(?:thr|thread|conv|conversation|claude|cursor|ses)_[A-Za-z0-9_-]{3,}\b/g
 const FOREIGN_SESSION_TEST_RE = /\b(?:thr|thread|conv|conversation|claude|cursor|ses)_[A-Za-z0-9_-]{3,}\b/
@@ -465,4 +467,365 @@ export function validateHandoffPacket(packet: HandoffPacket): HandoffValidationR
     errors.push("Packet prose or fields contain a foreign session identifier")
   }
   return { ok: errors.length === 0, errors }
+}
+
+// --- E4 Evidence-First Raw-Markdown HandoffBundle ---
+
+export interface HandoffDeliverableItem {
+  readonly dispatchId: string
+  readonly role: string
+  readonly modelRef?: string | null
+  readonly taskTitle: string
+  readonly promptAnchor: string
+  readonly cardPath: string
+  readonly verdict?: string
+}
+
+export interface HandoffAttachmentRef {
+  readonly sha256: string
+  readonly originalName: string
+  readonly durablePath: string
+  readonly mimeType?: string
+  readonly bytes?: number
+}
+
+export interface HandoffBundleInput {
+  readonly repoName?: string
+  readonly branch?: string | null
+  readonly headSha?: string | null
+  readonly workstreamNamespace?: string | null
+  readonly stageFrom?: DevelopmentStage | string
+  readonly stageTo?: DevelopmentStage | string
+  readonly triggerSignal?: E4AutoSplitSignalKind | string
+  readonly intentPivots?: readonly string[]
+  readonly rejectedClaims?: readonly string[]
+  readonly deliverables?: readonly HandoffDeliverableItem[]
+  readonly recentCommits?: readonly string[]
+  readonly verifiedFiles?: readonly string[]
+  readonly unverifiedFiles?: readonly string[]
+  readonly blockers?: readonly string[]
+  readonly pitfalls?: readonly string[]
+  readonly attachments?: readonly HandoffAttachmentRef[]
+  readonly draftText?: string
+  readonly maxEvidenceTokenBudget?: number
+  readonly transplantedForeignSessionId?: boolean
+  readonly foreignSessionId?: string
+  readonly freshNativeTrajectory?: boolean
+}
+
+export interface HandoffManifestResult {
+  readonly repoName: string
+  readonly branch: string | null
+  readonly headSha: string | null
+  readonly workstreamNamespace: string | null
+  readonly stageFrom: string
+  readonly stageTo: string
+  readonly triggerSignal: string
+  readonly intentPivots: readonly string[]
+  readonly rejectedClaims: readonly string[]
+  readonly deliverables: readonly HandoffDeliverableItem[]
+  readonly recentCommits: readonly string[]
+  readonly verifiedFiles: readonly string[]
+  readonly unverifiedFiles: readonly string[]
+  readonly blockers: readonly string[]
+  readonly pitfalls: readonly string[]
+  readonly attachments: readonly HandoffAttachmentRef[]
+  readonly draftText: string
+  readonly evidenceTokenEstimate: number
+  readonly maxEvidenceTokenBudget: number
+  readonly transplantedForeignSessionId: false
+  readonly freshNativeTrajectory: true
+  readonly manifestMarkdown: string
+  readonly fullPromptMarkdown: string
+}
+
+function renderEvidenceManifestMarkdown(state: {
+  readonly repoName: string
+  readonly branch: string | null
+  readonly headSha: string | null
+  readonly workstreamNamespace: string | null
+  readonly stageFrom: string
+  readonly stageTo: string
+  readonly triggerSignal: string
+  readonly intentPivots: readonly string[]
+  readonly rejectedClaims: readonly string[]
+  readonly deliverables: readonly HandoffDeliverableItem[]
+  readonly recentCommits: readonly string[]
+  readonly verifiedFiles: readonly string[]
+  readonly unverifiedFiles: readonly string[]
+  readonly blockers: readonly string[]
+  readonly pitfalls: readonly string[]
+  readonly attachments: readonly HandoffAttachmentRef[]
+  readonly evidenceTokenEstimate: number
+  readonly maxEvidenceTokenBudget: number
+}): string {
+  const headLabel = state.headSha ? state.headSha.slice(0, 12) : "unborn"
+  const lines = [
+    `# Handoff Manifest (${state.repoName}${state.branch ? ` @ ${state.branch}` : ""})`,
+    `HEAD: \`${headLabel}\` | Stage: \`${state.stageFrom} -> ${state.stageTo}\` | Signal: \`${state.triggerSignal}\` | Evidence: ${state.evidenceTokenEstimate}/${state.maxEvidenceTokenBudget} tok | transplantedForeignSessionId: false`,
+  ]
+  if (state.workstreamNamespace) {
+    lines.push(`Workstream: \`${state.workstreamNamespace}\``)
+  }
+
+  lines.push("", "## Intent Pivot & Rejected-Ideas Spine")
+  if (state.intentPivots.length === 0 && state.rejectedClaims.length === 0) {
+    lines.push("- none")
+  } else {
+    for (const pivot of state.intentPivots) lines.push(`- Pivot: ${pivot}`)
+    for (const rejected of state.rejectedClaims) lines.push(`- DO NOT RE-PROPOSE: ${rejected}`)
+  }
+
+  lines.push("", `## Completed Subagent Prompt-to-Deliverable Index (${state.deliverables.length})`)
+  if (state.deliverables.length === 0) {
+    lines.push("- none")
+  } else {
+    for (const d of state.deliverables) {
+      const modelNote = d.modelRef ? ` (${d.modelRef})` : ""
+      const verdictNote = d.verdict ? ` [${d.verdict}]` : ""
+      lines.push(
+        `- \`${d.dispatchId}\` ${d.role}${modelNote}${verdictNote}: ${d.taskTitle} — prompt: "${d.promptAnchor}" -> \`${d.cardPath}\``,
+      )
+    }
+  }
+
+  lines.push("", "## Landed /atomic-git-commit Batches & Verified/Unverified Paths")
+  for (const commit of state.recentCommits) {
+    lines.push(`- Commit: ${commit}`)
+  }
+  lines.push(`- Verified (${state.verifiedFiles.length}): ${state.verifiedFiles.length > 0 ? state.verifiedFiles.map((f) => `\`${f}\``).join(", ") : "none"}`)
+  lines.push(`- Unverified (${state.unverifiedFiles.length}): ${state.unverifiedFiles.length > 0 ? state.unverifiedFiles.map((f) => `\`${f}\``).join(", ") : "none"}`)
+  for (const b of state.blockers) lines.push(`- Blocker: ${b}`)
+  for (const p of state.pitfalls) lines.push(`- Pitfall: ${p}`)
+
+  lines.push("", `## Auto-Included Attachments (${state.attachments.length})`)
+  if (state.attachments.length === 0) {
+    lines.push("- none")
+  } else {
+    for (const att of state.attachments) {
+      const mimeNote = att.mimeType ? ` (${att.mimeType})` : ""
+      lines.push(`- ${att.originalName}${mimeNote} -> \`${att.durablePath}\` (sha256: \`${att.sha256.slice(0, 12)}\`)`)
+    }
+  }
+
+  return lines.join("\n")
+}
+
+function shrinkEvidenceState(state: {
+  intentPivots: string[]
+  rejectedClaims: string[]
+  deliverables: HandoffDeliverableItem[]
+  recentCommits: string[]
+  verifiedFiles: string[]
+  unverifiedFiles: string[]
+  blockers: string[]
+  pitfalls: string[]
+  attachments: HandoffAttachmentRef[]
+}): boolean {
+  // First compact long deliverable prompt anchors instead of popping deliverables
+  for (let i = 0; i < state.deliverables.length; i += 1) {
+    const d = state.deliverables[i]!
+    if (d.promptAnchor.length > 72) {
+      state.deliverables[i] = { ...d, promptAnchor: trimWithEllipsis(d.promptAnchor, 64) }
+      return true
+    }
+  }
+  if (state.pitfalls.length > 1) {
+    state.pitfalls.pop()
+    return true
+  }
+  if (state.recentCommits.length > 2) {
+    state.recentCommits.pop()
+    return true
+  }
+  if (state.blockers.length > 2) {
+    state.blockers.pop()
+    return true
+  }
+  if (state.intentPivots.length > 2) {
+    state.intentPivots.pop()
+    return true
+  }
+  if (state.verifiedFiles.length > 3) {
+    state.verifiedFiles.pop()
+    return true
+  }
+  if (state.unverifiedFiles.length > 3) {
+    state.unverifiedFiles.pop()
+    return true
+  }
+  if (state.pitfalls.length > 0) {
+    state.pitfalls.pop()
+    return true
+  }
+  if (state.recentCommits.length > 1) {
+    state.recentCommits.pop()
+    return true
+  }
+  if (state.blockers.length > 0) {
+    state.blockers.pop()
+    return true
+  }
+  if (state.intentPivots.length > 1) {
+    state.intentPivots.pop()
+    return true
+  }
+  if (state.verifiedFiles.length > 1) {
+    state.verifiedFiles.pop()
+    return true
+  }
+  if (state.unverifiedFiles.length > 1) {
+    state.unverifiedFiles.pop()
+    return true
+  }
+  if (state.deliverables.length > 1) {
+    state.deliverables.pop()
+    return true
+  }
+  if (state.rejectedClaims.length > 1) {
+    state.rejectedClaims.pop()
+    return true
+  }
+  if (state.attachments.length > 1) {
+    state.attachments.pop()
+    return true
+  }
+  if (state.recentCommits.length > 0) {
+    state.recentCommits.pop()
+    return true
+  }
+  if (state.intentPivots.length > 0) {
+    state.intentPivots.pop()
+    return true
+  }
+  if (state.verifiedFiles.length > 0) {
+    state.verifiedFiles.pop()
+    return true
+  }
+  if (state.unverifiedFiles.length > 0) {
+    state.unverifiedFiles.pop()
+    return true
+  }
+  if (state.deliverables.length > 0) {
+    state.deliverables.pop()
+    return true
+  }
+  if (state.rejectedClaims.length > 0) {
+    state.rejectedClaims.pop()
+    return true
+  }
+  if (state.attachments.length > 0) {
+    state.attachments.pop()
+    return true
+  }
+  return false
+}
+
+/**
+ * Builds an evidence-first raw-Markdown HandoffBundle MANIFEST.md (<= 800 tok).
+ * Budgets historical evidence exclusively BEFORE appending draftText once below the manifest fence.
+ * NEVER calls sanitizeHumanText() on agent-bound MANIFEST.md or draftText.
+ */
+export function buildEvidenceFirstHandoffManifest(input: HandoffBundleInput): HandoffManifestResult {
+  if (
+    input.transplantedForeignSessionId === true ||
+    (typeof input.foreignSessionId === "string" && input.foreignSessionId.trim().length > 0)
+  ) {
+    throw new ValidationError(
+      "Cross-harness handoff forbids transplanting a foreign session ID",
+      "transplantedForeignSessionId",
+    )
+  }
+  if (input.freshNativeTrajectory === false) {
+    throw new ValidationError(
+      "Cross-harness handoff requires a fresh native trajectory",
+      "freshNativeTrajectory",
+    )
+  }
+
+  const maxEvidenceTokenBudget = input.maxEvidenceTokenBudget ?? MAX_HANDOFF_MANIFEST_TOKENS
+  if (
+    !Number.isFinite(maxEvidenceTokenBudget) ||
+    maxEvidenceTokenBudget < 64 ||
+    maxEvidenceTokenBudget > MAX_HANDOFF_MANIFEST_TOKENS
+  ) {
+    throw new ValidationError(
+      `maxEvidenceTokenBudget must be between 64 and ${MAX_HANDOFF_MANIFEST_TOKENS}`,
+      "maxEvidenceTokenBudget",
+    )
+  }
+
+  const { verified, unverified } = partitionVerifiedAndUnverified(input.verifiedFiles, input.unverifiedFiles)
+  const state = {
+    repoName: (input.repoName ?? "repository").trim() || "repository",
+    branch: input.branch?.trim() || null,
+    headSha: input.headSha?.trim() || null,
+    workstreamNamespace: input.workstreamNamespace?.trim() || null,
+    stageFrom: String(input.stageFrom ?? "implement").trim() || "implement",
+    stageTo: String(input.stageTo ?? "implement").trim() || "implement",
+    triggerSignal: String(input.triggerSignal ?? "STAGE_TRANSITION").trim() || "STAGE_TRANSITION",
+    intentPivots: (input.intentPivots ?? []).map((p) => p.trim()).filter(Boolean),
+    rejectedClaims: (input.rejectedClaims ?? []).map((r) => r.trim()).filter(Boolean),
+    deliverables: (input.deliverables ?? []).map((d) => ({
+      ...d,
+      cardPath: normalizeRepoPath(d.cardPath) || d.cardPath.trim(),
+      taskTitle: d.taskTitle.trim(),
+      promptAnchor: d.promptAnchor.trim(),
+    })),
+    recentCommits: (input.recentCommits ?? []).map((c) => c.trim()).filter(Boolean),
+    verifiedFiles: verified,
+    unverifiedFiles: unverified,
+    blockers: (input.blockers ?? []).map((b) => b.trim()).filter(Boolean),
+    pitfalls: (input.pitfalls ?? []).map((p) => p.trim()).filter(Boolean),
+    attachments: (input.attachments ?? []).map((a) => ({
+      ...a,
+      durablePath: a.durablePath.trim(),
+      originalName: a.originalName.trim(),
+    })),
+  }
+
+  const render = (est: number): string =>
+    renderEvidenceManifestMarkdown({
+      ...state,
+      evidenceTokenEstimate: est,
+      maxEvidenceTokenBudget,
+    })
+
+  let manifestMarkdown = render(maxEvidenceTokenBudget)
+  while (estimateTokens(manifestMarkdown) > maxEvidenceTokenBudget) {
+    if (!shrinkEvidenceState(state)) break
+    manifestMarkdown = render(estimateTokens(manifestMarkdown))
+  }
+
+  let evidenceTokenEstimate = estimateTokens(manifestMarkdown)
+  manifestMarkdown = render(evidenceTokenEstimate)
+  for (let i = 0; i < 3; i += 1) {
+    const actual = estimateTokens(manifestMarkdown)
+    if (actual === evidenceTokenEstimate) break
+    evidenceTokenEstimate = actual
+    manifestMarkdown = render(evidenceTokenEstimate)
+  }
+
+  if (evidenceTokenEstimate > maxEvidenceTokenBudget) {
+    const budgeted = budgetPromptSection(manifestMarkdown, maxEvidenceTokenBudget)
+    manifestMarkdown = budgeted.text
+    evidenceTokenEstimate = budgeted.tokens
+  }
+
+  const draftText = input.draftText ?? ""
+  const fullPromptMarkdown =
+    draftText.trim().length > 0
+      ? `${manifestMarkdown}\n\n---\n\n## Next Turn Draft\n\n${draftText}`
+      : manifestMarkdown
+
+  return {
+    ...state,
+    draftText,
+    evidenceTokenEstimate,
+    maxEvidenceTokenBudget,
+    transplantedForeignSessionId: false,
+    freshNativeTrajectory: true,
+    manifestMarkdown,
+    fullPromptMarkdown,
+  }
 }

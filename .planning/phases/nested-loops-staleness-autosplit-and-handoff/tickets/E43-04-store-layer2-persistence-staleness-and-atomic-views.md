@@ -4,7 +4,7 @@ id: E43-04
 uri: hm://coding-projects/hivemind-substrate/tickets/E43-04
 phase: nested-loops-staleness-autosplit-and-handoff
 title: "src/store/ Layer 2 Persistence, Split queries-loops/rebuild-loops, Staleness Propagation & Atomic Views"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md

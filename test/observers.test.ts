@@ -74,8 +74,13 @@ import {
   extractOpenCodeTurnAnchors,
   isBannedPlaceholderModel,
   isRecognizedVerificationCommand,
+  synthesizeWorkflowLoops,
+  toTaskDispatchRecord,
+  toTurnAnchorRecord,
   type AntigravityCachedEntry,
+  type DistilledTurnAnchor,
   type ObservedCommandEvent,
+  type ObservedTaskDispatch,
 } from "../src/observers/index.ts"
 import { addKv, addMessage, addProject, addSession, addSessionPart, addStewardKv, makeDbFile } from "./helpers.ts"
 
@@ -2262,3 +2267,716 @@ describe("E41-03: 5-Timestamp Liveness, Antigravity Protobuf/Subagents, 1:1 Coll
 function dbSessionSafe(db: Database): Database {
   return db
 }
+
+describe("E43-03: TurnAnchor Distillation, TaskDispatch Prompt-to-Deliverable & Nested WorkflowLoopSynthesizer", () => {
+  test("OpenCode quiet-engine replay: distills 5 TurnAnchors (T2 reject, skills[].name only, excludes hivemind_warmup), 3 TaskDispatches (<=300 prompt anchor, scope_paths, file:line citations), and nested Macro->Meso WorkflowLoops", () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e4303-quiet-engine-"))
+    try {
+      const repoDir = path.join(tmpDir, "hivemind-substrate")
+      mkdirSync(repoDir, { recursive: true })
+      const projectId = mintProjectId(sha256Hex(repoDir).slice(0, 8), "hivemind-substrate")
+      const { db, dbPath } = makeDbFile(tmpDir)
+      addProject(db, "oc_sub", repoDir)
+
+      const t0 = 1_796_550_000_000
+      addSession(db, {
+        id: "ses_quiet_engine",
+        project_id: "oc_sub",
+        directory: repoDir,
+        title: "quiet-engine",
+        agent: "ultra",
+        model: { id: "gemini-4-neon", providerID: "antigravity", variant: "xhigh" },
+        time_created: t0,
+        time_updated: t0 + 2_400_000,
+      })
+
+      const childSpecs = [
+        {
+          id: "ses_fsub_gui",
+          callId: "call_gui",
+          title: "GUI UX Auditor",
+          role: "researcher",
+          agent: "antigravity-delegate",
+          prompt: `Audit src/surfaces/gui.tsx, src/surfaces/lib/gui/hub-tab.tsx, and .planning/UI-SPEC.md thoroughly to diagnose why 1282 running, Behind (clean), Outdated badges, and Run Deterministic Init appear broken across all desktop panels and modals. ${"x".repeat(350)}`,
+          scopePaths: ["src/surfaces/gui.tsx", "src/surfaces/lib/gui/hub-tab.tsx", ".planning/UI-SPEC.md"],
+          output: "P0-1 at src/surfaces/lib/gui/hub-tab.tsx:34 and src/surfaces/gui.tsx:112 verified.",
+          startedAt: t0 + 120_000,
+          endedAt: t0 + 500_000,
+        },
+        {
+          id: "ses_fsub_cli",
+          callId: "call_cli",
+          title: "CLI & Packaging Auditor",
+          role: "researcher",
+          agent: "antigravity-delegate",
+          prompt: "Audit package.json, bin/install.mjs, src/cli/index.ts, and src/surfaces/opencode.ts for fresh user & agent install/setup UX.",
+          scopePaths: ["package.json", "bin/install.mjs", "src/cli/index.ts", "src/surfaces/opencode.ts"],
+          output: "Not shippable: see src/cli/index.ts:88 and bin/install.mjs:42.",
+          startedAt: t0 + 120_000,
+          endedAt: t0 + 699_000,
+        },
+        {
+          id: "ses_fsub_backend",
+          callId: "call_backend",
+          title: "Backend & DB Auditor",
+          role: "researcher",
+          agent: "antigravity-delegate",
+          prompt: "Audit src/observers/lib/opencode-db.ts, src/store/lib/ddl.ts, and src/core/lib/handoff.ts for 1283 running, 69.7 MB DB bloat, and handoff shrink bugs.",
+          scopePaths: ["src/observers/lib/opencode-db.ts", "src/store/lib/ddl.ts", "src/core/lib/handoff.ts"],
+          output: "Root causes: src/observers/lib/opencode-db.ts:276 and src/core/lib/handoff.ts:191.",
+          startedAt: t0 + 120_000,
+          endedAt: t0 + 817_000,
+        },
+      ] as const
+
+      for (const c of childSpecs) {
+        addSession(db, {
+          id: c.id,
+          project_id: "oc_sub",
+          parent_id: "ses_quiet_engine",
+          directory: repoDir,
+          title: c.title,
+          agent: c.agent,
+          model: { id: "nd-delegate", providerID: "antigravity" },
+          time_created: c.startedAt,
+          time_updated: c.endedAt,
+        })
+        addStewardKv(db, {
+          logicalKey: `bindings/${c.id}`,
+          value: {
+            version: 1,
+            harness: "antigravity",
+            childSessionID: c.id,
+            foreignSessionID: `conv_${c.id}`,
+            turn: 1,
+            phase: "acknowledged",
+            digest: `dig_${c.id}`,
+            servingWitness: { model: "antigravity/gemini-4-neon#xhigh", observedAt: "2026-12-06T08:00:00Z" },
+          },
+        })
+      }
+
+      // Synthetic hivemind_warmup message MUST be excluded from TurnAnchors!
+      addMessage(db, {
+        id: "msg_qe_warmup",
+        session_id: "ses_quiet_engine",
+        type: "user",
+        seq: 1,
+        time_created: t0 + 500,
+        data: {
+          text: "Injected warmup",
+          metadata: { source: "hivemind_warmup", displayText: "Warmup briefing" },
+        },
+      })
+
+      const giantXml = `<skill_content name="research">${"Z".repeat(62_000)}</skill_content>`
+      addMessage(db, {
+        id: "msg_qe_t1",
+        session_id: "ses_quiet_engine",
+        type: "user",
+        seq: 2,
+        time_created: t0 + 1_000,
+        data: {
+          text: "raw fallback",
+          metadata: {
+            displayText: "Orient on main@73292a4, audit until production-ready, then write onboarding docs.",
+            attachments: [{ name: "modal.png", mime: "image/png", path: "/tmp/modal.png" }],
+            comments: [{ label: "Orient Chip", text: "Repo status" }],
+          },
+          agents: [{ name: "ultra" }],
+          skills: [{ name: "research", text: giantXml }],
+        },
+      })
+      addMessage(db, {
+        id: "msg_qe_a1",
+        session_id: "ses_quiet_engine",
+        type: "assistant",
+        seq: 3,
+        time_created: t0 + 100_000,
+        time_updated: t0 + 820_000,
+        data: { text: "Completed 3 parallel audits exposing P0 backend, CLI, and GUI bugs." },
+      })
+      for (let i = 0; i < childSpecs.length; i += 1) {
+        const c = childSpecs[i]!
+        addSessionPart(db, {
+          message_id: "msg_qe_a1",
+          session_id: "ses_quiet_engine",
+          ordinal: i,
+          type: "tool",
+          call_id: c.callId,
+          time_created: c.startedAt,
+          time_updated: c.endedAt,
+          data: {
+            type: "tool",
+            id: c.callId,
+            name: "antigravity-delegate",
+            state: {
+              status: "completed",
+              input: {
+                agent: c.role,
+                description: c.title,
+                prompt: c.prompt,
+                sessionID: c.id,
+              },
+              metadata: { sessionId: c.id },
+              output: c.output,
+            },
+          },
+        })
+      }
+
+      // T2: explicit rejection (quiet-engine T2)
+      addMessage(db, {
+        id: "msg_qe_t2",
+        session_id: "ses_quiet_engine",
+        type: "user",
+        seq: 4,
+        time_created: t0 + 830_000,
+        data: {
+          metadata: {
+            displayText:
+              "seriously still dont see any benefit and completely clueless... let's say they are working - I find they have no use to both me or you as the agent HOW? WHAT USES?",
+            attachments: [
+              { name: "hub.png", mime: "image/png", path: "/tmp/hub.png" },
+              { name: "graph.png", mime: "image/png", path: "/tmp/graph.png" },
+            ],
+          },
+          skills: [{ name: "product-manager", text: giantXml }],
+        },
+      })
+      addMessage(db, {
+        id: "msg_qe_a2",
+        session_id: "ses_quiet_engine",
+        type: "assistant",
+        seq: 5,
+        time_created: t0 + 860_000,
+        time_updated: t0 + 890_000,
+        data: { text: "Acknowledged product value gap." },
+      })
+
+      // T3..T5: pivots
+      addMessage(db, {
+        id: "msg_qe_t3",
+        session_id: "ses_quiet_engine",
+        type: "user",
+        seq: 6,
+        time_created: t0 + 900_000,
+        data: {
+          metadata: { displayText: "No longer just UXUI - the complete rethinking of features ???" },
+          skills: [{ name: "domain-modeling", text: giantXml }],
+        },
+      })
+      addMessage(db, {
+        id: "msg_qe_a3",
+        session_id: "ses_quiet_engine",
+        type: "assistant",
+        seq: 7,
+        time_created: t0 + 950_000,
+        time_updated: t0 + 1_100_000,
+        data: { text: "Proposed first-principles redesign." },
+      })
+
+      addMessage(db, {
+        id: "msg_qe_t4",
+        session_id: "ses_quiet_engine",
+        type: "user",
+        seq: 8,
+        time_created: t0 + 1_700_000,
+        data: {
+          metadata: {
+            displayText:
+              "4/4 Corporate Extreme Stress Test: 500k+ LOC code + 1M+ LOC tests. Code and tests are the focus; agent won't rescan whole codebase; never write code without knowing whole codebase context.",
+          },
+        },
+      })
+      addMessage(db, {
+        id: "msg_qe_a4",
+        session_id: "ses_quiet_engine",
+        type: "assistant",
+        seq: 9,
+        time_created: t0 + 1_800_000,
+        time_updated: t0 + 2_100_000,
+        data: { text: "Added Day-1 Code Atlas design." },
+      })
+
+      addMessage(db, {
+        id: "msg_qe_t5",
+        session_id: "ses_quiet_engine",
+        type: "user",
+        seq: 10,
+        time_created: t0 + 2_300_000,
+        data: {
+          metadata: {
+            displayText:
+              "no this is not enough... what if now I start a new session in Antigravity and prompt 'Continue with the rethinking product designs why it fail'",
+          },
+        },
+      })
+      addMessage(db, {
+        id: "msg_qe_a5",
+        session_id: "ses_quiet_engine",
+        type: "assistant",
+        seq: 11,
+        time_created: t0 + 2_350_000,
+        time_updated: t0 + 2_400_000,
+        data: { text: "Added zero-commit cross-harness Memory Palace + SessionWarmUp." },
+      })
+      db.close()
+
+      const obs = observeOpenCodeDb(dbPath, { canonicalRoot: repoDir, projectId })
+      const turns: readonly DistilledTurnAnchor[] = obs.turnAnchors
+      expect(turns).toHaveLength(5)
+      expect(turns.map((t) => t.turnSeq)).toEqual([1, 2, 3, 4, 5])
+      expect(turns.every((t) => !t.displayText.includes("Warmup briefing"))).toBe(true)
+
+      // T1 initial + skills[].name only (ZERO 62 KB skills[].text)
+      expect(turns[0]!.pivotKind).toBe("initial")
+      expect(turns[0]!.skillNames).toEqual(["research"])
+      expect(turns[0]!.attachments).toHaveLength(1)
+      expect(JSON.stringify(turns[0])).not.toContain("<skill_content")
+      expect(
+        turns[0]!.classificationTags.some((tag) => tag.tag_namespace === "skill" && tag.tag_value === "research"),
+      ).toBe(true)
+
+      // T2 reject + DO NOT RE-PROPOSE claims captured!
+      expect(turns[1]!.pivotKind).toBe("reject")
+      expect(turns[1]!.rejectedClaims.length).toBeGreaterThanOrEqual(1)
+      expect(turns[1]!.attachments).toHaveLength(2)
+
+      // T3..T5 pivots
+      expect(turns[2]!.pivotKind).toBe("pivot")
+      expect(turns[3]!.pivotKind).toBe("pivot")
+      expect(turns[4]!.pivotKind).toBe("pivot")
+
+      // Core TurnAnchorRecord conversion
+      const t2Rec = toTurnAnchorRecord(turns[1]!, projectId, null)
+      expect(t2Rec.turn_id).toMatch(/^turn_[0-9a-f]{12}$/)
+      expect(t2Rec.pivot_kind).toBe("reject")
+      expect(JSON.parse(t2Rec.rejected_claims_json).length).toBeGreaterThanOrEqual(1)
+
+      // 3 TaskDispatches extracted cleanly with <= 300-char prompt anchor, scope_paths, model_ref, and file:line citations!
+      const dispatches: readonly ObservedTaskDispatch[] = obs.taskDispatches
+      expect(dispatches).toHaveLength(3)
+      for (const td of dispatches) {
+        expect(td.taskPromptAnchor.length).toBeLessThanOrEqual(300)
+        expect(td.taskPromptAnchor.length).toBeGreaterThan(10)
+        expect(td.turnSeq).toBe(1)
+        expect(td.role).toBe("researcher")
+        expect(td.modelRef).toBe("antigravity/gemini-4-neon#xhigh")
+        expect(td.scopePaths.length).toBeGreaterThanOrEqual(2)
+        expect(td.deliverableCitations.length).toBeGreaterThanOrEqual(2)
+        expect(td.reportedOutcome).toBe("completed")
+        expect(td.verifiedOutcome).toBe("pass")
+      }
+      const guiTd = dispatches.find((d) => d.taskTitle === "GUI UX Auditor")!
+      expect(guiTd.scopePaths).toContain("src/surfaces/gui.tsx")
+      expect(guiTd.deliverableCitations.map((c) => c.citation)).toContain("src/surfaces/lib/gui/hub-tab.tsx:34")
+      const tdRec = toTaskDispatchRecord(guiTd, projectId, null)
+      expect(tdRec.dispatch_id).toMatch(/^td_[0-9a-f]{12}$/)
+      expect(tdRec.task_prompt_anchor.length).toBeLessThanOrEqual(300)
+
+      // Nested WorkflowLoop synthesis for quiet-engine
+      const rootRun = obs.runs.find((r) => r.native_uri === "opencode://session/ses_quiet_engine")!
+      const loopBundle = synthesizeWorkflowLoops({
+        projectId,
+        runs: obs.runs,
+        turnAnchors: turns,
+        taskDispatches: dispatches,
+        commandEvents: obs.commandEvents,
+        rootRunId: rootRun.run_id,
+      })
+
+      const macro = loopBundle.loops.find((l) => l.depth === 0)!
+      expect(macro).toBeDefined()
+      expect(macro.loop_kind).toBe("delivery")
+      expect(macro.root_loop_id).toBe(macro.workflow_loop_id)
+
+      const mesos = loopBundle.loops.filter((l) => l.depth === 1)
+      expect(mesos.length).toBeGreaterThanOrEqual(2)
+      expect(mesos[0]!.loop_kind).toBe("research")
+      expect(mesos[0]!.orchestration_pattern).toBe("swarm")
+      expect(mesos[0]!.parent_loop_id).toBe(macro.workflow_loop_id)
+      expect(mesos[1]!.preceding_loop_id).toBe(mesos[0]!.workflow_loop_id)
+      expect(
+        loopBundle.classificationTags.some(
+          (t) => t.entity_kind === "workflow_loop" && t.tag_namespace === "actor_role" && t.tag_value === "researcher",
+        ),
+      ).toBe(true)
+      expect(
+        loopBundle.classificationTags.some(
+          (t) => t.entity_kind === "workflow_loop" && t.tag_namespace === "skill" && t.tag_value === "research",
+        ),
+      ).toBe(true)
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("S6 calm-comet 39-child AFK replay: synthesizes nested Macro->Meso->Micro WorkflowLoops (delivery -> research/design/implement -> tdd/review_remediate/commit) with zero prose regex", () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e4303-calm-comet-"))
+    try {
+      const repoDir = path.join(tmpDir, "hivemind-steward-oc-devin-dev")
+      mkdirSync(repoDir, { recursive: true })
+      const projectId = mintProjectId(sha256Hex(repoDir).slice(0, 8), "hivemind-steward")
+      const { db, dbPath } = makeDbFile(tmpDir)
+      addProject(db, "oc_steward", repoDir)
+
+      const t0 = 1_796_510_000_000
+      addSession(db, {
+        id: "ses_calm_comet",
+        project_id: "oc_steward",
+        directory: repoDir,
+        title: "calm-comet",
+        agent: "ultra",
+        model: { id: "gpt-6.2-sol", providerID: "openai", variant: "xhigh" },
+        time_created: t0,
+        time_updated: t0 + 9_000_000,
+      })
+
+      addMessage(db, {
+        id: "msg_cc_u1",
+        session_id: "ses_calm_comet",
+        type: "user",
+        seq: 1,
+        time_created: t0 + 1_000,
+        data: {
+          metadata: { displayText: "Execute Waves 1-5 remediation AFK with research, design, TDD, review, and atomic commits." },
+          skills: [{ name: "implement-spec", text: "huge" }],
+        },
+      })
+      addMessage(db, {
+        id: "msg_cc_a1",
+        session_id: "ses_calm_comet",
+        type: "assistant",
+        seq: 2,
+        time_created: t0 + 2_000,
+        time_updated: t0 + 8_990_000,
+        data: { text: "Completed 39-child multi-wave AFK remediation and landed 11 atomic commits." },
+      })
+
+      // Seed all 39 children matching RF-SUB-11 S6: R1..R3 (3), P1/P1b (2), W1A..W5D (18), Rev-W1..Rev-W5BC (9), W1-Fix..W5B-Fix (7) = 39!
+      const waveLabels: Array<{
+        readonly label: string
+        readonly role: string
+        readonly model: { id: string; providerID: string; variant?: string }
+        readonly skills?: readonly string[]
+      }> = [
+        ...["R1", "R2", "R3"].map((l) => ({
+          label: `${l}: Research codebase seam`,
+          role: "researcher",
+          model: { id: "hungerg-free", providerID: "opencode-go" },
+          skills: ["research"],
+        })),
+        ...["P1", "P1b"].map((l) => ({
+          label: `${l}: Plan remediation architecture`,
+          role: "planner",
+          model: { id: "gpt-6.2-sol", providerID: "openai", variant: "xhigh" },
+          skills: ["domain-modeling"],
+        })),
+        ...[
+          "W1A", "W1B", "W1C",
+          "W2A", "W2B", "W2C", "W2D",
+          "W3A", "W3B", "W3C", "W3D",
+          "W4A", "W4B", "W4C", "W4D",
+          "W5A", "W5B", "W5D",
+        ].map((l) => ({
+          label: `${l}: Implement slice in src/plugin/wave.ts`,
+          role: l.startsWith("W5") ? "executor-2" : "executor",
+          model: l.startsWith("W5")
+            ? { id: "gemini-4-neon", providerID: "antigravity", variant: "xhigh" }
+            : { id: "deepseek-v4.1-flash", providerID: "opencode-go", variant: "max" },
+          skills: ["tdd", "implement-spec"],
+        })),
+        ...[
+          "Rev-W1", "Rev-W1B", "Rev-W2", "Rev-W2B", "Rev-W3", "Rev-W3B", "Rev-W4", "Rev-W5A", "Rev-W5BC",
+        ].map((l) => ({
+          label: `${l}: Independent multi-axis review`,
+          role: "reviewer-2",
+          model: { id: "hungerg-free", providerID: "opencode-go" },
+          skills: ["code-review"],
+        })),
+        ...[
+          "W1-Fix", "W2-Fix", "W3-Fix", "W4-Fix", "W4B-Fix", "W5A-Fix", "W5B-Fix",
+        ].map((l) => ({
+          label: `${l}: Consolidated remediation`,
+          role: "executor-2",
+          model: { id: "gemini-4-neon", providerID: "antigravity", variant: "xhigh" },
+          skills: ["atomic-git-commit"],
+        })),
+      ]
+      expect(waveLabels).toHaveLength(39)
+
+      for (let i = 0; i < waveLabels.length; i += 1) {
+        const w = waveLabels[i]!
+        const childId = `ses_cc_${String(i + 1).padStart(2, "0")}`
+        const st = t0 + 10_000 + i * 100_000
+        const en = st + 80_000
+        addSession(db, {
+          id: childId,
+          project_id: "oc_steward",
+          parent_id: "ses_calm_comet",
+          directory: repoDir,
+          title: w.label,
+          agent: w.role,
+          model: w.model,
+          time_created: st,
+          time_updated: en,
+        })
+        addSessionPart(db, {
+          message_id: "msg_cc_a1",
+          session_id: "ses_calm_comet",
+          ordinal: i,
+          type: "tool",
+          call_id: `call_cc_${i}`,
+          time_created: st,
+          time_updated: en,
+          data: {
+            type: "tool",
+            id: `call_cc_${i}`,
+            name: "subagent",
+            state: {
+              status: "completed",
+              input: {
+                agent: w.role,
+                description: w.label,
+                prompt: `${w.label} targeting src/plugin/wave.ts`,
+                sessionID: childId,
+                skills: w.skills,
+              },
+              metadata: { sessionId: childId },
+              output: `Verified ${w.label} at src/plugin/wave.ts:${10 + i}.`,
+            },
+          },
+        })
+      }
+
+      // Add passive test command event + atomic-git-commit signal
+      addSessionPart(db, {
+        message_id: "msg_cc_a1",
+        session_id: "ses_calm_comet",
+        ordinal: 100,
+        type: "tool",
+        call_id: "call_cc_test",
+        time_created: t0 + 5_000_000,
+        time_updated: t0 + 5_005_000,
+        data: {
+          type: "tool",
+          id: "call_cc_test",
+          name: "shell",
+          state: {
+            status: "completed",
+            input: { command: "bun test", workdir: repoDir },
+            metadata: { status: "completed", exit: 0 },
+            output: "42 pass, 0 fail",
+          },
+        },
+      })
+
+      // Also test zero-prose-regex invariant: a title mentioning "teamwork and boost" without structural signals stays "interactive"!
+      addSession(db, {
+        id: "ses_prose_trap",
+        project_id: "oc_steward",
+        directory: repoDir,
+        title: "Investigate teamwork and boost docs",
+        agent: "build",
+        time_created: t0 + 9_500_000,
+        time_updated: t0 + 9_600_000,
+      })
+      db.close()
+
+      const obs = observeOpenCodeDb(dbPath, { canonicalRoot: repoDir, projectId })
+      expect(obs.taskDispatches.filter((d) => d.parentSessionId === "ses_calm_comet")).toHaveLength(39)
+
+      const rootRun = obs.runs.find((r) => r.native_uri === "opencode://session/ses_calm_comet")!
+      const ccRuns = obs.runs.filter((r) => r.root_run_id === rootRun.run_id)
+      const ccTurns = obs.turnAnchors.filter((t) => t.sessionId === "ses_calm_comet")
+      const ccDispatches = obs.taskDispatches.filter((d) => d.parentSessionId === "ses_calm_comet")
+      const ccCmds = obs.commandEvents.filter((c) => c.sessionId === "ses_calm_comet")
+
+      const bundle = synthesizeWorkflowLoops({
+        projectId,
+        runs: ccRuns,
+        turnAnchors: ccTurns,
+        taskDispatches: ccDispatches,
+        commandEvents: ccCmds,
+        commitShas: ["799070bd0001", "e1211e870011"],
+        rootRunId: rootRun.run_id,
+      })
+
+      const macro = bundle.loops.find((l) => l.depth === 0)!
+      expect(macro.loop_kind).toBe("delivery")
+
+      const mesos = bundle.loops.filter((l) => l.depth === 1)
+      expect(mesos.map((m) => m.loop_kind)).toEqual(["research", "design", "implement"])
+      expect(mesos[1]!.preceding_loop_id).toBe(mesos[0]!.workflow_loop_id)
+      expect(mesos[2]!.preceding_loop_id).toBe(mesos[1]!.workflow_loop_id)
+
+      const micros = bundle.loops.filter((l) => l.depth === 2)
+      expect(micros.map((m) => m.loop_kind)).toEqual(
+        expect.arrayContaining(["tdd", "review_remediate", "commit"]),
+      )
+      for (const micro of micros) {
+        expect(micro.parent_loop_id).toBe(mesos[2]!.workflow_loop_id)
+        expect(micro.root_loop_id).toBe(macro.workflow_loop_id)
+      }
+
+      // Dispatches, runs, and commands bound to synthesized loops
+      expect(bundle.dispatchToLoopId.size).toBe(39)
+      expect(bundle.classificationTags.some((t) => t.tag_namespace === "actor_role" && t.tag_value === "reviewer-2")).toBe(true)
+      expect(bundle.classificationTags.some((t) => t.tag_namespace === "skill" && t.tag_value === "tdd")).toBe(true)
+      expect(bundle.classificationTags.some((t) => t.tag_namespace === "skill" && t.tag_value === "code-review")).toBe(true)
+      expect(bundle.classificationTags.some((t) => t.tag_namespace === "skill" && t.tag_value === "atomic-git-commit")).toBe(true)
+
+      // Zero prose regex check
+      const proseTrapRun = obs.runs.find((r) => r.native_uri === "opencode://session/ses_prose_trap")!
+      const proseBundle = synthesizeWorkflowLoops({
+        projectId,
+        runs: [proseTrapRun],
+        turnAnchors: [],
+        taskDispatches: [],
+        commandEvents: [],
+        rootRunId: proseTrapRun.run_id,
+      })
+      expect(proseBundle.loops[0]!.orchestration_pattern).toBe("interactive")
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("Antigravity TurnAnchor + TaskDispatch extraction across transcript.jsonl, subagents/*.json, annotations/*.pbtxt, .user_uploaded/ and 1:1 collapse", () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e4303-agy-turns-"))
+    try {
+      const repoDir = path.join(tmpDir, "repo")
+      mkdirSync(repoDir, { recursive: true })
+      const projectId = mintProjectId(sha256Hex(repoDir).slice(0, 8), "repo")
+      const geminiRoot = path.join(tmpDir, "home", ".gemini", "antigravity")
+
+      seedAntigravitySummariesDb(path.join(geminiRoot, "conversation_summaries.db"), [
+        {
+          conversation_id: "conv_root_agy",
+          title: "Epic E4 Audit",
+          workspace_uris: JSON.stringify([`file://${repoDir}`]),
+          status: "CASCADE_RUN_STATUS_IDLE",
+          step_count: 8,
+        },
+        {
+          conversation_id: "conv_sub_agy",
+          title: "Backend Worker",
+          workspace_uris: JSON.stringify([`file://${repoDir}`]),
+          status: "CASCADE_RUN_STATUS_RUNNING",
+          parent_conversation_id: "conv_root_agy",
+          nesting_depth: 1,
+          step_count: 14,
+        },
+      ])
+      const sumDb = new Database(path.join(geminiRoot, "conversation_summaries.db"))
+      sumDb.query("UPDATE conversation_summaries SET killed = 1 WHERE conversation_id = ?").run("conv_sub_agy")
+      sumDb.close()
+
+      const subDir = path.join(geminiRoot, "brain", "conv_root_agy", ".system_generated", "subagents")
+      mkdirSync(subDir, { recursive: true })
+      writeFileSync(
+        path.join(subDir, "conv_sub_agy.json"),
+        JSON.stringify({
+          conversationId: "conv_sub_agy",
+          subagentDescriptor: { typeName: "teamwork_implementer", role: "executor" },
+          state: "SUBAGENT_STATE_KILLED",
+          spawnStepIndex: 3,
+          turnSeq: 1,
+          description: "Fix Antigravity turn extraction",
+          prompt: `Inspect src/observers/lib/antigravity-db.ts and src/observers/lib/antigravity-protobuf.ts to extract TurnAnchor and TaskDispatch cleanly. ${"y".repeat(260)}`,
+          scopePaths: ["src/observers/lib/antigravity-db.ts", "src/observers/lib/antigravity-protobuf.ts"],
+          output: "Fixed at src/observers/lib/antigravity-protobuf.ts:310 and test/observers.test.ts:2400.",
+          workspaceUris: [`file://${repoDir}`],
+          startedAt: 1_796_520_010_000,
+          endedAt: 1_796_520_090_000,
+        }),
+      )
+
+      const uploadDir = path.join(geminiRoot, "brain", "conv_root_agy", ".user_uploaded")
+      mkdirSync(uploadDir, { recursive: true })
+      writeFileSync(path.join(uploadDir, "design-diagram.png"), "png-bytes")
+
+      const annDir = path.join(geminiRoot, "annotations")
+      mkdirSync(annDir, { recursive: true })
+      writeFileSync(
+        path.join(annDir, "conv_root_agy.pbtxt"),
+        'title: "Antigravity Control Plane Redesign"\nlast_user_view_time:{seconds:1796520100 nanos:0}\n',
+      )
+
+      writeFileSync(
+        path.join(geminiRoot, "transcript.jsonl"),
+        [
+          JSON.stringify({
+            conversation_id: "conv_root_agy",
+            type: "user",
+            turn_seq: 1,
+            metadata: { source: "hivemind_warmup" },
+            text: "Injected warmup should be skipped",
+            cwd: repoDir,
+            timestamp: 1_796_520_000_000,
+          }),
+          JSON.stringify({
+            conversation_id: "conv_root_agy",
+            type: "user",
+            turn_seq: 1,
+            text: "Audit Antigravity observer pipeline and verify subagent extraction.",
+            skills: [{ name: "research", text: "huge skill xml ignored" }],
+            cwd: repoDir,
+            timestamp: 1_796_520_005_000,
+          }),
+          JSON.stringify({
+            conversation_id: "conv_root_agy",
+            type: "assistant",
+            text: "Completed initial audit of Antigravity observer.",
+            cwd: repoDir,
+            timestamp: 1_796_520_050_000,
+          }),
+          JSON.stringify({
+            conversation_id: "conv_root_agy",
+            type: "user",
+            turn_seq: 2,
+            text: "I reject this approach - it has no use without TurnAnchor and TaskDispatch.",
+            cwd: repoDir,
+            timestamp: 1_796_520_060_000,
+          }),
+          JSON.stringify({
+            conversation_id: "conv_sub_agy",
+            cwd: repoDir,
+            model: "google/gemini-4-neon#xhigh",
+            timestamp: 1_796_520_090_000,
+          }),
+        ].join("\n") + "\n",
+      )
+
+      const agyObs = observeAntigravitySources({
+        geminiDirs: [geminiRoot],
+        stewardAccountsDir: path.join(tmpDir, "no-steward"),
+        projectId,
+        canonicalRoot: repoDir,
+      })
+
+      expect(agyObs.turnAnchors).toHaveLength(2)
+      expect(agyObs.turnAnchors[0]!.pivotKind).toBe("initial")
+      expect(agyObs.turnAnchors[0]!.skillNames).toEqual(["research"])
+      expect(agyObs.turnAnchors[0]!.attachments.some((a) => a.name === "design-diagram.png")).toBe(true)
+      expect(agyObs.turnAnchors[1]!.pivotKind).toBe("reject")
+      expect(agyObs.turnAnchors[1]!.rejectedClaims.length).toBeGreaterThanOrEqual(1)
+
+      expect(agyObs.taskDispatches).toHaveLength(1)
+      const agyTd = agyObs.taskDispatches[0]!
+      expect(agyTd.taskPromptAnchor.length).toBeLessThanOrEqual(300)
+      expect(agyTd.role).toBe("executor")
+      expect(agyTd.modelRef).toBe("google/gemini-4-neon#xhigh")
+      expect(agyTd.scopePaths).toContain("src/observers/lib/antigravity-db.ts")
+      expect(agyTd.deliverableCitations.map((c) => c.citation)).toContain("src/observers/lib/antigravity-protobuf.ts:310")
+      expect(agyTd.reportedOutcome).toBe("completed")
+
+      const collapsed = collapseCanonicalExecutionTree({ antigravityResult: agyObs })
+      expect(collapsed.turnAnchors).toHaveLength(2)
+      expect(collapsed.taskDispatches).toHaveLength(1)
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+})

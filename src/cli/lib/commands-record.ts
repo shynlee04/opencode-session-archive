@@ -28,6 +28,7 @@ import {
 import {
   checkpointAndClose,
   openControlPlaneStore,
+  propagateEcosystemStaleness,
   resolveHivemindHome,
   runImmediate,
   upsertCompactionEpoch,
@@ -50,7 +51,18 @@ import { isPortableEnabled, refreshProjectViews } from "./commands-init.ts"
 import type { ParsedCliArgs } from "./parse.ts"
 import { RECORD_TOKEN_CEILING, clampTokenBudget, serializeBudgetedJson, type CliCommandOutcome } from "./render.ts"
 
-const VALID_RECORD_KINDS = new Set(["checkpoint", "decision", "pattern", "receipt", "retro", "work_unit", "workstream"])
+const VALID_RECORD_KINDS = new Set([
+  "checkpoint",
+  "decision",
+  "pattern",
+  "receipt",
+  "retro",
+  "work_unit",
+  "workstream",
+  "loop_gate",
+  "workstream_reassign",
+  "workflow_init",
+])
 const VALID_EPOCH_KINDS = new Set<CompactionEpochKind>(["auto", "manual", "checkpoint", "handoff"])
 const VALID_SCOPES = new Set<RetrospectiveNoteScope>(["project", "module", "harness"])
 const VALID_PATTERN_CATS = new Set<LearnedPatternCategory>(["pitfall", "build", "test", "contract", "tool_quirk"])
@@ -280,7 +292,13 @@ export async function runRecordCommand(
   const db = openControlPlaneStore({ homeDir })
   try {
     ensureProjectInDb(db, identity.canonicalRoot, identity.projectId)
-    assertScopedOptionalFks(db, identity.projectId, args.workUnitId, effectiveRunId, kind === "work_unit")
+    assertScopedOptionalFks(
+      db,
+      identity.projectId,
+      args.workUnitId,
+      effectiveRunId,
+      kind === "work_unit" || kind === "workstream" || kind === "workstream_reassign",
+    )
 
     let mintedId = ""
     let staleInvalidated = 0
@@ -599,6 +617,40 @@ export async function runRecordCommand(
             updated_at: now,
           })
         }
+      } else if (kind === "loop_gate") {
+        const reqLoopId = String(rawPayload.workflow_loop_id ?? "").trim()
+        const target = reqLoopId
+          ? (db.query("SELECT * FROM workflow_loop WHERE workflow_loop_id = ? AND project_id = ?").get(reqLoopId, identity.projectId) as Record<string, unknown> | null)
+          : effectiveRunId
+            ? (db.query("SELECT * FROM workflow_loop WHERE primary_run_id = ? AND project_id = ? ORDER BY started_at DESC LIMIT 1").get(effectiveRunId, identity.projectId) as Record<string, unknown> | null)
+            : null
+        if (!target) throw new ValidationError("loop_gate requires valid workflow_loop_id or run_id", "workflow_loop_id")
+        const nextExit = String(rawPayload.exit_gate_status ?? target.exit_gate_status ?? "passed").trim()
+        const nextPre = String(rawPayload.preflight_gate_status ?? target.preflight_gate_status ?? "none").trim()
+        const endedAt = nextExit === "passed" || nextExit === "failed" || nextExit === "closed" ? now : (target.ended_at as number | null)
+        db.query("UPDATE workflow_loop SET exit_gate_status = ?, preflight_gate_status = ?, ended_at = ?, updated_at = ? WHERE workflow_loop_id = ?").run(
+          nextExit,
+          nextPre,
+          endedAt,
+          now,
+          String(target.workflow_loop_id),
+        )
+        propagateEcosystemStaleness(db, { projectId: identity.projectId, currentHeadSha: liveHead === UNBORN_SHA ? null : liveHead, respectRejectPivots: true, persist: true })
+        mintedId = String(target.workflow_loop_id)
+      } else if (kind === "workstream_reassign") {
+        const targetRun = effectiveRunId || String(rawPayload.run_id ?? "").trim()
+        const targetWs = args.workUnitId || args.workstreamId || String(rawPayload.workstream_id ?? rawPayload.work_unit_id ?? "").trim()
+        if (!targetRun || !targetWs) throw new ValidationError("workstream_reassign requires run_id and workstream_id", "workstream_id")
+        const ws = db.query("SELECT workstream_id, slug, current_stage FROM workstream WHERE workstream_id = ? AND project_id = ?").get(targetWs, identity.projectId) as { workstream_id: string; slug: string; current_stage: string } | null
+        if (!ws) throw new ValidationError(`Unknown workstream_id "${targetWs}"`, "workstream_id")
+        db.query("UPDATE execution_run SET workstream_id = ?, assignment_state = 'confirmed', candidate_workstream_ids_json = ? WHERE run_id = ?").run(ws.workstream_id, JSON.stringify([ws.workstream_id]), targetRun)
+        db.query("UPDATE workflow_loop SET workstream_id = ?, updated_at = ? WHERE primary_run_id = ? AND project_id = ?").run(ws.workstream_id, now, targetRun, identity.projectId)
+        propagateEcosystemStaleness(db, { projectId: identity.projectId, currentHeadSha: liveHead === UNBORN_SHA ? null : liveHead, respectRejectPivots: true, persist: true })
+        mintedId = ws.workstream_id
+      } else if (kind === "workflow_init") {
+        const tier = String(rawPayload.workflow_contract_tier ?? rawPayload.tier ?? "1_standardized").trim() === "0_default" ? "0_default" : "1_standardized"
+        db.query("UPDATE project SET workflow_contract_tier = ?, updated_at = ? WHERE project_id = ?").run(tier, now, identity.projectId)
+        mintedId = identity.projectId
       }
 
       if (kind !== "receipt") {

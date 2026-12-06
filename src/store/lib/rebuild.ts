@@ -16,7 +16,6 @@ import {
   type RetrospectiveNoteRecord,
   type RetrospectiveNoteScope,
   type VerificationReceiptRecord,
-  type WorkUnitRecord,
 } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
 import { upsertFtsEntry } from "./fts.ts"
@@ -30,19 +29,17 @@ import type {
   WorkflowLoopRecord,
   WorkstreamRecord,
 } from "./queries-artifacts.ts"
+import type { WorkUnitRecord } from "../../core/index.ts"
 import {
   getUpsertSqlForTable,
   joinJsonArrayText,
   readPortableDecisions,
   readPortablePatterns,
   upsertBlobParseCacheBatch,
-  upsertClassificationTag,
   upsertClassificationTagsBatch,
   upsertCoChangeEdgesBatch,
   upsertCommitBatchesBatch,
-  upsertE4FtsEntry,
   upsertEcosystemEdge,
-  upsertEcosystemEdgesBatch,
   upsertGitFileEventsBatch,
   upsertGraphEdge,
   upsertLivingArtifactsBatch,
@@ -66,6 +63,32 @@ export {
   upsertEcosystemEdgesBatch,
   upsertGraphEdge,
 } from "./rebuild-atlas.ts"
+import {
+  bindLoopPrimaryRunsAfterRebuild,
+  rebuildTurnDispatchHandoffs,
+  sanitizeAndInsertWorkflowLoopsForRebuild,
+  sanitizeAndInsertWorkstreamsForRebuild,
+  upsertWorkUnit,
+} from "./rebuild-loops.ts"
+export {
+  deleteWorkflowLoop,
+  deleteWorkstream,
+  updateHandoffBundleDelivery,
+  updateLivingArtifactStaleness,
+  updateWorkflowLoopStaleness,
+  updateWorkstreamStaleness,
+  upsertHandoffBundle,
+  upsertHandoffBundlesBatch,
+  upsertTaskDispatch,
+  upsertTaskDispatchesBatch,
+  upsertTurnAnchor,
+  upsertTurnAnchorsBatch,
+  upsertWorkUnit,
+  upsertWorkflowLoop,
+  upsertWorkflowLoopsBatch,
+  upsertWorkstream,
+  upsertWorkstreamsBatch,
+} from "./rebuild-loops.ts"
 import { writeMarkdownViews } from "./views.ts"
 import {
   checkpointAndClose,
@@ -186,65 +209,6 @@ export type RetrospectiveNoteE4Input = Omit<RetrospectiveNoteRecord, "scope"> & 
   readonly duration_ms?: number
 }
 
-export function upsertWorkstream(db: Database, r: WorkstreamRecord): void {
-  runImmediate(db, () => {
-    db.query(getUpsertSqlForTable("workstream", ["workstream_id"])).run(
-      r.workstream_id, r.project_id, r.parent_workstream_id, r.slug, r.title, r.kind,
-      r.external_ref, r.current_stage, r.status, r.assignment_state,
-      r.candidate_workstream_ids_json, r.branch, r.base_commit_sha, r.latest_commit_sha,
-      r.target_modules_json, r.staleness_verdict, r.conflict_state,
-      r.started_at, r.ended_at, r.duration_ms, r.last_active_at, r.updated_at,
-    )
-    upsertE4FtsEntry(db, {
-      entityId: r.workstream_id,
-      entityKind: "workstream",
-      projectId: r.project_id,
-      title: r.title,
-      body: [r.kind, r.current_stage, r.status, r.slug, r.external_ref ?? "", r.branch ?? ""].join(" "),
-      paths: joinJsonArrayText(r.target_modules_json),
-    })
-  })
-}
-
-export function upsertWorkUnit(db: Database, r: WorkUnitRecord): void {
-  runImmediate(db, () => {
-    db.query(getUpsertSqlForTable("workstream", ["workstream_id"])).run(
-      r.work_unit_id, r.project_id, null, r.slug, r.title, r.kind, r.external_ref,
-      "intake", r.status, "confirmed", "[]", r.branch, r.base_commit_sha, r.latest_commit_sha,
-      r.target_modules_json, "VALID", "NONE", r.updated_at, null, 0, r.updated_at, r.updated_at,
-    )
-    upsertFtsEntry(db, {
-      entityId: r.work_unit_id,
-      entityKind: "work_unit",
-      projectId: r.project_id,
-      title: r.title,
-      body: [r.kind, r.status, r.slug, r.external_ref ?? "", r.branch ?? ""].join(" "),
-      paths: joinJsonArrayText(r.target_modules_json),
-    })
-  })
-}
-
-export function upsertWorkflowLoop(db: Database, r: WorkflowLoopRecord): void {
-  runImmediate(db, () => {
-    db.query(getUpsertSqlForTable("workflow_loop", ["workflow_loop_id"])).run(
-      r.workflow_loop_id, r.parent_loop_id, r.root_loop_id, r.preceding_loop_id, r.depth,
-      r.iteration_seq, r.project_id, r.workstream_id, r.primary_run_id, r.loop_kind,
-      r.orchestration_pattern, r.intent_class, r.stage, r.primary_actor_role,
-      r.preflight_gate_status, r.preflight_evidence_json, r.exit_gate_status,
-      r.next_recommended_loop_kind, r.next_continuation_target, r.staleness_verdict,
-      r.conflict_state, r.started_at, r.ended_at, r.duration_ms, r.updated_at,
-    )
-    upsertE4FtsEntry(db, {
-      entityId: r.workflow_loop_id,
-      entityKind: "workflow_loop",
-      projectId: r.project_id,
-      title: `${r.loop_kind} (${r.orchestration_pattern}) #${r.iteration_seq}`,
-      body: [r.intent_class, r.stage, r.primary_actor_role, r.exit_gate_status, r.next_continuation_target ?? ""].join(" "),
-      paths: "",
-    })
-  })
-}
-
 export function upsertExecutionRun(db: Database, r: ExecutionRunE4Input): void {
   const createdAt = r.created_at ?? r.started_at
   const activeStartedAt = r.active_started_at ?? r.started_at
@@ -307,43 +271,6 @@ export function upsertForeignRunLink(db: Database, r: ForeignRunLinkE4Input): vo
   })
 }
 
-export function upsertTurnAnchor(db: Database, r: TurnAnchorRecord): void {
-  runImmediate(db, () => {
-    db.query(getUpsertSqlForTable("turn_anchor", ["turn_id"])).run(
-      r.turn_id, r.run_id, r.project_id, r.workflow_loop_id, r.turn_seq, r.pivot_kind,
-      r.intent_class, r.intent_summary, r.rejected_claims_json, r.attachment_refs_json,
-      r.assistant_outcome_summary, r.started_at, r.ended_at, r.duration_ms,
-    )
-    upsertE4FtsEntry(db, {
-      entityId: r.turn_id,
-      entityKind: "turn_anchor",
-      projectId: r.project_id,
-      title: `Turn ${r.turn_seq} (${r.pivot_kind}): ${r.intent_summary.slice(0, 80)}`,
-      body: [r.intent_class, r.intent_summary, joinJsonArrayText(r.rejected_claims_json), r.assistant_outcome_summary].join(" "),
-      paths: "",
-    })
-  })
-}
-
-export function upsertTaskDispatch(db: Database, r: TaskDispatchRecord): void {
-  runImmediate(db, () => {
-    db.query(getUpsertSqlForTable("task_dispatch", ["dispatch_id"])).run(
-      r.dispatch_id, r.project_id, r.parent_run_id, r.turn_seq, r.child_run_id,
-      r.workflow_loop_id, r.role, r.model_ref, r.task_title, r.task_prompt_anchor,
-      r.scope_paths_json, r.reported_outcome, r.verified_outcome, r.commit_shas_json,
-      r.deliverable_card_path, r.started_at, r.ended_at, r.duration_ms,
-    )
-    upsertE4FtsEntry(db, {
-      entityId: r.dispatch_id,
-      entityKind: "task_dispatch",
-      projectId: r.project_id,
-      title: `${r.role}: ${r.task_title}`,
-      body: [r.task_prompt_anchor, r.reported_outcome, r.verified_outcome, r.model_ref ?? ""].join(" "),
-      paths: joinJsonArrayText(r.scope_paths_json),
-    })
-  })
-}
-
 export function upsertCompactionEpoch(db: Database, r: CompactionEpochE4Input): void {
   const startedAt = r.started_at ?? r.created_at
   const endedAt = r.ended_at ?? r.created_at
@@ -363,25 +290,6 @@ export function upsertCompactionEpoch(db: Database, r: CompactionEpochE4Input): 
       title: `Epoch ${r.seq} (${r.kind})`,
       body: [r.summary_md, joinJsonArrayText(r.decisions_json), joinJsonArrayText(r.open_blockers_json)].join(" "),
       paths: joinJsonArrayText(r.touched_paths_json),
-    })
-  })
-}
-
-export function upsertHandoffBundle(db: Database, r: HandoffBundleRecord): void {
-  runImmediate(db, () => {
-    db.query(getUpsertSqlForTable("handoff_bundle", ["handoff_id"])).run(
-      r.handoff_id, r.project_id, r.workstream_id, r.source_run_id, r.target_run_id,
-      r.source_loop_id, r.target_loop_id, r.trigger_signal, r.stage_from, r.stage_to,
-      r.delivery_status, r.manifest_path, r.attachments_json, r.git_head_sha,
-      r.dirty_tree_digest, r.created_at, r.bound_at, r.duration_ms,
-    )
-    upsertE4FtsEntry(db, {
-      entityId: r.handoff_id,
-      entityKind: "handoff_bundle",
-      projectId: r.project_id,
-      title: `Handoff ${r.stage_from} -> ${r.stage_to} (${r.trigger_signal})`,
-      body: [r.delivery_status, r.trigger_signal, r.manifest_path].join(" "),
-      paths: r.manifest_path,
     })
   })
 }
@@ -589,6 +497,7 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
       const knownReceipts = new Set<string>()
 
       const allRuns: ExecutionRunE4Input[] = [...(observerData.runs ?? [])]
+      const allLoops: WorkflowLoopRecord[] = []
       const allForeignLinks: ForeignRunLinkE4Input[] = [...(observerData.foreignRunLinks ?? [])]
       const allEpochs: CompactionEpochE4Input[] = [...(observerData.compactionEpochs ?? [])]
       const allEcoEdges: EcosystemEdgeRecord[] = [...(observerData.ecosystemEdges ?? [])]
@@ -619,24 +528,23 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
             ),
           )
         }
-        for (const ws of entry.workstreams ?? []) {
-          if (!knownProjects.has(ws.project_id)) continue
-          upsertWorkstream(db, ws)
-          knownWorkstreams.add(ws.workstream_id)
+        if (entry.workstreams?.length) {
+          sanitizeAndInsertWorkstreamsForRebuild(db, entry.workstreams, knownProjects, knownWorkstreams)
         }
         for (const wu of entry.workUnits ?? []) {
           if (!knownProjects.has(wu.project_id)) continue
           upsertWorkUnit(db, wu)
           knownWorkstreams.add(wu.work_unit_id)
         }
-        for (const loop of entry.workflowLoops ?? []) {
-          if (!knownProjects.has(loop.project_id)) continue
-          upsertWorkflowLoop(db, {
-            ...loop,
-            workstream_id: loop.workstream_id && knownWorkstreams.has(loop.workstream_id) ? loop.workstream_id : null,
-            primary_run_id: null,
-          })
-          knownLoops.add(loop.workflow_loop_id)
+        if (entry.workflowLoops?.length) {
+          sanitizeAndInsertWorkflowLoopsForRebuild(
+            db,
+            entry.workflowLoops,
+            knownProjects,
+            knownWorkstreams,
+            knownLoops,
+          )
+          allLoops.push(...entry.workflowLoops)
         }
         if (entry.livingArtifacts?.length) {
           upsertLivingArtifactsBatch(
@@ -715,37 +623,17 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
         resolvedRootByRunId.set(sanitizedRun.run_id, resolvedRootRunId)
       }
 
+      if (allLoops.length > 0) {
+        bindLoopPrimaryRunsAfterRebuild(db, allLoops, knownLoops, knownRuns)
+      }
+
       for (const link of allForeignLinks) {
         if (!knownRuns.has(link.host_run_id) || !knownRuns.has(link.foreign_run_id)) continue
         upsertForeignRunLink(db, link)
       }
 
       for (const entry of projectInputs) {
-        for (const ta of entry.turnAnchors ?? []) {
-          if (!knownProjects.has(ta.project_id) || !knownRuns.has(ta.run_id)) continue
-          upsertTurnAnchor(db, {
-            ...ta,
-            workflow_loop_id: ta.workflow_loop_id && knownLoops.has(ta.workflow_loop_id) ? ta.workflow_loop_id : null,
-          })
-        }
-        for (const td of entry.taskDispatches ?? []) {
-          if (!knownProjects.has(td.project_id) || !knownRuns.has(td.parent_run_id)) continue
-          upsertTaskDispatch(db, {
-            ...td,
-            child_run_id: td.child_run_id && knownRuns.has(td.child_run_id) ? td.child_run_id : null,
-            workflow_loop_id: td.workflow_loop_id && knownLoops.has(td.workflow_loop_id) ? td.workflow_loop_id : null,
-          })
-        }
-        for (const hb of entry.handoffBundles ?? []) {
-          if (!knownProjects.has(hb.project_id) || !knownWorkstreams.has(hb.workstream_id)) continue
-          upsertHandoffBundle(db, {
-            ...hb,
-            source_run_id: hb.source_run_id && knownRuns.has(hb.source_run_id) ? hb.source_run_id : null,
-            target_run_id: hb.target_run_id && knownRuns.has(hb.target_run_id) ? hb.target_run_id : null,
-            source_loop_id: hb.source_loop_id && knownLoops.has(hb.source_loop_id) ? hb.source_loop_id : null,
-            target_loop_id: hb.target_loop_id && knownLoops.has(hb.target_loop_id) ? hb.target_loop_id : null,
-          })
-        }
+        rebuildTurnDispatchHandoffs(db, entry, knownProjects, knownWorkstreams, knownLoops, knownRuns)
         if (entry.commitBatches?.length) {
           upsertCommitBatchesBatch(
             db,
@@ -884,6 +772,10 @@ export function rebuildControlPlane(options: RebuildControlPlaneOptions = {}): R
         livingArtifacts: entry.livingArtifacts,
         workstreams: entry.workstreams,
         workUnits: entry.workUnits,
+        workflowLoops: entry.workflowLoops,
+        turnAnchors: entry.turnAnchors,
+        taskDispatches: entry.taskDispatches,
+        handoffBundles: entry.handoffBundles,
         runs: [...(entry.runs ?? []), ...observerRuns.filter((r) => r.project_id === pid)],
         foreignRunLinks: [...(entry.foreignRunLinks ?? []), ...observerLinks],
         epochs: [...(entry.compactionEpochs ?? []), ...observerEpochs.filter((e) => e.project_id === pid)],

@@ -4,7 +4,7 @@ id: E43-02
 uri: hm://coding-projects/hivemind-substrate/tickets/E43-02
 phase: nested-loops-staleness-autosplit-and-handoff
 title: "src/git-intel/ /atomic-git-commit Forensic Trailer Attribution (commit-trailers.ts), patch-id & Delta Attribution"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md

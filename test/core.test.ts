@@ -67,6 +67,19 @@ import {
   mintTurnAnchorId,
   mintWorkflowLoopId,
   mintWorkstreamId,
+  // E43-01 exports
+  aggregateActiveProjectStaleness,
+  assignWorkstreamNamespace,
+  buildEvidenceFirstHandoffManifest,
+  buildWorkflowLoopTree,
+  classifyWorkflowLoop,
+  computeSemanticAnchorHash,
+  createWorkflowLoopNode,
+  detectStructuralOrchestrationPattern,
+  evaluateMultiFactorStaleness,
+  evaluateStageBoundaryAutoSplit,
+  flattenWorkflowLoopTree,
+  linkPrecedingLoop,
 } from "../src/core/index.ts"
 import { buildMcpStdioServerConfig, runCli } from "../src/cli/index.ts"
 import {
@@ -1618,5 +1631,499 @@ describe("E42-01 E4 ID minters, scrubber exemptions, 9-family LivingArtifact cla
     expect(brokenSchema.runtimeViolations.some((v) => v.law === "EQL-1" && v.code === "FOREIGN_KEY_VIOLATION")).toBe(
       true,
     )
+  })
+})
+
+describe("E43-01 nested WorkflowLoop, 6-factor Staleness/Conflict, ambiguity-safe Namespace, 6-signal AutoSplit & evidence-first HandoffBundle", () => {
+  test("workflow-loop.ts keeps OrchestrationPattern strictly orthogonal to WorkflowLoopKind (zero prose regex) and builds Macro->Meso->Micro trees", () => {
+    // Structural detection ignores title prose like "Investigating /teamwork and /boost regressions"
+    const researcherPattern = detectStructuralOrchestrationPattern({
+      title: "Researching /teamwork and /boost failure modes",
+      hostTypeName: null,
+      subagentCount: 0,
+      hasParentRun: true,
+      invokedSkills: ["research"],
+    })
+    expect(researcherPattern).toBe("subagent")
+
+    const teamworkPattern = detectStructuralOrchestrationPattern({
+      title: "Implement E43",
+      hostTypeName: "teamwork",
+      subagentCount: 4,
+      hasParentRun: false,
+      invokedSkills: ["implement-spec"],
+    })
+    expect(teamworkPattern).toBe("teamwork")
+
+    const swarmPattern = detectStructuralOrchestrationPattern({
+      title: "Parallel audit",
+      hostTypeName: null,
+      subagentCount: 3,
+      dispatchFanOut: 3,
+      hasParentRun: false,
+      invokedSkills: ["code-review"],
+    })
+    expect(swarmPattern).toBe("swarm")
+
+    const tddLoop = classifyWorkflowLoop({
+      title: "Researching /teamwork architecture",
+      hostTypeName: "boost",
+      subagentCount: 2,
+      invokedSkills: ["tdd", "diagnosing-bugs"],
+    })
+    expect(tddLoop.orchestrationPattern).toBe("boost")
+    expect(tddLoop.loopKind).toBe("tdd")
+    expect(tddLoop.stage).toBe("implement")
+    expect(tddLoop.intentClass).toBe("deep_debug")
+
+    // Macro (0) -> Meso (1) -> Micro (2) tree + sequential preceding_loop_id chain
+    const macro = createWorkflowLoopNode({
+      projectId: "prj_hivemind_01234567",
+      workstreamId: "ws_e4_01234567",
+      loopKind: "delivery",
+      orchestrationPattern: "teamwork",
+      intentClass: "new_capability",
+      stage: "implement",
+      startedAt: 1000,
+    })
+    expect(macro.depth).toBe(0)
+    expect(macro.rootLoopId).toBe(macro.workflowLoopId)
+
+    const meso1 = createWorkflowLoopNode({
+      projectId: "prj_hivemind_01234567",
+      workstreamId: "ws_e4_01234567",
+      parentLoop: macro,
+      loopKind: "research",
+      orchestrationPattern: "swarm",
+      intentClass: "new_capability",
+      stage: "research",
+      iterationSeq: 1,
+      startedAt: 1100,
+    })
+    expect(meso1.depth).toBe(1)
+    expect(meso1.parentLoopId).toBe(macro.workflowLoopId)
+    expect(meso1.rootLoopId).toBe(macro.workflowLoopId)
+
+    const meso2 = linkPrecedingLoop(
+      createWorkflowLoopNode({
+        projectId: "prj_hivemind_01234567",
+        workstreamId: "ws_e4_01234567",
+        parentLoop: macro,
+        loopKind: "implement",
+        orchestrationPattern: "interactive",
+        intentClass: "slice_implementation",
+        stage: "implement",
+        iterationSeq: 2,
+        startedAt: 1500,
+      }),
+      meso1.workflowLoopId,
+    )
+    expect(meso2.precedingLoopId).toBe(meso1.workflowLoopId)
+
+    const microTdd = createWorkflowLoopNode({
+      projectId: "prj_hivemind_01234567",
+      workstreamId: "ws_e4_01234567",
+      parentLoop: meso2,
+      loopKind: "tdd",
+      orchestrationPattern: "subagent",
+      intentClass: "slice_implementation",
+      stage: "implement",
+      iterationSeq: 1,
+      startedAt: 1600,
+    })
+    expect(microTdd.depth).toBe(2)
+    expect(microTdd.rootLoopId).toBe(macro.workflowLoopId)
+
+    const tree = buildWorkflowLoopTree([microTdd, meso2, meso1, macro])
+    expect(tree).toHaveLength(1)
+    expect(tree[0]!.children).toHaveLength(2)
+    expect(tree[0]!.children[1]!.children[0]!.node.workflowLoopId).toBe(microTdd.workflowLoopId)
+    expect(flattenWorkflowLoopTree(tree).map((n) => n.workflowLoopId)).toEqual([
+      macro.workflowLoopId,
+      meso1.workflowLoopId,
+      meso2.workflowLoopId,
+      microTdd.workflowLoopId,
+    ])
+  })
+
+  test("S8: assignWorkstreamNamespace filters repo stopwords and enforces δ_margin to mark bare 'continue' or ties as ambiguous", () => {
+    const activeStreams = [
+      {
+        workstreamId: "ws_auth-oauth_11111111",
+        slug: "auth-oauth-fix",
+        title: "Fix OAuth callback token exchange in opencode sqlite adapter",
+        stage: "implement" as const,
+        lastActiveAt: 10_000_000,
+        keywords: ["oauth", "callback", "token", "exchange", "opencode", "sqlite", "bug", "test"],
+        citedPaths: ["src/observers/lib/opencode-db.ts"],
+      },
+      {
+        workstreamId: "ws_atlas-ui_22222222",
+        slug: "atlas-ui-cards",
+        title: "Build workstream cards and opencode sqlite bug test telemetry",
+        stage: "design" as const,
+        lastActiveAt: 10_000_500,
+        keywords: ["workstream", "cards", "telemetry", "opencode", "sqlite", "bug", "test"],
+        citedPaths: ["src/surfaces/lib/gui/hub-tab.tsx"],
+      },
+    ]
+
+    // 1. Bare "continue" with >= 2 active workstreams MUST return ambiguous (never silently mis-merge!)
+    const bareContinue = assignWorkstreamNamespace({
+      projectSlug: "hivemind-substrate",
+      promptText: "continue",
+      stage: "implement",
+      nowMs: 10_001_000,
+      activeWorkstreams: activeStreams,
+    })
+    expect(bareContinue.assignmentState).toBe("ambiguous")
+    expect(bareContinue.workstreamId).toBeNull()
+    expect(bareContinue.candidateWorkstreamIds).toEqual([
+      "ws_atlas-ui_22222222",
+      "ws_auth-oauth_11111111",
+    ])
+    expect(bareContinue.canonicalNamespace).toMatch(/^hivemind-substrate\/[a-z0-9-]+\/implement#\d{2}$/)
+
+    // 2. Prompt sharing only repo stopwords ("opencode sqlite bug test") with >= 2 active workstreams MUST stay ambiguous
+    const stopwordTie = assignWorkstreamNamespace({
+      projectSlug: "hivemind-substrate",
+      promptText: "fix the opencode sqlite bug test",
+      stage: "implement",
+      nowMs: 10_001_000,
+      activeWorkstreams: activeStreams,
+    })
+    expect(stopwordTie.assignmentState).toBe("ambiguous")
+    expect(stopwordTie.workstreamId).toBeNull()
+    expect(stopwordTie.candidateWorkstreamIds).toHaveLength(2)
+
+    // 3. Bare "continue" with EXACTLY 1 active workstream in <= 24h auto-attaches cleanly
+    const singleStreamContinue = assignWorkstreamNamespace({
+      projectSlug: "hivemind-substrate",
+      promptText: "continue",
+      stage: "implement",
+      nowMs: 10_001_000,
+      activeWorkstreams: [activeStreams[0]!],
+      existingStageSequence: 1,
+    })
+    expect(singleStreamContinue.assignmentState).toBe("confirmed")
+    expect(singleStreamContinue.workstreamId).toBe("ws_auth-oauth_11111111")
+    expect(singleStreamContinue.canonicalNamespace).toBe("hivemind-substrate/auth-oauth-fix/implement#02")
+
+    // 4. High-margin topic match ("oauth callback exchange") resolves unambiguously
+    const strongTopic = assignWorkstreamNamespace({
+      projectSlug: "hivemind-substrate",
+      promptText: "debug oauth callback token exchange redirect",
+      stage: "verify",
+      nowMs: 10_001_000,
+      activeWorkstreams: activeStreams,
+      existingStageSequence: 2,
+    })
+    expect(strongTopic.assignmentState).toBe("confirmed")
+    expect(strongTopic.workstreamId).toBe("ws_auth-oauth_11111111")
+    expect(strongTopic.canonicalNamespace).toBe("hivemind-substrate/auth-oauth-fix/verify#03")
+  })
+
+  test("S12: evaluateMultiFactorStaleness handles semantic-anchor hashing, precedent invalidation, 4 conflict classes, and active-only rollup", () => {
+    // Whitespace-only edit keeps identical semantic-anchor hash; REQ/ADR edit changes it
+    const specBase = [
+      "---",
+      "id: SPEC-E4-01",
+      "status: approved",
+      "---",
+      "# Spec",
+      "- `REQ-E4-06`: assignWorkstreamNamespace must return ambiguous on ties.",
+      "- `ADR-010`: 5-timestamp liveness.",
+    ].join("\n")
+    const specCosmetic = [
+      "---",
+      "id: SPEC-E4-01",
+      "status:   approved  ",
+      "---",
+      "",
+      "#   Spec  ",
+      "   ",
+      "-   `REQ-E4-06`:   assignWorkstreamNamespace   must return ambiguous on ties.  ",
+      "- `ADR-010`: 5-timestamp liveness.",
+      "",
+    ].join("\r\n")
+    const specSemanticChanged = specBase.replace("must return ambiguous on ties.", "auto-merges on ties.")
+
+    expect(computeSemanticAnchorHash(specBase)).toBe(computeSemanticAnchorHash(specCosmetic))
+    expect(computeSemanticAnchorHash(specSemanticChanged)).not.toBe(computeSemanticAnchorHash(specBase))
+
+    // Upstream SPEC/ADR semantic-anchor change -> PARTIAL_DRIFT regardless of recent timestamps
+    const upstreamDrift = evaluateMultiFactorStaleness({
+      anchorHeadSha: "1111111111111111111111111111111111111111",
+      currentHeadSha: "1111111111111111111111111111111111111111",
+      upstreamArtifacts: [
+        {
+          artifactId: "art_spec00000001",
+          relPath: ".planning/SPEC.md",
+          recordedSemanticHash: computeSemanticAnchorHash(specBase),
+          liveSemanticHash: computeSemanticAnchorHash(specSemanticChanged),
+          factVerdict: "GROUNDED",
+        },
+      ],
+    })
+    expect(upstreamDrift.verdict).toBe("PARTIAL_DRIFT")
+    expect(upstreamDrift.conflict).toBe("NONE")
+    expect(upstreamDrift.factors.some((f) => f.factor === "structural_drift" && f.triggered)).toBe(true)
+
+    // Cosmetic whitespace edit on upstream doc stays VALID
+    const cosmeticNoDrift = evaluateMultiFactorStaleness({
+      anchorHeadSha: "1111111111111111111111111111111111111111",
+      currentHeadSha: "1111111111111111111111111111111111111111",
+      upstreamArtifacts: [
+        {
+          artifactId: "art_spec00000001",
+          relPath: ".planning/SPEC.md",
+          recordedSemanticHash: computeSemanticAnchorHash(specBase),
+          liveSemanticHash: computeSemanticAnchorHash(specCosmetic),
+          factVerdict: "GROUNDED",
+        },
+      ],
+    })
+    expect(cosmeticNoDrift.verdict).toBe("VALID")
+
+    // Failed precedent loop -> PRECEDENT_INVALIDATED + GATE_REGRESSION when claiming verified
+    const precedentFail = evaluateMultiFactorStaleness({
+      precedingLoopGateStatus: "failed",
+      claimsVerified: true,
+      fullGateFailed: true,
+    })
+    expect(precedentFail.verdict).toBe("PRECEDENT_INVALIDATED")
+    expect(precedentFail.conflict).toBe("GATE_REGRESSION")
+
+    // Concurrent writer overlap + decision contradiction + artifact code contradiction
+    expect(
+      evaluateMultiFactorStaleness({
+        concurrentWriters: [
+          { runId: "run_a_1", scopePaths: ["src/core/lib/staleness.ts"] },
+          { runId: "run_b_2", scopePaths: ["src/core/lib/staleness.ts"] },
+        ],
+      }).conflict,
+    ).toBe("CONCURRENT_WRITER_OVERLAP")
+
+    expect(
+      evaluateMultiFactorStaleness({
+        decisionContradicted: true,
+      }).conflict,
+    ).toBe("DECISION_CONTRADICTION")
+
+    expect(
+      evaluateMultiFactorStaleness({
+        upstreamArtifacts: [
+          {
+            artifactId: "art_doc1",
+            relPath: ".planning/SPEC.md",
+            recordedSemanticHash: "a",
+            liveSemanticHash: "a",
+            factVerdict: "CONTRADICTS_CODE",
+          },
+        ],
+      }).conflict,
+    ).toBe("ARTIFACT_CODE_CONTRADICTION")
+
+    // Active-only project rollup MUST NOT be poisoned by finished historical runs
+    const rollup = aggregateActiveProjectStaleness({
+      runs: [
+        { status: "completed", verdict: "BEHIND_CLEAN", conflict: "NONE" },
+        { status: "idle", verdict: "PARTIAL_DRIFT", conflict: "CONCURRENT_WRITER_OVERLAP" },
+        { status: "running", verdict: "VALID", conflict: "NONE" },
+      ],
+      workstreams: [
+        { status: "done", verdict: "SUPERSEDED", conflict: "GATE_REGRESSION" },
+        { status: "active", verdict: "VALID", conflict: "NONE" },
+      ],
+      artifactConflicts: [],
+    })
+    expect(rollup.verdict).toBe("VALID")
+    expect(rollup.conflict).toBe("NONE")
+    expect(rollup.activeEntityCount).toBe(2)
+  })
+
+  test("S6: evaluateStageBoundaryAutoSplit guards COMMIT_STAGE_CLOSED against mid-burst TDD: red / dirty tree and handles interactive vs AFK", () => {
+    // Mid-burst TDD: red commit MUST NOT trigger COMMIT_STAGE_CLOSED
+    const midBurstRed = evaluateStageBoundaryAutoSplit({
+      repoName: "hivemind-substrate",
+      goal: "Continue TDD wave",
+      turnIdle: false,
+      atomicCommitCount: 3,
+      materialDirtyCount: 0,
+      hasPassingGateReceipt: true,
+      hasClosureSignal: false,
+      hasMidBurstTddRed: true,
+      mode: "afk",
+    })
+    expect(midBurstRed.activeSignals).not.toContain("COMMIT_STAGE_CLOSED")
+    expect(midBurstRed.verdict).toBe("stay")
+    expect(midBurstRed.autoFork).toBe(false)
+
+    // Dirty tree also blocks COMMIT_STAGE_CLOSED
+    const dirtyTree = evaluateStageBoundaryAutoSplit({
+      repoName: "hivemind-substrate",
+      goal: "Finish slice",
+      turnIdle: true,
+      atomicCommitCount: 1,
+      materialDirtyCount: 2,
+      hasPassingGateReceipt: true,
+      hasClosureSignal: true,
+    })
+    expect(dirtyTree.activeSignals).not.toContain("COMMIT_STAGE_CLOSED")
+
+    // Clean turn-idle closure after atomic commit + passing gate -> strong_split
+    const closedInteractive = evaluateStageBoundaryAutoSplit({
+      repoName: "hivemind-substrate",
+      goal: "Start next ticket E43-02",
+      turnIdle: true,
+      atomicCommitCount: 1,
+      materialDirtyCount: 0,
+      hasPassingGateReceipt: true,
+      hasClosureSignal: true,
+      mode: "interactive",
+    })
+    expect(closedInteractive.verdict).toBe("strong_split")
+    expect(closedInteractive.activeSignals).toContain("COMMIT_STAGE_CLOSED")
+    expect(closedInteractive.autoFork).toBe(false)
+    expect(closedInteractive.recommendedAction).toBe("suggest_pill")
+
+    // Same closure with opt-in AFK mode -> autoFork=true
+    const closedAfk = evaluateStageBoundaryAutoSplit({
+      repoName: "hivemind-substrate",
+      goal: "Start next ticket E43-02",
+      turnIdle: true,
+      atomicCommitCount: 1,
+      materialDirtyCount: 0,
+      hasPassingGateReceipt: true,
+      hasClosureSignal: true,
+      mode: "afk",
+    })
+    expect(closedAfk.verdict).toBe("strong_split")
+    expect(closedAfk.autoFork).toBe(true)
+    expect(closedAfk.recommendedAction).toBe("auto_fork")
+
+    // STAGE_TRANSITION & INTENT_PIVOT & STALE_RESUMPTION(PRECEDENT_INVALIDATED)
+    const stageTransition = evaluateStageBoundaryAutoSplit({
+      repoName: "hivemind-substrate",
+      goal: "Move to implement",
+      majorLoopExitPassed: true,
+      completedDeliverableCount: 2,
+    })
+    expect(stageTransition.activeSignals).toContain("STAGE_TRANSITION")
+    expect(stageTransition.verdict).toBe("suggest_split")
+
+    const rejectPivot = evaluateStageBoundaryAutoSplit({
+      repoName: "hivemind-substrate",
+      goal: "Reject E3 write-waiting premise",
+      pivotKind: "reject",
+      precedentInvalidated: true,
+    })
+    expect(rejectPivot.activeSignals).toEqual(["INTENT_PIVOT", "STALE_RESUMPTION"])
+    expect(rejectPivot.verdict).toBe("strong_split")
+  })
+
+  test("S3: buildEvidenceFirstHandoffManifest budgets evidence (<= 800 tok) before appending 20 KB draftText once without sanitizeHumanText()", () => {
+    const giantDraft = [
+      "## New Refactor Instructions",
+      "",
+      "- Keep `src/core/index.ts` browser-safe",
+      "- Do NOT lose [GOD FILE] or ses_original_999 if mentioned in user prose",
+      "",
+      "Detail: " + "architecture-detail ".repeat(1050), // > 20 KB
+    ].join("\n")
+    expect(giantDraft.length).toBeGreaterThan(20_000)
+
+    const bundle = buildEvidenceFirstHandoffManifest({
+      repoName: "hivemind-substrate",
+      branch: "main",
+      headSha: "983554b67d7b1111111111111111111111111111",
+      workstreamNamespace: "hivemind-substrate/e4-control-plane/design#02",
+      stageFrom: "design",
+      stageTo: "implement",
+      triggerSignal: "STAGE_TRANSITION",
+      intentPivots: ["Pivoted from E3 write-waiting mirror to E4 dual-engine trajectory"],
+      rejectedClaims: ["DO NOT RE-PROPOSE flat repo_doc table", "DO NOT RE-PROPOSE eager:true MCP"],
+      deliverables: [
+        {
+          dispatchId: "td_0123456789ab",
+          role: "researcher",
+          modelRef: "anthropic/claude-sonnet-4",
+          taskTitle: "Forensics audit RF-SUB-11",
+          promptAnchor: "Inspect opencode.db and session-1.json failures",
+          cardPath: "deliverables/run1_rf-sub-11.md",
+          verdict: "passed",
+        },
+        {
+          dispatchId: "td_abcdef012345",
+          role: "reviewer",
+          modelRef: "openai/gpt-5",
+          taskTitle: "Code atlas verification",
+          promptAnchor: "Verify blob_parse_cache isolation across worktrees",
+          cardPath: "deliverables/run2_atlas.md",
+          verdict: "passed",
+        },
+        {
+          dispatchId: "td_fedcba987654",
+          role: "executor",
+          modelRef: "google/gemini-4-neon",
+          taskTitle: "Draft schema DDL",
+          promptAnchor: "Verify 25-object EQL-1..5 DDL",
+          cardPath: "deliverables/run3_ddl.md",
+          verdict: "passed",
+        },
+      ],
+      recentCommits: ["feat(E4.2): Engine A blob-SHA Code Atlas (Ticket: E42-02)"],
+      verifiedFiles: ["src/core/lib/living-artifacts.ts", "src/store/lib/ddl.ts"],
+      unverifiedFiles: ["src/core/lib/handoff.ts"],
+      attachments: [
+        {
+          sha256: "a".repeat(64),
+          originalName: "screenshot-hub.png",
+          durablePath: "~/.hivemind/projects/hivemind-substrate/attachments/" + "a".repeat(64) + ".png",
+          mimeType: "image/png",
+          bytes: 42_000,
+        },
+        {
+          sha256: "b".repeat(64),
+          originalName: "screenshot-setup.png",
+          durablePath: "~/.hivemind/projects/hivemind-substrate/attachments/" + "b".repeat(64) + ".png",
+          mimeType: "image/png",
+          bytes: 38_000,
+        },
+        {
+          sha256: "c".repeat(64),
+          originalName: "screenshot-pill.png",
+          durablePath: "~/.hivemind/projects/hivemind-substrate/attachments/" + "c".repeat(64) + ".png",
+          mimeType: "image/png",
+          bytes: 31_000,
+        },
+      ],
+      draftText: giantDraft,
+    })
+
+    expect(bundle.transplantedForeignSessionId).toBe(false)
+    expect(bundle.freshNativeTrajectory).toBe(true)
+    expect(bundle.evidenceTokenEstimate).toBeLessThanOrEqual(800)
+
+    // 20 KB draftText MUST NOT pop evidence!
+    expect(bundle.deliverables).toHaveLength(3)
+    expect(bundle.attachments).toHaveLength(3)
+    expect(bundle.verifiedFiles).toEqual(["src/core/lib/living-artifacts.ts", "src/store/lib/ddl.ts"])
+    expect(bundle.unverifiedFiles).toEqual(["src/core/lib/handoff.ts"])
+    expect(bundle.rejectedClaims).toHaveLength(2)
+
+    // Raw Markdown newlines & real IDs preserved (never flattened by sanitizeHumanText!)
+    expect(bundle.manifestMarkdown).toContain("\n## Intent Pivot & Rejected-Ideas Spine\n")
+    expect(bundle.manifestMarkdown).toContain("td_0123456789ab")
+    expect(bundle.manifestMarkdown).toContain("screenshot-hub.png")
+
+    // draftText is appended ONCE below the manifest fence and NOT duplicated
+    const marker = "Detail: architecture-detail"
+    const firstIdx = bundle.fullPromptMarkdown.indexOf(marker)
+    const secondIdx = bundle.fullPromptMarkdown.indexOf(marker, firstIdx + 1)
+    expect(firstIdx).toBeGreaterThan(bundle.manifestMarkdown.length)
+    expect(secondIdx).toBe(-1)
+    expect(bundle.manifestMarkdown).not.toContain(marker)
+    expect(bundle.fullPromptMarkdown).toContain("## New Refactor Instructions\n\n- Keep `src/core/index.ts` browser-safe")
   })
 })

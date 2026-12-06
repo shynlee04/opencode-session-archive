@@ -64,6 +64,7 @@ export {
 export {
   collapseCanonicalExecutionTree,
   decodeAntigravityRawSummaryProtobuf,
+  extractAntigravityTurnsAndDispatches,
   parseAnnotationPbtxt,
   resolveAntigravityRole,
   resolveStructuralAntigravityMode,
@@ -72,6 +73,29 @@ export {
   type DecodedAntigravitySummaryProtobuf,
   type ParsedPbtxtAnnotation,
 } from "./lib/antigravity-protobuf.ts"
+
+export {
+  MAX_TASK_PROMPT_ANCHOR_CHARS,
+  classifyTurnIntentClass,
+  classifyTurnPivotKind,
+  distillPromptAnchor,
+  distillTurnAnchor,
+  extractDeliverableCitations,
+  extractRejectedClaims,
+  extractScopePaths,
+  mintDeterministicDispatchId,
+  stripSkillContentXml,
+  synthesizeWorkflowLoops,
+  toTaskDispatchRecord,
+  toTurnAnchorRecord,
+  type DeliverableCitation,
+  type DistillTurnAnchorInput,
+  type DistilledTurnAnchor,
+  type ObservedTaskDispatch,
+  type SynthesizedEcosystemEdge,
+  type SynthesizedWorkflowLoopBundle,
+  type WorkflowLoopSynthesisInput,
+} from "./lib/loop-synthesizer.ts"
 
 export {
   REQUIRED_OPENCODE_V244_SCHEMA,
@@ -84,7 +108,11 @@ export {
   type StewardBindingLink,
 } from "./lib/opencode-db.ts"
 
-export { extractOpenCodeTurnAnchors } from "./lib/opencode-turns.ts"
+export {
+  extractOpenCodeTaskDispatchesFromDb,
+  extractOpenCodeTurnAnchors,
+  extractOpenCodeTurnAnchorsFromDb,
+} from "./lib/opencode-turns.ts"
 
 export {
   extractAntigravityCommandEventsFromTranscript,

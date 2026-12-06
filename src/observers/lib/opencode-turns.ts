@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite"
 import { existsSync } from "node:fs"
+import path from "node:path"
 import {
   decodeStewardKvKey,
   parseStewardKvRecord,
@@ -7,16 +8,28 @@ import {
   type StewardCatalogEvidenceRecord,
   type StewardKvRecord,
 } from "../../../packages/acp-contract/index.ts"
+import type { ExecutionRunRecord } from "../../core/index.ts"
 import {
   assertExternalPathAllowed,
   asNonEmptyString,
   deriveRunId,
   excerptText,
   isPlainRecord,
+  parseTimestampMs,
+  sanitizeModelRef,
   type ObservedAttachmentRef,
-  type ObservedTurnAnchor,
   type ObservedTurnComment,
 } from "./adapter-shared.ts"
+import {
+  distillPromptAnchor,
+  distillTurnAnchor,
+  extractDeliverableCitations,
+  extractScopePaths,
+  mintDeterministicDispatchId,
+  stripSkillContentXml,
+  type DistilledTurnAnchor,
+  type ObservedTaskDispatch,
+} from "./loop-synthesizer.ts"
 import { queryExternalSqliteReadOnly } from "./readonly-sqlite.ts"
 
 interface RawKvRow {
@@ -183,15 +196,27 @@ function extractNamedListFromJson(rawJson: string | null): string[] {
   return names
 }
 
-function stripSkillContentXml(rawText: string): string {
-  return rawText.replace(/<skill_content\b[^>]*>[\s\S]*?<\/skill_content>/gi, "").trim()
+function extractInlineAttachedFiles(rawText: string, existing: ObservedAttachmentRef[]): ObservedAttachmentRef[] {
+  const seen = new Set(existing.map((a) => `${a.name}\0${a.path ?? ""}`))
+  const out = [...existing]
+  for (const m of rawText.matchAll(/Attached file:\s*`([^`]+)`/gi)) {
+    const rawPath = m[1]?.trim()
+    if (!rawPath) continue
+    const name = path.basename(rawPath) || rawPath
+    const key = `${name}\0${rawPath}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ name, mime: null, path: rawPath })
+  }
+  return out
 }
 
 export function extractOpenCodeTurnAnchorsFromDb(
   db: Database,
   sessionIds: readonly string[],
   sessionIdToRunId: ReadonlyMap<string, string>,
-): ObservedTurnAnchor[] {
+  options: { readonly projectIdBySessionId?: ReadonlyMap<string, string> } = {},
+): DistilledTurnAnchor[] {
   if (sessionIds.length === 0) return []
 
   const messageRows: RawTurnMessageRow[] = []
@@ -254,9 +279,10 @@ export function extractOpenCodeTurnAnchorsFromDb(
     arr.push(row)
   }
 
-  const anchors: ObservedTurnAnchor[] = []
+  const anchors: DistilledTurnAnchor[] = []
   for (const [sessionId, msgs] of bySession.entries()) {
     const runId = sessionIdToRunId.get(sessionId) ?? deriveRunId("opencode", `opencode:${sessionId}`)
+    const projectId = options.projectIdBySessionId?.get(sessionId) ?? null
     let turnSeq = 0
 
     for (let i = 0; i < msgs.length; i += 1) {
@@ -273,7 +299,7 @@ export function extractOpenCodeTurnAnchorsFromDb(
         asNonEmptyString(msg.fallback_text) ??
         ""
       const displayText = stripSkillContentXml(rawDisplay).slice(0, MAX_DISPLAY_TEXT_CHARS)
-      const attachments = extractAttachmentsFromJson(msg.attachments_json)
+      const attachments = extractInlineAttachedFiles(rawDisplay, extractAttachmentsFromJson(msg.attachments_json))
       const comments = extractCommentsFromJson(msg.comments_json)
 
       const agentNames = extractNamedListFromJson(msg.agents_json)
@@ -308,21 +334,24 @@ export function extractOpenCodeTurnAnchorsFromDb(
       turnSeq += 1
       const startedAt = msg.time_created
       const durationMs = endedAt !== null ? Math.max(0, endedAt - startedAt) : 0
-      anchors.push({
-        sessionId,
-        runId,
-        messageId: msg.id,
-        turnSeq,
-        displayText,
-        attachments,
-        comments,
-        agentNames,
-        skillNames,
-        assistantOutcomeSummary: assistantSummary,
-        startedAt,
-        endedAt,
-        durationMs,
-      })
+      anchors.push(
+        distillTurnAnchor({
+          sessionId,
+          runId,
+          messageId: msg.id,
+          turnSeq,
+          displayText,
+          attachments,
+          comments,
+          agentNames,
+          skillNames,
+          assistantOutcomeSummary: assistantSummary,
+          startedAt,
+          endedAt,
+          durationMs,
+          projectId,
+        }),
+      )
     }
   }
 
@@ -332,7 +361,7 @@ export function extractOpenCodeTurnAnchorsFromDb(
 export function extractOpenCodeTurnAnchors(
   dbPath: string,
   options: { readonly sessionIds?: readonly string[]; readonly sinceMs?: number } = {},
-): ObservedTurnAnchor[] {
+): DistilledTurnAnchor[] {
   assertExternalPathAllowed(dbPath, "openCodeDbPath")
   if (!existsSync(dbPath)) return []
 
@@ -356,6 +385,244 @@ export function extractOpenCodeTurnAnchors(
     }
     return extractOpenCodeTurnAnchorsFromDb(db, targetIds, runMap)
   })
+}
+
+interface RawDispatchPartRow {
+  readonly message_id: string
+  readonly session_id: string
+  readonly ordinal: number
+  readonly call_id: string | null
+  readonly time_created: number
+  readonly time_updated: number
+  readonly data: string
+}
+
+function extractPartText(state: Record<string, unknown>): string {
+  const direct = asNonEmptyString(state.output)
+  if (direct) return direct
+  if (Array.isArray(state.content)) {
+    const parts: string[] = []
+    for (const item of state.content) {
+      if (isPlainRecord(item)) {
+        const txt = asNonEmptyString(item.text)
+        if (txt) parts.push(txt)
+      }
+    }
+    return parts.join("\n")
+  }
+  return ""
+}
+
+function resolveTurnSeqForTimestamp(turns: readonly DistilledTurnAnchor[], ts: number): number {
+  if (turns.length === 0) return 1
+  let best = turns[0]!
+  for (const t of turns) {
+    if (t.startedAt <= ts) best = t
+    else break
+  }
+  return best.turnSeq
+}
+
+export function extractOpenCodeTaskDispatchesFromDb(
+  db: Database,
+  sessionIds: readonly string[],
+  sessionIdToRunId: ReadonlyMap<string, string>,
+  runs: readonly ExecutionRunRecord[],
+  turnAnchors: readonly DistilledTurnAnchor[],
+  options: {
+    readonly projectIdBySessionId?: ReadonlyMap<string, string>
+    readonly sessionWorkdirById?: ReadonlyMap<string, string>
+  } = {},
+): ObservedTaskDispatch[] {
+  if (sessionIds.length === 0) return []
+  const runsById = new Map(runs.map((r) => [r.run_id, r]))
+  const turnsBySession = new Map<string, DistilledTurnAnchor[]>()
+  for (const t of turnAnchors) {
+    const arr = turnsBySession.get(t.sessionId)
+    if (arr) arr.push(t)
+    else turnsBySession.set(t.sessionId, [t])
+  }
+
+  const dispatches: ObservedTaskDispatch[] = []
+  const seenChildRuns = new Set<string>()
+
+  for (let offset = 0; offset < sessionIds.length; offset += SQL_IN_CHUNK_SIZE) {
+    const chunk = sessionIds.slice(offset, offset + SQL_IN_CHUNK_SIZE)
+    const placeholders = chunk.map(() => "?").join(", ")
+    const rows = db
+      .query(
+        `SELECT message_id, session_id, ordinal, call_id, time_created, time_updated, data
+         FROM session_part
+         WHERE session_id IN (${placeholders})
+           AND type = 'tool'
+           AND json_valid(data) = 1
+           AND (
+             lower(COALESCE(json_extract(data, '$.name'), json_extract(data, '$.tool'), '')) IN (
+               'subagent', 'task', 'delegate', 'invoke_subagent', 'agent'
+             )
+             OR lower(COALESCE(json_extract(data, '$.name'), json_extract(data, '$.tool'), '')) LIKE '%-delegate'
+             OR lower(COALESCE(json_extract(data, '$.name'), json_extract(data, '$.tool'), '')) LIKE '%_delegate'
+           )
+         ORDER BY session_id ASC, time_created ASC, ordinal ASC`,
+      )
+      .all(...chunk) as RawDispatchPartRow[]
+
+    for (const row of rows) {
+      const parsed = parseJsonSafe(row.data)
+      if (!parsed) continue
+      const state = isPlainRecord(parsed.state) ? parsed.state : null
+      if (!state) continue
+      const input = isPlainRecord(state.input) ? state.input : {}
+      const meta = isPlainRecord(state.metadata) ? state.metadata : {}
+      const parentRunId = sessionIdToRunId.get(row.session_id) ?? deriveRunId("opencode", `opencode:${row.session_id}`)
+      const workdir = options.sessionWorkdirById?.get(row.session_id)
+      const childSessionId =
+        asNonEmptyString(input.sessionID) ??
+        asNonEmptyString(input.sessionId) ??
+        asNonEmptyString(input.childSessionID) ??
+        asNonEmptyString(input.childSessionId) ??
+        asNonEmptyString(input.task_id) ??
+        asNonEmptyString(meta.sessionID) ??
+        asNonEmptyString(meta.sessionId) ??
+        asNonEmptyString(meta.childSessionId) ??
+        asNonEmptyString(meta.conversationId)
+      const childRunId = childSessionId ? (sessionIdToRunId.get(childSessionId) ?? null) : null
+      if (childRunId) seenChildRuns.add(childRunId)
+      const childRun = childRunId ? runsById.get(childRunId) : undefined
+
+      const role =
+        asNonEmptyString(input.agent) ??
+        asNonEmptyString(input.subagent_type) ??
+        asNonEmptyString(input.role) ??
+        childRun?.role ??
+        "subagent"
+      const taskTitle =
+        asNonEmptyString(input.description) ??
+        asNonEmptyString(input.title) ??
+        asNonEmptyString(input.task_title) ??
+        childRun?.title ??
+        role
+      const rawPrompt =
+        asNonEmptyString(input.prompt) ??
+        asNonEmptyString(input.task) ??
+        asNonEmptyString(input.instructions) ??
+        taskTitle
+      const taskPromptAnchor = distillPromptAnchor(rawPrompt)
+      const explicitScopes = Array.isArray(input.scope_paths)
+        ? input.scope_paths.filter((x): x is string => typeof x === "string")
+        : Array.isArray(input.scopePaths)
+          ? input.scopePaths.filter((x): x is string => typeof x === "string")
+          : Array.isArray(input.paths)
+            ? input.paths.filter((x): x is string => typeof x === "string")
+            : Array.isArray(input.files)
+              ? input.files.filter((x): x is string => typeof x === "string")
+              : []
+      const scopePaths = extractScopePaths([rawPrompt, taskTitle], explicitScopes, workdir)
+      const outputText = extractPartText(state)
+      const deliverableCitations = extractDeliverableCitations(outputText, 12, workdir)
+      const rawStatus = (asNonEmptyString(state.status) ?? childRun?.status ?? "pending").toLowerCase()
+      const reportedOutcome =
+        rawStatus === "error" || rawStatus === "failed"
+          ? "failed"
+          : rawStatus === "cancelled" || rawStatus === "canceled" || rawStatus === "interrupted"
+            ? "cancelled"
+            : rawStatus === "running" || rawStatus === "in_progress"
+              ? "running"
+              : rawStatus === "completed" || rawStatus === "idle"
+                ? "completed"
+                : rawStatus
+      const verifiedOutcome =
+        reportedOutcome === "failed"
+          ? "failed"
+          : reportedOutcome === "cancelled"
+            ? "cancelled"
+            : reportedOutcome === "completed" &&
+                (deliverableCitations.length > 0 || outputText.length > 0 || childRun?.status === "completed")
+              ? "pass"
+              : "unverified"
+
+      const invokedSkills = Array.isArray(input.skills)
+        ? input.skills
+            .map((s) => (typeof s === "string" ? asNonEmptyString(s) : isPlainRecord(s) ? asNonEmptyString(s.name) : null))
+            .filter((s): s is string => s !== null)
+        : []
+      const timeObj = isPlainRecord(state.time) ? state.time : null
+      const startedAt = parseTimestampMs(timeObj?.start ?? row.time_created, row.time_created)
+      const endedAt =
+        reportedOutcome === "running" || reportedOutcome === "pending"
+          ? null
+          : parseTimestampMs(timeObj?.end ?? row.time_updated, Math.max(startedAt, row.time_updated))
+      const durationMs = endedAt !== null ? Math.max(0, endedAt - startedAt) : 0
+      const turnSeq = resolveTurnSeqForTimestamp(turnsBySession.get(row.session_id) ?? [], startedAt)
+      const key = row.call_id ?? `${row.message_id}#${row.ordinal}`
+
+      dispatches.push({
+        dispatchId: mintDeterministicDispatchId(parentRunId, turnSeq, key),
+        projectId: options.projectIdBySessionId?.get(row.session_id) ?? childRun?.project_id ?? null,
+        parentRunId,
+        parentSessionId: row.session_id,
+        turnSeq,
+        childRunId,
+        childSessionId,
+        workflowLoopId: null,
+        role,
+        modelRef: sanitizeModelRef(childRun?.model_ref ?? asNonEmptyString(input.model) ?? asNonEmptyString(meta.model)),
+        taskTitle,
+        taskPromptAnchor,
+        scopePaths,
+        reportedOutcome,
+        verifiedOutcome,
+        commitShas: [],
+        deliverableCardPath: null,
+        deliverableSummary: excerptText(outputText || taskTitle, 400),
+        deliverableCitations,
+        invokedSkills,
+        startedAt,
+        endedAt,
+        durationMs,
+      })
+    }
+  }
+
+  // Backfill any child ExecutionRunRecord that was spawned without an explicit session_part tool call
+  const sessionIdByRunId = new Map<string, string>()
+  for (const [sid, rid] of sessionIdToRunId.entries()) sessionIdByRunId.set(rid, sid)
+  for (const run of runs) {
+    if (!run.parent_run_id || seenChildRuns.has(run.run_id)) continue
+    const parentSid = sessionIdByRunId.get(run.parent_run_id)
+    if (!parentSid) continue
+    const childSid = sessionIdByRunId.get(run.run_id) ?? null
+    const turnSeq = resolveTurnSeqForTimestamp(turnsBySession.get(parentSid) ?? [], run.started_at)
+    const isDone = run.status === "completed" || run.status === "idle"
+    const isErr = run.status === "failed" || run.status === "cancelled"
+    dispatches.push({
+      dispatchId: mintDeterministicDispatchId(run.parent_run_id, turnSeq, run.run_id),
+      projectId: run.project_id,
+      parentRunId: run.parent_run_id,
+      parentSessionId: parentSid,
+      turnSeq,
+      childRunId: run.run_id,
+      childSessionId: childSid,
+      workflowLoopId: null,
+      role: run.role,
+      modelRef: sanitizeModelRef(run.model_ref),
+      taskTitle: run.title,
+      taskPromptAnchor: distillPromptAnchor(run.title),
+      scopePaths: extractScopePaths([run.title], [], options.sessionWorkdirById?.get(parentSid)),
+      reportedOutcome: isDone ? "completed" : run.status,
+      verifiedOutcome: isErr ? run.status : isDone ? "pass" : "unverified",
+      commitShas: [],
+      deliverableCardPath: null,
+      deliverableSummary: excerptText(run.title, 400),
+      deliverableCitations: [],
+      invokedSkills: [],
+      startedAt: run.started_at,
+      endedAt: isDone || isErr ? run.last_active_at : null,
+      durationMs: isDone || isErr ? Math.max(0, run.last_active_at - run.started_at) : 0,
+    })
+  }
+
+  return dispatches
 }
 
 function buildScalarBindingJson(row: RawScalarBindingKvRow): string {

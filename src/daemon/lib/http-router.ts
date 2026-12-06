@@ -12,6 +12,8 @@ import {
   handlePostHandoff,
   handlePostIngestMap,
   handlePostInit,
+  handlePostReassignWorkstream,
+  handlePostStageHandoff,
   readBoundedBodyText,
   resolveProjectByIdOrThrow,
   type DaemonRouterContext,
@@ -75,6 +77,23 @@ export async function routeDaemonHttpRequest(
 
     if (req.method === "GET" && pathname === "/api/projects") {
       return jsonResponse(200, { ok: true, projects: await buildProjectsSummary(ctx.db) })
+    }
+
+    if (req.method === "POST" && pathname === "/api/handoffs/stage") {
+      return await handlePostStageHandoff(ctx, undefined, req)
+    }
+
+    if (req.method === "POST" && pathname === "/api/workstreams/reassign") {
+      return await handlePostReassignWorkstream(ctx, undefined, req)
+    }
+
+    const projectNestedMatch =
+      /^\/api\/projects\/([^/]+)\/(handoffs\/stage|workstreams\/reassign)$/.exec(pathname)
+    if (projectNestedMatch && req.method === "POST") {
+      const projectId = decodePathSegment(projectNestedMatch[1]!, "project_id")
+      const nestedAction = projectNestedMatch[2]!
+      if (nestedAction === "handoffs/stage") return await handlePostStageHandoff(ctx, projectId, req)
+      return await handlePostReassignWorkstream(ctx, projectId, req)
     }
 
     const projectActionMatch =

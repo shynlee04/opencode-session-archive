@@ -9,10 +9,12 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
+import { runCli } from "../src/cli/index.ts"
 import {
   estimateTokens,
   verifyCloseoutReceipts,
@@ -30,6 +32,7 @@ import { computeCoveredPathsSha256, computeDirtyTreeDigest } from "../src/git-in
 import { Database } from "bun:sqlite"
 import { addProject, addSession, addStewardKv, makeDbFile } from "./helpers.ts"
 import { openReadOnlyControlPlane, closeReadOnlyControlPlane } from "../src/store/readonly.ts"
+import { resolveProjectViewDirName } from "../src/store/index.ts"
 
 const tempDirs: string[] = []
 const activeDaemons: ControlPlaneDaemonHandle[] = []
@@ -2310,5 +2313,233 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
     } finally {
       rmSync(tmpSkippedRepo, { recursive: true, force: true })
     }
+  })
+
+  test("12. E43-05: daemon Engine B distillation, /api/{handoffs/stage,workstreams/reassign}, CLI workstream reassign, doctor --gc & record-ops", async () => {
+    const { repoDir } = createTempGitRepo("hm-e43-daemon-")
+    const homeDir = makeTempDir("hm-e43-daemon-home-")
+    const ocDir = makeTempDir("hm-e43-daemon-oc-")
+    const { db: ocDb, dbPath: ocDbPath } = makeDbFile(ocDir)
+    const now = Date.now()
+
+    const shot1 = path.join(ocDir, "shot1.png")
+    const shot2 = path.join(ocDir, "shot2.png")
+    writeFileSync(shot1, Buffer.from("PNG_SHOT_1"))
+    writeFileSync(shot2, Buffer.from("PNG_SHOT_2"))
+
+    addProject(ocDb, "oc_proj_e43", repoDir)
+    addSession(ocDb, {
+      id: "ses_e43_main",
+      project_id: "oc_proj_e43",
+      directory: repoDir,
+      title: "Fix E43 parser diagnostics",
+      time_created: now - 10_000,
+      time_updated: now - 2_000,
+    })
+    ocDb
+      .query("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        "msg_e43_u1",
+        "ses_e43_main",
+        "user",
+        1,
+        now - 9_500,
+        now - 9_500,
+        JSON.stringify({
+          metadata: {
+            displayText: "Audit src/app.ts parser edge cases and do not use coarse global locks",
+            agent: "planner",
+            attachments: [
+              { name: "shot1.png", mime: "image/png", path: shot1 },
+              { name: "shot2.png", mime: "image/png", path: shot2 },
+            ],
+          },
+          agents: ["planner"],
+          skills: [{ name: "tdd" }],
+        }),
+      )
+    ocDb
+      .query("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        "msg_e43_a1",
+        "ses_e43_main",
+        "assistant",
+        2,
+        now - 8_000,
+        now - 8_000,
+        JSON.stringify({ text: "Completed parser edge-case audit with zero coarse locks." }),
+      )
+    ocDb
+      .query("INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(
+        "msg_e43_a1",
+        "ses_e43_main",
+        1,
+        "tool",
+        "call_e43_1",
+        now - 8_500,
+        now - 8_100,
+        JSON.stringify({
+          name: "task",
+          state: {
+            status: "completed",
+            input: {
+              description: "Audit parser exports",
+              prompt: "Check src/app.ts edge cases",
+              subagent_type: "researcher",
+            },
+            output: "Verified add and VERSION exports cleanly.",
+          },
+        }),
+      )
+    ocDb.close()
+
+    const daemon = await startControlPlaneDaemon({
+      homeDir,
+      port: 0,
+      pollIntervalMs: 60_000,
+      opencodeDbPath: ocDbPath,
+      geminiDirs: [path.join(homeDir, "no-gemini")],
+      stewardAccountsDir: path.join(homeDir, "no-steward"),
+      t3DbPath: path.join(homeDir, "no-t3.sqlite"),
+    })
+    activeDaemons.push(daemon)
+
+    const pollRes = await daemon.pollObserversNow()
+    expect(pollRes.updated).toBe(true)
+
+    const projList = await fetchDaemonApi<{ projects: Array<{ project_id: string; canonical_root: string }> }>("/api/projects", { homeDir })
+    const matchedProj = projList.projects.find((p) => p.canonical_root === realpathSync(repoDir))!
+    expect(matchedProj).toBeDefined()
+
+    const hub = await fetchDaemonApi<{
+      ok: boolean
+      project: {
+        project_id: string
+        canonical_root: string
+        name: string
+        git_remote_fp: string | null
+        default_branch: string
+        init_stage: "A_deterministic" | "B_enriched"
+        last_head_sha: string | null
+        updated_at: number
+      }
+      workstreams: Array<{ workstream_id: string; slug: string }>
+      workflow_loops: Array<{ workflow_loop_id: string; exit_gate_status: string }>
+      turn_anchors: Array<{ turn_id: string; rejected_claims_json: string }>
+      task_dispatches: Array<{ dispatch_id: string; deliverable_card_path: string | null }>
+    }>(`/api/projects/${encodeURIComponent(matchedProj.project_id)}/hub`, { homeDir })
+
+    const projectId = hub.project.project_id
+    expect(hub.workstreams.length).toBeGreaterThanOrEqual(1)
+    expect(hub.workflow_loops.length).toBeGreaterThanOrEqual(1)
+    expect(hub.turn_anchors.length).toBeGreaterThanOrEqual(1)
+    expect(hub.task_dispatches.length).toBeGreaterThanOrEqual(1)
+    expect(hub.task_dispatches[0]!.deliverable_card_path).toMatch(/^deliverables\/.+\.md$/)
+
+    // Verify workstream & deliverable markdown cards written automatically without manual hivemind_record
+    const viewDir = path.join(homeDir, "projects", resolveProjectViewDirName(hub.project))
+    const wsCard = path.join(viewDir, "workstreams", `${hub.workstreams[0]!.slug}.md`)
+    const delivCard = path.join(viewDir, hub.task_dispatches[0]!.deliverable_card_path!)
+    expect(existsSync(wsCard)).toBe(true)
+    expect(existsSync(delivCard)).toBe(true)
+    expect(estimateTokens(readFileSync(wsCard, "utf8"))).toBeLessThanOrEqual(500)
+    expect(estimateTokens(readFileSync(delivCard, "utf8"))).toBeLessThanOrEqual(400)
+
+    // Test record-ops: workflow_init, workstream, loop_gate
+    const wfInit = await callMcpTool<{ ok: boolean; kind: string; id: string }>(
+      "hivemind_record",
+      { repo: repoDir, kind: "workflow_init", payload: { workflow_contract_tier: "1_standardized", summary: "Standardized E43 delivery" } },
+      { homeDir },
+    )
+    expect(wfInit.ok).toBe(true)
+
+    const ws2 = await callMcpTool<{ ok: boolean; id: string }>(
+      "hivemind_record",
+      {
+        repo: repoDir,
+        kind: "workstream",
+        payload: { slug: "secondary-slice", title: "Secondary feature slice", kind: "feature", current_stage: "implement" },
+      },
+      { homeDir },
+    )
+    expect(ws2.ok).toBe(true)
+    expect(ws2.id).toMatch(/^ws_/)
+
+    const loopGate = await callMcpTool<{ ok: boolean; id: string }>(
+      "hivemind_record",
+      {
+        repo: repoDir,
+        kind: "loop_gate",
+        payload: { workflow_loop_id: hub.workflow_loops[0]!.workflow_loop_id, exit_gate_status: "passed", preflight_gate_status: "passed" },
+      },
+      { homeDir },
+    )
+    expect(loopGate.ok).toBe(true)
+
+    // Test POST /api/handoffs/stage (evidence-first raw markdown <= 800 tok + SHA-256 attachments, zero draftText duplication)
+    const staged = await fetchDaemonApi<{
+      ok: boolean
+      handoff_id: string
+      manifest_path: string
+      tokens: number
+      attachments: Array<{ sha256: string; durablePath: string }>
+    }>("/api/handoffs/stage", {
+      homeDir,
+      method: "POST",
+      body: {
+        project_id: projectId,
+        workstream_id: hub.workstreams[0]!.workstream_id,
+        trigger_signal: "COMMIT_STAGE_CLOSED",
+        stage_from: "research",
+        stage_to: "implement",
+        draft_text: "EPHEMERAL_DRAFT_TEXT_MUST_NOT_BLOAT_MANIFEST",
+      },
+    })
+    expect(staged.ok).toBe(true)
+    expect(staged.tokens).toBeLessThanOrEqual(800)
+    expect(staged.attachments.length).toBeGreaterThanOrEqual(2)
+    const manifestBody = readFileSync(staged.manifest_path, "utf8")
+    expect(manifestBody).not.toContain("EPHEMERAL_DRAFT_TEXT_MUST_NOT_BLOAT_MANIFEST")
+    expect(manifestBody).toContain("shot1.png")
+
+    // Test CLI workstream reassign + HTTP POST /api/workstreams/reassign
+    const hubAfterRuns = await fetchDaemonApi<{ runs: Array<{ run_id: string }> }>(
+      `/api/projects/${encodeURIComponent(projectId)}/hub`,
+      { homeDir },
+    )
+    const targetRunId = hubAfterRuns.runs[0]!.run_id
+    const cliReassign = await runCli([
+      "workstream",
+      "reassign",
+      "--run",
+      targetRunId,
+      "--workstream",
+      ws2.id,
+      "--repo",
+      repoDir,
+      "--home",
+      homeDir,
+      "--json",
+    ])
+    expect(cliReassign.exitCode).toBe(0)
+    const reassignParsed = JSON.parse(cliReassign.stdout) as { ok: boolean; workstream_id: string; assignment_state: string }
+    expect(reassignParsed.ok).toBe(true)
+    expect(reassignParsed.workstream_id).toBe(ws2.id)
+    expect(reassignParsed.assignment_state).toBe("confirmed")
+
+    // Test doctor --gc prunes 40-day-old unreferenced attachments while preserving referenced screenshots
+    const attDir = path.join(viewDir, "attachments")
+    const staleAtt = path.join(attDir, "0".repeat(64) + ".png")
+    writeFileSync(staleAtt, Buffer.from("OLD_ORPHAN_PNG"))
+    const fortyDaysAgoSec = Math.floor((Date.now() - 40 * 24 * 60 * 60 * 1000) / 1000)
+    utimesSync(staleAtt, fortyDaysAgoSec, fortyDaysAgoSec)
+
+    const gcOutcome = await runCli(["doctor", "--gc", "--home", homeDir, "--json"])
+    expect(gcOutcome.exitCode).toBe(0)
+    const gcJson = JSON.parse(gcOutcome.stdout) as { ok: boolean; attachments_gc: { removed: number; kept: number } }
+    expect(gcJson.attachments_gc.removed).toBe(1)
+    expect(gcJson.attachments_gc.kept).toBeGreaterThanOrEqual(2)
+    expect(existsSync(staleAtt)).toBe(false)
   })
 })

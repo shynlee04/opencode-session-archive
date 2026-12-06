@@ -35,11 +35,7 @@ import {
   collectEcosystemFkNeighbors,
   hydrateEcosystemGraphNode,
   queryEcosystemEdges,
-  queryHandoffBundles,
   queryLivingArtifacts,
-  queryTurnAnchors,
-  queryWorkflowLoops,
-  queryWorkstreams,
   type EcosystemEdgeRecord,
   type HandoffBundleRecord,
   type HydratedGraphEdge,
@@ -49,6 +45,13 @@ import {
   type WorkflowLoopRecord,
   type WorkstreamRecord,
 } from "./queries-artifacts.ts"
+import {
+  queryHandoffBundlesIndexed,
+  queryTaskDispatchesIndexed,
+  queryTurnAnchorsIndexed,
+  queryWorkflowLoopTree,
+  queryWorkstreamsByProject,
+} from "./queries-loops.ts"
 
 export interface TableRowCountsResult {
   readonly exists: boolean
@@ -307,7 +310,7 @@ export function queryHubSnapshotFromDb(db: Database | null, options: HubQueryOpt
   if (!project) return emptyHub(true, projects)
 
   const pid = project.project_id
-  const workstreams = queryWorkstreams(db, { projectId: pid, limit })
+  const workstreams = queryWorkstreamsByProject(db, { projectId: pid, limit })
   const livingArtifacts = queryLivingArtifacts(db, { projectId: pid, limit })
   const rawRuns = db
     .query("SELECT * FROM execution_run WHERE project_id = ? ORDER BY last_event_at DESC LIMIT ?")
@@ -329,12 +332,12 @@ export function queryHubSnapshotFromDb(db: Database | null, options: HubQueryOpt
     worktrees: db.query("SELECT * FROM worktree WHERE project_id = ? ORDER BY updated_at DESC").all(pid) as WorktreeRecord[],
     workstreams,
     workUnits: workstreams.map(toCompatWorkUnit),
-    workflowLoops: queryWorkflowLoops(db, { projectId: pid, limit }),
+    workflowLoops: queryWorkflowLoopTree(db, { projectId: pid, limit }),
     runs: rawRuns.map(hydrateRunCompat),
     foreignRunLinks: rawLinks.map(hydrateForeignLinkCompat),
-    turnAnchors: queryTurnAnchors(db, { projectId: pid, limit }),
-    taskDispatches: [],
-    handoffBundles: queryHandoffBundles(db, { projectId: pid, limit }),
+    turnAnchors: queryTurnAnchorsIndexed(db, { projectId: pid, limit }),
+    taskDispatches: queryTaskDispatchesIndexed(db, { projectId: pid, limit }),
+    handoffBundles: queryHandoffBundlesIndexed(db, { projectId: pid, limit }),
     commitBatches: rawBatches.map(hydrateCommitBatchCompat),
     deltas: db
       .query(
@@ -569,7 +572,7 @@ export function queryOrientDataFromDb(db: Database | null, options: OrientQueryO
     worktrees: db.query("SELECT * FROM worktree WHERE project_id = ? ORDER BY updated_at DESC").all(pid) as WorktreeRecord[],
     activeWorkstreams,
     activeWorkUnits: activeWorkstreams.map(toCompatWorkUnit),
-    activeLoops: queryWorkflowLoops(db, { projectId: pid, limit: 20 }),
+    activeLoops: queryWorkflowLoopTree(db, { projectId: pid, limit: 20 }),
     recentCommits: rawBatches.map(hydrateCommitBatchCompat),
     recentRuns: rawRuns.map(hydrateRunCompat),
     foreignRunLinks: rawLinks.map(hydrateForeignLinkCompat),

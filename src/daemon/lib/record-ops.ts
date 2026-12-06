@@ -17,12 +17,14 @@ import {
   scrubPortableText,
   validateLearnedPatternChain,
   type CompactionEpochKind,
+  type DevelopmentStage,
   type LearnedPatternCategory,
   type ReceiptOutcome,
   type RetrospectiveNoteScope,
   type VerificationReceiptRecord,
   type WorkUnitKind,
   type WorkUnitStatus,
+  type WorkstreamKind,
 } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
 import {
@@ -44,20 +46,60 @@ import {
 } from "../../store/index.ts"
 import {
   invalidateStaleReceiptsInTx,
-  refreshProjectViewsFromDb,
+  reassignWorkstreamInTx,
+  refreshEngineBProjectViews,
   type DaemonPoller,
 } from "./poller.ts"
+import { propagateEcosystemStaleness } from "../../store/index.ts"
 import type { SseBroker } from "./sse.ts"
 
 export const RECORD_TOKEN_CEILING = 300
 const UNBORN_SHA = "0".repeat(40)
 
-const VALID_RECORD_KINDS = new Set(["checkpoint", "decision", "pattern", "receipt", "retro", "work_unit", "workstream"])
+const VALID_RECORD_KINDS = new Set([
+  "checkpoint",
+  "decision",
+  "pattern",
+  "receipt",
+  "retro",
+  "work_unit",
+  "workstream",
+  "loop_gate",
+  "workstream_reassign",
+  "workflow_init",
+])
+const VALID_EXIT_GATES = new Set(["open", "passed", "failed", "blocked", "changes_requested", "uat_pending", "closed"])
+const VALID_PREFLIGHT_GATES = new Set(["none", "pending", "passed", "failed", "waived"])
+const VALID_STAGES = new Set([
+  "intake",
+  "research",
+  "design",
+  "spec",
+  "implement",
+  "review",
+  "remediate",
+  "verify",
+  "commit",
+  "uat",
+  "closed",
+])
 const VALID_EPOCH_KINDS = new Set<CompactionEpochKind>(["auto", "manual", "checkpoint", "handoff"])
 const VALID_SCOPES = new Set<RetrospectiveNoteScope>(["project", "module", "harness"])
 const VALID_PATTERN_CATS = new Set<LearnedPatternCategory>(["pitfall", "build", "test", "contract", "tool_quirk"])
 const VALID_OUTCOMES = new Set<ReceiptOutcome>(["pass", "fail", "timeout", "cancelled"])
 const VALID_WU_KINDS = new Set<WorkUnitKind>(["epic", "milestone", "pr", "ticket", "branch_goal", "adhoc"])
+const VALID_WS_KINDS = new Set<string>([
+  "epic",
+  "milestone",
+  "pr",
+  "ticket",
+  "branch_goal",
+  "adhoc",
+  "investigation",
+  "feature",
+  "bug",
+  "refactor",
+])
 const VALID_WU_STATUSES = new Set<WorkUnitStatus>([
   "discovered",
   "active",
@@ -370,6 +412,7 @@ export async function executeRecordTool(
       workUnitId &&
       kind !== "work_unit" &&
       kind !== "workstream" &&
+      kind !== "workstream_reassign" &&
       !ctx.db
         .query("SELECT workstream_id FROM workstream WHERE workstream_id = ? AND project_id = ?")
         .get(workUnitId, identity.projectId)
@@ -623,11 +666,21 @@ export async function executeRecordTool(
           .slice(0, 48)
           .replace(/-+$/g, "")
         if (!cleanSlug) throw new ValidationError(`${kind} slug must contain alphanumeric characters`, "slug")
-        const wuKind = String(payload.kind ?? "ticket") as WorkUnitKind
-        if (!VALID_WU_KINDS.has(wuKind)) throw new ValidationError(`Invalid ${kind} kind "${wuKind}"`, "kind")
+        const wuKindRaw = String(payload.kind ?? "ticket").trim()
+        const isWs =
+          kind === "workstream" ||
+          String(payload.workstream_id ?? payload.work_unit_id ?? workUnitId ?? "").startsWith("ws_")
+        if (isWs ? !VALID_WS_KINDS.has(wuKindRaw) : !VALID_WU_KINDS.has(wuKindRaw as WorkUnitKind)) {
+          throw new ValidationError(`Invalid ${kind} kind "${wuKindRaw}"`, "kind")
+        }
+        const wuKind = wuKindRaw as WorkUnitKind
         const wuStatus = String(payload.status ?? "active") as WorkUnitStatus
         if (!VALID_WU_STATUSES.has(wuStatus)) {
           throw new ValidationError(`Invalid ${kind} status "${wuStatus}"`, "status")
+        }
+        const reqStage = typeof payload.current_stage === "string" ? payload.current_stage.trim() : "implement"
+        if (!VALID_STAGES.has(reqStage)) {
+          throw new ValidationError(`Invalid workstream current_stage "${reqStage}"`, "current_stage")
         }
         const branchRaw = payload.branch ?? payload.branch_name
         const branch =
@@ -681,17 +734,21 @@ export async function executeRecordTool(
               : mintWorkUnitId(cleanSlug, sha256Hex(`${identity.projectId}:${cleanSlug}`).slice(0, 8)))
         }
         if (kind === "workstream" || mintedId.startsWith("ws_")) {
+          const parentWsId =
+            typeof payload.parent_workstream_id === "string" && payload.parent_workstream_id.trim()
+              ? payload.parent_workstream_id.trim()
+              : null
           upsertWorkstream(ctx.db, {
             workstream_id: mintedId,
             project_id: identity.projectId,
-            parent_workstream_id: null,
+            parent_workstream_id: parentWsId,
             slug: cleanSlug,
             title,
-            kind: wuKind,
+            kind: wuKind as WorkstreamKind,
             external_ref: typeof payload.external_ref === "string" && payload.external_ref.trim() ? payload.external_ref.trim() : null,
-            current_stage: "implement",
+            current_stage: reqStage as DevelopmentStage,
             status: wuStatus,
-            assignment_state: "confirmed",
+            assignment_state: payload.assignment_state === "ambiguous" ? "ambiguous" : "confirmed",
             candidate_workstream_ids_json: "[]",
             branch,
             base_commit_sha: baseCommitSha,
@@ -721,6 +778,97 @@ export async function executeRecordTool(
             updated_at: now,
           })
         }
+      } else if (kind === "loop_gate") {
+        const requestedLoopId = String(payload.workflow_loop_id ?? "").trim()
+        const targetLoop = requestedLoopId
+          ? (ctx.db
+              .query("SELECT * FROM workflow_loop WHERE workflow_loop_id = ? AND project_id = ?")
+              .get(requestedLoopId, identity.projectId) as Record<string, unknown> | null)
+          : effectiveRunId
+            ? (ctx.db
+                .query("SELECT * FROM workflow_loop WHERE primary_run_id = ? AND project_id = ? ORDER BY started_at DESC LIMIT 1")
+                .get(effectiveRunId, identity.projectId) as Record<string, unknown> | null)
+            : workUnitId
+              ? (ctx.db
+                  .query("SELECT * FROM workflow_loop WHERE workstream_id = ? AND project_id = ? ORDER BY started_at DESC LIMIT 1")
+                  .get(workUnitId, identity.projectId) as Record<string, unknown> | null)
+              : null
+        if (!targetLoop) {
+          throw new ValidationError("loop_gate requires a valid workflow_loop_id, run_id, or workstream_id", "workflow_loop_id")
+        }
+        const nextExit = String(payload.exit_gate_status ?? targetLoop.exit_gate_status ?? "passed").trim()
+        if (!VALID_EXIT_GATES.has(nextExit)) {
+          throw new ValidationError(`Invalid exit_gate_status "${nextExit}"`, "exit_gate_status")
+        }
+        const nextPre = String(payload.preflight_gate_status ?? targetLoop.preflight_gate_status ?? "none").trim()
+        if (!VALID_PREFLIGHT_GATES.has(nextPre)) {
+          throw new ValidationError(`Invalid preflight_gate_status "${nextPre}"`, "preflight_gate_status")
+        }
+        const startedAt = Number(targetLoop.started_at ?? now)
+        const terminal = nextExit === "passed" || nextExit === "failed" || nextExit === "closed"
+        const endedAt = terminal ? Number(targetLoop.ended_at ?? now) : (targetLoop.ended_at as number | null)
+        const durationMs = endedAt ? Math.max(0, endedAt - startedAt) : Number(targetLoop.duration_ms ?? 0)
+        const nextKind =
+          typeof payload.next_recommended_loop_kind === "string"
+            ? payload.next_recommended_loop_kind.trim() || null
+            : (targetLoop.next_recommended_loop_kind as string | null)
+        const nextTarget =
+          typeof payload.next_continuation_target === "string"
+            ? payload.next_continuation_target.trim() || null
+            : (targetLoop.next_continuation_target as string | null)
+        ctx.db
+          .query(
+            "UPDATE workflow_loop SET exit_gate_status = ?, preflight_gate_status = ?, ended_at = ?, duration_ms = ?, next_recommended_loop_kind = ?, next_continuation_target = ?, updated_at = ? WHERE workflow_loop_id = ?",
+          )
+          .run(nextExit, nextPre, endedAt, durationMs, nextKind, nextTarget, now, String(targetLoop.workflow_loop_id))
+        propagateEcosystemStaleness(ctx.db, {
+          projectId: identity.projectId,
+          currentHeadSha: liveHead === UNBORN_SHA ? null : liveHead,
+          respectRejectPivots: true,
+          persist: true,
+        })
+        mintedId = String(targetLoop.workflow_loop_id)
+      } else if (kind === "workstream_reassign") {
+        const targetRunId =
+          effectiveRunId ||
+          (typeof payload.run_id === "string" && payload.run_id.trim() ? payload.run_id.trim() : "")
+        const targetWsId =
+          workUnitId ||
+          (typeof payload.workstream_id === "string" && payload.workstream_id.trim() ? payload.workstream_id.trim() : "") ||
+          (typeof payload.work_unit_id === "string" && payload.work_unit_id.trim() ? payload.work_unit_id.trim() : "")
+        if (!targetRunId || !targetWsId) {
+          throw new ValidationError("workstream_reassign requires run_id and workstream_id", "workstream_id")
+        }
+        const reassigned = reassignWorkstreamInTx(ctx.db, ctx.homeDir, {
+          projectId: identity.projectId,
+          runId: targetRunId,
+          workstreamId: targetWsId,
+        })
+        mintedId = reassigned.workstream_id
+      } else if (kind === "workflow_init") {
+        const rawTier = String(payload.workflow_contract_tier ?? payload.tier ?? "1_standardized").trim()
+        const tier = rawTier === "0_default" ? "0_default" : "1_standardized"
+        ctx.db
+          .query("UPDATE project SET workflow_contract_tier = ?, updated_at = ? WHERE project_id = ?")
+          .run(tier, now, identity.projectId)
+        if (typeof payload.summary === "string" && payload.summary.trim()) {
+          const summary = payload.summary.trim()
+          const retroId = mintDecisionId(sha256Hex(`${identity.projectId}:workflow_init:${summary}`).slice(0, 12))
+          upsertRetrospectiveNote(ctx.db, {
+            retro_id: retroId,
+            project_id: identity.projectId,
+            kind: "decision",
+            scope: "project",
+            target_ref: ".",
+            category: "workflow",
+            summary,
+            evidence_ref: "",
+            status: "active",
+            created_at: now,
+            updated_at: now,
+          })
+        }
+        mintedId = identity.projectId
       }
 
       if (kind !== "receipt") {
@@ -733,7 +881,7 @@ export async function executeRecordTool(
       }
     })
 
-    const views = refreshProjectViewsFromDb(ctx.db, ctx.homeDir, identity.projectId, identity.canonicalRoot, explicitPortable)
+    const views = refreshEngineBProjectViews(ctx.db, ctx.homeDir, identity.projectId, identity.canonicalRoot, explicitPortable)
     return {
       mintedId,
       staleInvalidated,

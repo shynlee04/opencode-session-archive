@@ -41,9 +41,11 @@ import {
 } from "./antigravity-artifacts.ts"
 import {
   decodeAntigravityRawSummaryProtobuf,
+  extractAntigravityTurnsAndDispatches,
   resolveAntigravityRole,
   resolveStructuralAntigravityMode,
 } from "./antigravity-protobuf.ts"
+import type { DistilledTurnAnchor, ObservedTaskDispatch } from "./loop-synthesizer.ts"
 import {
   extractAntigravityCommandEventsFromTranscript,
   type ParsedTranscriptCommandEntry,
@@ -74,11 +76,15 @@ export interface ObserveAntigravityOptions {
   readonly treeSha?: string
   readonly fileCache?: Map<string, AntigravityCachedEntry>
   readonly yieldEvery?: number
+  readonly includeTurns?: boolean
+  readonly includeDispatches?: boolean
   readonly includeCommandEvents?: boolean
 }
 
 export interface AntigravityObservationResult extends ObservedRunBundle {
   readonly rootsScanned: readonly string[]
+  readonly turnAnchors: readonly DistilledTurnAnchor[]
+  readonly taskDispatches: readonly ObservedTaskDispatch[]
   readonly conversationRunIds: ReadonlyMap<string, string>
   readonly userUploadsByConversationId: ReadonlyMap<string, readonly string[]>
   readonly joinedBindingCount: number
@@ -653,6 +659,19 @@ function finalizeAntigravityObservation(
     })
   }
 
+  const orderedRuns = orderExecutionRunsTopologically(runs)
+  const { turnAnchors, taskDispatches } =
+    options.includeTurns !== false || options.includeDispatches !== false
+      ? extractAntigravityTurnsAndDispatches({
+          roots,
+          runs: orderedRuns,
+          conversationRunIds,
+          userUploadsByConversationId,
+          runTimestampsById,
+          workdirByConversationId: workdirByCid,
+        })
+      : { turnAnchors: [] as DistilledTurnAnchor[], taskDispatches: [] as ObservedTaskDispatch[] }
+
   const commandEvents: ObservedCommandEvent[] =
     options.includeCommandEvents !== false
       ? extractAntigravityCommandEventsFromTranscript(transcriptCommands, conversationRunIds, workdirByCid)
@@ -660,13 +679,15 @@ function finalizeAntigravityObservation(
 
   return {
     rootsScanned: roots.map((r) => r.rootDir),
-    runs: orderExecutionRunsTopologically(runs),
+    runs: orderedRuns,
     foreignRunLinks,
     compactionEpochs,
     graphEdges,
     deltas: [],
     warnings,
     runTimestampsById,
+    turnAnchors: options.includeTurns !== false ? turnAnchors : [],
+    taskDispatches: options.includeDispatches !== false ? taskDispatches : [],
     commandEvents,
     conversationRunIds,
     userUploadsByConversationId,

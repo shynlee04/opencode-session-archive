@@ -34,9 +34,11 @@ import {
   type StewardBindingLink,
 } from "../../observers/index.ts"
 import {
+  DEFAULT_ATTACHMENT_MAX_AGE_MS,
   checkpointAndClose,
   openControlPlaneStore,
   openVectorPalaceStore,
+  pruneStaleAttachments,
   rebuildControlPlane,
   resolveControlPlaneDbPath,
   resolveHivemindHome,
@@ -97,6 +99,10 @@ export function refreshProjectViews(
     worktrees: hub.worktrees,
     workUnits: hub.workUnits,
     workstreams: hub.workstreams,
+    workflowLoops: hub.workflowLoops,
+    turnAnchors: hub.turnAnchors,
+    taskDispatches: hub.taskDispatches,
+    handoffBundles: hub.handoffBundles,
     runs: hub.runs,
     foreignRunLinks: hub.foreignRunLinks,
     epochs,
@@ -744,6 +750,7 @@ export function runDoctorCommand(args: ParsedCliArgs, homeDirInput?: string): Cl
     : openVectorPalaceStore({ homeDir })
   try {
     const maintenance = args.gc ? runStoreMaintenance(db) : null
+    const attachmentsGc = args.gc ? pruneStaleAttachments(homeDir, DEFAULT_ATTACHMENT_MAX_AGE_MS, { db }) : null
     const audit = runEcosystemConnectivityCheck(db, vecDb, stage)
     const payload = {
       ok: audit.ok,
@@ -759,6 +766,7 @@ export function runDoctorCommand(args: ParsedCliArgs, homeDirInput?: string): Cl
       runtime_violations: audit.runtimeViolations,
       warnings: audit.warnings,
       maintenance,
+      attachments_gc: attachmentsGc,
       summary: audit.summary,
     }
     const exitCode = args.strict && !audit.ok ? 1 : 0
@@ -767,6 +775,7 @@ export function runDoctorCommand(args: ParsedCliArgs, homeDirInput?: string): Cl
     }
     const lines = [
       `${audit.summary} [registry=${payload.registry_objects}, checked=${audit.checkedObjects}]`,
+      ...(attachmentsGc ? [`  [GC] attachments scanned=${attachmentsGc.scanned}, removed=${attachmentsGc.removed}, freed=${attachmentsGc.freedBytes}B`] : []),
       ...audit.registryViolations.map((v) => `  [${v.law}/${v.code}] ${v.message}`),
       ...audit.runtimeViolations.map((v) => `  [${v.law}/${v.code}] ${v.message}`),
       ...audit.warnings.map((w) => `  [WARN:${w.code}] ${w.message}`),

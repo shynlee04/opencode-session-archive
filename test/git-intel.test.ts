@@ -40,8 +40,10 @@ import { queryHubSnapshot } from "../src/store/readonly.ts"
 import {
   DEFAULT_BLOB_EXTRACTOR_VERSION,
   applyPatchBlock,
+  attributeCommitBatch,
   attributeDelta,
   classifyChangeSector,
+  classifyCommitClosure,
   classifyDeltaMateriality,
   computeBatchPatchIds,
   computeCoveredPathsSha256,
@@ -55,6 +57,10 @@ import {
   importPortableLayer,
   indexCommitHistory,
   inspectRepositoryGitIdentity,
+  isClosureCommit,
+  linkWorkingTreeDeltaChain,
+  parseCommitTrailers,
+  parseConventionalHeader,
   parseGitTrailers,
   parsePatchBlocks,
   queryCoChangeNeighborsFromDb,
@@ -1529,5 +1535,374 @@ describe("E42-03 Engine A: Two-Tier ModuleBoundary, Blob-SHA Polyglot Code Atlas
       const lines = readFileSync(path.join(libDir, file), "utf8").replace(/\r?\n$/, "").split(/\r?\n/).length
       expect(lines).toBeLessThan(400)
     }
+  })
+})
+
+describe("E43-02 /atomic-git-commit forensic trailers, 4-tier attribution, patch-id lineage & WorkingTreeDelta chains", () => {
+  test("parses conventional headers and all forensic trailers with cherry-pick and continuation lines", () => {
+    const header = parseConventionalHeader("feat(git-intel)!: implement forensic trailers")
+    expect(header).toEqual({
+      type: "feat",
+      scope: "git-intel",
+      breaking: true,
+      outcome: "implement forensic trailers",
+      raw: "feat(git-intel)!: implement forensic trailers",
+    })
+    expect(parseConventionalHeader("WIP merge stuff")).toBeNull()
+
+    const body = [
+      "Implement trailer extraction and attribution.",
+      "",
+      "Ticket: E43-02, E43-03",
+      "Issue: #142",
+      "ADR: ADR-010, ADR-012",
+      "Spec: REQ-E4-07",
+      "Spec: REQ-E4-12",
+      "TDD: green",
+      "Finding: RF-SUB-11",
+      "Verified-by: rcpt_abcdef123456",
+      "  (bun test test/git-intel.test.ts)",
+      "Workstream: ws_e4-3-loop_deadbeef",
+      "Workflow-Loop: loop_123456abcdef",
+      "Work-Unit: wu_legacy_12345678",
+      "Harness: opencode",
+      "(cherry picked from commit 0123456789abcdef0123456789abcdef01234567)",
+    ].join("\n")
+
+    const parsed = parseCommitTrailers(body, "feat(git-intel): forensic trailers (#142)")
+    expect(parsed.header?.type).toBe("feat")
+    expect(parsed.header?.scope).toBe("git-intel")
+    expect(parsed.header?.outcome).toBe("forensic trailers (#142)")
+    expect(parsed.tickets).toEqual(["E43-02", "E43-03"])
+    expect(parsed.issues).toEqual(["#142"])
+    expect(parsed.adrs).toEqual(["ADR-010", "ADR-012"])
+    expect(parsed.specs).toEqual(["REQ-E4-07", "REQ-E4-12"])
+    expect(parsed.findings).toEqual(["RF-SUB-11"])
+    expect(parsed.tddPhase).toBe("green")
+    expect(parsed.verifiedBy).toBe("rcpt_abcdef123456 (bun test test/git-intel.test.ts)")
+    expect(parsed.workstreamRef).toBe("ws_e4-3-loop_deadbeef")
+    expect(parsed.workflowLoopRef).toBe("loop_123456abcdef")
+    expect(parsed.workUnitRef).toBe("wu_legacy_12345678")
+    expect(parsed.harness).toBe("opencode")
+    expect(parsed.prNumber).toBe(142)
+  })
+
+  test("classifies closure commits (docs(state), Verified-by:, UAT) while rejecting mid-burst TDD: red", () => {
+    expect(isClosureCommit({ summary: "docs(state): close E4.3 checkpoint", body: "" })).toBe(true)
+    expect(isClosureCommit({ summary: "feat(core): land autosplit", body: "Body\n\nVerified-by: rcpt_123456abcdef" })).toBe(true)
+    expect(isClosureCommit({ summary: "chore(uat): mark slice ready", body: "Body\n\nUAT: passed" })).toBe(true)
+
+    const tddRed = classifyCommitClosure({
+      summary: "test(git-intel): add failing regression",
+      body: "Body\n\nTDD: red\nVerified-by: rcpt_should_not_close",
+    })
+    expect(tddRed.isClosure).toBe(false)
+    expect(tddRed.isMidBurstTddRed).toBe(true)
+    expect(isClosureCommit({ summary: "test(git-intel): add failing regression", body: "Body\n\nTDD: red" })).toBe(false)
+    expect(isClosureCommit({ summary: "feat(git-intel): partial impl", body: "Body\n\nTDD: green" })).toBe(false)
+  })
+
+  test("enforces deterministic 4-tier attributeCommitBatch priority (trailer/hook 1.0 -> window_overlap 0.90 -> single_writer 0.75 -> external_git)", () => {
+    const t0 = 1_760_000_000_000
+    const shaA = sha256Hex("file-a")
+    const shaB = sha256Hex("file-b")
+    const workstreams = [
+      { workstreamId: "ws_alpha_11112222", slug: "alpha", externalRef: "E43-02", branch: "feat/alpha" },
+      { workstreamId: "ws_beta_33334444", slug: "beta", externalRef: "E43-99", branch: "feat/beta" },
+    ]
+    const runs = [
+      {
+        runId: "run_opencode_111122223333",
+        rootRunId: "run_opencode_111122223333",
+        harness: "opencode",
+        workstreamId: "ws_alpha_11112222",
+        workflowLoopId: "loop_111122223333",
+        worktreeId: "wt_main_00000001",
+        createdAt: t0,
+        completedAt: t0 + 30_000,
+        touchedPaths: ["src/a.ts", "src/b.ts"],
+        deltaHashes: new Map<string, string | null>([
+          ["src/a.ts", shaA],
+          ["src/b.ts", shaB],
+        ]),
+      },
+      {
+        runId: "run_claude_444455556666",
+        rootRunId: "run_claude_444455556666",
+        harness: "claude",
+        workstreamId: "ws_beta_33334444",
+        workflowLoopId: "loop_444455556666",
+        worktreeId: "wt_main_00000001",
+        createdAt: t0 + 1_000,
+        completedAt: t0 + 40_000,
+        touchedPaths: ["src/c.ts"],
+        deltaHashes: new Map<string, string | null>(),
+      },
+    ]
+
+    // Tier 1a: Explicit trailer (confidence = 1.0)
+    const trailerAttr = attributeCommitBatch({
+      commitSha: "a".repeat(40),
+      committedAt: t0 + 15_000,
+      paths: ["src/unrelated.ts"],
+      parsedTrailers: parseCommitTrailers("Body\n\nTicket: E43-02\nHarness: antigravity", "feat(core): ticket link"),
+      workstreams,
+      runs,
+    })
+    expect(trailerAttr.attributionMethod).toBe("trailer")
+    expect(trailerAttr.confidence).toBe(1.0)
+    expect(trailerAttr.workstreamId).toBe("ws_alpha_11112222")
+    expect(trailerAttr.attributedHarness).toBe("antigravity")
+
+    // Tier 1b: Synchronous PostToolUse hook match (confidence = 1.0)
+    const hookAttr = attributeCommitBatch({
+      commitSha: "b".repeat(40),
+      committedAt: t0 + 16_000,
+      paths: ["src/hooked.ts"],
+      parsedTrailers: parseCommitTrailers("", "feat(core): hook commit"),
+      hookMatches: [
+        {
+          commitSha: "b".repeat(40),
+          runId: "run_opencode_111122223333",
+          workstreamId: "ws_alpha_11112222",
+          workflowLoopId: "loop_111122223333",
+          harness: "opencode",
+        },
+      ],
+      workstreams,
+      runs,
+    })
+    expect(hookAttr.attributionMethod).toBe("hook")
+    expect(hookAttr.confidence).toBe(1.0)
+    expect(hookAttr.attributedRunId).toBe("run_opencode_111122223333")
+    expect(hookAttr.workflowLoopId).toBe("loop_111122223333")
+
+    // Tier 2: Window [created_at - 5s, completed_at + 120s] + >= 50% path/SHA-256 overlap (confidence = 0.90)
+    const windowAttr = attributeCommitBatch({
+      commitSha: "c".repeat(40),
+      committedAt: t0 + 145_000, // within completedAt (t0 + 30s) + 120s = t0 + 150s
+      worktreeId: "wt_main_00000001",
+      paths: ["src/a.ts", "src/extra.ts"], // 1/2 = 50% overlap
+      fileBlobSha256s: new Map([["src/a.ts", shaA]]),
+      parsedTrailers: parseCommitTrailers("", "feat(core): window overlap"),
+      workstreams,
+      runs,
+    })
+    expect(windowAttr.attributionMethod).toBe("window_overlap")
+    expect(windowAttr.confidence).toBe(0.9)
+    expect(windowAttr.attributedRunId).toBe("run_opencode_111122223333")
+    expect(windowAttr.shaMatchedPaths).toEqual(["src/a.ts"])
+
+    // Tier 3 rejection when 2 concurrent writers exist in the same worktree & window (< 50% overlap) -> external_git
+    const multiWriterFallback = attributeCommitBatch({
+      commitSha: "d".repeat(40),
+      committedAt: t0 + 20_000,
+      worktreeId: "wt_main_00000001",
+      paths: ["src/completely-different.ts"],
+      parsedTrailers: parseCommitTrailers("", "chore: manual commit"),
+      workstreams,
+      runs,
+    })
+    expect(multiWriterFallback.attributionMethod).toBe("external_git")
+    expect(multiWriterFallback.confidence).toBe(0)
+
+    // Tier 3: Single active writer in worktree within window (confidence = 0.75)
+    const singleWriterAttr = attributeCommitBatch({
+      commitSha: "e".repeat(40),
+      committedAt: t0 + 20_000,
+      worktreeId: "wt_main_00000001",
+      paths: ["src/new-file.ts"],
+      parsedTrailers: parseCommitTrailers("", "feat(core): single writer commit"),
+      workstreams,
+      runs: [runs[0]!],
+    })
+    expect(singleWriterAttr.attributionMethod).toBe("single_writer")
+    expect(singleWriterAttr.confidence).toBe(0.75)
+    expect(singleWriterAttr.attributedRunId).toBe("run_opencode_111122223333")
+    expect(singleWriterAttr.workstreamId).toBe("ws_alpha_11112222")
+
+    // Tier 4: Out-of-window -> external_git
+    const outOfWindowAttr = attributeCommitBatch({
+      commitSha: "f".repeat(40),
+      committedAt: t0 + 200_000, // > completedAt + 120s
+      worktreeId: "wt_main_00000001",
+      paths: ["src/a.ts"],
+      parsedTrailers: parseCommitTrailers("", "chore: late external commit"),
+      workstreams,
+      runs: [runs[0]!],
+    })
+    expect(outOfWindowAttr.attributionMethod).toBe("external_git")
+    expect(outOfWindowAttr.attributedRunId).toBeNull()
+  })
+
+  test("persists authored_at, cycle_duration_ms, attribution_method, and preserves workstream_id + workflow_loop_id across git rebase (S7)", () => {
+    const repo = initGitRepo(makeTempDir("hivemind-e43-lineage-"))
+    const dbPath = path.join(makeTempDir("hivemind-e43-lineage-db-"), "control-plane.sqlite")
+    const db = openControlPlaneStore(dbPath)
+    try {
+      const baseSha = commitFile(repo, "README.md", "# Demo\n", "chore: root", "2026-12-01T10:00:00Z")
+      const scan = runStageADeterministicScan({ repoRoot: repo, db, computeAsyncPatchIds: false })
+      const projectId = scan.project.project_id
+      const now = Date.parse("2026-12-01T10:05:00Z")
+      const wsId = `ws_e43-lineage_${sha256Hex("e43-lineage").slice(0, 8)}`
+      const loopId = `loop_${sha256Hex("loop-e43").slice(0, 12)}`
+      const runId = mintRunId("opencode", sha256Hex("run-e43").slice(0, 12))
+
+      db.query(
+        `INSERT INTO workstream (workstream_id, project_id, slug, title, kind, current_stage, status, started_at, last_active_at, updated_at)
+         VALUES (?, ?, 'e43-lineage', 'E43 Lineage', 'feature', 'implement', 'active', ?, ?, ?)`,
+      ).run(wsId, projectId, now - 60_000, now, now)
+
+      db.query(
+        `INSERT INTO execution_run (run_id, project_id, workstream_id, root_run_id, depth, harness, driver, mode, role, status, native_uri, created_at, active_started_at, last_event_at)
+         VALUES (?, ?, ?, ?, 0, 'opencode', 'opencode-v2', 'interactive', 'executor', 'running', 'opencode://run', ?, ?, ?)`,
+      ).run(runId, projectId, wsId, runId, now - 60_000, now - 60_000, now)
+
+      db.query(
+        `INSERT INTO workflow_loop (workflow_loop_id, root_loop_id, project_id, workstream_id, primary_run_id, loop_kind, orchestration_pattern, intent_class, stage, started_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'implement', 'interactive', 'slice_implementation', 'implement', ?, ?)`,
+      ).run(loopId, loopId, projectId, wsId, runId, now - 60_000, now)
+
+      runGit(repo, ["checkout", "-b", "feat/lineage", baseSha])
+      const oldSha = commitFile(
+        repo,
+        "src/feature.ts",
+        "export const lineage = 1\n",
+        `feat(core): implement lineage\n\nWorkstream: ${wsId}\nWorkflow-Loop: ${loopId}\nHarness: opencode\nVerified-by: rcpt_123456abcdef`,
+        "2026-12-01T10:05:00Z",
+      )
+      indexCommitHistory({ repoRoot: repo, projectId, db, computeAsyncPatchIds: false })
+
+      const beforeRebase = db
+        .query("SELECT workstream_id, workflow_loop_id, attribution_method, authored_at, cycle_duration_ms, primary_module_id FROM commit_batch WHERE project_id = ? AND commit_sha = ?")
+        .get(projectId, oldSha) as {
+          workstream_id: string | null
+          workflow_loop_id: string | null
+          attribution_method: string
+          authored_at: number
+          cycle_duration_ms: number
+          primary_module_id: string | null
+        }
+      expect(beforeRebase.workstream_id).toBe(wsId)
+      expect(beforeRebase.workflow_loop_id).toBe(loopId)
+      expect(beforeRebase.attribution_method).toBe("trailer")
+      expect(beforeRebase.authored_at).toBe(now)
+      expect(beforeRebase.cycle_duration_ms).toBe(60_000)
+      expect(beforeRebase.primary_module_id).toBeTruthy()
+
+      // Advance main and rebase without keeping trailers (simulating rewrite/amend)
+      runGit(repo, ["checkout", "main"])
+      commitFile(repo, "docs/other.md", "note\n", "docs: advance main", "2026-12-01T10:06:00Z")
+      runGit(repo, ["checkout", "feat/lineage"])
+      runGit(repo, ["rebase", "main"])
+      const rebasedSha = runGit(repo, ["rev-parse", "HEAD"])
+      expect(rebasedSha).not.toBe(oldSha)
+
+      const res = indexCommitHistory({ repoRoot: repo, projectId, db, computeAsyncPatchIds: false })
+      expect(res.supersededCommits.some((s) => s.oldCommitSha === oldSha && s.supersededBySha === rebasedSha && s.migratedWorkflowLoopId === loopId)).toBe(true)
+
+      const oldAfter = db
+        .query("SELECT is_reachable, superseded_by_sha FROM commit_batch WHERE project_id = ? AND commit_sha = ?")
+        .get(projectId, oldSha) as { is_reachable: number; superseded_by_sha: string | null }
+      expect(oldAfter.is_reachable).toBe(0)
+      expect(oldAfter.superseded_by_sha).toBe(rebasedSha)
+
+      const newAfter = db
+        .query("SELECT workstream_id, workflow_loop_id, attribution_method FROM commit_batch WHERE project_id = ? AND commit_sha = ?")
+        .get(projectId, rebasedSha) as { workstream_id: string | null; workflow_loop_id: string | null; attribution_method: string }
+      expect(newAfter.workstream_id).toBe(wsId)
+      expect(newAfter.workflow_loop_id).toBe(loopId)
+
+      // Idempotent second index pass preserves migrated workstream_id & workflow_loop_id
+      indexCommitHistory({ repoRoot: repo, projectId, db, computeAsyncPatchIds: false })
+      const afterSecondPass = db
+        .query("SELECT workstream_id, workflow_loop_id FROM commit_batch WHERE project_id = ? AND commit_sha = ?")
+        .get(projectId, rebasedSha) as { workstream_id: string | null; workflow_loop_id: string | null }
+      expect(afterSecondPass.workstream_id).toBe(wsId)
+      expect(afterSecondPass.workflow_loop_id).toBe(loopId)
+    } finally {
+      checkpointAndClose(db)
+    }
+  })
+
+  test("tracks WorkingTreeDelta SHA-256 chains (first_dirty_at, cleared_at, dirty_duration_ms) with workstream_id and workflow_loop_id", () => {
+    const repo = initGitRepo(makeTempDir("hivemind-e43-delta-chain-"))
+    commitFile(repo, "src/mod.ts", "export const x = 1\n", "init")
+    const identity = inspectRepositoryGitIdentity(repo)
+    const wt = enumerateWorktrees(repo, identity.projectId)[0]!
+    const runId = mintRunId("opencode", sha256Hex("delta-run").slice(0, 12))
+    const wsId = `ws_delta-chain_${sha256Hex("ws-delta").slice(0, 8)}`
+    const loopId = `loop_${sha256Hex("loop-delta").slice(0, 12)}`
+
+    const t1 = 1_760_000_000_000
+    const content1 = "export const x = 2\n"
+    writeFileSync(path.join(repo, "src/mod.ts"), content1, "utf8")
+    const scan1 = scanWorkingTreeDeltas({
+      repoRoot: repo,
+      worktreeId: wt.worktree_id,
+      runId,
+      workstreamId: wsId,
+      workflowLoopId: loopId,
+      runStart: t1 - 5_000,
+      runLedger: [
+        {
+          session: runId,
+          path: "src/mod.ts",
+          op: "modify",
+          tool: "edit",
+          before: sha256Hex("export const x = 1\n"),
+          after: sha256Hex(content1),
+          scope: "file",
+          t: t1 - 1_000,
+        },
+      ],
+      nowMs: t1,
+    })
+    expect(scan1.deltas).toHaveLength(1)
+    expect(scan1.deltas[0]!.workstream_id).toBe(wsId)
+    expect(scan1.deltas[0]!.workflow_loop_id).toBe(loopId)
+    expect(scan1.deltas[0]!.first_dirty_at).toBe(t1 - 1_000)
+    expect(scan1.deltas[0]!.cleared_at).toBeNull()
+    expect(scan1.deltas[0]!.dirty_duration_ms).toBe(1_000)
+
+    // Still dirty at t2
+    const t2 = t1 + 5_000
+    const scan2 = scanWorkingTreeDeltas({
+      repoRoot: repo,
+      worktreeId: wt.worktree_id,
+      runId,
+      previousDeltas: scan1.deltas,
+      nowMs: t2,
+    })
+    expect(scan2.deltas[0]!.first_dirty_at).toBe(t1 - 1_000)
+    expect(scan2.deltas[0]!.dirty_duration_ms).toBe(6_000)
+    expect(scan2.deltas[0]!.workstream_id).toBe(wsId)
+    expect(scan2.deltas[0]!.workflow_loop_id).toBe(loopId)
+
+    // Committed at t3 -> clearedDeltas populated and SHA-256 chain links cleanly
+    const t3 = t1 + 12_000
+    const commitSha = commitFile(repo, "src/mod.ts", content1, "feat(mod): commit delta")
+    const scan3 = scanWorkingTreeDeltas({
+      repoRoot: repo,
+      worktreeId: wt.worktree_id,
+      previousDeltas: scan2.deltas,
+      nowMs: t3,
+    })
+    expect(scan3.deltas).toHaveLength(0)
+    expect(scan3.clearedDeltas).toHaveLength(1)
+    expect(scan3.clearedDeltas[0]!.cleared_at).toBe(t3)
+    expect(scan3.clearedDeltas[0]!.dirty_duration_ms).toBe(13_000)
+
+    const chain = linkWorkingTreeDeltaChain({
+      deltas: scan2.deltas,
+      commitSha,
+      committedAt: t3,
+      committedFileHashes: new Map([["src/mod.ts", sha256Hex(content1)]]),
+    })
+    expect(chain).toHaveLength(1)
+    expect(chain[0]!.shaMatched).toBe(true)
+    expect(chain[0]!.workstreamId).toBe(wsId)
+    expect(chain[0]!.workflowLoopId).toBe(loopId)
+    expect(chain[0]!.dirtyDurationMs).toBe(13_000)
   })
 })

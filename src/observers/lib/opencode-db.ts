@@ -33,9 +33,13 @@ import {
   type FileStatStamp,
   type ObservedCommandEvent,
   type ObservedRunBundle,
-  type ObservedTurnAnchor,
 } from "./adapter-shared.ts"
-import { extractOpenCodeTurnAnchorsFromDb, extractStewardKvData } from "./opencode-turns.ts"
+import type { DistilledTurnAnchor, ObservedTaskDispatch } from "./loop-synthesizer.ts"
+import {
+  extractOpenCodeTaskDispatchesFromDb,
+  extractOpenCodeTurnAnchorsFromDb,
+  extractStewardKvData,
+} from "./opencode-turns.ts"
 import { extractCommandEventsFromOpenCodeDb } from "./passive-receipts.ts"
 import { queryExternalSqliteReadOnly } from "./readonly-sqlite.ts"
 
@@ -95,6 +99,7 @@ export interface ObserveOpenCodeDbOptions {
   readonly treeSha?: string
   readonly includeRawKv?: boolean
   readonly includeTurns?: boolean
+  readonly includeDispatches?: boolean
   readonly includeCommandEvents?: boolean
   readonly previousStat?: FileStatStamp
 }
@@ -104,6 +109,9 @@ export interface OpenCodeObservationResult extends ObservedRunBundle {
   readonly exists: boolean
   readonly fileStat?: FileStatStamp
   readonly skippedUnchanged?: boolean
+  readonly turnAnchors: readonly DistilledTurnAnchor[]
+  readonly taskDispatches: readonly ObservedTaskDispatch[]
+  readonly commandEvents: readonly ObservedCommandEvent[]
   readonly sessionIdToRunId: ReadonlyMap<string, string>
   readonly stewardBindings: readonly StewardBindingLink[]
   readonly stewardKvRecords: readonly StewardKvRecord[]
@@ -340,7 +348,7 @@ function emptyOpenCodeObservation(
   return {
     dbPath, exists, ...(fileStat ? { fileStat } : {}), skippedUnchanged,
     runs: [], foreignRunLinks: [], compactionEpochs: [], graphEdges: [], deltas: [], warnings: [],
-    runTimestampsById: new Map(), turnAnchors: [], commandEvents: [],
+    runTimestampsById: new Map(), turnAnchors: [], taskDispatches: [], commandEvents: [],
     sessionIdToRunId: new Map(), stewardBindings: [], stewardKvRecords: [], authStates: [], catalogEvidence: [],
   }
 }
@@ -491,6 +499,7 @@ export function observeOpenCodeDb(
     // Second pass: construct ExecutionRunRecord tree + 5-timestamp records
     const runTimestampsById = new Map<string, ExecutionRunTimestamps>()
     const sessionWorkdirById = new Map<string, string>()
+    const projectIdBySessionId = new Map<string, string>()
 
     for (const row of filteredRows) {
       const runId = sessionIdToRunId.get(row.id)!
@@ -528,6 +537,7 @@ export function observeOpenCodeDb(
         completedAt !== null ? Math.max(0, completedAt - createdAt) : Math.max(0, lastEventAt - createdAt)
 
       sessionWorkdirById.set(row.id, row.directory)
+      projectIdBySessionId.set(row.id, projectId)
       runTimestampsById.set(runId, {
         runId,
         created_at: createdAt,
@@ -669,9 +679,17 @@ export function observeOpenCodeDb(
       })
     }
 
-    const turnAnchors: ObservedTurnAnchor[] =
+    const orderedRuns = orderExecutionRunsTopologically(runs)
+    const turnAnchors: DistilledTurnAnchor[] =
       options.includeTurns !== false
-        ? extractOpenCodeTurnAnchorsFromDb(db, sessionIds, sessionIdToRunId)
+        ? extractOpenCodeTurnAnchorsFromDb(db, sessionIds, sessionIdToRunId, { projectIdBySessionId })
+        : []
+    const taskDispatches: ObservedTaskDispatch[] =
+      options.includeDispatches !== false
+        ? extractOpenCodeTaskDispatchesFromDb(db, sessionIds, sessionIdToRunId, orderedRuns, turnAnchors, {
+            projectIdBySessionId,
+            sessionWorkdirById,
+          })
         : []
     const commandEvents: ObservedCommandEvent[] =
       options.includeCommandEvents !== false
@@ -683,7 +701,7 @@ export function observeOpenCodeDb(
       exists: true,
       fileStat,
       skippedUnchanged: false,
-      runs: orderExecutionRunsTopologically(runs),
+      runs: orderedRuns,
       foreignRunLinks: [],
       compactionEpochs,
       graphEdges,
@@ -691,6 +709,7 @@ export function observeOpenCodeDb(
       warnings: [],
       runTimestampsById,
       turnAnchors,
+      taskDispatches,
       commandEvents,
       sessionIdToRunId,
       stewardBindings,

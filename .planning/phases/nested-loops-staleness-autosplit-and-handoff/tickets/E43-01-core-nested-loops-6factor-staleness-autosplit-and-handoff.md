@@ -4,7 +4,7 @@ id: E43-01
 uri: hm://coding-projects/hivemind-substrate/tickets/E43-01
 phase: nested-loops-staleness-autosplit-and-handoff
 title: "src/core/ Nested WorkflowLoop, 6-Factor Staleness/Conflict, Ambiguity-Safe Namespace, 6-Signal AutoSplit & HandoffBundle"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md

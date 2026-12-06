@@ -4,7 +4,7 @@ id: E43-05
 uri: hm://coding-projects/hivemind-substrate/tickets/E43-05
 phase: nested-loops-staleness-autosplit-and-handoff
 title: "src/daemon/ & src/cli/ Engine B Pipeline, workstream reassign, E4.3 Doctor & J2/J3-Backend Proof"
-status: todo
+status: done
 type: feature
 owner: executor
 spec_anchor: .planning/SPEC.md

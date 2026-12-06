@@ -8,14 +8,17 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import {
+  SecretRedactionRefusalError,
   SchemaDriftError,
   StoreLockError,
   ValidationError,
+  computeSemanticAnchorHash,
   estimateTokens,
   mintArtifactId,
   mintCommitBatchId,
@@ -61,9 +64,13 @@ import {
   CANONICAL_SCHEMA_OBJECTS,
   CANONICAL_VECTOR_OBJECTS,
   checkpointAndClose,
+  deleteWorkflowLoop,
+  deleteWorkstream,
   dequantizeInt8Vector,
   openControlPlaneStore,
   openVectorPalaceStore,
+  propagateEcosystemStaleness,
+  pruneStaleAttachments,
   quantizeNormalizedVectorInt8,
   rebuildControlPlane,
   resolveControlPlaneDbPath,
@@ -72,6 +79,11 @@ import {
   runEcosystemConnectivityCheck,
   runImmediate,
   runStoreMaintenance,
+  storeContentAddressedAttachment,
+  updateHandoffBundleDelivery,
+  updateLivingArtifactStaleness,
+  updateWorkflowLoopStaleness,
+  updateWorkstreamStaleness,
   upsertBlobParseCacheBatch,
   upsertClassificationTagsBatch,
   upsertCoChangeEdge,
@@ -86,7 +98,9 @@ import {
   upsertGitFileEventsBatch,
   upsertGraphEdge,
   upsertHandoffBundle,
+  upsertHandoffBundlesBatch,
   upsertLearnedPattern,
+  upsertLivingArtifact,
   upsertLivingArtifactsBatch,
   upsertMemoryChunk,
   upsertModuleNode,
@@ -95,38 +109,58 @@ import {
   upsertRepoDocsBatch,
   upsertRetrospectiveNote,
   upsertTaskDispatch,
+  upsertTaskDispatchesBatch,
   upsertTurnAnchor,
+  upsertTurnAnchorsBatch,
   upsertVerificationReceipt,
   upsertWorkUnit,
   upsertWorkflowLoop,
+  upsertWorkflowLoopsBatch,
   upsertWorkingTreeDelta,
   upsertWorkstream,
+  upsertWorkstreamsBatch,
   upsertWorktree,
   upsertWorktreeFileEntriesBatch,
   upsertFtsEntriesBatch,
   upsertFtsEntry,
+  writeHandoffManifestView,
   writeMarkdownViews,
 } from "../src/store/index.ts"
 import {
   closeReadOnlyControlPlane,
+  evaluateEcosystemStaleness,
   evaluateProjectRunsStaleness,
+  explainHotLoopQueries,
+  getHandoffBundleById,
+  getTaskDispatchById,
+  getTurnAnchorById,
+  getWorkflowLoopById,
+  getWorkstreamById,
+  getWorkstreamBySlug,
   listTableRowCounts,
   openReadOnlyControlPlane,
   openReadOnlyVectorPalace,
   queryBlobParseCacheBatch,
   queryClassificationTags,
   queryEcosystemEdges,
+  queryEcosystemEdgesByDirection,
   queryGraphInspect,
   queryHandoffBundles,
+  queryHandoffBundlesIndexed,
   queryHubSnapshot,
   queryImpactData,
   queryLivingArtifacts,
   queryModuleHierarchy,
   queryOrientData,
   queryTaskDispatches,
+  queryTaskDispatchesIndexed,
   queryTurnAnchors,
+  queryTurnAnchorsIndexed,
   queryWorkflowLoops,
+  queryWorkflowLoopSuccessors,
+  queryWorkflowLoopTree,
   queryWorkstreams,
+  queryWorkstreamsByProject,
   queryWorktreeFileEntries,
   searchFts5,
   searchVectorPalaceExact,
@@ -2510,5 +2544,1086 @@ describe("E41-02 src/store/: auto_vacuum=INCREMENTAL migration, fingerprinted FT
       checkpointAndClose(db)
       checkpointAndClose(vecDb)
     }
+  })
+})
+
+describe("E43-04 src/store/: Layer 2 persistence, indexed EXPLAIN plans, 6-factor staleness propagation & atomic views", () => {
+  test("Layer 2 CRUD, indexed EXPLAIN QUERY PLAN (0 SCANs / 0 TEMP B-TREE), fingerprinted FTS5 drawers, and topological rebuild", () => {
+    const dir = makeTempDir("hm-e43-loops-")
+    const homeDir = path.join(dir, ".hivemind")
+    const cpPath = path.join(homeDir, "control-plane.sqlite")
+    const repoRoot = path.join(dir, "repo-loops")
+    const data = buildSampleDataset(repoRoot)
+    const now = 1_760_400_000_000
+
+    const db = openControlPlaneStore(cpPath)
+    try {
+      upsertProject(db, data.project)
+      upsertWorktree(db, data.worktree)
+      upsertModuleNode(db, data.moduleNode)
+
+      const wsEpicId = mintWorkstreamId("epic-e4", sha256Hex("epic-e4").slice(0, 8))
+      const wsSliceId = mintWorkstreamId("slice-e43", sha256Hex("slice-e43").slice(0, 8))
+      upsertWorkstreamsBatch(db, [
+        {
+          workstream_id: wsSliceId,
+          project_id: data.project.project_id,
+          parent_workstream_id: wsEpicId,
+          slug: "slice-e43",
+          title: "Slice E4.3 Nested Loops",
+          kind: "feature",
+          external_ref: "E43-04",
+          current_stage: "implement",
+          status: "active",
+          assignment_state: "confirmed",
+          candidate_workstream_ids_json: JSON.stringify([wsSliceId]),
+          branch: "main",
+          base_commit_sha: data.project.last_head_sha,
+          latest_commit_sha: data.project.last_head_sha,
+          target_modules_json: JSON.stringify(["src/store"]),
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          started_at: now - 5_000,
+          ended_at: null,
+          duration_ms: 5_000,
+          last_active_at: now,
+          updated_at: now,
+        },
+        {
+          workstream_id: wsEpicId,
+          project_id: data.project.project_id,
+          parent_workstream_id: null,
+          slug: "epic-e4",
+          title: "Epic E4 Control Plane",
+          kind: "epic",
+          external_ref: "E4",
+          current_stage: "implement",
+          status: "active",
+          assignment_state: "confirmed",
+          candidate_workstream_ids_json: JSON.stringify([wsEpicId]),
+          branch: "main",
+          base_commit_sha: data.project.last_head_sha,
+          latest_commit_sha: data.project.last_head_sha,
+          target_modules_json: JSON.stringify(["src/store"]),
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          started_at: now - 10_000,
+          ended_at: null,
+          duration_ms: 10_000,
+          last_active_at: now - 1_000,
+          updated_at: now - 1_000,
+        },
+      ])
+
+      expect(getWorkstreamById(db, wsSliceId)?.parent_workstream_id).toBe(wsEpicId)
+      expect(getWorkstreamBySlug(db, data.project.project_id, "slice-e43")?.workstream_id).toBe(wsSliceId)
+      expect(queryWorkstreamsByProject(db, { projectId: data.project.project_id, activeOnly: true })).toHaveLength(2)
+
+      upsertExecutionRun(db, { ...data.runs[0], workstream_id: wsSliceId })
+      upsertExecutionRun(db, { ...data.runs[1], workstream_id: wsSliceId })
+
+      const loopMacroId = mintWorkflowLoopId(sha256Hex("loop-macro").slice(0, 12))
+      const loopMeso1Id = mintWorkflowLoopId(sha256Hex("loop-meso-1").slice(0, 12))
+      const loopMeso2Id = mintWorkflowLoopId(sha256Hex("loop-meso-2").slice(0, 12))
+      upsertWorkflowLoopsBatch(db, [
+        {
+          workflow_loop_id: loopMeso2Id,
+          parent_loop_id: loopMacroId,
+          root_loop_id: loopMacroId,
+          preceding_loop_id: loopMeso1Id,
+          depth: 1,
+          iteration_seq: 2,
+          project_id: data.project.project_id,
+          workstream_id: wsSliceId,
+          primary_run_id: data.runs[0].run_id,
+          loop_kind: "tdd",
+          orchestration_pattern: "swarm",
+          intent_class: "slice_implementation",
+          stage: "implement",
+          primary_actor_role: "executor",
+          preflight_gate_status: "passed",
+          preflight_evidence_json: "{}",
+          exit_gate_status: "open",
+          next_recommended_loop_kind: "verify",
+          next_continuation_target: "E43-04",
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          started_at: now - 2_000,
+          ended_at: null,
+          duration_ms: 2_000,
+          updated_at: now,
+        },
+        {
+          workflow_loop_id: loopMeso1Id,
+          parent_loop_id: loopMacroId,
+          root_loop_id: loopMacroId,
+          preceding_loop_id: null,
+          depth: 1,
+          iteration_seq: 1,
+          project_id: data.project.project_id,
+          workstream_id: wsSliceId,
+          primary_run_id: data.runs[0].run_id,
+          loop_kind: "review_remediate",
+          orchestration_pattern: "swarm",
+          intent_class: "audit_review",
+          stage: "review",
+          primary_actor_role: "reviewer",
+          preflight_gate_status: "passed",
+          preflight_evidence_json: "{}",
+          exit_gate_status: "passed",
+          next_recommended_loop_kind: "tdd",
+          next_continuation_target: "E43-04",
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          started_at: now - 4_000,
+          ended_at: now - 2_500,
+          duration_ms: 1_500,
+          updated_at: now - 2_500,
+        },
+        {
+          workflow_loop_id: loopMacroId,
+          parent_loop_id: null,
+          root_loop_id: loopMacroId,
+          preceding_loop_id: null,
+          depth: 0,
+          iteration_seq: 1,
+          project_id: data.project.project_id,
+          workstream_id: wsSliceId,
+          primary_run_id: data.runs[0].run_id,
+          loop_kind: "delivery",
+          orchestration_pattern: "teamwork",
+          intent_class: "new_capability",
+          stage: "implement",
+          primary_actor_role: "orchestrator",
+          preflight_gate_status: "passed",
+          preflight_evidence_json: JSON.stringify({ spec: "PASS" }),
+          exit_gate_status: "open",
+          next_recommended_loop_kind: "verify",
+          next_continuation_target: "E43-04",
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          started_at: now - 5_000,
+          ended_at: null,
+          duration_ms: 5_000,
+          updated_at: now,
+        },
+      ])
+
+      expect(getWorkflowLoopById(db, loopMeso2Id)?.preceding_loop_id).toBe(loopMeso1Id)
+      expect(queryWorkflowLoopSuccessors(db, loopMeso1Id).map((l) => l.workflow_loop_id)).toEqual([loopMeso2Id])
+      expect(queryWorkflowLoopTree(db, { projectId: data.project.project_id, workstreamId: wsSliceId })).toHaveLength(3)
+
+      const turnId = mintTurnAnchorId(sha256Hex("turn-e43-1").slice(0, 12))
+      upsertTurnAnchorsBatch(db, [
+        {
+          turn_id: turnId,
+          run_id: data.runs[0].run_id,
+          project_id: data.project.project_id,
+          workflow_loop_id: loopMeso2Id,
+          turn_seq: 1,
+          pivot_kind: "reject",
+          intent_class: "slice_implementation",
+          intent_summary: "Reject naive timestamp staleness in favor of 6-factor DAG propagation",
+          rejected_claims_json: JSON.stringify(["Use mtime-only staleness check"]),
+          attachment_refs_json: JSON.stringify(["attachments/diagram.png"]),
+          assistant_outcome_summary: "Implemented graph-backed staleness sweep",
+          started_at: now - 1_500,
+          ended_at: now - 1_000,
+          duration_ms: 500,
+        },
+      ])
+      expect(getTurnAnchorById(db, turnId)?.pivot_kind).toBe("reject")
+      expect(queryTurnAnchorsIndexed(db, { projectId: data.project.project_id, pivotKind: "reject" })).toHaveLength(1)
+
+      const dispId = mintTaskDispatchId(sha256Hex("disp-e43-1").slice(0, 12))
+      upsertTaskDispatchesBatch(db, [
+        {
+          dispatch_id: dispId,
+          project_id: data.project.project_id,
+          parent_run_id: data.runs[0].run_id,
+          turn_seq: 1,
+          child_run_id: data.runs[1].run_id,
+          workflow_loop_id: loopMeso2Id,
+          role: "executor",
+          model_ref: "gemini-4-neon",
+          task_title: "Build Layer 2 queries",
+          task_prompt_anchor: "Implement indexed Layer 2 CRUD and EXPLAIN checks",
+          scope_paths_json: JSON.stringify(["src/store/lib/queries-loops.ts"]),
+          reported_outcome: "completed",
+          verified_outcome: "pass",
+          commit_shas_json: JSON.stringify([data.commitBatch.commit_sha]),
+          deliverable_card_path: "deliverables/deadbeef_build-layer-2-queries.md",
+          started_at: now - 1_400,
+          ended_at: now - 900,
+          duration_ms: 500,
+        },
+      ])
+      expect(getTaskDispatchById(db, dispId)?.deliverable_card_path).toBe(
+        "deliverables/deadbeef_build-layer-2-queries.md",
+      )
+      expect(queryTaskDispatchesIndexed(db, { projectId: data.project.project_id })).toHaveLength(1)
+      expect(queryTaskDispatchesIndexed(db, { childRunId: data.runs[1].run_id })).toHaveLength(1)
+
+      const handoffId = mintHandoffBundleId(sha256Hex("ho-e43-1").slice(0, 12))
+      upsertHandoffBundlesBatch(db, [
+        {
+          handoff_id: handoffId,
+          project_id: data.project.project_id,
+          workstream_id: wsSliceId,
+          source_run_id: data.runs[0].run_id,
+          target_run_id: null,
+          source_loop_id: loopMeso1Id,
+          target_loop_id: loopMeso2Id,
+          trigger_signal: "STAGE_TRANSITION",
+          stage_from: "review",
+          stage_to: "implement",
+          delivery_status: "prepared",
+          manifest_path: `handoffs/${handoffId}/MANIFEST.md`,
+          attachments_json: "[]",
+          git_head_sha: data.project.last_head_sha!,
+          dirty_tree_digest: "clean",
+          created_at: now - 800,
+          bound_at: null,
+          duration_ms: 0,
+        },
+      ])
+      updateHandoffBundleDelivery(db, handoffId, {
+        delivery_status: "bound",
+        target_run_id: data.runs[1].run_id,
+        bound_at: now,
+        duration_ms: 800,
+      })
+      const boundHandoff = getHandoffBundleById(db, handoffId)!
+      expect(boundHandoff.delivery_status).toBe("bound")
+      expect(boundHandoff.target_run_id).toBe(data.runs[1].run_id)
+      expect(queryHandoffBundlesIndexed(db, { workstreamId: wsSliceId, deliveryStatus: "bound" })).toHaveLength(1)
+
+      // Hub snapshot includes taskDispatches now
+      const hub = queryHubSnapshot(db, { projectId: data.project.project_id })
+      expect(hub.taskDispatches).toHaveLength(1)
+
+      // Fingerprinted FTS5 indexing for turns_intents, deliverables, loops_gates, commits_trailers
+      upsertCommitBatch(db, {
+        ...data.commitBatch,
+        work_unit_id: wsSliceId,
+        workstream_id: wsSliceId,
+        workflow_loop_id: loopMeso2Id,
+        trailers_json: JSON.stringify({ Ticket: "E43-04", "Verified-by": "bun test" }),
+      })
+      expect(
+        searchFts5(db, { query: "Reject naive timestamp", projectId: data.project.project_id, kinds: ["turn_anchor" as never] })
+          .map((h) => h.entityId),
+      ).toContain(turnId)
+      expect(
+        searchFts5(db, { query: "Build Layer 2 queries", projectId: data.project.project_id, kinds: ["task_dispatch" as never] })
+          .map((h) => h.entityId),
+      ).toContain(dispId)
+      expect(
+        searchFts5(db, { query: "STAGE_TRANSITION", projectId: data.project.project_id, kinds: ["handoff_bundle" as never] })
+          .map((h) => h.entityId),
+      ).toContain(handoffId)
+      expect(
+        searchFts5(db, { query: "Slice E4.3 Nested Loops", projectId: data.project.project_id, kinds: ["workstream" as never] })
+          .map((h) => h.entityId),
+      ).toContain(wsSliceId)
+      expect(
+        searchFts5(db, { query: "teamwork", projectId: data.project.project_id, kinds: ["workflow_loop" as never] })
+          .map((h) => h.entityId),
+      ).toContain(loopMacroId)
+      expect(
+        searchFts5(db, { query: "E43-04", projectId: data.project.project_id, kinds: ["commit_batch"] })
+          .map((h) => h.entityId),
+      ).toContain(data.commitBatch.batch_id)
+
+      // Zero redundant FTS5 writes on unchanged Layer 2 re-upsert
+      const changesBefore = (db.query("SELECT total_changes() AS cnt").get() as { cnt: number }).cnt
+      upsertTurnAnchor(db, getTurnAnchorById(db, turnId)!)
+      upsertTaskDispatch(db, getTaskDispatchById(db, dispId)!)
+      upsertHandoffBundle(db, getHandoffBundleById(db, handoffId)!)
+      const ftsHitsAfter = (
+        db.query("SELECT COUNT(*) AS cnt FROM hivemind_fts WHERE project_id = ?").get(data.project.project_id) as {
+          cnt: number
+        }
+      ).cnt
+      expect(ftsHitsAfter).toBeGreaterThanOrEqual(6)
+      // At most 1 update per table row, zero FTS delete+insert churn
+      const changesAfter = (db.query("SELECT total_changes() AS cnt").get() as { cnt: number }).cnt
+      expect(changesAfter - changesBefore).toBeLessThanOrEqual(3)
+
+      // EXPLAIN QUERY PLAN: 0 unindexed SCANs and 0 TEMP B-TREE sorts across all Layer 2 hot queries
+      const plans = explainHotLoopQueries(db)
+      expect(plans.length).toBeGreaterThanOrEqual(12)
+      for (const plan of plans) {
+        expect(plan.hasUnindexedScan).toBe(false)
+        expect(plan.hasTempBTreeSort).toBe(false)
+      }
+
+      // CRUD updates & deletes
+      updateWorkstreamStaleness(db, wsSliceId, "PARTIAL_DRIFT", "CONCURRENT_WRITER_OVERLAP", now + 10)
+      expect(getWorkstreamById(db, wsSliceId)?.staleness_verdict).toBe("PARTIAL_DRIFT")
+      updateWorkflowLoopStaleness(db, loopMeso2Id, "PRECEDENT_INVALIDATED", "NONE", now + 20)
+      expect(getWorkflowLoopById(db, loopMeso2Id)?.staleness_verdict).toBe("PRECEDENT_INVALIDATED")
+
+      // Topological rebuild preserves parent/child workstreams & loops regardless of input order
+      const savedWorkstreams = queryWorkstreamsByProject(db, { projectId: data.project.project_id })
+      const savedLoops = queryWorkflowLoopTree(db, { projectId: data.project.project_id })
+      const savedTurns = queryTurnAnchorsIndexed(db, { projectId: data.project.project_id })
+      const savedDispatches = queryTaskDispatchesIndexed(db, { projectId: data.project.project_id })
+      const savedHandoffs = queryHandoffBundlesIndexed(db, { projectId: data.project.project_id })
+
+      deleteWorkflowLoop(db, loopMeso2Id)
+      expect(getWorkflowLoopById(db, loopMeso2Id)).toBeNull()
+      deleteWorkstream(db, wsSliceId)
+      expect(getWorkstreamById(db, wsSliceId)).toBeNull()
+
+      checkpointAndClose(db)
+
+      const rebuilt = rebuildControlPlane({
+        homeDir,
+        dbPath: cpPath,
+        writeViews: false,
+        projects: [
+          {
+            project: data.project,
+            worktrees: [data.worktree],
+            modules: [data.moduleNode],
+            workstreams: savedWorkstreams, // child before parent!
+            workflowLoops: savedLoops, // child/successor before parent/preceding!
+            runs: [data.runs[0], data.runs[1]],
+            turnAnchors: savedTurns,
+            taskDispatches: savedDispatches,
+            handoffBundles: savedHandoffs,
+          },
+        ],
+      })
+      expect(rebuilt.rowCounts.tables.workstream).toBe(2)
+      expect(rebuilt.rowCounts.tables.workflow_loop).toBe(3)
+      expect(rebuilt.rowCounts.tables.turn_anchor).toBe(1)
+      expect(rebuilt.rowCounts.tables.task_dispatch).toBe(1)
+      expect(rebuilt.rowCounts.tables.handoff_bundle).toBe(1)
+    } finally {
+      if (existsSync(cpPath)) {
+        const ro = openReadOnlyControlPlane(cpPath)
+        closeReadOnlyControlPlane(ro)
+      }
+    }
+  })
+
+  test("staleness.ts: S12 6-factor propagation sweep over ecosystem_edge & workflow_loop chains + active-only project rollup", () => {
+    const dir = makeTempDir("hm-e43-staleness-")
+    const cpPath = path.join(dir, "control-plane.sqlite")
+    const repoRoot = path.join(dir, "repo-s12")
+    const data = buildSampleDataset(repoRoot)
+    const now = 1_760_500_000_000
+    const db = openControlPlaneStore(cpPath)
+
+    try {
+      upsertProject(db, data.project)
+      upsertWorktree(db, data.worktree)
+      upsertModuleNode(db, {
+        ...data.moduleNode,
+        contract_fingerprint: sha256Hex("contract-v1"),
+        valid_from: now - 10_000,
+        valid_to: null,
+        duration_ms: 10_000,
+        last_scan_duration_ms: 5,
+        updated_at: now - 5_000,
+      })
+
+      const wsActiveId = mintWorkstreamId("ws-active", sha256Hex("ws-active").slice(0, 8))
+      const wsDoneId = mintWorkstreamId("ws-done", sha256Hex("ws-done").slice(0, 8))
+      upsertWorkstreamsBatch(db, [
+        {
+          workstream_id: wsActiveId,
+          project_id: data.project.project_id,
+          parent_workstream_id: null,
+          slug: "ws-active",
+          title: "Active Workstream",
+          kind: "feature",
+          external_ref: "E43",
+          current_stage: "implement",
+          status: "active",
+          assignment_state: "confirmed",
+          candidate_workstream_ids_json: "[]",
+          branch: "main",
+          base_commit_sha: data.project.last_head_sha,
+          latest_commit_sha: data.project.last_head_sha,
+          target_modules_json: JSON.stringify(["src/store"]),
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          started_at: now - 10_000,
+          ended_at: null,
+          duration_ms: 10_000,
+          last_active_at: now,
+          updated_at: now,
+        },
+        {
+          workstream_id: wsDoneId,
+          project_id: data.project.project_id,
+          parent_workstream_id: null,
+          slug: "ws-done",
+          title: "Finished Historical Workstream",
+          kind: "feature",
+          external_ref: "E41",
+          current_stage: "closed",
+          status: "done",
+          assignment_state: "confirmed",
+          candidate_workstream_ids_json: "[]",
+          branch: "main",
+          base_commit_sha: "0".repeat(40),
+          latest_commit_sha: "0".repeat(40),
+          target_modules_json: JSON.stringify(["src/store"]),
+          staleness_verdict: "SUPERSEDED",
+          conflict_state: "GATE_REGRESSION",
+          started_at: now - 50_000,
+          ended_at: now - 40_000,
+          duration_ms: 10_000,
+          last_active_at: now - 40_000,
+          updated_at: now - 40_000,
+        },
+      ])
+
+      // Finished historical run is SUPERSEDED, active run is VALID
+      upsertExecutionRun(db, {
+        ...data.runs[0],
+        workstream_id: wsDoneId,
+        status: "completed",
+        start_head_sha: "0".repeat(40),
+        last_head_sha: "0".repeat(40),
+      })
+      upsertExecutionRun(db, {
+        ...data.runs[2],
+        workstream_id: wsActiveId,
+        supersedes_run_id: null,
+        status: "running",
+        start_head_sha: data.project.last_head_sha,
+        last_head_sha: data.project.last_head_sha,
+      })
+
+      // Spec -> Ticket; Spec edited semantically (PARTIAL_DRIFT via liveSemanticHashes)
+      const specId = mintArtifactId(sha256Hex("spec-doc").slice(0, 12))
+      const ticketId = mintArtifactId(sha256Hex("ticket-doc").slice(0, 12))
+      const adrCleanId = mintArtifactId(sha256Hex("adr-clean").slice(0, 12))
+      const ticketCleanId = mintArtifactId(sha256Hex("ticket-clean").slice(0, 12))
+      const specHashV1 = computeSemanticAnchorHash("# SPEC\nREQ-E4-06: Initial requirement")
+      const specHashV2 = computeSemanticAnchorHash("# SPEC\nREQ-E4-06: Changed requirement")
+      const adrHashV1 = computeSemanticAnchorHash("# ADR-012\nKeep 25 objects")
+      const adrHashCosmetic = computeSemanticAnchorHash("# ADR-012\r\n   Keep   25   objects  \n\n")
+      expect(adrHashCosmetic).toBe(adrHashV1)
+
+      upsertLivingArtifactsBatch(db, [
+        {
+          artifact_id: specId,
+          project_id: data.project.project_id,
+          parent_artifact_id: null,
+          owning_module_id: data.moduleNode.module_id,
+          workstream_id: wsActiveId,
+          last_mutating_loop_id: null,
+          rel_path: ".planning/SPEC.md",
+          artifact_family: "product_breakdown",
+          artifact_subtype: "spec",
+          title: "E4 Spec",
+          lifecycle_status: "active",
+          fact_verdict: "GROUNDED",
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          covered_digest: null,
+          github_issue_num: null,
+          semantic_hash: specHashV1,
+          content_sha256: sha256Hex("spec-v1"),
+          checked_at_head_sha: data.project.last_head_sha,
+          created_at: now - 8_000,
+          updated_at: now - 8_000,
+          ended_at: null,
+          lifecycle_duration_ms: 0,
+          last_verified_at: now - 8_000,
+        },
+        {
+          artifact_id: ticketId,
+          project_id: data.project.project_id,
+          parent_artifact_id: specId,
+          owning_module_id: data.moduleNode.module_id,
+          workstream_id: wsActiveId,
+          last_mutating_loop_id: null,
+          rel_path: ".planning/phases/e43/tickets/E43-04.md",
+          artifact_family: "ticket",
+          artifact_subtype: "ticket",
+          title: "Ticket E43-04",
+          lifecycle_status: "active",
+          fact_verdict: "GROUNDED",
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          covered_digest: null,
+          github_issue_num: null,
+          semantic_hash: sha256Hex("t1"),
+          content_sha256: sha256Hex("t1"),
+          checked_at_head_sha: data.project.last_head_sha,
+          created_at: now - 7_000,
+          updated_at: now - 7_000,
+          ended_at: null,
+          lifecycle_duration_ms: 0,
+          last_verified_at: now - 7_000,
+        },
+        {
+          artifact_id: adrCleanId,
+          project_id: data.project.project_id,
+          parent_artifact_id: null,
+          owning_module_id: null,
+          workstream_id: null,
+          last_mutating_loop_id: null,
+          rel_path: ".planning/architecture/ADR-012.md",
+          artifact_family: "architecture_decision",
+          artifact_subtype: "adr",
+          title: "ADR-012",
+          lifecycle_status: "active",
+          fact_verdict: "GROUNDED",
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          covered_digest: null,
+          github_issue_num: null,
+          semantic_hash: adrHashV1,
+          content_sha256: sha256Hex("adr-v1"),
+          checked_at_head_sha: data.project.last_head_sha,
+          created_at: now - 8_000,
+          updated_at: now - 8_000,
+          ended_at: null,
+          lifecycle_duration_ms: 0,
+          last_verified_at: now - 8_000,
+        },
+        {
+          artifact_id: ticketCleanId,
+          project_id: data.project.project_id,
+          parent_artifact_id: adrCleanId,
+          owning_module_id: null,
+          workstream_id: null,
+          last_mutating_loop_id: null,
+          rel_path: ".planning/phases/e43/tickets/E43-CLEAN.md",
+          artifact_family: "ticket",
+          artifact_subtype: "ticket",
+          title: "Clean Ticket",
+          lifecycle_status: "active",
+          fact_verdict: "GROUNDED",
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          covered_digest: null,
+          github_issue_num: null,
+          semantic_hash: sha256Hex("tc"),
+          content_sha256: sha256Hex("tc"),
+          checked_at_head_sha: data.project.last_head_sha,
+          created_at: now - 7_000,
+          updated_at: now - 7_000,
+          ended_at: null,
+          lifecycle_duration_ms: 0,
+          last_verified_at: now - 7_000,
+        },
+      ])
+
+      const loopReviewFailedId = mintWorkflowLoopId(sha256Hex("loop-rev-fail").slice(0, 12))
+      const loopDownstreamImplId = mintWorkflowLoopId(sha256Hex("loop-down-impl").slice(0, 12))
+      const loopSpecChildId = mintWorkflowLoopId(sha256Hex("loop-spec-child").slice(0, 12))
+      const artMutatedByLoopId = mintArtifactId(sha256Hex("art-mutated").slice(0, 12))
+
+      upsertWorkflowLoopsBatch(db, [
+        {
+          workflow_loop_id: loopReviewFailedId,
+          parent_loop_id: null,
+          root_loop_id: loopReviewFailedId,
+          preceding_loop_id: null,
+          depth: 0,
+          iteration_seq: 1,
+          project_id: data.project.project_id,
+          workstream_id: wsActiveId,
+          primary_run_id: data.runs[2].run_id,
+          loop_kind: "review_remediate",
+          orchestration_pattern: "swarm",
+          intent_class: "audit_review",
+          stage: "review",
+          primary_actor_role: "reviewer",
+          preflight_gate_status: "passed",
+          preflight_evidence_json: "{}",
+          exit_gate_status: "changes_requested",
+          next_recommended_loop_kind: "implement",
+          next_continuation_target: null,
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          started_at: now - 6_000,
+          ended_at: null,
+          duration_ms: 0,
+          updated_at: now - 1_000,
+        },
+        {
+          workflow_loop_id: loopDownstreamImplId,
+          parent_loop_id: null,
+          root_loop_id: loopDownstreamImplId,
+          preceding_loop_id: loopReviewFailedId,
+          depth: 0,
+          iteration_seq: 2,
+          project_id: data.project.project_id,
+          workstream_id: wsActiveId,
+          primary_run_id: data.runs[2].run_id,
+          loop_kind: "implement",
+          orchestration_pattern: "interactive",
+          intent_class: "slice_implementation",
+          stage: "implement",
+          primary_actor_role: "executor",
+          preflight_gate_status: "passed",
+          preflight_evidence_json: "{}",
+          exit_gate_status: "open",
+          next_recommended_loop_kind: null,
+          next_continuation_target: null,
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          started_at: now - 5_000,
+          ended_at: null,
+          duration_ms: 0,
+          updated_at: now - 5_000,
+        },
+        {
+          workflow_loop_id: loopSpecChildId,
+          parent_loop_id: null,
+          root_loop_id: loopSpecChildId,
+          preceding_loop_id: null,
+          depth: 0,
+          iteration_seq: 1,
+          project_id: data.project.project_id,
+          workstream_id: wsActiveId,
+          primary_run_id: data.runs[2].run_id,
+          loop_kind: "tdd",
+          orchestration_pattern: "subagent",
+          intent_class: "slice_implementation",
+          stage: "implement",
+          primary_actor_role: "executor",
+          preflight_gate_status: "passed",
+          preflight_evidence_json: "{}",
+          exit_gate_status: "open",
+          next_recommended_loop_kind: null,
+          next_continuation_target: null,
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          started_at: now - 5_000,
+          ended_at: null,
+          duration_ms: 0,
+          updated_at: now - 5_000,
+        },
+      ])
+
+      upsertLivingArtifact(db, {
+        artifact_id: artMutatedByLoopId,
+        project_id: data.project.project_id,
+        parent_artifact_id: null,
+        owning_module_id: null,
+        workstream_id: wsActiveId,
+        last_mutating_loop_id: loopDownstreamImplId,
+        rel_path: ".planning/phases/e43/PLAN.md",
+        artifact_family: "execution_plan",
+        artifact_subtype: "plan",
+        title: "Downstream Plan",
+        lifecycle_status: "active",
+        fact_verdict: "GROUNDED",
+        staleness_verdict: "VALID",
+        conflict_state: "NONE",
+        covered_digest: null,
+        github_issue_num: null,
+        semantic_hash: sha256Hex("plan-sem"),
+        content_sha256: sha256Hex("plan-content"),
+        checked_at_head_sha: data.project.last_head_sha,
+        created_at: now - 4_000,
+        updated_at: now - 4_000,
+        ended_at: null,
+        lifecycle_duration_ms: 0,
+        last_verified_at: now - 4_000,
+      })
+
+      // Wire ecosystem_edge connections: specifies, breaks_down_to, precedes_loop, impacts_downstream
+      upsertEcosystemEdge(db, {
+        src_id: specId,
+        dst_id: ticketId,
+        src_kind: "living_artifact",
+        dst_kind: "living_artifact",
+        edge_kind: "breaks_down_to",
+        src_project_id: data.project.project_id,
+        dst_project_id: data.project.project_id,
+        is_tunnel: 0,
+        weight: 1,
+        confidence: 1,
+        evidence_ref: null,
+        superseded_by_id: null,
+        created_at: now,
+        updated_at: now,
+        valid_from: now,
+        valid_to: null,
+        duration_ms: 0,
+      })
+      upsertEcosystemEdge(db, {
+        src_id: ticketId,
+        dst_id: loopSpecChildId,
+        src_kind: "living_artifact",
+        dst_kind: "workflow_loop",
+        edge_kind: "specifies",
+        src_project_id: data.project.project_id,
+        dst_project_id: data.project.project_id,
+        is_tunnel: 0,
+        weight: 1,
+        confidence: 1,
+        evidence_ref: null,
+        superseded_by_id: null,
+        created_at: now,
+        updated_at: now,
+        valid_from: now,
+        valid_to: null,
+        duration_ms: 0,
+      })
+      upsertEcosystemEdge(db, {
+        src_id: adrCleanId,
+        dst_id: ticketCleanId,
+        src_kind: "living_artifact",
+        dst_kind: "living_artifact",
+        edge_kind: "specifies",
+        src_project_id: data.project.project_id,
+        dst_project_id: data.project.project_id,
+        is_tunnel: 0,
+        weight: 1,
+        confidence: 1,
+        evidence_ref: null,
+        superseded_by_id: null,
+        created_at: now,
+        updated_at: now,
+        valid_from: now,
+        valid_to: null,
+        duration_ms: 0,
+      })
+      upsertEcosystemEdge(db, {
+        src_id: loopReviewFailedId,
+        dst_id: loopDownstreamImplId,
+        src_kind: "workflow_loop",
+        dst_kind: "workflow_loop",
+        edge_kind: "precedes_loop",
+        src_project_id: data.project.project_id,
+        dst_project_id: data.project.project_id,
+        is_tunnel: 0,
+        weight: 1,
+        confidence: 1,
+        evidence_ref: null,
+        superseded_by_id: null,
+        created_at: now,
+        updated_at: now,
+        valid_from: now,
+        valid_to: null,
+        duration_ms: 0,
+      })
+      upsertEcosystemEdge(db, {
+        src_id: loopDownstreamImplId,
+        dst_id: artMutatedByLoopId,
+        src_kind: "workflow_loop",
+        dst_kind: "living_artifact",
+        edge_kind: "impacts_downstream",
+        src_project_id: data.project.project_id,
+        dst_project_id: data.project.project_id,
+        is_tunnel: 0,
+        weight: 1,
+        confidence: 1,
+        evidence_ref: null,
+        superseded_by_id: null,
+        created_at: now,
+        updated_at: now,
+        valid_from: now,
+        valid_to: null,
+        duration_ms: 0,
+      })
+
+      // Evaluate read-only first: cosmetic ADR edit stays VALID; semantic SPEC edit -> PARTIAL_DRIFT; failed precedent loop -> PRECEDENT_INVALIDATED
+      const roSnap = evaluateEcosystemStaleness(db, {
+        projectId: data.project.project_id,
+        currentHeadSha: data.project.last_head_sha,
+        liveSemanticHashes: {
+          [specId]: specHashV2,
+          [adrCleanId]: adrHashCosmetic,
+        },
+      })
+      expect(roSnap.artifacts.get(adrCleanId)?.verdict).toBe("VALID")
+      expect(roSnap.artifacts.get(ticketCleanId)?.verdict).toBe("VALID")
+      expect(roSnap.artifacts.get(specId)?.verdict).toBe("PARTIAL_DRIFT")
+      expect(roSnap.artifacts.get(ticketId)?.verdict).toBe("PARTIAL_DRIFT")
+      expect(roSnap.loops.get(loopSpecChildId)?.verdict).toBe("PARTIAL_DRIFT")
+      expect(roSnap.loops.get(loopDownstreamImplId)?.verdict).toBe("PRECEDENT_INVALIDATED")
+      expect(roSnap.artifacts.get(artMutatedByLoopId)?.verdict).toBe("PRECEDENT_INVALIDATED")
+
+      // Active-only project rollup ignores wsDoneId (SUPERSEDED / GATE_REGRESSION) and reflects active workstream/loops
+      expect(roSnap.projectStaleness.verdict).toBe("PRECEDENT_INVALIDATED")
+      expect(roSnap.projectStaleness.conflict).toBe("NONE")
+
+      // Persist propagation sweep into SQLite
+      const sweep = propagateEcosystemStaleness(db, {
+        projectId: data.project.project_id,
+        currentHeadSha: data.project.last_head_sha,
+        liveSemanticHashes: {
+          [specId]: specHashV2,
+          [adrCleanId]: adrHashCosmetic,
+        },
+        nowMs: now + 500,
+      })
+      expect(sweep.updatedArtifacts).toBeGreaterThanOrEqual(3)
+      expect(sweep.updatedLoops).toBeGreaterThanOrEqual(2)
+
+      const persistedTicket = queryLivingArtifacts(db, { projectId: data.project.project_id, family: "ticket" }).find(
+        (a) => a.artifact_id === ticketId,
+      )!
+      expect(persistedTicket.staleness_verdict).toBe("PARTIAL_DRIFT")
+      expect(getWorkflowLoopById(db, loopDownstreamImplId)?.staleness_verdict).toBe("PRECEDENT_INVALIDATED")
+      expect(getWorkstreamById(db, wsActiveId)?.staleness_verdict).toBe("PRECEDENT_INVALIDATED")
+    } finally {
+      checkpointAndClose(db)
+    }
+  })
+
+  test("views.ts: bounded Layer 2 views, raw-Markdown MANIFEST.md (never sanitizeHumanText), SHA-256 attachment dedupe/10MB/scrub, and 30-day LRU GC", () => {
+    const dir = makeTempDir("hm-e43-views-")
+    const homeDir = path.join(dir, ".hivemind")
+    const repoRoot = path.join(dir, "repo-views")
+    const data = buildSampleDataset(repoRoot)
+    const now = Date.now()
+
+    // 1. Attachment store: deduplicate identical files by SHA-256, reject > 10 MB, scrub text attachments fail-closed
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4])
+    const att1 = storeContentAddressedAttachment(homeDir, data.project, {
+      originalName: "screenshot-1.png",
+      mimeType: "image/png",
+      content: pngBytes,
+      nowMs: now,
+    })
+    const att2 = storeContentAddressedAttachment(homeDir, data.project, {
+      originalName: "duplicate-name.png",
+      mimeType: "image/png",
+      content: pngBytes,
+      nowMs: now + 100,
+    })
+    expect(att1.sha256).toBe(att2.sha256)
+    expect(att1.durablePath).toBe(att2.durablePath)
+    expect(att1.deduplicated).toBe(false)
+    expect(att2.deduplicated).toBe(true)
+    expect(att1.durablePath).toContain(`${path.sep}attachments${path.sep}${att1.sha256}.png`)
+
+    // Reject files > 10 MB
+    const oversized = new Uint8Array(10 * 1024 * 1024 + 1)
+    expect(() =>
+      storeContentAddressedAttachment(homeDir, data.project, {
+        originalName: "huge.bin",
+        mimeType: "application/octet-stream",
+        content: oversized,
+      }),
+    ).toThrow(ValidationError)
+
+    // Fail-closed secret scrubber on text attachments: secret-only throws SecretRedactionRefusalError; mixed redacts
+    expect(() =>
+      storeContentAddressedAttachment(homeDir, data.project, {
+        originalName: "secret-only.txt",
+        mimeType: "text/plain",
+        content: "sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+      }),
+    ).toThrow(SecretRedactionRefusalError)
+
+    const scrubbedNote = storeContentAddressedAttachment(homeDir, data.project, {
+      originalName: "debug-log.md",
+      mimeType: "text/markdown",
+      content: "Run log line 1\nAuthorization: Bearer topsecret9876543210\n",
+      nowMs: now,
+    })
+    const storedLogText = readFileSync(scrubbedNote.durablePath, "utf8")
+    expect(storedLogText).toContain("Run log line 1")
+    expect(storedLogText).not.toContain("topsecret9876543210")
+
+    // 2. Write Layer 2 views: workstreams/* <= 500, loops/* <= 400, deliverables/* <= 400, handoffs/*/MANIFEST.md <= 800, patterns/* <= 400
+    const wsId = mintWorkstreamId("auth-redesign", sha256Hex("auth-redesign").slice(0, 8))
+    const loopId = mintWorkflowLoopId(sha256Hex("loop-view-1").slice(0, 12))
+    const dispId = mintTaskDispatchId(sha256Hex("disp-view-1").slice(0, 12))
+    const hoId = mintHandoffBundleId(sha256Hex("ho-view-1").slice(0, 12))
+
+    const viewRes = writeMarkdownViews(homeDir, {
+      project: data.project,
+      modules: [data.moduleNode],
+      patterns: [data.pattern],
+      workstreams: [
+        {
+          workstream_id: wsId,
+          project_id: data.project.project_id,
+          parent_workstream_id: null,
+          slug: "auth-redesign",
+          title: "Auth Redesign",
+          kind: "feature",
+          external_ref: "E43-04",
+          current_stage: "implement",
+          status: "active",
+          assignment_state: "confirmed",
+          candidate_workstream_ids_json: "[]",
+          branch: "main",
+          base_commit_sha: data.project.last_head_sha,
+          latest_commit_sha: data.project.last_head_sha,
+          target_modules_json: JSON.stringify(["src/store"]),
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          started_at: now - 5_000,
+          ended_at: null,
+          duration_ms: 5_000,
+          last_active_at: now,
+          updated_at: now,
+        },
+      ],
+      workflowLoops: [
+        {
+          workflow_loop_id: loopId,
+          parent_loop_id: null,
+          root_loop_id: loopId,
+          preceding_loop_id: null,
+          depth: 0,
+          iteration_seq: 1,
+          project_id: data.project.project_id,
+          workstream_id: wsId,
+          primary_run_id: data.runs[0].run_id,
+          loop_kind: "tdd",
+          orchestration_pattern: "swarm",
+          intent_class: "slice_implementation",
+          stage: "implement",
+          primary_actor_role: "executor",
+          preflight_gate_status: "passed",
+          preflight_evidence_json: "{}",
+          exit_gate_status: "open",
+          next_recommended_loop_kind: "verify",
+          next_continuation_target: "E43-04",
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          started_at: now - 3_000,
+          ended_at: null,
+          duration_ms: 3_000,
+          updated_at: now,
+        },
+      ],
+      taskDispatches: [
+        {
+          dispatch_id: dispId,
+          project_id: data.project.project_id,
+          parent_run_id: data.runs[0].run_id,
+          turn_seq: 1,
+          child_run_id: data.runs[1].run_id,
+          workflow_loop_id: loopId,
+          role: "researcher",
+          model_ref: "gemini-4-neon",
+          task_title: "Audit Auth Flow",
+          task_prompt_anchor: "Inspect src/store/index.ts and verify WAL boundaries",
+          scope_paths_json: JSON.stringify(["src/store/index.ts"]),
+          reported_outcome: "completed",
+          verified_outcome: "pass",
+          commit_shas_json: "[]",
+          deliverable_card_path: null,
+          started_at: now - 2_000,
+          ended_at: now - 1_000,
+          duration_ms: 1_000,
+        },
+      ],
+      handoffBundles: [
+        {
+          handoff_id: hoId,
+          project_id: data.project.project_id,
+          workstream_id: wsId,
+          source_run_id: data.runs[0].run_id,
+          target_run_id: null,
+          source_loop_id: loopId,
+          target_loop_id: null,
+          trigger_signal: "INTENT_PIVOT",
+          stage_from: "research",
+          stage_to: "implement",
+          delivery_status: "prepared",
+          manifest_path: `handoffs/${hoId}/MANIFEST.md`,
+          attachments_json: JSON.stringify([att1]),
+          git_head_sha: data.project.last_head_sha!,
+          dirty_tree_digest: "clean",
+          created_at: now,
+          bound_at: null,
+          duration_ms: 0,
+        },
+      ],
+      handoffManifestInputs: {
+        [hoId]: {
+          repoName: data.project.name,
+          branch: "main",
+          headSha: data.project.last_head_sha,
+          workstreamNamespace: "demo-repo/auth-redesign/implement#01",
+          stageFrom: "research",
+          stageTo: "implement",
+          triggerSignal: "INTENT_PIVOT",
+          intentPivots: ["Pivoted from ses_alpha123 to fresh trajectory"],
+          rejectedClaims: ["Do not use mtime-only staleness"],
+          deliverables: [
+            {
+              dispatchId: dispId,
+              role: "researcher",
+              modelRef: "gemini-4-neon",
+              taskTitle: "Audit Auth Flow",
+              promptAnchor: "Inspect src/store/index.ts",
+              cardPath: "deliverables/audit-auth-flow.md",
+              verdict: "pass",
+            },
+          ],
+          verifiedFiles: ["src/store/index.ts"],
+          attachments: [att1],
+        },
+      },
+    })
+
+    expect(viewRes.tokenCounts["00-INDEX.md"]).toBeLessThanOrEqual(250)
+    const wsKey = `workstreams${path.sep}auth-redesign.md`
+    const loopKey = `loops${path.sep}${loopId}.md`
+    const delivKey = Object.keys(viewRes.tokenCounts).find((k) => k.startsWith(`deliverables${path.sep}`))!
+    const manifestKey = `handoffs${path.sep}${hoId}${path.sep}MANIFEST.md`
+    const patKey = Object.keys(viewRes.tokenCounts).find((k) => k.startsWith(`patterns${path.sep}`))!
+
+    expect(viewRes.tokenCounts[wsKey]).toBeLessThanOrEqual(500)
+    expect(viewRes.tokenCounts[loopKey]).toBeLessThanOrEqual(400)
+    expect(delivKey).toBeTruthy()
+    expect(viewRes.tokenCounts[delivKey]).toBeLessThanOrEqual(400)
+    expect(viewRes.tokenCounts[manifestKey]).toBeLessThanOrEqual(800)
+    expect(viewRes.tokenCounts[patKey]).toBeLessThanOrEqual(400)
+
+    // Raw Markdown invariant on MANIFEST.md: preserves multi-line structure & real IDs (NEVER sanitizeHumanText!)
+    const manifestMd = readFileSync(path.join(viewRes.projectDir, manifestKey), "utf8")
+    expect(manifestMd).toContain("\n## Intent Pivot & Rejected-Ideas Spine\n")
+    expect(manifestMd).toContain("DO NOT RE-PROPOSE: Do not use mtime-only staleness")
+    expect(manifestMd).toContain("ses_alpha123")
+    expect(manifestMd).not.toContain("active session")
+    expect(manifestMd).toContain(att1.sha256.slice(0, 12))
+
+    // 3. Standalone writeHandoffManifestView also preserves raw Markdown & obeys <= 800 tok cap
+    const hoId2 = mintHandoffBundleId(sha256Hex("ho-view-2").slice(0, 12))
+    const directManifest = writeHandoffManifestView(homeDir, data.project, hoId2, {
+      repoName: data.project.name,
+      stageFrom: "spec",
+      stageTo: "implement",
+      triggerSignal: "STAGE_TRANSITION",
+      rejectedClaims: ["Keep timeout failed rather than Outdated"],
+    })
+    expect(directManifest.tokens).toBeLessThanOrEqual(800)
+    expect(readFileSync(directManifest.manifestPath, "utf8")).toContain("\n## Intent Pivot & Rejected-Ideas Spine\n")
+
+    // 4. 30-day LRU attachment GC: att1 is referenced in MANIFEST.md (kept even if >30d old); unreferenced stale file >30d is pruned; recent unreferenced file is kept
+    const unrefOld = storeContentAddressedAttachment(homeDir, data.project, {
+      originalName: "old-unref.bin",
+      mimeType: "application/octet-stream",
+      content: new Uint8Array([9, 8, 7, 6]),
+    })
+    const unrefFresh = storeContentAddressedAttachment(homeDir, data.project, {
+      originalName: "fresh-unref.bin",
+      mimeType: "application/octet-stream",
+      content: new Uint8Array([5, 4, 3, 2]),
+    })
+    const thirtyOneDaysMs = 31 * 24 * 60 * 60 * 1000
+    const pastSec = Math.floor((Date.now() - thirtyOneDaysMs) / 1000)
+    utimesSync(att1.durablePath, pastSec, pastSec)
+    utimesSync(unrefOld.durablePath, pastSec, pastSec)
+
+    const gcRes = pruneStaleAttachments(homeDir)
+    expect(gcRes.removed).toBe(1)
+    expect(gcRes.removedPaths).toEqual([unrefOld.durablePath])
+    expect(existsSync(unrefOld.durablePath)).toBe(false)
+    expect(existsSync(att1.durablePath)).toBe(true) // referenced in MANIFEST.md -> preserved!
+    expect(existsSync(unrefFresh.durablePath)).toBe(true) // < 30d old -> preserved!
   })
 })
