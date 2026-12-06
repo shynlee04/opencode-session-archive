@@ -2,6 +2,9 @@ import { existsSync, readdirSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 import {
+  MAX_FUTURE_EPOCH_SKEW_MS,
+  MIN_VALID_EPOCH_MS,
+  clampValidEpochMs,
   mintEpochId,
   type CompactionEpochRecord,
   type ExecutionRunMode,
@@ -11,6 +14,7 @@ import {
   type GraphEdgeRecord,
 } from "../../core/index.ts"
 import {
+  ORPHAN_RUNNING_CEILING_MS,
   assertExternalPathAllowed,
   asNonEmptyString,
   deriveProjectIdForRoot,
@@ -71,6 +75,7 @@ export interface ObserveAntigravityOptions {
   readonly existingRunsByUri?: ReadonlyMap<string, ExecutionRunRecord>
   readonly conversationIds?: readonly string[]
   readonly limit?: number
+  readonly nowMs?: number
   readonly headSha?: string | null
   readonly headShaByProjectId?: ReadonlyMap<string, string | null>
   readonly treeSha?: string
@@ -113,12 +118,19 @@ interface RawConversationRecord {
   readonly createdAt: number
   readonly activeStartedAt: number | null
   readonly updatedAt: number
+  readonly hasCorruptUpdatedAt?: boolean
   readonly nativeUri: string
   readonly cascadeId: string | null
   readonly checkpoints: readonly ParsedConversationCheckpoint[]
 }
 
 const TERMINAL_AGY_STATUSES = new Set<ExecutionRunStatus>(["idle", "completed", "failed", "cancelled", "stale_snapshot"])
+
+function isEpochOutOfRange(tsMs: number, nowMs: number): boolean {
+  if (!Number.isFinite(tsMs)) return true
+  const truncated = Math.trunc(tsMs)
+  return truncated < MIN_VALID_EPOCH_MS || truncated > nowMs + MAX_FUTURE_EPOCH_SKEW_MS
+}
 
 function mapAntigravityStatus(
   rawStatus: string | null | undefined,
@@ -254,6 +266,7 @@ function mergeConversationCandidate(
     createdAt: existing?.createdAt ?? createdMs,
     activeStartedAt: existing?.activeStartedAt ?? createdMs,
     updatedAt: existing?.updatedAt ?? updatedMs,
+    hasCorruptUpdatedAt: existing?.hasCorruptUpdatedAt,
     nativeUri: existing?.nativeUri ?? `antigravity://conversation/${cid}`,
     cascadeId: dbData.cascadeId ?? dbData.trajectoryId ?? existing?.cascadeId ?? null,
     checkpoints: dbData.checkpoints.length > 0 ? dbData.checkpoints : (existing?.checkpoints ?? []),
@@ -430,10 +443,12 @@ function mergeSummaryRows(
   filterSet: ReadonlySet<string> | null,
   recordsById: Map<string, RawConversationRecord>,
   globalParentMap: Map<string, string>,
+  effectiveNowMs: number,
 ): void {
   for (const [cid, pid] of parentMap.entries()) {
     if (!globalParentMap.has(cid)) globalParentMap.set(cid, pid)
   }
+  const fallbackUpdated = fallbackMtimeMs > 0 ? fallbackMtimeMs : effectiveNowMs
   for (const row of rows) {
     if (filterSet && !filterSet.has(row.conversation_id)) continue
     const proto = decodeAntigravityRawSummaryProtobuf(row.raw_summary)
@@ -441,8 +456,17 @@ function mergeSummaryRows(
     if (parentId) globalParentMap.set(row.conversation_id, parentId)
     const protoWs = proto.workspaceUris[0] ? parseWorkspaceUri(proto.workspaceUris[0]) : null
     const wsPath = parseWorkspaceUri(row.workspace_uris) ?? protoWs
-    const updatedAt = parseTimestampMs(row.last_modified_time, fallbackMtimeMs)
-    const createdAt = parseTimestampMs(row.last_user_input_time, updatedAt)
+    const hasExplicitUpdated =
+      row.last_modified_time !== null &&
+      row.last_modified_time !== undefined &&
+      String(row.last_modified_time).trim().length > 0
+    const explicitUpdatedMs = hasExplicitUpdated ? parseTimestampMs(row.last_modified_time, Number.NaN) : null
+    const hasCorruptUpdatedAt = explicitUpdatedMs !== null && isEpochOutOfRange(explicitUpdatedMs, effectiveNowMs)
+    const rawUpdated =
+      explicitUpdatedMs !== null && Number.isFinite(explicitUpdatedMs) ? explicitUpdatedMs : fallbackUpdated
+    const updatedAt = clampValidEpochMs(rawUpdated, fallbackUpdated, effectiveNowMs)
+    const rawCreated = parseTimestampMs(row.last_user_input_time, updatedAt)
+    const createdAt = Math.min(clampValidEpochMs(rawCreated, updatedAt, effectiveNowMs), updatedAt)
     const killed = Number(row.killed ?? 0) === 1
     const stepCount = row.step_count ?? 0
     recordsById.set(row.conversation_id, {
@@ -468,9 +492,10 @@ function mergeSummaryRows(
       tokOut: 0,
       tokCacheRead: 0,
       stepCount,
-      createdAt: Math.min(createdAt, updatedAt),
+      createdAt,
       activeStartedAt: createdAt || null,
       updatedAt,
+      hasCorruptUpdatedAt,
       nativeUri: `antigravity://conversation/${row.conversation_id}`,
       cascadeId: null,
       checkpoints: [],
@@ -486,6 +511,7 @@ function finalizeAntigravityObservation(
   transcriptCommands: readonly ParsedTranscriptCommandEntry[],
   warnings: readonly string[],
   options: ObserveAntigravityOptions,
+  effectiveNowMs: number,
 ): AntigravityObservationResult {
   const normFilterRoot = options.canonicalRoot ? safeRealpath(options.canonicalRoot) : null
   let realProjectIdsByRoot: Map<string, string> | null = null
@@ -565,15 +591,28 @@ function finalizeAntigravityObservation(
       parentId: directParentId,
     })
 
-    const isTerminal = TERMINAL_AGY_STATUSES.has(rec.status)
-    const completedAt = isTerminal ? rec.updatedAt : null
-    const lastEventAt = Math.max(rec.createdAt, rec.activeStartedAt ?? 0, rec.updatedAt)
+    const updatedAtCorrupt = rec.hasCorruptUpdatedAt === true || isEpochOutOfRange(rec.updatedAt, effectiveNowMs)
+    const safeUpdatedAt = clampValidEpochMs(rec.updatedAt, effectiveNowMs, effectiveNowMs)
+    const safeCreatedAt = Math.min(clampValidEpochMs(rec.createdAt, safeUpdatedAt, effectiveNowMs), safeUpdatedAt)
+    const safeActiveStartedAt =
+      rec.activeStartedAt !== null ? clampValidEpochMs(rec.activeStartedAt, safeCreatedAt, effectiveNowMs) : null
+    const lastEventAt = Math.max(safeCreatedAt, safeActiveStartedAt ?? 0, safeUpdatedAt)
+    let resolvedStatus: ExecutionRunStatus = rec.status
+    if (
+      (resolvedStatus === "running" || resolvedStatus === "waiting_human" || resolvedStatus === "compacting") &&
+      (updatedAtCorrupt || effectiveNowMs - lastEventAt > ORPHAN_RUNNING_CEILING_MS)
+    ) {
+      resolvedStatus = "stale_snapshot"
+    }
+
+    const isTerminal = TERMINAL_AGY_STATUSES.has(resolvedStatus)
+    const completedAt = isTerminal ? safeUpdatedAt : null
     const durationMs =
-      completedAt !== null ? Math.max(0, completedAt - rec.createdAt) : Math.max(0, lastEventAt - rec.createdAt)
+      completedAt !== null ? Math.max(0, completedAt - safeCreatedAt) : Math.max(0, lastEventAt - safeCreatedAt)
     runTimestampsById.set(runId, {
       runId,
-      created_at: rec.createdAt,
-      active_started_at: rec.activeStartedAt,
+      created_at: safeCreatedAt,
+      active_started_at: safeActiveStartedAt,
       completed_at: completedAt,
       duration_ms: durationMs,
       last_event_at: lastEventAt,
@@ -596,7 +635,7 @@ function finalizeAntigravityObservation(
       model_ref: resolvedModelRef,
       worktree_id: null,
       title: rec.title,
-      status: rec.status,
+      status: resolvedStatus,
       native_uri: rec.nativeUri,
       start_head_sha: startHeadSha,
       last_head_sha: lastHeadSha,
@@ -604,7 +643,7 @@ function finalizeAntigravityObservation(
       tok_in: rec.tokIn,
       tok_cache_read: rec.tokCacheRead,
       tok_out: rec.tokOut,
-      started_at: rec.createdAt,
+      started_at: safeCreatedAt,
       last_active_at: lastEventAt,
     })
 
@@ -623,7 +662,7 @@ function finalizeAntigravityObservation(
         decisions_json: JSON.stringify(cp.decisions),
         open_blockers_json: JSON.stringify(cp.openBlockers),
         raw_source_ref: `${rec.nativeUri}#step=${cp.idx}`,
-        created_at: rec.updatedAt,
+        created_at: safeUpdatedAt,
       })
     }
   }
@@ -669,6 +708,7 @@ function finalizeAntigravityObservation(
           userUploadsByConversationId,
           runTimestampsById,
           workdirByConversationId: workdirByCid,
+          nowMs: effectiveNowMs,
         })
       : { turnAnchors: [] as DistilledTurnAnchor[], taskDispatches: [] as ObservedTaskDispatch[] }
 
@@ -697,6 +737,7 @@ function finalizeAntigravityObservation(
 }
 
 export function observeAntigravitySources(options: ObserveAntigravityOptions = {}): AntigravityObservationResult {
+  const effectiveNowMs = options.nowMs ?? Date.now()
   const roots = discoverAntigravityRoots(options)
   const limit = Math.max(1, Math.min(5000, Math.trunc(options.limit ?? 500)))
   const filterSet = options.conversationIds ? new Set(options.conversationIds) : null
@@ -710,7 +751,7 @@ export function observeAntigravitySources(options: ObserveAntigravityOptions = {
     const sumDbPath = path.join(root.rootDir, "conversation_summaries.db")
     if (existsSync(sumDbPath)) {
       const { rows, parentMap, fallbackMtimeMs } = readSummariesDb(sumDbPath, limit, warnings, options.fileCache)
-      mergeSummaryRows(rows, parentMap, fallbackMtimeMs, filterSet, recordsById, globalParentMap)
+      mergeSummaryRows(rows, parentMap, fallbackMtimeMs, filterSet, recordsById, globalParentMap, effectiveNowMs)
     }
 
     const convDir = path.join(root.rootDir, "conversations")
@@ -742,12 +783,14 @@ export function observeAntigravitySources(options: ObserveAntigravityOptions = {
     transcriptCommands,
     warnings,
     options,
+    effectiveNowMs,
   )
 }
 
 export async function observeAntigravitySourcesAsync(
   options: ObserveAntigravityOptions = {},
 ): Promise<AntigravityObservationResult> {
+  const effectiveNowMs = options.nowMs ?? Date.now()
   const roots = discoverAntigravityRoots(options)
   const limit = Math.max(1, Math.min(5000, Math.trunc(options.limit ?? 500)))
   const yieldEvery = Math.max(1, Math.trunc(options.yieldEvery ?? 10))
@@ -776,7 +819,7 @@ export async function observeAntigravitySourcesAsync(
         warnings,
         options.fileCache,
       )
-      mergeSummaryRows(rows, parentMap, fallbackMtimeMs, filterSet, recordsById, globalParentMap)
+      mergeSummaryRows(rows, parentMap, fallbackMtimeMs, filterSet, recordsById, globalParentMap, effectiveNowMs)
       if (openedDb) await maybeYield()
     }
 
@@ -810,5 +853,6 @@ export async function observeAntigravitySourcesAsync(
     transcriptCommands,
     warnings,
     options,
+    effectiveNowMs,
   )
 }

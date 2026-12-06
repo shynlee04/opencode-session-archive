@@ -69,9 +69,12 @@ import {
   selectDialectIdForHarness,
   verifyArtifactIntegrity,
   collapseCanonicalExecutionTree,
+  classifyTurnIntentClass,
+  classifyTurnPivotKind,
   decodeAntigravityRawSummaryProtobuf,
-  extractOpenCodeCommandEvents,
-  extractOpenCodeTurnAnchors,
+  distillPromptAnchor,
+  distillTurnAnchor,
+  extractRejectedClaims,
   isBannedPlaceholderModel,
   isRecognizedVerificationCommand,
   synthesizeWorkflowLoops,
@@ -2001,7 +2004,7 @@ describe("E41-03: 5-Timestamp Liveness, Antigravity Protobuf/Subagents, 1:1 Coll
       expect(projIdleLater.last_head_sha).toBe("aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111")
 
       // Turn extraction: excludes hivemind_warmup, extracts displayText/attachments/comments/agents/skills[].name, ZERO 60KB skills[].text!
-      const turns = obs.turnAnchors ?? extractOpenCodeTurnAnchors(dbPath)
+      const turns = obs.turnAnchors
       const idleTurns = turns.filter((t) => t.sessionId === "ses_project_idle")
       expect(idleTurns).toHaveLength(1)
       expect(idleTurns[0]?.displayText).toBe("Fix 5-timestamp liveness & inspect screenshot")
@@ -2014,7 +2017,7 @@ describe("E41-03: 5-Timestamp Liveness, Antigravity Protobuf/Subagents, 1:1 Coll
       expect(JSON.stringify(idleTurns[0])).not.toContain("<skill_content")
 
       // Passive command events from OpenCode session_part (ignores git status)
-      const cmdEvents: readonly ObservedCommandEvent[] = obs.commandEvents ?? extractOpenCodeCommandEvents(dbPath)
+      const cmdEvents: readonly ObservedCommandEvent[] = obs.commandEvents
       expect(isRecognizedVerificationCommand("bun test")).toBe(true)
       expect(isRecognizedVerificationCommand("git status --short")).toBe(false)
       expect(cmdEvents).toHaveLength(2)
@@ -2524,8 +2527,11 @@ describe("E43-03: TurnAnchor Distillation, TaskDispatch Prompt-to-Deliverable & 
       db.close()
 
       const obs = observeOpenCodeDb(dbPath, { canonicalRoot: repoDir, projectId })
-      const turns: readonly DistilledTurnAnchor[] = obs.turnAnchors
+      const turns: readonly DistilledTurnAnchor[] = obs.turnAnchors.filter((t) => t.sessionId === "ses_quiet_engine")
+      const childIoTurns = obs.turnAnchors.filter((t) => t.sessionId !== "ses_quiet_engine")
       expect(turns).toHaveLength(5)
+      expect(childIoTurns).toHaveLength(3)
+      expect(childIoTurns.every((t) => t.turnSeq === 1 && Boolean(t.assistantOutcomeSummary))).toBe(true)
       expect(turns.map((t) => t.turnSeq)).toEqual([1, 2, 3, 4, 5])
       expect(turns.every((t) => !t.displayText.includes("Warmup briefing"))).toBe(true)
 
@@ -2956,12 +2962,17 @@ describe("E43-03: TurnAnchor Distillation, TaskDispatch Prompt-to-Deliverable & 
         canonicalRoot: repoDir,
       })
 
-      expect(agyObs.turnAnchors).toHaveLength(2)
-      expect(agyObs.turnAnchors[0]!.pivotKind).toBe("initial")
-      expect(agyObs.turnAnchors[0]!.skillNames).toEqual(["research"])
-      expect(agyObs.turnAnchors[0]!.attachments.some((a) => a.name === "design-diagram.png")).toBe(true)
-      expect(agyObs.turnAnchors[1]!.pivotKind).toBe("reject")
-      expect(agyObs.turnAnchors[1]!.rejectedClaims.length).toBeGreaterThanOrEqual(1)
+      const agyRootTurns = agyObs.turnAnchors.filter((t) => t.sessionId === "conv_root_agy")
+      const agyChildTurns = agyObs.turnAnchors.filter((t) => t.sessionId === "conv_sub_agy")
+      expect(agyRootTurns).toHaveLength(2)
+      expect(agyChildTurns).toHaveLength(1)
+      expect(agyChildTurns[0]!.turnSeq).toBe(1)
+      expect(agyChildTurns[0]!.assistantOutcomeSummary).toContain("antigravity-protobuf.ts:310")
+      expect(agyRootTurns[0]!.pivotKind).toBe("initial")
+      expect(agyRootTurns[0]!.skillNames).toEqual(["research"])
+      expect(agyRootTurns[0]!.attachments.some((a) => a.name === "design-diagram.png")).toBe(true)
+      expect(agyRootTurns[1]!.pivotKind).toBe("reject")
+      expect(agyRootTurns[1]!.rejectedClaims.length).toBeGreaterThanOrEqual(1)
 
       expect(agyObs.taskDispatches).toHaveLength(1)
       const agyTd = agyObs.taskDispatches[0]!
@@ -2973,8 +2984,1727 @@ describe("E43-03: TurnAnchor Distillation, TaskDispatch Prompt-to-Deliverable & 
       expect(agyTd.reportedOutcome).toBe("completed")
 
       const collapsed = collapseCanonicalExecutionTree({ antigravityResult: agyObs })
-      expect(collapsed.turnAnchors).toHaveLength(2)
+      expect(collapsed.turnAnchors.filter((t) => t.sessionId === "conv_root_agy")).toHaveLength(2)
+      expect(collapsed.turnAnchors.filter((t) => t.sessionId === "conv_sub_agy")).toHaveLength(1)
       expect(collapsed.taskDispatches).toHaveLength(1)
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("E46-03: Observers Quote-Aware Receipts, Root & Child I/O, Clean Rejections, Antigravity Tail-1MB & 6h Ceiling", () => {
+  test("S18 passive-receipts: quote-aware split rejects git commit -m '; bun test', strips /private/var/folders wrappers & redirections, catches EXIT=<non-zero> & missing exit, keeps typecheck; echo ok out of full_gate, and recognizes expanded runners", () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e4603-passive-receipts-"))
+    try {
+      const repoDir = path.join(tmpDir, "repo")
+      mkdirSync(repoDir, { recursive: true })
+      const projectId = mintProjectId(sha256Hex(repoDir).slice(0, 8), "repo")
+      const { db, dbPath } = makeDbFile(tmpDir)
+      addProject(db, "oc_p1", repoDir)
+
+      const t0 = 1_796_600_000_000
+      addSession(db, {
+        id: "ses_s18_receipts",
+        project_id: "oc_p1",
+        directory: repoDir,
+        title: "Verify receipt parsing",
+        time_created: t0,
+        time_updated: t0 + 60_000,
+      })
+      addMessage(db, {
+        id: "msg_s18_u1",
+        session_id: "ses_s18_receipts",
+        type: "user",
+        seq: 1,
+        time_created: t0 + 1_000,
+        data: { metadata: { displayText: "Run verification suite and commit" } },
+      })
+      addMessage(db, {
+        id: "msg_s18_a1",
+        session_id: "ses_s18_receipts",
+        type: "assistant",
+        seq: 2,
+        time_created: t0 + 2_000,
+        time_updated: t0 + 50_000,
+        data: { text: "Ran checks." },
+      })
+
+      // 1. Quoted semicolon inside git commit message MUST NOT forge a receipt
+      expect(isRecognizedVerificationCommand('git commit -m "fix: foo; bun test passes"')).toBe(false)
+      expect(isRecognizedVerificationCommand("git commit -m 'chore: ok && pytest passes'")).toBe(false)
+
+      // 2. Expanded runners recognized
+      for (const runner of [
+        "./gradlew test",
+        "uv run pytest",
+        "poetry run pytest tests/unit",
+        "python -m unittest",
+        "cargo nextest run",
+        "bunx tsc --noEmit",
+        "pnpm exec tsc --noEmit",
+        "deno test",
+        "swift test",
+        "dotnet test",
+      ]) {
+        expect(isRecognizedVerificationCommand(runner)).toBe(true)
+      }
+
+      addSessionPart(db, {
+        message_id: "msg_s18_a1",
+        session_id: "ses_s18_receipts",
+        ordinal: 0,
+        type: "tool",
+        call_id: "call_git_quoted",
+        time_created: t0 + 5_000,
+        time_updated: t0 + 6_000,
+        data: {
+          name: "bash",
+          state: {
+            status: "completed",
+            input: { command: 'git commit -m "fix: foo; bun test passes"', workdir: repoDir },
+            metadata: { exit: 0 },
+            output: "[main 1234567] fix: foo; bun test passes",
+          },
+        },
+      })
+
+      // 3. Wrapped bash command with /private/var/folders redirection and EXIT=1 masked by shell exit 0
+      const wrappedCmd =
+        'cd /Users/MAC/repo && start=$(date +%s) && bun test > /private/var/folders/ab/cd/T/g3d.log 2>&1; code=$?; end=$(date +%s); echo "EXIT=$code DURATION=$((end-start))"'
+      addSessionPart(db, {
+        message_id: "msg_s18_a1",
+        session_id: "ses_s18_receipts",
+        ordinal: 1,
+        type: "tool",
+        call_id: "call_wrapped_fail",
+        time_created: t0 + 10_000,
+        time_updated: t0 + 14_000,
+        data: {
+          name: "bash",
+          state: {
+            status: "completed",
+            input: { command: wrappedCmd, workdir: repoDir },
+            metadata: { exit: 0 },
+            output: "EXIT=1 DURATION=4\n1 fail",
+          },
+        },
+      })
+
+      // 4. Wrapped bash command with EXIT=0 (clean pass)
+      addSessionPart(db, {
+        message_id: "msg_s18_a1",
+        session_id: "ses_s18_receipts",
+        ordinal: 2,
+        type: "tool",
+        call_id: "call_wrapped_pass",
+        time_created: t0 + 15_000,
+        time_updated: t0 + 18_000,
+        data: {
+          name: "bash",
+          state: {
+            status: "completed",
+            input: { command: wrappedCmd, workdir: repoDir },
+            metadata: {},
+            output: "EXIT=0 DURATION=3",
+          },
+        },
+      })
+
+      // 5. typecheck; echo ok MUST NOT become full_gate, and missing exitCode with EXIT=2 MUST fail
+      addSessionPart(db, {
+        message_id: "msg_s18_a1",
+        session_id: "ses_s18_receipts",
+        ordinal: 3,
+        type: "tool",
+        call_id: "call_tc_echo",
+        time_created: t0 + 20_000,
+        time_updated: t0 + 22_000,
+        data: {
+          name: "bash",
+          state: {
+            status: "completed",
+            input: { command: "bun run typecheck; echo ok", workdir: repoDir },
+            metadata: { exit: 0 },
+            output: "ok",
+          },
+        },
+      })
+
+      // 6. Missing structured exit code with no EXIT=0 MUST NOT default blindly to pass
+      addSessionPart(db, {
+        message_id: "msg_s18_a1",
+        session_id: "ses_s18_receipts",
+        ordinal: 4,
+        type: "tool",
+        call_id: "call_missing_exit",
+        time_created: t0 + 25_000,
+        time_updated: t0 + 27_000,
+        data: {
+          name: "bash",
+          state: {
+            status: "completed",
+            input: { command: "uv run pytest tests/api_test.py", workdir: repoDir },
+            metadata: {},
+            output: "EXIT=1\nFAILED tests/api_test.py::test_auth",
+          },
+        },
+      })
+
+      // 7. Expanded runner (pnpm exec tsc --noEmit) cleanly classified as typecheck
+      addSessionPart(db, {
+        message_id: "msg_s18_a1",
+        session_id: "ses_s18_receipts",
+        ordinal: 5,
+        type: "tool",
+        call_id: "call_pnpm_tsc",
+        time_created: t0 + 30_000,
+        time_updated: t0 + 32_000,
+        data: {
+          name: "bash",
+          state: {
+            status: "completed",
+            input: { command: "pnpm exec tsc --noEmit", workdir: repoDir },
+            metadata: { exit: 0 },
+            output: "",
+          },
+        },
+      })
+
+      // 8. Missing structured exit code with empty output (no EXIT=0 marker) MUST NOT mint pass
+      addSessionPart(db, {
+        message_id: "msg_s18_a1",
+        session_id: "ses_s18_receipts",
+        ordinal: 6,
+        type: "tool",
+        call_id: "call_empty_missing_exit",
+        time_created: t0 + 35_000,
+        time_updated: t0 + 37_000,
+        data: {
+          name: "bash",
+          state: {
+            status: "completed",
+            input: { command: "deno test", workdir: repoDir },
+            metadata: {},
+            output: "",
+          },
+        },
+      })
+      db.close()
+
+      const obs = observeOpenCodeDb(dbPath, { canonicalRoot: repoDir, projectId })
+      // git commit -m "...; bun test..." must NOT emit an event -> 6 events total
+      expect(obs.commandEvents).toHaveLength(6)
+      expect(obs.commandEvents.some((e) => e.command.includes("git commit"))).toBe(false)
+
+      const wrappedFail = obs.commandEvents[0]!
+      expect(wrappedFail.command).toBe("bun test")
+      expect(wrappedFail.command).not.toContain("/private/var/folders")
+      expect(wrappedFail.receiptScope).toBe("suite_test")
+      expect(wrappedFail.outcome).toBe("fail")
+      expect(wrappedFail.exitCode).toBe(1)
+
+      const wrappedPass = obs.commandEvents[1]!
+      expect(wrappedPass.command).toBe("bun test")
+      expect(wrappedPass.receiptScope).toBe("suite_test")
+      expect(wrappedPass.outcome).toBe("pass")
+      expect(wrappedPass.exitCode).toBe(0)
+
+      const tcEcho = obs.commandEvents[2]!
+      expect(tcEcho.command).toBe("bun run typecheck")
+      expect(tcEcho.receiptScope).toBe("typecheck")
+      expect(tcEcho.outcome).toBe("pass")
+
+      const missingExitFail = obs.commandEvents[3]!
+      expect(missingExitFail.command).toBe("uv run pytest tests/api_test.py")
+      expect(missingExitFail.receiptScope).toBe("targeted_test")
+      expect(missingExitFail.outcome).toBe("fail")
+      expect(missingExitFail.exitCode).toBe(1)
+
+      const pnpmTsc = obs.commandEvents[4]!
+      expect(pnpmTsc.command).toBe("pnpm exec tsc --noEmit")
+      expect(pnpmTsc.receiptScope).toBe("typecheck")
+      expect(pnpmTsc.outcome).toBe("pass")
+
+      const emptyMissingExit = obs.commandEvents[5]!
+      expect(emptyMissingExit.command).toBe("deno test")
+      expect(emptyMissingExit.receiptScope).toBe("suite_test")
+      expect(emptyMissingExit.outcome).toBe("fail")
+      expect(emptyMissingExit.exitCode).toBe(1)
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("S15/S16 OpenCode: maps pending permission -> waiting_human (ignoring static allow rulesets), extracts clean root assistantOutcomeSummary from session_part, scopes skill parts per turn, emits child turn_anchor(run_id=child, turn_seq=1) I/O, and derives truthful task_dispatch verdicts", () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e4603-oc-io-"))
+    try {
+      const repoDir = path.join(tmpDir, "repo")
+      mkdirSync(repoDir, { recursive: true })
+      const projectId = mintProjectId(sha256Hex(repoDir).slice(0, 8), "repo")
+      const { db, dbPath } = makeDbFile(tmpDir)
+      addProject(db, "oc_p1", repoDir)
+
+      const nowMs = 1_796_650_000_000
+      // 1. Session actively waiting for human permission approval
+      addSession(db, {
+        id: "ses_waiting_perm",
+        project_id: "oc_p1",
+        directory: repoDir,
+        title: "Needs shell permission",
+        time_created: nowMs - 120_000,
+        time_updated: nowMs - 10_000,
+        time_busy: nowMs - 15_000,
+      })
+      db.query("UPDATE session_v2 SET permission = ?, time_idle = NULL WHERE id = ?").run(
+        JSON.stringify({ id: "per_01", action: "bash", resources: ["rm -rf dist"], status: "pending" }),
+        "ses_waiting_perm",
+      )
+
+      // 2. Session with static allow ruleset -> MUST stay idle (not waiting_human!)
+      addSession(db, {
+        id: "ses_static_ruleset",
+        project_id: "oc_p1",
+        directory: repoDir,
+        title: "Normal idle with allow ruleset",
+        time_created: nowMs - 120_000,
+        time_updated: nowMs - 5_000,
+      })
+      db.query("UPDATE session_v2 SET permission = ?, time_idle = ? WHERE id = ?").run(
+        JSON.stringify([{ action: "*", resource: "*", effect: "allow" }]),
+        nowMs - 5_000,
+        "ses_static_ruleset",
+      )
+
+      // 3. Stale >6h pending permission -> MUST downgrade to stale_snapshot
+      addSession(db, {
+        id: "ses_stale_perm",
+        project_id: "oc_p1",
+        directory: repoDir,
+        title: "Abandoned permission prompt",
+        time_created: nowMs - 10 * 60 * 60 * 1000,
+        time_updated: nowMs - 9 * 60 * 60 * 1000,
+        time_busy: nowMs - 9 * 60 * 60 * 1000,
+      })
+      db.query("UPDATE session_v2 SET permission = ?, time_idle = NULL WHERE id = ?").run(
+        JSON.stringify({ id: "per_old", status: "pending", action: "bash" }),
+        "ses_stale_perm",
+      )
+
+      // 4. Root session with 2 turns, assistant text ONLY in session_part (with XML/JSON noise), turn-2 skill part, and 3 child subagents
+      addSession(db, {
+        id: "ses_root_io",
+        project_id: "oc_p1",
+        directory: repoDir,
+        title: "Session I/O and subagent verdicts",
+        time_created: nowMs - 60_000,
+        time_updated: nowMs - 2_000,
+      })
+      db.query("UPDATE session_v2 SET time_idle = ? WHERE id = ?").run(nowMs - 2_000, "ses_root_io")
+
+      // Turn 1: NO skills invoked in Turn 1!
+      addMessage(db, {
+        id: "msg_io_u1",
+        session_id: "ses_root_io",
+        type: "user",
+        seq: 1,
+        time_created: nowMs - 55_000,
+        data: { metadata: { displayText: "Inspect auth token refresh and delegate review." } },
+      })
+      // Assistant message has NO $.text in session_message.data — real text lives in session_part(type='text')!
+      addMessage(db, {
+        id: "msg_io_a1",
+        session_id: "ses_root_io",
+        type: "assistant",
+        seq: 2,
+        time_created: nowMs - 54_000,
+        time_updated: nowMs - 40_000,
+        data: { finish: "stop" },
+      })
+      addSessionPart(db, {
+        message_id: "msg_io_a1",
+        session_id: "ses_root_io",
+        ordinal: 0,
+        type: "text",
+        time_created: nowMs - 53_000,
+        time_updated: nowMs - 53_000,
+        data: {
+          type: "text",
+          text: '<system_message>injected boilerplate</system_message><tool_call>{"name":"read"}</tool_call>\n{"raw":"json_blob_only"}',
+        },
+      })
+      addSessionPart(db, {
+        message_id: "msg_io_a1",
+        session_id: "ses_root_io",
+        ordinal: 1,
+        type: "text",
+        time_created: nowMs - 41_000,
+        time_updated: nowMs - 40_000,
+        data: {
+          type: "text",
+          text: "Inspected token refresh race in src/auth/refresh.ts and delegated independent review.",
+        },
+      })
+
+      // Turn 2: skill invoked ONLY in Turn 2!
+      addMessage(db, {
+        id: "msg_io_u2",
+        session_id: "ses_root_io",
+        type: "user",
+        seq: 3,
+        time_created: nowMs - 30_000,
+        data: { metadata: { displayText: "Run code review skill on the fix." } },
+      })
+      addMessage(db, {
+        id: "msg_io_a2",
+        session_id: "ses_root_io",
+        type: "assistant",
+        seq: 4,
+        time_created: nowMs - 29_000,
+        time_updated: nowMs - 5_000,
+        data: { finish: "stop" },
+      })
+      addSessionPart(db, {
+        message_id: "msg_io_a2",
+        session_id: "ses_root_io",
+        ordinal: 0,
+        type: "tool",
+        call_id: "call_skill_t2",
+        time_created: nowMs - 28_000,
+        time_updated: nowMs - 27_000,
+        data: { name: "skill", state: { status: "completed", input: { name: "code-review" } } },
+      })
+      addSessionPart(db, {
+        message_id: "msg_io_a2",
+        session_id: "ses_root_io",
+        ordinal: 1,
+        type: "text",
+        time_created: nowMs - 6_000,
+        time_updated: nowMs - 5_000,
+        data: { type: "text", text: "Completed independent review with 1 requested fix." },
+      })
+
+      // 3 child sessions with different real verdicts: CHANGES_REQUESTED, BLOCKED, empty output
+      const childConfigs = [
+        {
+          id: "ses_child_cr",
+          title: "Reviewer",
+          role: "reviewer",
+          prompt: "You are a subagent. STRICT SAFETY: DO NOT edit any files. Review src/auth/refresh.ts.",
+          output: "Verdict: CHANGES_REQUESTED — missing nonce replay check at src/auth/refresh.ts:84.",
+          startedAt: nowMs - 50_000,
+          endedAt: nowMs - 45_000,
+        },
+        {
+          id: "ses_child_blocked",
+          title: "Schema Verifier",
+          role: "verifier",
+          prompt: "Verify upstream OAuth schema contract in src/auth/schema.ts.",
+          output: "Verdict: BLOCKED — upstream contract fixture missing.",
+          startedAt: nowMs - 48_000,
+          endedAt: nowMs - 44_000,
+        },
+        {
+          id: "ses_child_empty",
+          title: "Silent Worker",
+          role: "executor",
+          prompt: "Check formatting in src/auth/format.ts.",
+          output: "",
+          startedAt: nowMs - 46_000,
+          endedAt: nowMs - 43_000,
+        },
+      ] as const
+
+      for (let i = 0; i < childConfigs.length; i += 1) {
+        const c = childConfigs[i]!
+        addSession(db, {
+          id: c.id,
+          project_id: "oc_p1",
+          parent_id: "ses_root_io",
+          directory: repoDir,
+          title: c.title,
+          agent: c.role,
+          time_created: c.startedAt,
+          time_updated: c.endedAt,
+        })
+        db.query("UPDATE session_v2 SET time_idle = ? WHERE id = ?").run(c.endedAt, c.id)
+        addSessionPart(db, {
+          message_id: "msg_io_a1",
+          session_id: "ses_root_io",
+          ordinal: 10 + i,
+          type: "tool",
+          call_id: `call_sub_${i}`,
+          time_created: c.startedAt,
+          time_updated: c.endedAt,
+          data: {
+            name: "subagent",
+            state: {
+              status: "completed",
+              input: { agent: c.role, description: c.title, prompt: c.prompt, sessionID: c.id },
+              metadata: { sessionId: c.id },
+              output: c.output,
+            },
+          },
+        })
+      }
+      db.close()
+
+      const obs = observeOpenCodeDb(dbPath, { canonicalRoot: repoDir, projectId, nowMs })
+      const byUri = new Map(obs.runs.map((r) => [r.native_uri, r]))
+      expect(byUri.get("opencode://session/ses_waiting_perm")?.status).toBe("waiting_human")
+      expect(byUri.get("opencode://session/ses_static_ruleset")?.status).toBe("idle")
+      expect(byUri.get("opencode://session/ses_stale_perm")?.status).toBe("stale_snapshot")
+
+      // Root turns: clean assistantOutcomeSummary & turn-scoped skillNames
+      const rootTurns = obs.turnAnchors.filter((t) => t.sessionId === "ses_root_io")
+      expect(rootTurns).toHaveLength(2)
+      expect(rootTurns[0]!.assistantOutcomeSummary).toBe(
+        "Inspected token refresh race in src/auth/refresh.ts and delegated independent review.",
+      )
+      expect(rootTurns[0]!.assistantOutcomeSummary).not.toContain("<system_message>")
+      expect(rootTurns[0]!.assistantOutcomeSummary).not.toContain("<tool_call>")
+      expect(rootTurns[0]!.skillNames).toEqual([]) // Turn 2 skill MUST NOT leak onto Turn 1!
+      expect(rootTurns[1]!.skillNames).toEqual(["code-review"])
+      expect(rootTurns[1]!.assistantOutcomeSummary).toBe("Completed independent review with 1 requested fix.")
+
+      // Child subagent I/O persisted zero-DDL into turn_anchor(run_id = child_run_id, turn_seq = 1)
+      const crChildRun = byUri.get("opencode://session/ses_child_cr")!
+      const crTurn = obs.turnAnchors.find((t) => t.runId === crChildRun.run_id && t.turnSeq === 1)
+      expect(crTurn).toBeDefined()
+      expect(crTurn!.intentSummary).toContain("Review src/auth/refresh.ts")
+      expect(crTurn!.assistantOutcomeSummary).toContain("CHANGES_REQUESTED")
+      expect(crTurn!.rejectedClaims).toEqual([]) // Subagent prompt guardrail MUST NOT leak into DO NOT RE-PROPOSE!
+
+      // Truthful reportedOutcome & verifiedOutcome on task_dispatch
+      const crDisp = obs.taskDispatches.find((d) => d.childSessionId === "ses_child_cr")!
+      expect(crDisp.reportedOutcome).toBe("changes_requested")
+      expect(crDisp.verifiedOutcome).toBe("changes_requested")
+
+      const blockedDisp = obs.taskDispatches.find((d) => d.childSessionId === "ses_child_blocked")!
+      expect(blockedDisp.reportedOutcome).toBe("blocked")
+      expect(blockedDisp.verifiedOutcome).toBe("blocked")
+
+      const emptyDisp = obs.taskDispatches.find((d) => d.childSessionId === "ses_child_empty")!
+      expect(emptyDisp.verifiedOutcome).toBe("unverified")
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("E46-03 loop-synthesizer: rejection-filter drops subagent guardrails & angry vents while keeping real architectural rejections, maps docs/readme to doc_alignment, and keeps micro-loop preflight/exit gates truthful", () => {
+    // 1. Subagent prompt guardrails MUST NOT enter DO NOT RE-PROPOSE
+    expect(
+      extractRejectedClaims(
+        "You are a code-review subagent. STRICT SAFETY: running strictly READ-ONLY. Do not edit any files. NEVER write, VACUUM external DBs for ses_abc123.",
+        "reject",
+      ),
+    ).toEqual([])
+    expect(
+      extractRejectedClaims(
+        "Do not edit any files outside src/observers/** and NEVER write, VACUUM ~/.local/share/opencode/opencode.db (ses_deadbeef).",
+        "refine",
+      ),
+    ).toEqual([])
+
+    // 2. Angry user profanity / vents MUST NOT enter DO NOT RE-PROPOSE
+    expect(
+      extractRejectedClaims(
+        "This output is bullshit and trash. It makes no sense. Do not give me excuses, I do not need fluff.",
+        "reject",
+      ),
+    ).toEqual([])
+
+    // 3. Genuine architectural rejections MUST be preserved
+    const archRejects = extractRejectedClaims(
+      "Reject option B because it adds a second daemon; do not introduce Redis for local state.",
+      "reject",
+    )
+    expect(archRejects.length).toBeGreaterThanOrEqual(2)
+    expect(archRejects.some((c) => /reject option b/i.test(c))).toBe(true)
+    expect(archRejects.some((c) => /do not introduce redis/i.test(c))).toBe(true)
+
+    // 4. docs / documentation / readme -> doc_alignment (NOT onboarding)
+    expect(classifyTurnIntentClass({ displayText: "Update docs and README for new CLI flags", skillNames: [] })).toBe(
+      "doc_alignment",
+    )
+    expect(classifyTurnIntentClass({ displayText: "Refresh API documentation examples", skillNames: [] })).toBe(
+      "doc_alignment",
+    )
+    expect(classifyTurnIntentClass({ displayText: "Onboard me to the repo layout", skillNames: [] })).toBe("onboarding")
+
+    // 5. Micro-loop gate truth: failed TDD -> review_remediate preflight MUST NOT be hardcoded "passed";
+    // review_remediate with changes_requested & empty commands MUST NOT hardcode exitGateStatus "passed"!
+    const projectId = "prj_e4603_micro"
+    const nowMs = 1_796_660_000_000
+    const rootRunId = "run_opencode_root00000001"
+    const tddChildId = "run_opencode_tdd000000001"
+    const revChildId = "run_opencode_rev000000001"
+    const dbgChildId = "run_opencode_dbg000000001"
+
+    const bundle = synthesizeWorkflowLoops({
+      projectId,
+      rootRunId,
+      runs: [
+        {
+          run_id: rootRunId,
+          project_id: projectId,
+          work_unit_id: null,
+          root_run_id: rootRunId,
+          parent_run_id: null,
+          supersedes_run_id: null,
+          depth: 0,
+          harness: "opencode",
+          driver: "opencode_db",
+          mode: "interactive",
+          role: "orchestrator",
+          model_ref: "google/gemini-4-neon",
+          worktree_id: null,
+          title: "Implement E46-03",
+          status: "idle",
+          native_uri: "opencode://session/ses_micro_root",
+          start_head_sha: null,
+          last_head_sha: null,
+          step_count: 4,
+          tok_in: 100,
+          tok_cache_read: 0,
+          tok_out: 50,
+          started_at: nowMs - 10_000,
+          last_active_at: nowMs,
+        },
+        {
+          run_id: tddChildId,
+          project_id: projectId,
+          work_unit_id: null,
+          root_run_id: rootRunId,
+          parent_run_id: rootRunId,
+          supersedes_run_id: null,
+          depth: 1,
+          harness: "opencode",
+          driver: "opencode_db",
+          mode: "subagent",
+          role: "executor",
+          model_ref: "google/gemini-4-neon",
+          worktree_id: null,
+          title: "W1A: Implement parser",
+          status: "completed",
+          native_uri: "opencode://session/ses_micro_tdd",
+          start_head_sha: null,
+          last_head_sha: null,
+          step_count: 2,
+          tok_in: 50,
+          tok_cache_read: 0,
+          tok_out: 25,
+          started_at: nowMs - 9_000,
+          last_active_at: nowMs - 6_000,
+        },
+        {
+          run_id: dbgChildId,
+          project_id: projectId,
+          work_unit_id: null,
+          root_run_id: rootRunId,
+          parent_run_id: rootRunId,
+          supersedes_run_id: null,
+          depth: 1,
+          harness: "opencode",
+          driver: "opencode_db",
+          mode: "subagent",
+          role: "researcher",
+          model_ref: "google/gemini-4-neon",
+          worktree_id: null,
+          title: "Debug parser edge case",
+          status: "completed",
+          native_uri: "opencode://session/ses_micro_dbg",
+          start_head_sha: null,
+          last_head_sha: null,
+          step_count: 1,
+          tok_in: 30,
+          tok_cache_read: 0,
+          tok_out: 15,
+          started_at: nowMs - 5_500,
+          last_active_at: nowMs - 4_500,
+        },
+        {
+          run_id: revChildId,
+          project_id: projectId,
+          work_unit_id: null,
+          root_run_id: rootRunId,
+          parent_run_id: rootRunId,
+          supersedes_run_id: null,
+          depth: 1,
+          harness: "opencode",
+          driver: "opencode_db",
+          mode: "subagent",
+          role: "reviewer",
+          model_ref: "google/gemini-4-neon",
+          worktree_id: null,
+          title: "Rev-W1: Independent review",
+          status: "completed",
+          native_uri: "opencode://session/ses_micro_rev",
+          start_head_sha: null,
+          last_head_sha: null,
+          step_count: 1,
+          tok_in: 40,
+          tok_cache_read: 0,
+          tok_out: 20,
+          started_at: nowMs - 4_000,
+          last_active_at: nowMs - 1_000,
+        },
+      ],
+      turnAnchors: [],
+      taskDispatches: [
+        {
+          dispatchId: "td_tdd_1",
+          projectId,
+          parentRunId: rootRunId,
+          parentSessionId: "ses_micro_root",
+          turnSeq: 1,
+          childRunId: tddChildId,
+          childSessionId: "ses_micro_tdd",
+          workflowLoopId: null,
+          role: "executor",
+          modelRef: "google/gemini-4-neon",
+          taskTitle: "W1A: Implement parser",
+          taskPromptAnchor: "Implement parser",
+          scopePaths: ["src/observers/lib/passive-receipts.ts"],
+          reportedOutcome: "completed",
+          verifiedOutcome: "pass",
+          commitShas: [],
+          deliverableCardPath: null,
+          deliverableSummary: "Done",
+          deliverableCitations: [],
+          invokedSkills: ["tdd"],
+          startedAt: nowMs - 9_000,
+          endedAt: nowMs - 6_000,
+          durationMs: 3_000,
+        },
+        {
+          dispatchId: "td_dbg_1",
+          projectId,
+          parentRunId: rootRunId,
+          parentSessionId: "ses_micro_root",
+          turnSeq: 1,
+          childRunId: dbgChildId,
+          childSessionId: "ses_micro_dbg",
+          workflowLoopId: null,
+          role: "researcher",
+          modelRef: "google/gemini-4-neon",
+          taskTitle: "Debug failing test",
+          taskPromptAnchor: "Debug failing test",
+          scopePaths: ["src/observers/lib/passive-receipts.ts"],
+          reportedOutcome: "completed",
+          verifiedOutcome: "unverified",
+          commitShas: [],
+          deliverableCardPath: null,
+          deliverableSummary: "",
+          deliverableCitations: [],
+          invokedSkills: ["diagnosing-bugs"],
+          startedAt: nowMs - 5_500,
+          endedAt: nowMs - 4_500,
+          durationMs: 1_000,
+        },
+        {
+          dispatchId: "td_rev_1",
+          projectId,
+          parentRunId: rootRunId,
+          parentSessionId: "ses_micro_root",
+          turnSeq: 1,
+          childRunId: revChildId,
+          childSessionId: "ses_micro_rev",
+          workflowLoopId: null,
+          role: "reviewer",
+          modelRef: "google/gemini-4-neon",
+          taskTitle: "Rev-W1: Independent review",
+          taskPromptAnchor: "Review parser",
+          scopePaths: ["src/observers/lib/passive-receipts.ts"],
+          reportedOutcome: "changes_requested",
+          verifiedOutcome: "changes_requested",
+          commitShas: [],
+          deliverableCardPath: null,
+          deliverableSummary: "Verdict: CHANGES_REQUESTED",
+          deliverableCitations: [],
+          invokedSkills: ["code-review"],
+          startedAt: nowMs - 4_000,
+          endedAt: nowMs - 1_000,
+          durationMs: 3_000,
+        },
+      ],
+      commandEvents: [
+        {
+          eventId: "cmd_tdd_fail",
+          command: "bun test test/observers.test.ts",
+          receiptScope: "targeted_test",
+          captureTiming: "polled_log",
+          outcome: "fail",
+          exitCode: 1,
+          errorSig: "assertion_failed",
+          outputExcerpt: "1 fail",
+          startedAt: nowMs - 8_000,
+          completedAt: nowMs - 7_000,
+          durationMs: 1_000,
+          runId: rootRunId,
+          sessionId: "ses_micro_root",
+          harness: "opencode",
+          worktreePath: "/repo",
+          rawSourceRef: "opencode://test",
+        },
+      ],
+    })
+
+    const micros = bundle.loops.filter((l) => l.depth === 2)
+    const tddMicro = micros.find((l) => l.loop_kind === "tdd")!
+    const dbgMicro = micros.find((l) => l.loop_kind === "debug")!
+    const revMicro = micros.find((l) => l.loop_kind === "review_remediate")!
+    expect(tddMicro.exit_gate_status).toBe("failed")
+    expect(dbgMicro.preflight_gate_status).toBe("failed")
+    expect(dbgMicro.exit_gate_status).not.toBe("passed")
+    expect(revMicro.preflight_gate_status).not.toBe("passed")
+    expect(revMicro.exit_gate_status).toBe("changes_requested")
+  })
+
+  test("E46-03 Antigravity: enforces 6h orphan ceiling & Jan-2001 epoch clamp, tail-reads >4MB transcript.jsonl cleanly, extracts clean assistantOutcomeSummary, and emits child subagent turn_anchor(run_id=child, turn_seq=1)", () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e4603-agy-tail-"))
+    try {
+      const repoDir = path.join(tmpDir, "repo")
+      mkdirSync(repoDir, { recursive: true })
+      const projectId = mintProjectId(sha256Hex(repoDir).slice(0, 8), "repo")
+      const geminiRoot = path.join(tmpDir, "home", ".gemini", "antigravity")
+      const nowMs = Date.UTC(2026, 11, 7, 12, 0, 0)
+      const freshIso = new Date(nowMs - 20 * 60 * 1000).toISOString()
+      const staleIso = new Date(nowMs - 8 * 60 * 60 * 1000).toISOString()
+
+      seedAntigravitySummariesDb(path.join(geminiRoot, "conversation_summaries.db"), [
+        {
+          conversation_id: "conv_agy_stale_run",
+          title: "Abandoned Antigravity run",
+          workspace_uris: JSON.stringify([`file://${repoDir}`]),
+          status: "CASCADE_RUN_STATUS_RUNNING",
+          last_modified_time: staleIso,
+          step_count: 6,
+        },
+        {
+          conversation_id: "conv_agy_fresh_run",
+          title: "Live Antigravity run",
+          workspace_uris: JSON.stringify([`file://${repoDir}`]),
+          status: "CASCADE_RUN_STATUS_RUNNING",
+          last_modified_time: freshIso,
+          step_count: 4,
+        },
+        {
+          conversation_id: "conv_agy_sub_io",
+          title: "Subagent Worker",
+          workspace_uris: JSON.stringify([`file://${repoDir}`]),
+          status: "CASCADE_RUN_STATUS_IDLE",
+          parent_conversation_id: "conv_agy_fresh_run",
+          nesting_depth: 1,
+          last_modified_time: freshIso,
+          step_count: 5,
+        },
+      ])
+      // Poison conv_agy_fresh_run.last_user_input_time with Jan 1, 2001 (Apple/Cocoa zero epoch)
+      const sumDb = new Database(path.join(geminiRoot, "conversation_summaries.db"))
+      sumDb
+        .query("UPDATE conversation_summaries SET last_user_input_time = '2001-01-01T00:00:00.000Z' WHERE conversation_id = ?")
+        .run("conv_agy_fresh_run")
+      sumDb.close()
+
+      // Seed subagent JSON with guardrail prompt + real deliverable output
+      const subDir = path.join(geminiRoot, "brain", "conv_agy_fresh_run", ".system_generated", "subagents")
+      mkdirSync(subDir, { recursive: true })
+      writeFileSync(
+        path.join(subDir, "conv_agy_sub_io.json"),
+        JSON.stringify({
+          conversationId: "conv_agy_sub_io",
+          subagentDescriptor: { typeName: "teamwork_implementer", role: "executor" },
+          state: "SUBAGENT_STATE_COMPLETED",
+          turnSeq: 1,
+          description: "Implement tail reader",
+          prompt: "You are a subagent. STRICT SAFETY: DO NOT edit outside src/observers/**. Implement tail-1MB reader.",
+          output: "Implemented bounded tail-1MB reader at src/observers/lib/antigravity-protobuf-tail.ts:42.",
+          workspaceUris: [`file://${repoDir}`],
+          startedAt: nowMs - 15 * 60 * 1000,
+          endedAt: nowMs - 10 * 60 * 1000,
+        }),
+      )
+
+      // Write a >4.5 MB transcript.jsonl with 4.4 MB padding lines + valid root turns in the tail 1 MB!
+      const padLine = JSON.stringify({
+        conversation_id: "conv_unrelated_old",
+        type: "assistant",
+        text: "P".repeat(2000),
+        timestamp: nowMs - 10 * 60 * 60 * 1000,
+      })
+      const padCount = Math.ceil(4_500_000 / (padLine.length + 1))
+      const tailLines = [
+        JSON.stringify({
+          conversation_id: "conv_agy_fresh_run",
+          type: "user",
+          text: "Lift the 4 MB transcript cliff and inspect subagent outputs.",
+          cwd: repoDir,
+          timestamp: nowMs - 18 * 60 * 1000,
+        }),
+        JSON.stringify({
+          conversation_id: "conv_agy_fresh_run",
+          type: "assistant",
+          text: '<system_message>ignored</system_message>Tail-1MB reader restored transcript visibility cleanly.',
+          cwd: repoDir,
+          timestamp: nowMs - 12 * 60 * 1000,
+        }),
+      ]
+      writeFileSync(
+        path.join(geminiRoot, "transcript.jsonl"),
+        `${new Array(padCount).fill(padLine).join("\n")}\n${tailLines.join("\n")}\n`,
+      )
+      expect(statSync(path.join(geminiRoot, "transcript.jsonl")).size).toBeGreaterThan(4_194_304)
+
+      const agyObs = observeAntigravitySources({
+        geminiDirs: [geminiRoot],
+        stewardAccountsDir: path.join(tmpDir, "no-steward"),
+        projectId,
+        canonicalRoot: repoDir,
+        nowMs,
+      })
+
+      const byUri = new Map(agyObs.runs.map((r) => [r.native_uri, r]))
+      // 6h orphan ceiling applied to Antigravity RUNNING rows
+      expect(byUri.get("antigravity://conversation/conv_agy_stale_run")?.status).toBe("stale_snapshot")
+      const freshRun = byUri.get("antigravity://conversation/conv_agy_fresh_run")!
+      expect(freshRun.status).toBe("running")
+      // Jan 1, 2001 epoch clamped cleanly (never 978307200000 / 25.9-yr duration!)
+      expect(freshRun.started_at).toBeGreaterThanOrEqual(Date.UTC(2020, 0, 1))
+      expect(freshRun.started_at).not.toBe(978_307_200_000)
+
+      // >4 MB transcript tail-read recovered root turn + clean assistantOutcomeSummary!
+      const rootTurns = agyObs.turnAnchors.filter((t) => t.runId === freshRun.run_id)
+      expect(rootTurns).toHaveLength(1)
+      expect(rootTurns[0]!.intentSummary).toContain("4 MB transcript cliff")
+      expect(rootTurns[0]!.assistantOutcomeSummary).toBe(
+        "Tail-1MB reader restored transcript visibility cleanly.",
+      )
+
+      // Child subagent I/O persisted zero-DDL into turn_anchor(run_id = child_run_id, turn_seq = 1)
+      const subRun = byUri.get("antigravity://conversation/conv_agy_sub_io")!
+      const subTurn = agyObs.turnAnchors.find((t) => t.runId === subRun.run_id && t.turnSeq === 1)
+      expect(subTurn).toBeDefined()
+      expect(subTurn!.intentSummary).toContain("Implement tail-1MB reader")
+      expect(subTurn!.assistantOutcomeSummary).toContain("antigravity-protobuf-tail.ts:42")
+      expect(subTurn!.rejectedClaims).toEqual([])
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("E46-03 remediation: collapseCanonicalExecutionTree deduplicates (run_id, turn_seq), re-mints collapsed turnIds/tags, backfills mirrors, and canonicalizes child subagent messageId", () => {
+    const projectId = "prj_e4603_collapse"
+    const nowMs = 1_796_670_000_000
+    const hostRunId = "run_opencode_host00000001"
+    const foreignRunId = "run_antigravity_fgn00000001"
+
+    const hostRun = {
+      run_id: hostRunId,
+      project_id: projectId,
+      work_unit_id: null,
+      root_run_id: hostRunId,
+      parent_run_id: null,
+      supersedes_run_id: null,
+      depth: 0,
+      harness: "opencode",
+      driver: "opencode_db",
+      mode: "interactive" as const,
+      role: "lead",
+      model_ref: "google/gemini-4-neon",
+      worktree_id: null,
+      title: "Canonical host run",
+      status: "idle" as const,
+      native_uri: "opencode://session/ses_host_c1",
+      start_head_sha: null,
+      last_head_sha: null,
+      step_count: 2,
+      tok_in: 100,
+      tok_cache_read: 0,
+      tok_out: 50,
+      started_at: nowMs - 10_000,
+      last_active_at: nowMs,
+    }
+    const foreignRun = {
+      ...hostRun,
+      run_id: foreignRunId,
+      root_run_id: foreignRunId,
+      harness: "antigravity",
+      driver: "antigravity_db",
+      native_uri: "antigravity://conversation/conv_fgn_c1",
+    }
+
+    // Host has fallback intent + missing assistantOutcomeSummary on turn 1; foreign mirror has real intent, outcome, attachment, and skill
+    const hostTurn1 = distillTurnAnchor({
+      sessionId: "ses_host_c1",
+      runId: hostRunId,
+      messageId: "msg_host_1",
+      turnSeq: 1,
+      displayText: "Turn 1",
+      attachments: [],
+      comments: [],
+      agentNames: ["lead"],
+      skillNames: ["tdd"],
+      assistantOutcomeSummary: null,
+      startedAt: nowMs - 9_000,
+      endedAt: nowMs - 8_000,
+      durationMs: 1_000,
+      projectId,
+    })
+    const foreignTurn1 = distillTurnAnchor({
+      sessionId: "conv_fgn_c1",
+      runId: foreignRunId,
+      messageId: "conv_fgn_c1:t1",
+      turnSeq: 1,
+      displayText: "Refactor passive receipt exit code parser",
+      attachments: [{ name: "trace.log", mime: "text/plain", path: "/tmp/trace.log" }],
+      comments: [],
+      agentNames: ["lead"],
+      skillNames: ["code-review"],
+      assistantOutcomeSummary: "Hardened wrapper exit parsing in passive-receipts.ts.",
+      startedAt: nowMs - 9_000,
+      endedAt: nowMs - 7_500,
+      durationMs: 1_500,
+      projectId,
+    })
+    // Turn 2 originates SOLELY from the collapsed foreign run
+    const foreignTurn2 = distillTurnAnchor({
+      sessionId: "conv_fgn_c1",
+      runId: foreignRunId,
+      messageId: "conv_fgn_c1:t2",
+      turnSeq: 2,
+      displayText: "Run verification suite and verify gates",
+      attachments: [],
+      comments: [],
+      agentNames: ["lead"],
+      skillNames: ["verify-work"],
+      assistantOutcomeSummary: "All 85 observer tests passed.",
+      startedAt: nowMs - 5_000,
+      endedAt: nowMs - 2_000,
+      durationMs: 3_000,
+      projectId,
+    })
+
+    const collapsed = collapseCanonicalExecutionTree({
+      opencodeResult: {
+        runs: [hostRun],
+        turnAnchors: [hostTurn1],
+      },
+      antigravityResult: {
+        runs: [foreignRun],
+        foreignRunLinks: [
+          {
+            host_run_id: hostRunId,
+            foreign_run_id: foreignRunId,
+            harness: "antigravity",
+            link_kind: "steward_binding",
+            observed_at: nowMs,
+          },
+        ],
+        turnAnchors: [foreignTurn1, foreignTurn2],
+      },
+    })
+
+    // Must have strictly 2 turns (turnSeq 1 and turnSeq 2), NEVER duplicate (run_id, turn_seq)
+    expect(collapsed.turnAnchors).toHaveLength(2)
+    const t1 = collapsed.turnAnchors.find((t) => t.turnSeq === 1)!
+    const t2 = collapsed.turnAnchors.find((t) => t.turnSeq === 2)!
+    expect(t1.runId).toBe(hostRunId)
+    expect(t1.intentSummary).toContain("Refactor passive receipt")
+    expect(t1.assistantOutcomeSummary).toBe("Hardened wrapper exit parsing in passive-receipts.ts.")
+    expect(t1.attachments.map((a) => a.name)).toContain("trace.log")
+    expect(t1.skillNames).toContain("tdd")
+    expect(t1.skillNames).toContain("code-review")
+    expect(t1.turnId).not.toBe(foreignTurn1.turnId)
+    expect(t1.classificationTags.every((tag) => tag.entity_id === t1.turnId)).toBe(true)
+
+    // Foreign-only turn 2 must re-mint turnId from hostRunId & rewrite classificationTags[].entity_id
+    expect(t2.runId).toBe(hostRunId)
+    expect(t2.turnId).not.toBe(foreignTurn2.turnId)
+    expect(t2.classificationTags.length).toBeGreaterThan(0)
+    expect(t2.classificationTags.every((tag) => tag.entity_id === t2.turnId)).toBe(true)
+
+    // Verify canonical child subagent messageId via observeOpenCodeDb
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e4603-child-msgid-"))
+    try {
+      const repoDir = path.join(tmpDir, "repo")
+      mkdirSync(repoDir, { recursive: true })
+      const { db, dbPath } = makeDbFile(tmpDir)
+      addProject(db, "oc_p1", repoDir)
+      addSession(db, { id: "ses_p", project_id: "oc_p1", directory: repoDir, title: "Parent", time_created: nowMs - 5_000, time_updated: nowMs })
+      addSession(db, { id: "ses_c", project_id: "oc_p1", parent_id: "ses_p", directory: repoDir, title: "Child", agent: "executor", time_created: nowMs - 4_000, time_updated: nowMs })
+      addMessage(db, { id: "m_p1", session_id: "ses_p", type: "user", seq: 1, time_created: nowMs - 5_000, data: { metadata: { displayText: "Delegate child" } } })
+      addMessage(db, { id: "m_pa1", session_id: "ses_p", type: "assistant", seq: 2, time_created: nowMs - 4_500, time_updated: nowMs, data: { finish: "stop" } })
+      addSessionPart(db, {
+        message_id: "m_pa1",
+        session_id: "ses_p",
+        ordinal: 0,
+        type: "tool",
+        call_id: "call_c",
+        time_created: nowMs - 4_000,
+        time_updated: nowMs - 1_000,
+        data: {
+          name: "subagent",
+          state: { status: "completed", input: { agent: "executor", description: "Work", prompt: "Fix parser", sessionID: "ses_c" }, output: "Fixed parser at src/a.ts:10" },
+        },
+      })
+      db.close()
+
+      const obs = observeOpenCodeDb(dbPath, { canonicalRoot: repoDir, projectId, nowMs })
+      const childRun = obs.runs.find((r) => r.parent_run_id !== null)!
+      const childTurn = obs.turnAnchors.find((t) => t.runId === childRun.run_id && t.turnSeq === 1)!
+      expect(childTurn.messageId).toBe(`${childRun.run_id}:subagent_io:1`)
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("E46-03 remediation: scrubs Bearer tokens, API keys, DB credentials, PEM keys, emails, and /Users/<name>/ before truncation in turn_anchor & task_dispatch", () => {
+    const rawBearer = "Bearer eyJhbGciOiJIUzI1NiJ9_supersecret_payload_token_12345"
+    const rawAnthropic = "sk-ant-api03-secretKeyValue1234567890abcd"
+    const rawGithub = "ghp_abcdefghijklmnopqrstuvwxyz1234567890"
+    const rawDbUrl = "postgres://admin:S3cr3tP4ssword@db.prod.internal:5432/app"
+    const rawPem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAs3cr3tK3yData\n-----END RSA PRIVATE KEY-----"
+    const rawEmail = "alice.secret@example.com"
+    const rawHome = "/Users/alice/Documents/private-repo/src/auth.ts"
+
+    const secretPrompt = [
+      `Reject storing ${rawAnthropic} and ${rawGithub} in ${rawHome}.`,
+      `Never log ${rawDbUrl} or ${rawEmail} with Authorization: ${rawBearer}.`,
+      rawPem,
+    ].join("\n")
+
+    const anchor = distillPromptAnchor(secretPrompt)
+    const turn = distillTurnAnchor({
+      sessionId: "ses_sec",
+      runId: "run_opencode_sec000000001",
+      messageId: "msg_sec_1",
+      turnSeq: 2,
+      displayText: secretPrompt,
+      attachments: [],
+      comments: [],
+      agentNames: ["lead"],
+      skillNames: [],
+      assistantOutcomeSummary: `Rotated ${rawAnthropic} at ${rawHome} for ${rawEmail}`,
+      startedAt: 1_796_670_000_000,
+      endedAt: 1_796_670_001_000,
+      durationMs: 1_000,
+      projectId: "prj_sec",
+    })
+    const rejected = extractRejectedClaims(secretPrompt, "reject")
+
+    const allOutputs = JSON.stringify({ anchor, turn, rejected })
+    for (const forbidden of [
+      "supersecret_payload_token",
+      "sk-ant-api03",
+      "ghp_abcdef",
+      "S3cr3tP4ssword",
+      "MIIEowIBAAKCAQEA",
+      "alice.secret@example.com",
+      "/Users/alice",
+    ]) {
+      expect(allOutputs).not.toContain(forbidden)
+    }
+
+    // Verify OpenCode child subagent I/O & task_dispatch also scrub before truncation
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e4603-scrub-oc-"))
+    try {
+      const repoDir = path.join(tmpDir, "repo")
+      mkdirSync(repoDir, { recursive: true })
+      const projectId = mintProjectId(sha256Hex(repoDir).slice(0, 8), "repo")
+      const { db, dbPath } = makeDbFile(tmpDir)
+      const nowMs = 1_796_670_000_000
+      addProject(db, "oc_p1", repoDir)
+      addSession(db, { id: "ses_sec_root", project_id: "oc_p1", directory: repoDir, title: "Scrub check", time_created: nowMs - 5_000, time_updated: nowMs })
+      addSession(db, { id: "ses_sec_child", project_id: "oc_p1", parent_id: "ses_sec_root", directory: repoDir, title: `Inspect ${rawHome}`, agent: "reviewer", time_created: nowMs - 4_000, time_updated: nowMs })
+      addMessage(db, { id: "m_su1", session_id: "ses_sec_root", type: "user", seq: 1, time_created: nowMs - 5_000, data: { metadata: { displayText: `Check ${rawDbUrl} and ${rawEmail}` } } })
+      addMessage(db, { id: "m_sa1", session_id: "ses_sec_root", type: "assistant", seq: 2, time_created: nowMs - 4_500, time_updated: nowMs, data: { finish: "stop" } })
+      addSessionPart(db, {
+        message_id: "m_sa1",
+        session_id: "ses_sec_root",
+        ordinal: 0,
+        type: "text",
+        time_created: nowMs - 4_200,
+        time_updated: nowMs - 4_200,
+        data: { type: "text", text: `Scrubbed Authorization: ${rawBearer} and ${rawGithub} in ${rawHome}.` },
+      })
+      addSessionPart(db, {
+        message_id: "m_sa1",
+        session_id: "ses_sec_root",
+        ordinal: 1,
+        type: "tool",
+        call_id: "call_sec_sub",
+        time_created: nowMs - 4_000,
+        time_updated: nowMs - 1_000,
+        data: {
+          name: "subagent",
+          state: {
+            status: "completed",
+            input: {
+              agent: "reviewer",
+              description: `Audit ${rawHome}`,
+              prompt: `Inspect ${rawAnthropic} and ${rawDbUrl} in ${rawHome}`,
+              sessionID: "ses_sec_child",
+            },
+            output: `Found leaked ${rawGithub} and ${rawPem} for ${rawEmail} in ${rawHome}`,
+          },
+        },
+      })
+      db.close()
+
+      const obs = observeOpenCodeDb(dbPath, { canonicalRoot: repoDir, projectId, nowMs })
+      const serialized = JSON.stringify({
+        turns: obs.turnAnchors.map((t) => toTurnAnchorRecord(t, projectId)),
+        dispatches: obs.taskDispatches.map((d) => ({
+          rec: toTaskDispatchRecord(d, projectId),
+          deliverableSummary: d.deliverableSummary,
+        })),
+      })
+      for (const forbidden of [
+        "supersecret_payload_token",
+        "sk-ant-api03",
+        "ghp_abcdef",
+        "S3cr3tP4ssword",
+        "MIIEowIBAAKCAQEA",
+        "alice.secret@example.com",
+        "/Users/alice",
+      ]) {
+        expect(serialized).not.toContain(forbidden)
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("E46-03 remediation: passive-receipts avoids mid-sentence/subprocess exit FP on exit=0, lets EXIT=1 beat trailing EXIT=0, fixes ERR!/panic:/Traceback regex, and maps make/just/mvn/gradle scopes", () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e4603-receipts-rem-"))
+    try {
+      const repoDir = path.join(tmpDir, "repo")
+      mkdirSync(repoDir, { recursive: true })
+      const projectId = mintProjectId(sha256Hex(repoDir).slice(0, 8), "repo")
+      const { db, dbPath } = makeDbFile(tmpDir)
+      const t0 = 1_796_670_000_000
+      addProject(db, "oc_p1", repoDir)
+      addSession(db, { id: "ses_rec_rem", project_id: "oc_p1", directory: repoDir, title: "Receipt fixes", time_created: t0, time_updated: t0 + 50_000 })
+      addMessage(db, { id: "m_r1", session_id: "ses_rec_rem", type: "assistant", seq: 1, time_created: t0, time_updated: t0 + 50_000, data: { finish: "stop" } })
+
+      const cases: Array<{
+        readonly callId: string
+        readonly command: string
+        readonly meta: Record<string, unknown>
+        readonly output: string
+        readonly error?: string
+      }> = [
+        // 1. Passing suite mentioning EXIT=1 mid-sentence and subprocess exited with code 1 -> MUST stay pass!
+        {
+          callId: "c_pass_prose",
+          command: "bun test",
+          meta: { exit: 0 },
+          output: "✓ handles EXIT=1 wrapper cleanly\nProcess exited with code 1\n85 pass\n0 fail",
+        },
+        // 2. EXIT=1 followed by EXIT=0 with exit=0 -> non-zero MUST win -> fail!
+        {
+          callId: "c_exit1_then_0",
+          command: "bun test",
+          meta: { exit: 0 },
+          output: "EXIT=1\nstep 2 done\nEXIT=0",
+        },
+        // 3. errorText EXIT=1 + outputText EXIT=0 -> non-zero MUST win -> fail!
+        {
+          callId: "c_err1_out0",
+          command: "bun test",
+          meta: { exit: 0 },
+          error: "EXIT=1",
+          output: "EXIT=0",
+        },
+        // 4. Missing exit + EXIT=0 + npm ERR! -> OUTPUT_FAILURE_SIGNAL_RE catches ERR! -> fail!
+        {
+          callId: "c_npm_err",
+          command: "npm test",
+          meta: {},
+          output: "npm ERR! code ELIFECYCLE\nEXIT=0",
+        },
+        // 5. Missing exit + EXIT=0 + Go panic: -> fail!
+        {
+          callId: "c_go_panic",
+          command: "go test ./...",
+          meta: {},
+          output: "panic: runtime error: invalid memory address\nEXIT=0",
+        },
+        // 6. Missing exit + EXIT=0 + Python Traceback -> fail!
+        {
+          callId: "c_py_tb",
+          command: "pytest",
+          meta: {},
+          output: "Traceback (most recent call last):\n  File \"app.py\", line 1\nEXIT=0",
+        },
+        // 7-14. Expanded runner scope mappings
+        { callId: "c_make_test", command: "make test", meta: { exit: 0 }, output: "ok" },
+        { callId: "c_just_test", command: "just test", meta: { exit: 0 }, output: "ok" },
+        { callId: "c_just_build", command: "just build", meta: { exit: 0 }, output: "ok" },
+        { callId: "c_mvn_test", command: "mvn test", meta: { exit: 0 }, output: "ok" },
+        { callId: "c_mvn_check", command: "mvn check", meta: { exit: 0 }, output: "ok" },
+        { callId: "c_gradle_test", command: "gradle test", meta: { exit: 0 }, output: "ok" },
+        { callId: "c_gradle_compile", command: "gradle compile", meta: { exit: 0 }, output: "ok" },
+        { callId: "c_gradle_check", command: "gradle check", meta: { exit: 0 }, output: "ok" },
+      ]
+
+      for (let i = 0; i < cases.length; i += 1) {
+        const c = cases[i]!
+        addSessionPart(db, {
+          message_id: "m_r1",
+          session_id: "ses_rec_rem",
+          ordinal: i,
+          type: "tool",
+          call_id: c.callId,
+          time_created: t0 + i * 1_000,
+          time_updated: t0 + i * 1_000 + 500,
+          data: {
+            name: "bash",
+            state: {
+              status: "completed",
+              input: { command: c.command, workdir: repoDir },
+              metadata: c.meta,
+              output: c.output,
+              ...(c.error ? { error: c.error } : {}),
+            },
+          },
+        })
+      }
+      db.close()
+
+      const obs = observeOpenCodeDb(dbPath, { canonicalRoot: repoDir, projectId, nowMs: t0 + 60_000 })
+      expect(obs.commandEvents).toHaveLength(cases.length)
+      const byIdx = (idx: number) => obs.commandEvents[idx]!
+
+      expect(byIdx(0).outcome).toBe("pass")
+      expect(byIdx(0).exitCode).toBe(0)
+      expect(byIdx(1).outcome).toBe("fail")
+      expect(byIdx(1).exitCode).toBe(1)
+      expect(byIdx(2).outcome).toBe("fail")
+      expect(byIdx(2).exitCode).toBe(1)
+      expect(byIdx(3).outcome).toBe("fail")
+      expect(byIdx(4).outcome).toBe("fail")
+      expect(byIdx(5).outcome).toBe("fail")
+
+      expect(byIdx(6).receiptScope).toBe("suite_test")
+      expect(byIdx(7).receiptScope).toBe("suite_test")
+      expect(byIdx(8).receiptScope).toBe("build")
+      expect(byIdx(9).receiptScope).toBe("suite_test")
+      expect(byIdx(10).receiptScope).toBe("full_gate")
+      expect(byIdx(11).receiptScope).toBe("suite_test")
+      expect(byIdx(12).receiptScope).toBe("build")
+      expect(byIdx(13).receiptScope).toBe("full_gate")
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("E46-03 remediation: subagent IO preserves TS generics, strips unclosed boilerplate, classifies trailing >800-char verdicts & multiline Blocked, avoids changes_requested prose FP, eliminates taskTitle leak, and fixes OpenCode permission precedence", () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e4603-subio-perm-"))
+    try {
+      const repoDir = path.join(tmpDir, "repo")
+      mkdirSync(repoDir, { recursive: true })
+      const projectId = mintProjectId(sha256Hex(repoDir).slice(0, 8), "repo")
+      const { db, dbPath } = makeDbFile(tmpDir)
+      const nowMs = 1_796_675_000_000
+      addProject(db, "oc_p1", repoDir)
+
+      // Permission precedence checks
+      // 1. Resolved requests array -> MUST be idle, NOT waiting_human
+      addSession(db, { id: "ses_perm_resolved_arr", project_id: "oc_p1", directory: repoDir, title: "Resolved arr", time_created: nowMs - 20_000, time_updated: nowMs - 5_000, time_busy: nowMs - 10_000 })
+      db.query("UPDATE session_v2 SET permission = ?, time_idle = NULL WHERE id = ?").run(
+        JSON.stringify({ requests: [{ id: "per_1", status: "approved" }], pending: [{ action: "*", effect: "allow" }] }),
+        "ses_perm_resolved_arr",
+      )
+      // 2. Idle session whose time_idle >= permAnchorTs -> MUST be idle, NOT waiting_human
+      addSession(db, { id: "ses_perm_after_idle", project_id: "oc_p1", directory: repoDir, title: "Already idle", time_created: nowMs - 20_000, time_updated: nowMs - 5_000, time_busy: nowMs - 10_000 })
+      db.query("UPDATE session_v2 SET permission = ?, time_idle = ? WHERE id = ?").run(
+        JSON.stringify({ id: "per_stale_idle", status: "pending", action: "bash" }),
+        nowMs - 4_000,
+        "ses_perm_after_idle",
+      )
+      // 3. Succeeded/completed idle session even if time_updated bumped -> MUST be idle, NOT waiting_human
+      addSession(db, { id: "ses_perm_succeeded", project_id: "oc_p1", directory: repoDir, title: "Succeeded", time_created: nowMs - 20_000, time_updated: nowMs - 1_000, time_busy: nowMs - 10_000 })
+      db.query("UPDATE session_v2 SET permission = ?, time_idle = ?, idle_outcome = 'succeeded' WHERE id = ?").run(
+        JSON.stringify({ id: "per_old_ok", status: "pending", action: "bash" }),
+        nowMs - 5_000,
+        "ses_perm_succeeded",
+      )
+
+      // Root session with TS generics & truncated unclosed boilerplate in session_part + 4 subagent edge cases
+      addSession(db, { id: "ses_io_edge", project_id: "oc_p1", directory: repoDir, title: "Edge I/O", time_created: nowMs - 60_000, time_updated: nowMs - 1_000 })
+      db.query("UPDATE session_v2 SET time_idle = ? WHERE id = ?").run(nowMs - 1_000, "ses_io_edge")
+      addMessage(db, { id: "m_edge_u1", session_id: "ses_io_edge", type: "user", seq: 1, time_created: nowMs - 55_000, data: { metadata: { displayText: "Inspect Promise<void> helper" } } })
+      addMessage(db, { id: "m_edge_a1", session_id: "ses_io_edge", type: "assistant", seq: 2, time_created: nowMs - 54_000, time_updated: nowMs - 1_000, data: { finish: "stop" } })
+      addSessionPart(db, {
+        message_id: "m_edge_a1",
+        session_id: "ses_io_edge",
+        ordinal: 0,
+        type: "text",
+        time_created: nowMs - 53_000,
+        time_updated: nowMs - 53_000,
+        data: {
+          type: "text",
+          text: `Updated Promise<void> and Array<string> signatures in <div>html</div>.\n<thinking>truncated internal chain of thought without closing tag`,
+        },
+      })
+
+      const longTitle = `${"Audit deep subsystem boundaries ".repeat(15)}  with extra spaces`
+      const subCases = [
+        {
+          id: "ses_sub_tail_cr",
+          role: "reviewer",
+          title: "Long review",
+          output: `${"Detailed line-by-line review notes covering module seams. ".repeat(22)}\n[NEXT-IN-LOOP HANDOFF]\nVerdict: CHANGES_REQUESTED`,
+        },
+        {
+          id: "ses_sub_multiline_blk",
+          role: "verifier",
+          title: "Multiline blocked",
+          output: "Checked repository layout.\n**Blocked**: missing staging credentials for live probe.",
+        },
+        {
+          id: "ses_sub_prose_pass",
+          role: "executor",
+          title: "Badge styling",
+          output: "Implemented changes_requested badge styling in GUI. Verdict: PASS",
+        },
+        {
+          id: "ses_sub_bold_cr",
+          role: "reviewer",
+          title: "Bold verdict review",
+          output: "Audited auth boundary.\n**Verdict**: **CHANGES_REQUESTED** — fix token check at /Users/alice/other/src/auth.ts:42.",
+        },
+        {
+          id: "ses_sub_empty_long",
+          role: "executor",
+          title: longTitle,
+          output: "",
+        },
+      ] as const
+
+      for (let i = 0; i < subCases.length; i += 1) {
+        const sc = subCases[i]!
+        addSession(db, {
+          id: sc.id,
+          project_id: "oc_p1",
+          parent_id: "ses_io_edge",
+          directory: repoDir,
+          title: sc.title,
+          agent: sc.role,
+          time_created: nowMs - 50_000 + i * 1_000,
+          time_updated: nowMs - 40_000 + i * 1_000,
+        })
+        db.query("UPDATE session_v2 SET time_idle = ? WHERE id = ?").run(nowMs - 40_000 + i * 1_000, sc.id)
+        addSessionPart(db, {
+          message_id: "m_edge_a1",
+          session_id: "ses_io_edge",
+          ordinal: 10 + i,
+          type: "tool",
+          call_id: `call_edge_${i}`,
+          time_created: nowMs - 50_000 + i * 1_000,
+          time_updated: nowMs - 40_000 + i * 1_000,
+          data: {
+            name: "subagent",
+            state: {
+              status: "completed",
+              input: { agent: sc.role, description: sc.title, prompt: `Task ${sc.id}`, sessionID: sc.id },
+              output: sc.output,
+            },
+          },
+        })
+      }
+      db.close()
+
+      const obs = observeOpenCodeDb(dbPath, { canonicalRoot: repoDir, projectId, nowMs })
+      const byUri = new Map(obs.runs.map((r) => [r.native_uri, r]))
+
+      expect(byUri.get("opencode://session/ses_perm_resolved_arr")?.status).toBe("running")
+      expect(byUri.get("opencode://session/ses_perm_after_idle")?.status).toBe("idle")
+      expect(byUri.get("opencode://session/ses_perm_succeeded")?.status).toBe("idle")
+
+      const rootTurn = obs.turnAnchors.find((t) => t.sessionId === "ses_io_edge")!
+      expect(rootTurn.assistantOutcomeSummary).toContain("Promise<void>")
+      expect(rootTurn.assistantOutcomeSummary).toContain("Array<string>")
+      expect(rootTurn.assistantOutcomeSummary).not.toContain("<div>")
+      expect(rootTurn.assistantOutcomeSummary).not.toContain("</div>")
+      expect(rootTurn.assistantOutcomeSummary).not.toContain("truncated internal chain")
+
+      const boldCr = obs.taskDispatches.find((d) => d.childSessionId === "ses_sub_bold_cr")!
+      expect(boldCr.reportedOutcome).toBe("changes_requested")
+      expect(boldCr.verifiedOutcome).toBe("changes_requested")
+      expect(boldCr.deliverableCitations.every((c) => !c.path.includes("alice"))).toBe(true)
+      expect(boldCr.scopePaths.every((p) => !p.includes("alice"))).toBe(true)
+
+      const tailCr = obs.taskDispatches.find((d) => d.childSessionId === "ses_sub_tail_cr")!
+      expect(tailCr.reportedOutcome).toBe("changes_requested")
+      expect(tailCr.verifiedOutcome).toBe("changes_requested")
+
+      const multiBlk = obs.taskDispatches.find((d) => d.childSessionId === "ses_sub_multiline_blk")!
+      expect(multiBlk.reportedOutcome).toBe("blocked")
+      expect(multiBlk.verifiedOutcome).toBe("blocked")
+
+      const prosePass = obs.taskDispatches.find((d) => d.childSessionId === "ses_sub_prose_pass")!
+      expect(prosePass.reportedOutcome).toBe("completed")
+      expect(prosePass.verifiedOutcome).toBe("pass")
+
+      const emptyLong = obs.taskDispatches.find((d) => d.childSessionId === "ses_sub_empty_long")!
+      expect(emptyLong.deliverableSummary).toBe("")
+      const emptyChildRun = byUri.get("opencode://session/ses_sub_empty_long")!
+      const emptyChildTurn = obs.turnAnchors.find((t) => t.runId === emptyChildRun.run_id && t.turnSeq === 1)!
+      expect(emptyChildTurn.assistantOutcomeSummary).toBeNull()
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("E46-03 remediation: rejection-filter preserves human 'You are wrong...', drops STRICT SAFETY: and file/extension guardrails, avoids splitting dotted filenames, and propagates blocked/changes_requested to Meso-loop", () => {
+    // 1. Human "You are wrong..." MUST stay a real reject!
+    const humanReject = "You are wrong, revert them all and scrap this approach."
+    expect(classifyTurnPivotKind(humanReject, 2)).toBe("reject")
+    const humanClaims = extractRejectedClaims(humanReject, "reject")
+    expect(humanClaims.length).toBeGreaterThanOrEqual(1)
+    expect(humanClaims[0]).toContain("revert them all")
+
+    // 2. STRICT SAFETY: (with space after colon) & file/extension guardrails MUST be dropped
+    expect(extractRejectedClaims("STRICT SAFETY: do not mutate anything outside scope.", "reject")).toEqual([])
+    expect(
+      extractRejectedClaims(
+        "Never edit test/observers.test.ts. Do not modify packages/acp-contract/index.ts. Never touch docs/guide.md. Do not write package.json or lockfiles.",
+        "reject",
+      ),
+    ).toEqual([])
+
+    // 3. Dotted filenames must NOT be chopped mid-token
+    const dotted = extractRejectedClaims(
+      "Reject bundling v2.4 schema into package.json or src/store/index.ts. Keep them separate.",
+      "reject",
+    )
+    expect(dotted).toHaveLength(1)
+    expect(dotted[0]).toContain("v2.4")
+    expect(dotted[0]).toContain("package.json")
+    expect(dotted[0]).toContain("src/store/index.ts")
+
+    // 4. Meso-loop exitGateStatus propagates blocked and changes_requested dispatches
+    const nowMs = 1_796_680_000_000
+    const rootRunId = "run_opencode_meso_root01"
+    const baseRun = {
+      run_id: rootRunId,
+      project_id: "prj_meso",
+      work_unit_id: null,
+      root_run_id: rootRunId,
+      parent_run_id: null,
+      supersedes_run_id: null,
+      depth: 0,
+      harness: "opencode",
+      driver: "opencode_db",
+      mode: "interactive" as const,
+      role: "orchestrator",
+      model_ref: "google/gemini-4-neon",
+      worktree_id: null,
+      title: "Meso gate test",
+      status: "idle" as const,
+      native_uri: "opencode://session/ses_meso_root",
+      start_head_sha: null,
+      last_head_sha: null,
+      step_count: 2,
+      tok_in: 10,
+      tok_cache_read: 0,
+      tok_out: 10,
+      started_at: nowMs - 10_000,
+      last_active_at: nowMs,
+    }
+
+    const crBundle = synthesizeWorkflowLoops({
+      projectId: "prj_meso",
+      rootRunId,
+      runs: [baseRun],
+      turnAnchors: [],
+      taskDispatches: [
+        {
+          dispatchId: "td_meso_cr",
+          projectId: "prj_meso",
+          parentRunId: rootRunId,
+          parentSessionId: "ses_meso_root",
+          turnSeq: 1,
+          childRunId: null,
+          childSessionId: null,
+          workflowLoopId: null,
+          role: "reviewer",
+          modelRef: null,
+          taskTitle: "Rev-1: Review",
+          taskPromptAnchor: "Review changes",
+          scopePaths: [],
+          reportedOutcome: "changes_requested",
+          verifiedOutcome: "changes_requested",
+          commitShas: [],
+          deliverableCardPath: null,
+          deliverableSummary: "Verdict: CHANGES_REQUESTED",
+          deliverableCitations: [],
+          invokedSkills: ["code-review"],
+          startedAt: nowMs - 5_000,
+          endedAt: nowMs - 1_000,
+          durationMs: 4_000,
+        },
+      ],
+    })
+    const crMeso = crBundle.loops.find((l) => l.depth === 1 && l.loop_kind === "implement")!
+    expect(crMeso.exit_gate_status).toBe("changes_requested")
+
+    const blkBundle = synthesizeWorkflowLoops({
+      projectId: "prj_meso",
+      rootRunId,
+      runs: [baseRun],
+      turnAnchors: [],
+      taskDispatches: [
+        {
+          dispatchId: "td_meso_blk",
+          projectId: "prj_meso",
+          parentRunId: rootRunId,
+          parentSessionId: "ses_meso_root",
+          turnSeq: 1,
+          childRunId: null,
+          childSessionId: null,
+          workflowLoopId: null,
+          role: "verifier",
+          modelRef: null,
+          taskTitle: "Verify staging",
+          taskPromptAnchor: "Verify staging",
+          scopePaths: [],
+          reportedOutcome: "blocked",
+          verifiedOutcome: "blocked",
+          commitShas: [],
+          deliverableCardPath: null,
+          deliverableSummary: "Verdict: BLOCKED",
+          deliverableCitations: [],
+          invokedSkills: [],
+          startedAt: nowMs - 5_000,
+          endedAt: nowMs - 1_000,
+          durationMs: 4_000,
+        },
+      ],
+    })
+    const blkMeso = blkBundle.loops.find((l) => l.depth === 1 && l.loop_kind === "verify")!
+    expect(blkMeso.exit_gate_status).toBe("blocked")
+  })
+
+  test("E46-03 remediation: Antigravity marks corrupt-epoch RUNNING rows as stale_snapshot, clamps compactionEpochs/transcript/subagent timestamps deterministically to nowMs", async () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), "e4603-agy-corrupt-"))
+    try {
+      const repoDir = path.join(tmpDir, "repo")
+      mkdirSync(repoDir, { recursive: true })
+      const projectId = mintProjectId(sha256Hex(repoDir).slice(0, 8), "repo")
+      const geminiRoot = path.join(tmpDir, "home", ".gemini", "antigravity")
+      const nowMs = Date.UTC(2026, 11, 7, 12, 0, 0)
+      const freshIso = new Date(nowMs - 5 * 60 * 1000).toISOString()
+
+      const sumDbPath = path.join(geminiRoot, "conversation_summaries.db")
+      seedAntigravitySummariesDb(sumDbPath, [
+        {
+          conversation_id: "conv_corrupt_running",
+          title: "Corrupt running row",
+          workspace_uris: JSON.stringify([`file://${repoDir}`]),
+          status: "CASCADE_RUN_STATUS_RUNNING",
+          last_modified_time: "2001-01-01T00:00:00.000Z",
+          step_count: 3,
+        },
+        {
+          conversation_id: "conv_future_running",
+          title: "Future running row",
+          workspace_uris: JSON.stringify([`file://${repoDir}`]),
+          status: "CASCADE_RUN_STATUS_RUNNING",
+          last_modified_time: "2099-01-01T00:00:00.000Z",
+          step_count: 2,
+        },
+        {
+          conversation_id: "conv_valid_parent",
+          title: "Valid parent",
+          workspace_uris: JSON.stringify([`file://${repoDir}`]),
+          status: "CASCADE_RUN_STATUS_IDLE",
+          last_modified_time: freshIso,
+          step_count: 2,
+        },
+      ])
+      // Set DB mtime to nowMs so clamping to fallbackMtimeMs would mask corrupt epochs without pre-clamp detection
+      utimesSync(sumDbPath, nowMs / 1000, nowMs / 1000)
+      // Also create conversations/<cid>.meta (standard real Antigravity layout) to prove mergeConversationCandidate preserves hasCorruptUpdatedAt
+      const convDir = path.join(geminiRoot, "conversations")
+      mkdirSync(convDir, { recursive: true })
+      writeFileSync(path.join(convDir, "conv_corrupt_running.meta"), JSON.stringify({ workspace: repoDir }))
+      utimesSync(path.join(convDir, "conv_corrupt_running.meta"), nowMs / 1000, nowMs / 1000)
+
+      const subDir = path.join(geminiRoot, "brain", "conv_valid_parent", ".system_generated", "subagents")
+      mkdirSync(subDir, { recursive: true })
+      writeFileSync(
+        path.join(subDir, "conv_sub_corrupt_ts.json"),
+        JSON.stringify({
+          conversationId: "conv_sub_corrupt_ts",
+          subagentDescriptor: { typeName: "executor", role: "executor" },
+          state: "SUBAGENT_STATE_COMPLETED",
+          description: "Subagent with corrupt epoch",
+          prompt: "Inspect /Users/alice/secret.ts with sk-ant-api03-secretKeyValue1234567890",
+          output: "",
+          startedAt: "2001-01-01T00:00:00.000Z",
+          endedAt: "2099-01-01T00:00:00.000Z",
+        }),
+      )
+
+      writeFileSync(
+        path.join(geminiRoot, "transcript.jsonl"),
+        [
+          JSON.stringify({
+            conversation_id: "conv_valid_parent",
+            type: "user",
+            text: "Run audit",
+            cwd: repoDir,
+            timestamp: "2001-01-01T00:00:00.000Z",
+          }),
+          JSON.stringify({
+            conversation_id: "conv_valid_parent",
+            type: "assistant",
+            text: "Audit completed cleanly.",
+            cwd: repoDir,
+            timestamp: "2099-01-01T00:00:00.000Z",
+          }),
+        ].join("\n") + "\n",
+      )
+
+      const syncObs = observeAntigravitySources({
+        geminiDirs: [geminiRoot],
+        stewardAccountsDir: path.join(tmpDir, "no-steward"),
+        projectId,
+        canonicalRoot: repoDir,
+        nowMs,
+      })
+      const asyncObs = await observeAntigravitySourcesAsync({
+        geminiDirs: [geminiRoot],
+        stewardAccountsDir: path.join(tmpDir, "no-steward"),
+        projectId,
+        canonicalRoot: repoDir,
+        nowMs,
+      })
+
+      for (const obs of [syncObs, asyncObs]) {
+        const byUri = new Map(obs.runs.map((r) => [r.native_uri, r]))
+        // Pre-clamp corrupt updated_at on RUNNING rows MUST become stale_snapshot!
+        expect(byUri.get("antigravity://conversation/conv_corrupt_running")?.status).toBe("stale_snapshot")
+        expect(byUri.get("antigravity://conversation/conv_future_running")?.status).toBe("stale_snapshot")
+
+        // Transcript turn timestamps MUST be clamped within valid epoch bounds relative to nowMs
+        const parentRun = byUri.get("antigravity://conversation/conv_valid_parent")!
+        const parentTurn = obs.turnAnchors.find((t) => t.runId === parentRun.run_id)!
+        expect(parentTurn.startedAt).toBe(nowMs)
+        expect(parentTurn.endedAt).toBe(nowMs)
+
+        // Subagent timestamps clamped, empty output does NOT leak taskTitle, secrets scrubbed!
+        const subTd = obs.taskDispatches.find((d) => d.childSessionId === "conv_sub_corrupt_ts")!
+        expect(subTd.startedAt).toBeGreaterThanOrEqual(Date.UTC(2020, 0, 1))
+        expect(subTd.endedAt).toBeLessThanOrEqual(nowMs + 24 * 60 * 60 * 1000)
+        expect(subTd.deliverableSummary).toBe("")
+        expect(subTd.taskPromptAnchor).not.toContain("sk-ant-api03")
+        expect(subTd.taskPromptAnchor).not.toContain("/Users/alice")
+      }
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })
     }

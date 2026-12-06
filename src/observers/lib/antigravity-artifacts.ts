@@ -61,7 +61,7 @@ export interface ScannedBrainAndAnnotations {
 }
 
 const FILE_CACHE_MAX_ENTRIES = 8_192
-const TRANSCRIPT_TAIL_MAX_BYTES = 262_144
+const TRANSCRIPT_TAIL_MAX_BYTES = 1_048_576
 const TEAMWORK_DOC_HEAD_BYTES = 2_048
 
 export function cacheMatchesFile(
@@ -265,6 +265,7 @@ export function readTranscriptJsonl(
       const resolved = resolveCommandOutcome({
         exitCode: exitRaw,
         status: rawStatus,
+        outputText,
         errorText,
         timedOut: parsed.timed_out === true || parsed.timedOut === true,
         cancelled: parsed.cancelled === true || parsed.canceled === true,

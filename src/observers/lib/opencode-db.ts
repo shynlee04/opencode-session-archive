@@ -40,6 +40,7 @@ import {
   extractOpenCodeTurnAnchorsFromDb,
   extractStewardKvData,
 } from "./opencode-turns.ts"
+import { mergeChildSubagentTurnAnchors } from "./opencode-subagent-io.ts"
 import { extractCommandEventsFromOpenCodeDb } from "./passive-receipts.ts"
 import { queryExternalSqliteReadOnly } from "./readonly-sqlite.ts"
 
@@ -132,6 +133,7 @@ interface RawSessionRow {
   readonly slug: string
   readonly directory: string
   readonly title: string | null
+  readonly permission: string | null
   readonly agent: string | null
   readonly model: string | null
   readonly idle_outcome: string | null
@@ -141,6 +143,7 @@ interface RawSessionRow {
   readonly time_created: number
   readonly time_updated: number
   readonly time_idle: number | null
+  readonly time_viewed: number | null
   readonly time_compacting: number | null
   readonly time_busy: number | null
 }
@@ -155,9 +158,9 @@ interface RawMessageRow {
 }
 
 const SESSION_V2_SELECT_COLS = [
-  "id", "project_id", "parent_id", "fork_session_id", "slug", "directory", "title", "agent", "model",
+  "id", "project_id", "parent_id", "fork_session_id", "slug", "directory", "title", "permission", "agent", "model",
   "idle_outcome", "tokens_input", "tokens_output", "tokens_cache_read", "time_created", "time_updated",
-  "time_idle", "time_compacting", "time_busy",
+  "time_idle", "time_viewed", "time_compacting", "time_busy",
 ].join(", ")
 
 const SQL_IN_CHUNK_SIZE = 500
@@ -262,6 +265,61 @@ const TERMINAL_EXECUTION_STATUSES = new Set<ExecutionRunStatus>([
   "stale_snapshot",
 ])
 
+const RESOLVED_PERMISSION_STATUSES = new Set([
+  "approved",
+  "allowed",
+  "allow",
+  "denied",
+  "deny",
+  "rejected",
+  "replied",
+  "completed",
+  "resolved",
+  "none",
+])
+const PENDING_PERMISSION_STATUSES = new Set(["pending", "waiting", "waiting_human", "asked", "ask", "requires_action"])
+const TERMINAL_IDLE_OUTCOMES = new Set(["failed", "interrupted", "completed", "succeeded"])
+
+function isPendingPermissionEntry(entry: unknown): boolean {
+  if (!isPlainRecord(entry)) return false
+  if (entry.resolved === true) return false
+  const status = (asNonEmptyString(entry.status) ?? "").toLowerCase()
+  if (status && RESOLVED_PERMISSION_STATUSES.has(status)) return false
+  if (status && PENDING_PERMISSION_STATUSES.has(status)) return true
+  if (entry.pending === true || entry.waiting === true) return true
+  if (Array.isArray(entry.pending) && entry.pending.some((item) => isPendingPermissionEntry(item))) return true
+  if (Array.isArray(entry.requests) && entry.requests.some((item) => isPendingPermissionEntry(item))) return true
+
+  const id = asNonEmptyString(entry.id) ?? asNonEmptyString(entry.requestID)
+  if (id && (id.startsWith("per") || entry.action !== undefined || entry.permission !== undefined || entry.tool !== undefined)) {
+    return true
+  }
+  const effect = (asNonEmptyString(entry.effect) ?? "").toLowerCase()
+  if (effect === "ask" && (entry.sessionID !== undefined || Array.isArray(entry.resources))) {
+    return true
+  }
+  return false
+}
+
+function hasPendingOpenCodePermission(rawPermission: string | null | undefined): boolean {
+  if (typeof rawPermission !== "string") return false
+  const trimmed = rawPermission.trim()
+  if (!trimmed || trimmed === "null" || trimmed === "[]" || trimmed === "{}") return false
+  const lower = trimmed.toLowerCase()
+  if (PENDING_PERMISSION_STATUSES.has(lower)) return true
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    // intentional: malformed permission JSON degrades cleanly to false
+    return false
+  }
+  if (Array.isArray(parsed)) {
+    return parsed.some((entry) => isPendingPermissionEntry(entry))
+  }
+  return isPendingPermissionEntry(parsed)
+}
+
 function mapSessionStatus(
   row: RawSessionRow,
   nowMsOverride?: number,
@@ -284,6 +342,22 @@ function mapSessionStatus(
     }
     if (row.idle_outcome === "failed") return "failed"
     if (row.idle_outcome === "interrupted") return "cancelled"
+    return "stale_snapshot"
+  }
+  const isCurrentlyBusy = row.time_busy !== null && row.time_busy > idleTs
+  const permAnchorTs = Math.max(row.time_busy ?? 0, row.time_updated, row.time_created)
+  const isIdleTerminalOutcome =
+    row.idle_outcome === "failed" ||
+    row.idle_outcome === "interrupted" ||
+    (!isCurrentlyBusy && row.idle_outcome !== null && TERMINAL_IDLE_OUTCOMES.has(row.idle_outcome))
+  if (
+    hasPendingOpenCodePermission(row.permission) &&
+    (row.time_idle === null || permAnchorTs > row.time_idle) &&
+    !isIdleTerminalOutcome
+  ) {
+    if (hasHeartbeat || effectiveNowMs - permAnchorTs <= ORPHAN_RUNNING_CEILING_MS) {
+      return "waiting_human"
+    }
     return "stale_snapshot"
   }
   if (row.time_busy !== null && row.time_busy > idleTs) {
@@ -680,15 +754,26 @@ export function observeOpenCodeDb(
     }
 
     const orderedRuns = orderExecutionRunsTopologically(runs)
-    const turnAnchors: DistilledTurnAnchor[] =
+    const rawTurnAnchors: DistilledTurnAnchor[] =
       options.includeTurns !== false
         ? extractOpenCodeTurnAnchorsFromDb(db, sessionIds, sessionIdToRunId, { projectIdBySessionId })
         : []
     const taskDispatches: ObservedTaskDispatch[] =
       options.includeDispatches !== false
-        ? extractOpenCodeTaskDispatchesFromDb(db, sessionIds, sessionIdToRunId, orderedRuns, turnAnchors, {
+        ? extractOpenCodeTaskDispatchesFromDb(db, sessionIds, sessionIdToRunId, orderedRuns, rawTurnAnchors, {
             projectIdBySessionId,
             sessionWorkdirById,
+          })
+        : []
+    const sessionIdByRunId = new Map<string, string>()
+    for (const [sid, rid] of sessionIdToRunId.entries()) sessionIdByRunId.set(rid, sid)
+    const turnAnchors: DistilledTurnAnchor[] =
+      options.includeTurns !== false
+        ? mergeChildSubagentTurnAnchors({
+            runs: orderedRuns,
+            rootAndRawTurns: rawTurnAnchors,
+            taskDispatches,
+            sessionIdByRunId,
           })
         : []
     const commandEvents: ObservedCommandEvent[] =

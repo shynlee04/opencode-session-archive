@@ -3,15 +3,19 @@ import { existsSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 import {
+  MAX_FUTURE_EPOCH_SKEW_MS,
+  MIN_VALID_EPOCH_MS,
+  clampValidEpochMs,
   mintEpochId,
+  scrubPortableText,
   type CompactionEpochRecord,
   type ExecutionRunRecord,
   type ExecutionRunStatus,
 } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
 import {
+  ORPHAN_RUNNING_CEILING_MS,
   assertExternalPathAllowed,
-  assertExternalPayloadAllowed,
   asNonEmptyString,
   deriveProjectIdForRoot,
   deriveRunId,
@@ -35,6 +39,21 @@ import {
   type TrajectoryItemKind,
   type TrajectorySessionStatus,
 } from "./adapter-shared.ts"
+import {
+  distillPromptAnchor,
+  distillTurnAnchor,
+  extractDeliverableCitations,
+  extractScopePaths,
+  mintDeterministicDispatchId,
+  type DistilledTurnAnchor,
+  type ObservedTaskDispatch,
+} from "./loop-synthesizer.ts"
+import {
+  MAX_ASSISTANT_SUMMARY_CHARS,
+  classifySubagentOutcome,
+  cleanAssistantOutcomeSummary,
+  cleanAssistantOutcomeText,
+} from "./opencode-subagent-io.ts"
 import { queryExternalSqliteReadOnly } from "./readonly-sqlite.ts"
 
 export interface ObserveT3CodeDbOptions {
@@ -55,6 +74,8 @@ export interface T3CodeObservationResult extends ObservedRunBundle {
   readonly skippedUnchanged?: boolean
   readonly batch: CanonicalTrajectoryBatch
   readonly tablesRead: readonly string[]
+  readonly turnAnchors: readonly DistilledTurnAnchor[]
+  readonly taskDispatches: readonly ObservedTaskDispatch[]
 }
 
 interface T3ProjectionInput {
@@ -95,11 +116,26 @@ function mapT3Status(raw: string | null): TrajectorySessionStatus {
   return "idle"
 }
 
-function mapT3RunStatus(status: TrajectorySessionStatus): ExecutionRunStatus {
-  if (status === "requires_action") return "waiting_human"
-  if (status === "error") return "failed"
-  if (status === "unknown") return "idle"
-  return status
+function mapT3RunStatus(
+  status: TrajectorySessionStatus,
+  updatedAt: number,
+  nowMs: number,
+): ExecutionRunStatus {
+  const mapped: ExecutionRunStatus =
+    status === "requires_action"
+      ? "waiting_human"
+      : status === "error"
+        ? "failed"
+        : status === "unknown"
+          ? "idle"
+          : status
+  if (
+    (mapped === "running" || mapped === "waiting_human" || mapped === "compacting") &&
+    nowMs - updatedAt > ORPHAN_RUNNING_CEILING_MS
+  ) {
+    return "stale_snapshot"
+  }
+  return mapped
 }
 
 function mapT3ActivityKind(kind: string): TrajectoryItemKind {
@@ -129,7 +165,12 @@ function projectT3Snapshot(
     readonly headShaByProjectId?: ReadonlyMap<string, string | null>
     readonly includeBatch?: boolean
   },
-): { readonly batch: CanonicalTrajectoryBatch; readonly bundle: ObservedRunBundle } {
+): {
+  readonly batch: CanonicalTrajectoryBatch
+  readonly bundle: ObservedRunBundle
+  readonly turnAnchors: readonly DistilledTurnAnchor[]
+  readonly taskDispatches: readonly ObservedTaskDispatch[]
+} {
   const baseNow = options.nowMs ?? Date.now()
   const includeBatch = options.includeBatch !== false
   let realProjectIdsByRoot: Map<string, string> | null = null
@@ -174,9 +215,26 @@ function projectT3Snapshot(
     worktreeByThread.set(threadId, worktreeRoot)
 
     const runtime = sessionStateByThread.get(threadId)
-    const createdAt = parseTimestampMs(th.created_at, baseNow)
-    const updatedAt = parseTimestampMs(runtime?.updated_at ?? th.updated_at, createdAt)
+    const rawUpdatedSource = runtime?.updated_at ?? th.updated_at
+    const hasExplicitUpdated =
+      rawUpdatedSource !== null && rawUpdatedSource !== undefined && String(rawUpdatedSource).trim().length > 0
+    const explicitUpdatedMs = hasExplicitUpdated ? parseTimestampMs(rawUpdatedSource, Number.NaN) : null
+    const updatedAtCorrupt =
+      explicitUpdatedMs !== null &&
+      (!Number.isFinite(explicitUpdatedMs) ||
+        Math.trunc(explicitUpdatedMs) < MIN_VALID_EPOCH_MS ||
+        Math.trunc(explicitUpdatedMs) > baseNow + MAX_FUTURE_EPOCH_SKEW_MS)
+    const rawUpdated =
+      explicitUpdatedMs !== null && Number.isFinite(explicitUpdatedMs) ? explicitUpdatedMs : baseNow
+    const updatedAt = clampValidEpochMs(rawUpdated, baseNow, baseNow)
+    const rawCreated = parseTimestampMs(th.created_at, updatedAt)
+    const createdAt = Math.min(clampValidEpochMs(rawCreated, updatedAt, baseNow), updatedAt)
     const sessionStatus = mapT3Status(asNonEmptyString(runtime?.status))
+    const runStatus =
+      updatedAtCorrupt &&
+      (sessionStatus === "running" || sessionStatus === "requires_action" || sessionStatus === "compacting")
+        ? "stale_snapshot"
+        : mapT3RunStatus(sessionStatus, updatedAt, baseNow)
     const modelRef = asNonEmptyString(th.model) ?? asNonEmptyString(proj?.default_model)
     const nativeUri = `t3code://thread/${threadId}`
     const runId = deriveRunId("t3code", nativeUri)
@@ -227,7 +285,7 @@ function projectT3Snapshot(
       model_ref: modelRef,
       worktree_id: null,
       title: asNonEmptyString(th.title) ?? threadId,
-      status: mapT3RunStatus(sessionStatus),
+      status: runStatus,
       native_uri: nativeUri,
       start_head_sha: runHeadSha,
       last_head_sha: runHeadSha,
@@ -244,6 +302,8 @@ function projectT3Snapshot(
     return {
       batch: { sessions: [], turns: [], items: [], editAttributions: [] },
       bundle: { runs: [], foreignRunLinks: [], compactionEpochs: [], graphEdges: [], deltas: [], warnings: [] },
+      turnAnchors: [],
+      taskDispatches: [],
     }
   }
 
@@ -279,8 +339,10 @@ function projectT3Snapshot(
 
     const turnKey = nativeTurnId ?? `t${turnIndex}`
     const turnUri = `hm://trajectory/t3code/${threadId}/turn/${turnKey}`
-    const startedAt = parseTimestampMs(t.started_at ?? t.requested_at, baseNow)
-    const endedAt = t.completed_at ? parseTimestampMs(t.completed_at, startedAt) : null
+    const startedAt = clampValidEpochMs(parseTimestampMs(t.started_at ?? t.requested_at, baseNow), baseNow, baseNow)
+    const endedAt = t.completed_at
+      ? Math.max(startedAt, clampValidEpochMs(parseTimestampMs(t.completed_at, startedAt), startedAt, baseNow))
+      : null
     const stopReason = asNonEmptyString(t.state)
 
     if (includeBatch) {
@@ -377,6 +439,8 @@ function projectT3Snapshot(
         deltas: [],
         warnings: [],
       },
+      turnAnchors: [],
+      taskDispatches: [],
     }
   }
 
@@ -390,7 +454,7 @@ function projectT3Snapshot(
     const turnIndex = turnRef?.turnIndex ?? 0
     const role = (asNonEmptyString(m.role) ?? "assistant").toLowerCase()
     const text = typeof m.text === "string" ? m.text : ""
-    const ts = parseTimestampMs(m.created_at ?? m.updated_at, baseNow)
+    const ts = clampValidEpochMs(parseTimestampMs(m.created_at ?? m.updated_at, baseNow), baseNow, baseNow)
 
     items.push({
       itemUri: `hm://trajectory/t3code/${threadId}/item/msg:${messageId}`,
@@ -428,7 +492,7 @@ function projectT3Snapshot(
       worktreeRoot,
       options.projectRoot,
     )
-    const ts = parseTimestampMs(act.created_at, baseNow)
+    const ts = clampValidEpochMs(parseTimestampMs(act.created_at, baseNow), baseNow, baseNow)
 
     items.push({
       itemUri: `hm://trajectory/t3code/${threadId}/item/act:${activityId}`,
@@ -479,7 +543,7 @@ function projectT3Snapshot(
     const turnIndex = turnRef?.turnIndex ?? 0
     const eventType = asNonEmptyString(oe.event_type) ?? "orchestration_event"
     const summary = asNonEmptyString(payloadRec.summary) ?? eventType
-    const ts = parseTimestampMs(oe.occurred_at, baseNow)
+    const ts = clampValidEpochMs(parseTimestampMs(oe.occurred_at, baseNow), baseNow, baseNow)
 
     items.push({
       itemUri: `hm://trajectory/t3code/${threadId}/item/oe:${eventId}`,
@@ -499,6 +563,125 @@ function projectT3Snapshot(
     })
   }
 
+  const turnAnchors: DistilledTurnAnchor[] = []
+  const taskDispatches: ObservedTaskDispatch[] = []
+  const messagesByThread = new Map<
+    string,
+    Array<{ readonly id: string; readonly turnId: string | null; readonly role: string; readonly text: string; readonly ts: number }>
+  >()
+  for (const m of snapshot.messages) {
+    const threadId = asNonEmptyString(m.thread_id)
+    const messageId = asNonEmptyString(m.message_id)
+    if (!threadId || !messageId || !threadIdSet.has(threadId)) continue
+    const list = messagesByThread.get(threadId) ?? []
+    list.push({
+      id: messageId,
+      turnId: asNonEmptyString(m.turn_id),
+      role: (asNonEmptyString(m.role) ?? "assistant").toLowerCase(),
+      text: typeof m.text === "string" ? m.text : "",
+      ts: clampValidEpochMs(parseTimestampMs(m.created_at ?? m.updated_at, baseNow), baseNow, baseNow),
+    })
+    messagesByThread.set(threadId, list)
+  }
+
+  for (const [threadId, msgs] of messagesByThread.entries()) {
+    const runId = runIdByThread.get(threadId)
+    const projectId = projectIdByThread.get(threadId) ?? null
+    if (!runId) continue
+    let turnSeq = 0
+    for (let i = 0; i < msgs.length; i += 1) {
+      const msg = msgs[i]!
+      if (msg.role !== "user") continue
+      const userText = msg.text.trim()
+      if (!userText) continue
+      turnSeq += 1
+      const assistantTexts: string[] = []
+      let endedAt: number | null = null
+      for (let j = i + 1; j < msgs.length; j += 1) {
+        const next = msgs[j]!
+        if (next.role === "user") break
+        if (next.role === "assistant") {
+          assistantTexts.push(next.text)
+          endedAt = next.ts
+        }
+      }
+      const assistantSummary = cleanAssistantOutcomeSummary(assistantTexts, MAX_ASSISTANT_SUMMARY_CHARS)
+      const durationMs = endedAt !== null ? Math.max(0, endedAt - msg.ts) : 0
+      turnAnchors.push(
+        distillTurnAnchor({
+          sessionId: threadId,
+          runId,
+          messageId: msg.id,
+          turnSeq,
+          displayText: userText,
+          attachments: [],
+          comments: [],
+          agentNames: ["lead"],
+          skillNames: [],
+          assistantOutcomeSummary: assistantSummary,
+          startedAt: msg.ts,
+          endedAt,
+          durationMs,
+          projectId,
+        }),
+      )
+    }
+  }
+
+  for (const act of snapshot.activities) {
+    const threadId = asNonEmptyString(act.thread_id)
+    const activityId = asNonEmptyString(act.activity_id)
+    if (!threadId || !activityId || !threadIdSet.has(threadId)) continue
+    const kind = asNonEmptyString(act.kind) ?? ""
+    if (mapT3ActivityKind(kind) !== "subagent_spawn") continue
+    const runId = runIdByThread.get(threadId)
+    if (!runId) continue
+    const payload = parseJsonSafe(act.payload_json)
+    const payloadRec = isPlainRecord(payload) ? payload : {}
+    const worktreeRoot = worktreeByThread.get(threadId) ?? options.projectRoot
+    const role = asNonEmptyString(payloadRec.role) ?? asNonEmptyString(payloadRec.agent) ?? "subagent"
+    const taskTitle = asNonEmptyString(act.summary) ?? asNonEmptyString(payloadRec.title) ?? role
+    const rawPrompt = asNonEmptyString(payloadRec.prompt) ?? asNonEmptyString(payloadRec.task) ?? taskTitle
+    const outputText = asNonEmptyString(payloadRec.output) ?? asNonEmptyString(payloadRec.summary) ?? ""
+    const citations = extractDeliverableCitations(outputText, 12, worktreeRoot)
+    const rawStatus = asNonEmptyString(act.tone) === "error" ? "failed" : "completed"
+    const { reportedOutcome, verifiedOutcome } = classifySubagentOutcome({
+      rawStatus,
+      outputText,
+      deliverableCitationsCount: citations.length,
+    })
+    const ts = clampValidEpochMs(parseTimestampMs(act.created_at, baseNow), baseNow, baseNow)
+    const turnRef = asNonEmptyString(act.turn_id)
+      ? turnUriByThreadAndId.get(`${threadId}\0${asNonEmptyString(act.turn_id)}`)
+      : undefined
+    const turnSeq = (turnRef?.turnIndex ?? 0) + 1
+    taskDispatches.push({
+      dispatchId: mintDeterministicDispatchId(runId, turnSeq, activityId),
+      projectId: projectIdByThread.get(threadId) ?? null,
+      parentRunId: runId,
+      parentSessionId: threadId,
+      turnSeq,
+      childRunId: null,
+      childSessionId: asNonEmptyString(payloadRec.childSessionId) ?? asNonEmptyString(payloadRec.subagentId),
+      workflowLoopId: null,
+      role,
+      modelRef: asNonEmptyString(payloadRec.model),
+      taskTitle: scrubPortableText(taskTitle, { allowSecretOnly: true }),
+      taskPromptAnchor: distillPromptAnchor(rawPrompt),
+      scopePaths: extractScopePaths([rawPrompt, taskTitle], [], worktreeRoot),
+      reportedOutcome,
+      verifiedOutcome,
+      commitShas: [],
+      deliverableCardPath: null,
+      deliverableSummary: outputText ? (cleanAssistantOutcomeText(outputText, 400) ?? "") : "",
+      deliverableCitations: citations,
+      invokedSkills: [],
+      startedAt: ts,
+      endedAt: ts,
+      durationMs: 0,
+    })
+  }
+
   return {
     batch: { sessions, turns, items, editAttributions },
     bundle: {
@@ -508,7 +691,10 @@ function projectT3Snapshot(
       graphEdges: [],
       deltas: [],
       warnings: [],
+      turnAnchors,
     },
+    turnAnchors,
+    taskDispatches,
   }
 }
 
@@ -524,6 +710,8 @@ export function observeT3CodeDb(
       skippedUnchanged: false,
       batch: { sessions: [], turns: [], items: [], editAttributions: [] },
       tablesRead: [],
+      turnAnchors: [],
+      taskDispatches: [],
       runs: [],
       foreignRunLinks: [],
       compactionEpochs: [],
@@ -542,6 +730,8 @@ export function observeT3CodeDb(
       skippedUnchanged: true,
       batch: { sessions: [], turns: [], items: [], editAttributions: [] },
       tablesRead: [],
+      turnAnchors: [],
+      taskDispatches: [],
       runs: [],
       foreignRunLinks: [],
       compactionEpochs: [],
@@ -647,40 +837,8 @@ export function observeT3CodeDb(
       batch: projected.batch,
       tablesRead,
       ...projected.bundle,
+      turnAnchors: projected.turnAnchors,
+      taskDispatches: projected.taskDispatches,
     }
   })
-}
-
-export function normalizeT3CodeEvents(
-  rawEvents: readonly Record<string, unknown>[] | Record<string, unknown>,
-  options: AdapterNormalizeOptions,
-): CanonicalTrajectoryBatch {
-  const list = Array.isArray(rawEvents) ? rawEvents : [rawEvents]
-  const projects: Record<string, unknown>[] = []
-  const threads: Record<string, unknown>[] = []
-  const threadSessions: Record<string, unknown>[] = []
-  const turns: Record<string, unknown>[] = []
-  const messages: Record<string, unknown>[] = []
-  const activities: Record<string, unknown>[] = []
-  const orchestrationEvents: Record<string, unknown>[] = []
-
-  for (let i = 0; i < list.length; i += 1) {
-    const rec = list[i]
-    if (!isPlainRecord(rec)) continue
-    assertExternalPayloadAllowed(rec, { keyPath: `t3code.events[${i}]` })
-    if (Array.isArray(rec.projects)) projects.push(...rec.projects.filter(isPlainRecord))
-    if (Array.isArray(rec.threads)) threads.push(...rec.threads.filter(isPlainRecord))
-    if (Array.isArray(rec.threadSessions)) threadSessions.push(...rec.threadSessions.filter(isPlainRecord))
-    if (Array.isArray(rec.turns)) turns.push(...rec.turns.filter(isPlainRecord))
-    if (Array.isArray(rec.messages)) messages.push(...rec.messages.filter(isPlainRecord))
-    if (Array.isArray(rec.activities)) activities.push(...rec.activities.filter(isPlainRecord))
-    if (Array.isArray(rec.orchestrationEvents)) orchestrationEvents.push(...rec.orchestrationEvents.filter(isPlainRecord))
-    if (typeof rec.thread_id === "string" && typeof rec.project_id === "string") threads.push(rec)
-    else if (typeof rec.message_id === "string") messages.push(rec)
-    else if (typeof rec.activity_id === "string") activities.push(rec)
-    else if (typeof rec.event_id === "string") orchestrationEvents.push(rec)
-  }
-
-  return projectT3Snapshot({ projects, threads, threadSessions, turns, messages, activities, orchestrationEvents }, options)
-    .batch
 }

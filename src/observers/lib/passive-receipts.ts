@@ -1,13 +1,14 @@
 import type { Database } from "bun:sqlite"
-import { existsSync } from "node:fs"
 import {
-  classifyTestCommandScope,
+  classifyTestCommandScopeOrNull,
   normalizeErrorSignature,
+  splitShellCommandSegments,
+  stripShellRedirections,
   type CaptureTiming,
   type ReceiptOutcome,
+  type VerificationScope,
 } from "../../core/index.ts"
 import {
-  assertExternalPathAllowed,
   asNonEmptyString,
   deriveRunId,
   excerptText,
@@ -16,7 +17,6 @@ import {
   stableShortHash,
   type ObservedCommandEvent,
 } from "./adapter-shared.ts"
-import { queryExternalSqliteReadOnly } from "./readonly-sqlite.ts"
 
 export interface ParsedTranscriptCommandEntry {
   readonly conversationId: string
@@ -41,6 +41,7 @@ interface RawToolPartRow {
 }
 
 const SQL_IN_CHUNK_SIZE = 500
+const MAX_COMMAND_LABEL_CHARS = 200
 
 const VERIFICATION_TOOL_NAMES = new Set([
   "shell",
@@ -52,49 +53,270 @@ const VERIFICATION_TOOL_NAMES = new Set([
 ])
 
 const RECOGNIZED_COMMAND_RE =
-  /^(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?(?:test(?::[^\s]+)?|typecheck(?::[^\s]+)?|lint(?::[^\s]+)?|build(?::[^\s]+)?|check(?::all)?|verify(?::all)?|ci|gate|prepublishonly)\b|bun\s+test\b|npm\s+test\b|pnpm\s+test\b|yarn\s+test\b|(?:npx\s+)?(?:vitest|jest|mocha|ava|pytest|tsc|tsgo|pyright|mypy|svelte-check|vue-tsc|eslint|biome|oxlint|ruff|flake8|golangci-lint|depcruise|dependency-cruiser|tsup|esbuild|vite\s+build)\b|(?:python3?\s+-m\s+pytest)\b|(?:go|cargo)\s+(?:test|build)\b|cargo\s+clippy\b|prettier\s+--check\b|node\s+--test\b|(?:make|just)\s+(?:check|ci|verify|test|build)\b|(?:mvn|gradle)\s+(?:test|compile|build)\b|ty\s+check\b|hivemind\s+run\b)/i
+  /^(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?(?:test(?::[^\s]+)?|typecheck(?::[^\s]+)?|lint(?::[^\s]+)?|build(?::[^\s]+)?|check(?::all)?|verify(?::all)?|ci|gate|prepublishonly)\b|(?:(?:npx|bunx|pnpm\s+exec|yarn\s+exec)\s+)?(?:vitest|jest|mocha|ava|pytest|tsc|tsgo|pyright|mypy|svelte-check|vue-tsc|eslint|biome|oxlint|ruff|flake8|golangci-lint|depcruise|dependency-cruiser|tsup|esbuild|vite\s+build)\b|(?:(?:uv|poetry)\s+run\s+)?(?:pytest|pyright|mypy|ruff|flake8|ty\s+check|python3?\s+-m\s+(?:pytest|unittest|mypy|pyright))\b|(?:python3?\s+-m\s+(?:pytest|unittest|mypy|pyright))\b|(?:go|cargo)\s+(?:test|build)\b|cargo\s+(?:clippy|nextest(?:\s+run)?)\b|deno\s+(?:test|check|lint)\b|swift\s+(?:test|build)\b|dotnet\s+(?:test|build)\b|(?:\.\/)?gradlew\s+(?:test\w*|check|verify|build|compile\w*|lint\w*)\b|(?:(?:npx|bunx|pnpm\s+exec|yarn\s+exec)\s+)?prettier\s+--check\b|node\s+--test\b|(?:make|just)\s+(?:check|ci|verify|test|build)\b|(?:mvn|gradle)\s+(?:test|compile|build|check)\b|hivemind\s+run\b)/i
+
+const WRAPPER_NOISE_SEGMENT_RE =
+  /^(?:set\s+-[a-z]|set\s+-o\s+|cd\s+|export\s+|unset\s+|echo\s+|printf\s+|exit(?:\s|$)|true(?:\s|$)|:(?:\s|$)|tail\s+|head\s+|tee\s+|cat\s+|grep\s+|rg\s+|awk\s+|sed\s+|wc\s+|sort\s+|uniq\s+)/i
+
+const STRICT_WRAPPER_EXIT_LINE_RE = /(?:^|[\r\n])\s*EXIT(?:_CODE)?=(\d+)(?=\s|$)/gm
+const LINE_EXIT_CODE_RE =
+  /(?:^|[\r\n])\s*(?:(?:command|process)\s+)?(?:exited\s+with\s+(?:exit\s+)?(?:code|status)|exit\s+code)\s*[:=]?\s*(\d+)\b/gim
+const OUTPUT_FAILURE_SIGNAL_RE =
+  /\b(?:FAIL|FAILED|AssertionError|TypeError|SyntaxError|ReferenceError|RangeError|Command failed|error TS\d{3,5})\b|\bERR!(?=\s|$)|\bTraceback \(most recent call last\)(?=:|\s|$)|\bpanic:(?=\s|$)|(?:^|[\r\n\s])[1-9]\d*\s+fail(?:ed|ures?)?\b/m
+
+function stripOneLeadingEnvAssignment(cmd: string): string | null {
+  const prefixMatch = /^(?:env\s+)?[A-Za-z_][A-Za-z0-9_]*=/.exec(cmd)
+  if (!prefixMatch) return null
+  let i = prefixMatch[0].length
+  let quote: "'" | '"' | null = null
+  let escaped = false
+  let subDepth = 0
+  while (i < cmd.length) {
+    const ch = cmd[i]!
+    if (escaped) {
+      escaped = false
+      i += 1
+      continue
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaped = true
+      i += 1
+      continue
+    }
+    if (quote !== null) {
+      if (ch === quote) quote = null
+      i += 1
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      i += 1
+      continue
+    }
+    if (ch === "$" && cmd[i + 1] === "(") {
+      subDepth += 1
+      i += 2
+      continue
+    }
+    if (ch === "(" && subDepth > 0) {
+      subDepth += 1
+      i += 1
+      continue
+    }
+    if (ch === ")" && subDepth > 0) {
+      subDepth -= 1
+      i += 1
+      continue
+    }
+    if (subDepth === 0 && /\s/.test(ch)) {
+      return cmd.slice(i).trim()
+    }
+    i += 1
+  }
+  // Entire segment was a bare variable assignment (e.g., start=$(date +%s) or code=$?)
+  return ""
+}
+
+function cleanCommandSegment(rawSegment: string): string {
+  let cmd = stripShellRedirections(rawSegment).trim()
+  let prev = ""
+  while (cmd && cmd !== prev) {
+    prev = cmd
+    const afterEnv = stripOneLeadingEnvAssignment(cmd)
+    if (afterEnv !== null) {
+      cmd = afterEnv
+      continue
+    }
+    const hivemindRunMatch = /^hivemind\s+run(?:\s+[\s\S]*?)?\s--\s+(.+)$/i.exec(cmd)
+    if (hivemindRunMatch) {
+      cmd = hivemindRunMatch[1]!.trim()
+      continue
+    }
+    if (/^(?:time|command|exec)\s+/i.test(cmd)) {
+      cmd = cmd.replace(/^(?:time|command|exec)\s+/i, "").trim()
+      continue
+    }
+  }
+  return cmd.replace(/\s{2,}/g, " ").trim()
+}
+
+function classifyExpandedSegmentScope(cmd: string): VerificationScope | null {
+  const coreScope = classifyTestCommandScopeOrNull(cmd)
+  if (coreScope !== null) return coreScope
+
+  const lower = cmd.toLowerCase()
+  const prefixMatch = /^(?:pnpm\s+exec|yarn\s+exec|uv\s+run|poetry\s+run)\s+(.+)$/i.exec(cmd)
+  if (prefixMatch) {
+    return classifyExpandedSegmentScope(prefixMatch[1]!.trim())
+  }
+
+  const pyModMatch = /^python3?\s+-m\s+(pytest|unittest|mypy|pyright)(?:\s+(.*))?$/i.exec(cmd)
+  if (pyModMatch) {
+    const mod = pyModMatch[1]!.toLowerCase()
+    const rest = (pyModMatch[2] ?? "").trim()
+    if (mod === "mypy" || mod === "pyright") return "typecheck"
+    if (mod === "pytest") return classifyTestCommandScopeOrNull(rest ? `pytest ${rest}` : "pytest") ?? "suite_test"
+    if (!rest || /^discover(?:\s|$)/i.test(rest)) return "suite_test"
+    return "targeted_test"
+  }
+
+  if (/^(?:(?:\.\/)?gradlew|gradle)\s+/i.test(cmd)) {
+    if (/\b(?:check|verify)\b/i.test(lower)) return "full_gate"
+    if (/\blint\w*\b/i.test(lower)) return "lint"
+    if (/\b(?:build|compile\w*|assemble\w*)\b/i.test(lower)) return "build"
+    if (/\btest\w*\b/i.test(lower)) {
+      return /\s--tests\b/i.test(lower) ? "targeted_test" : "suite_test"
+    }
+    return null
+  }
+
+  if (/^mvn\s+/i.test(cmd)) {
+    if (/\b(?:check|verify)\b/i.test(lower)) return "full_gate"
+    if (/\btest\b/i.test(lower)) {
+      return /(?:^|\s)-D(?:test|it\.test)=/i.test(cmd) ? "targeted_test" : "suite_test"
+    }
+    if (/\b(?:compile|build|package)\b/i.test(lower)) return "build"
+    return null
+  }
+
+  if (/^(?:make|just)\s+build\b/i.test(cmd)) return "build"
+  if (/^(?:make|just)\s+(?:check|ci|verify)\b/i.test(cmd)) return "full_gate"
+  const makeJustTestMatch = /^(?:make|just)\s+test(?:\s+(.*))?$/i.exec(cmd)
+  if (makeJustTestMatch) {
+    const rest = (makeJustTestMatch[1] ?? "").trim()
+    if (!rest) return "suite_test"
+    const positionals = rest.split(/\s+/).filter((t) => t.length > 0 && !t.startsWith("-"))
+    return positionals.length > 0 ? "targeted_test" : "suite_test"
+  }
+
+  if (/^cargo\s+nextest\b/i.test(cmd)) {
+    const rest = cmd.replace(/^cargo\s+nextest(?:\s+run)?\s*/i, "").trim()
+    if (/\s(?:-e|-E|--filter-expr|--test)\b/.test(cmd)) return "targeted_test"
+    const positionals = rest.split(/\s+/).filter((t) => t.length > 0 && !t.startsWith("-"))
+    return positionals.length > 0 ? "targeted_test" : "suite_test"
+  }
+
+  if (/^deno\s+check\b/i.test(cmd)) return "typecheck"
+  if (/^deno\s+lint\b/i.test(cmd)) return "lint"
+  if (/^(?:swift|dotnet)\s+build\b/i.test(cmd)) return "build"
+
+  const extraTestMatch = /^(deno|swift|dotnet)\s+test(?:\s+(.*))?$/i.exec(cmd)
+  if (extraTestMatch) {
+    const rest = (extraTestMatch[2] ?? "").trim()
+    if (!rest) return "suite_test"
+    if (/(?:^|\s)(?:--filter|--test-name-pattern|-f)\b/.test(rest)) return "targeted_test"
+    const positionals = rest.split(/\s+/).filter((t) => t.length > 0 && !t.startsWith("-"))
+    return positionals.length > 0 ? "targeted_test" : "suite_test"
+  }
+
+  return null
+}
+
+function extractRecognizedVerificationSegments(rawCommand: string): string[] {
+  const rawSegments = splitShellCommandSegments(rawCommand)
+  const recognized: string[] = []
+  for (const rawSeg of rawSegments) {
+    const cleaned = cleanCommandSegment(rawSeg)
+    if (!cleaned || WRAPPER_NOISE_SEGMENT_RE.test(cleaned)) continue
+    if (RECOGNIZED_COMMAND_RE.test(cleaned) || classifyExpandedSegmentScope(cleaned) !== null) {
+      recognized.push(cleaned)
+    }
+  }
+  return recognized
+}
+
+function classifyObservedCommandScope(recognizedSegments: readonly string[], fallbackCmd: string): VerificationScope {
+  const scopes: VerificationScope[] = []
+  for (const seg of recognizedSegments) {
+    const scope = classifyExpandedSegmentScope(seg)
+    if (scope !== null) scopes.push(scope)
+  }
+  if (scopes.length === 0) {
+    return classifyExpandedSegmentScope(fallbackCmd) ?? "targeted_test"
+  }
+  if (scopes.includes("full_gate")) return "full_gate"
+  const hasTests = scopes.includes("suite_test") || scopes.includes("targeted_test")
+  const hasStaticOrBuild = scopes.includes("typecheck") || scopes.includes("lint") || scopes.includes("build")
+  if (hasTests && hasStaticOrBuild) return "full_gate"
+  for (const preferred of ["suite_test", "typecheck", "lint", "build", "targeted_test"] as const) {
+    if (scopes.includes(preferred)) return preferred
+  }
+  return "targeted_test"
+}
 
 export function unwrapShellCommandText(rawCmd: string): string {
-  let cmd = rawCmd.trim()
-  if (!cmd) return ""
-
-  // Drop leading shell option / directory preamble lines such as `set -o pipefail\n...` or `cd /repo && ...`
-  const lines = cmd
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !/^set\s+-[a-z]+\b/i.test(l) && !/^set\s+-o\s+[a-z]+\b/i.test(l))
-  cmd = lines.join(" && ").trim()
-
-  while (/^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/i.test(cmd)) {
-    cmd = cmd.replace(/^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/i, "").trim()
+  const recognized = extractRecognizedVerificationSegments(rawCmd)
+  if (recognized.length > 0) {
+    return excerptText(recognized.join(" && "), MAX_COMMAND_LABEL_CHARS)
   }
-
-  // Strip leading env assignments
-  while (/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+/.test(cmd)) {
-    cmd = cmd.replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+/, "").trim()
+  const cleanedSegments = splitShellCommandSegments(rawCmd)
+    .map((s) => cleanCommandSegment(s))
+    .filter((s) => s.length > 0 && !WRAPPER_NOISE_SEGMENT_RE.test(s))
+  if (cleanedSegments.length > 0) {
+    return excerptText(cleanedSegments.join(" && "), MAX_COMMAND_LABEL_CHARS)
   }
-
-  // Strip trailing log/stream pipes (`2>&1 | tail -n 20`, `| head ...`, `| tee ...`)
-  cmd = cmd.replace(/\s*(?:2>&1\s*)?\|\s*(?:tail|head|tee|cat|grep)\b.*$/i, "").trim()
-  cmd = cmd.replace(/\s+2>&1$/, "").trim()
-  return cmd
+  return excerptText(rawCmd.trim(), MAX_COMMAND_LABEL_CHARS)
 }
 
 export function isRecognizedVerificationCommand(rawCommand: string | null | undefined): boolean {
   if (!rawCommand || typeof rawCommand !== "string") return false
-  const cleaned = unwrapShellCommandText(rawCommand)
-  if (!cleaned) return false
-  const segments = cleaned
-    .split(/\s*(?:&&|\|\||;)\s*/)
-    .map((s) => unwrapShellCommandText(s))
-    .filter(Boolean)
-  if (segments.length === 0) return false
-  return segments.some((seg) => RECOGNIZED_COMMAND_RE.test(seg))
+  return extractRecognizedVerificationSegments(rawCommand).length > 0
+}
+
+function tailNonEmptyLines(text: string | null | undefined, maxLines = 5): string {
+  if (typeof text !== "string" || text.length === 0) return ""
+  const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0)
+  return lines.slice(-maxLines).join("\n")
+}
+
+function extractExitCodeNonZeroPriority(text: string, regex: RegExp): number | null {
+  if (!text) return null
+  let sawZero = false
+  let nonZero: number | null = null
+  for (const m of text.matchAll(regex)) {
+    const parsed = Number.parseInt(m[1]!, 10)
+    if (!Number.isFinite(parsed)) continue
+    if (parsed !== 0) {
+      nonZero = parsed
+    } else {
+      sawZero = true
+    }
+  }
+  return nonZero !== null ? nonZero : sawZero ? 0 : null
+}
+
+function parseExplicitWrapperExitCode(
+  outputText?: string | null,
+  errorText?: string | null,
+  tailOnlyStrict = false,
+): number | null {
+  if (tailOnlyStrict) {
+    const tailCombined = [tailNonEmptyLines(errorText, 5), tailNonEmptyLines(outputText, 5)]
+      .filter((s) => s.length > 0)
+      .join("\n")
+    return extractExitCodeNonZeroPriority(tailCombined, STRICT_WRAPPER_EXIT_LINE_RE)
+  }
+
+  const combined = [errorText, outputText].filter((s): s is string => typeof s === "string" && s.length > 0).join("\n")
+  if (!combined) return null
+  const strictExit = extractExitCodeNonZeroPriority(combined, STRICT_WRAPPER_EXIT_LINE_RE)
+  const lineExit = extractExitCodeNonZeroPriority(combined, LINE_EXIT_CODE_RE)
+  if (strictExit !== null && strictExit !== 0) return strictExit
+  if (lineExit !== null && lineExit !== 0) return lineExit
+  if (strictExit === 0 || lineExit === 0) return 0
+  return null
+}
+
+function hasOutputFailureSignal(outputText?: string | null, errorText?: string | null): boolean {
+  if (typeof errorText === "string" && errorText.trim().length > 0) return true
+  if (typeof outputText !== "string" || outputText.trim().length === 0) return false
+  return OUTPUT_FAILURE_SIGNAL_RE.test(outputText)
 }
 
 export function resolveCommandOutcome(opts: {
   readonly exitCode?: number | null
   readonly status?: string | null
+  readonly outputText?: string | null
   readonly errorText?: string | null
   readonly timedOut?: boolean
   readonly cancelled?: boolean
@@ -114,14 +336,32 @@ export function resolveCommandOutcome(opts: {
   ) {
     return { outcome: "cancelled", exitCode: opts.exitCode ?? 130 }
   }
+
+  const statusFailed = status === "error" || status === "failed" || status === "fail"
   if (typeof opts.exitCode === "number" && Number.isFinite(opts.exitCode)) {
     const code = Math.trunc(opts.exitCode)
-    return { outcome: code === 0 && status !== "error" && status !== "failed" ? "pass" : "fail", exitCode: code }
+    if (code !== 0) {
+      return { outcome: "fail", exitCode: code }
+    }
+    const tailWrapperExit = parseExplicitWrapperExitCode(opts.outputText, opts.errorText, true)
+    if (tailWrapperExit !== null && tailWrapperExit !== 0) {
+      return { outcome: "fail", exitCode: tailWrapperExit }
+    }
+    return { outcome: !statusFailed ? "pass" : "fail", exitCode: 0 }
   }
-  if (status === "error" || status === "failed" || status === "fail") {
+
+  const wrapperExit = parseExplicitWrapperExitCode(opts.outputText, opts.errorText, false)
+  if (wrapperExit !== null && wrapperExit !== 0) {
+    return { outcome: "fail", exitCode: wrapperExit }
+  }
+  if (statusFailed) {
     return { outcome: "fail", exitCode: 1 }
   }
-  return { outcome: "pass", exitCode: 0 }
+  if (wrapperExit === 0 && !hasOutputFailureSignal(opts.outputText, opts.errorText)) {
+    return { outcome: "pass", exitCode: 0 }
+  }
+  // Never default missing structured exit code blindly to pass
+  return { outcome: "fail", exitCode: 1 }
 }
 
 export function buildObservedCommandEvent(input: {
@@ -140,26 +380,32 @@ export function buildObservedCommandEvent(input: {
   readonly worktreePath: string | null
   readonly rawSourceRef: string
 }): ObservedCommandEvent {
-  const unwrapped = unwrapShellCommandText(input.command) || input.command.trim()
-  const receiptScope = classifyTestCommandScope(unwrapped)
-  const rawCombinedOutput = [input.errorText, input.outputText].filter((s) => typeof s === "string" && s.trim().length > 0).join("\n")
+  const recognizedSegments = extractRecognizedVerificationSegments(input.command)
+  const cleanLabel =
+    recognizedSegments.length > 0
+      ? excerptText(recognizedSegments.join(" && "), MAX_COMMAND_LABEL_CHARS)
+      : unwrapShellCommandText(input.command) || excerptText(input.command.trim(), MAX_COMMAND_LABEL_CHARS)
+  const receiptScope = classifyObservedCommandScope(recognizedSegments, cleanLabel)
+  const rawCombinedOutput = [input.errorText, input.outputText]
+    .filter((s) => typeof s === "string" && s.trim().length > 0)
+    .join("\n")
   const outputExcerpt = rawCombinedOutput ? excerptText(rawCombinedOutput, 800) : ""
   const errorSig =
     input.outcome === "pass"
       ? null
-      : normalizeErrorSignature(rawCombinedOutput || unwrapped).normalizedSignature || null
+      : normalizeErrorSignature(rawCombinedOutput || cleanLabel).normalizedSignature || null
   const completedAt = Math.max(input.startedAt, input.completedAt)
   const durationMs =
     typeof input.durationMs === "number" && Number.isFinite(input.durationMs) && input.durationMs >= 0
       ? Math.trunc(input.durationMs)
       : Math.max(0, completedAt - input.startedAt)
   const eventId = `cmd_${stableShortHash(
-    `${input.harness}|${input.sessionId ?? ""}|${input.rawSourceRef}|${unwrapped}|${completedAt}|${input.exitCode}`,
+    `${input.harness}|${input.sessionId ?? ""}|${input.rawSourceRef}|${cleanLabel}|${completedAt}|${input.exitCode}`,
   )}`
 
   return {
     eventId,
-    command: input.command.trim(),
+    command: cleanLabel,
     receiptScope,
     captureTiming: input.captureTiming,
     outcome: input.outcome,
@@ -262,6 +508,7 @@ export function extractCommandEventsFromOpenCodeDb(
       const { outcome, exitCode } = resolveCommandOutcome({
         exitCode: rawExit,
         status,
+        outputText,
         errorText,
         timedOut: meta?.timedOut === true || meta?.timeout === true,
         cancelled: meta?.cancelled === true || meta?.canceled === true || meta?.aborted === true,
@@ -299,41 +546,6 @@ export function extractCommandEventsFromOpenCodeDb(
   }
 
   return events
-}
-
-export function extractOpenCodeCommandEvents(
-  dbPath: string,
-  options: { readonly sessionIds?: readonly string[]; readonly sinceMs?: number } = {},
-): ObservedCommandEvent[] {
-  assertExternalPathAllowed(dbPath, "openCodeDbPath")
-  if (!existsSync(dbPath)) return []
-
-  return queryExternalSqliteReadOnly(dbPath, (db) => {
-    const rows = (
-      options.sessionIds && options.sessionIds.length > 0
-        ? db
-            .query(
-              `SELECT id, directory FROM session_v2 WHERE id IN (${options.sessionIds.map(() => "?").join(", ")})`,
-            )
-            .all(...options.sessionIds)
-        : options.sinceMs !== undefined
-          ? db
-              .query(
-                "SELECT id, directory FROM session_v2 WHERE MAX(time_updated, COALESCE(time_idle, 0), COALESCE(time_busy, 0)) >= ? ORDER BY time_updated DESC LIMIT 500",
-              )
-              .all(options.sinceMs)
-          : db.query("SELECT id, directory FROM session_v2 ORDER BY time_updated DESC LIMIT 500").all()
-    ) as Array<{ id: string; directory: string }>
-
-    const sessionIds = rows.map((r) => r.id)
-    const runMap = new Map<string, string>()
-    const dirMap = new Map<string, string>()
-    for (const r of rows) {
-      runMap.set(r.id, deriveRunId("opencode", `opencode:${r.id}`))
-      dirMap.set(r.id, r.directory)
-    }
-    return extractCommandEventsFromOpenCodeDb(db, sessionIds, runMap, dirMap)
-  })
 }
 
 export function extractAntigravityCommandEventsFromTranscript(

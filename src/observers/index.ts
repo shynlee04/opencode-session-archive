@@ -16,7 +16,6 @@ export {
   assertExternalPayloadAllowed,
   asNonEmptyString,
   buildStewardAntigravityAcpPath,
-  deriveEpochId,
   deriveProjectIdForRoot,
   deriveRunId,
   excerptText,
@@ -110,13 +109,11 @@ export {
 
 export {
   extractOpenCodeTaskDispatchesFromDb,
-  extractOpenCodeTurnAnchors,
   extractOpenCodeTurnAnchorsFromDb,
 } from "./lib/opencode-turns.ts"
 
 export {
   extractAntigravityCommandEventsFromTranscript,
-  extractOpenCodeCommandEvents,
   isRecognizedVerificationCommand,
 } from "./lib/passive-receipts.ts"
 
@@ -137,7 +134,6 @@ export {
 
 export {
   defaultT3StateDbPath,
-  normalizeT3CodeEvents,
   observeT3CodeDb,
   type ObserveT3CodeDbOptions,
   type T3CodeObservationResult,

@@ -2,7 +2,6 @@ import { existsSync, realpathSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 import {
-  mintEpochId,
   mintProjectId,
   mintRunId,
   normalizeRepoPath,
@@ -266,6 +265,7 @@ export interface AdapterNormalizeOptions {
   readonly nowMs?: number
   readonly headSha?: string | null
   readonly clientResolvedHarnessId?: RegistryHarnessId
+  readonly turnSeqOffset?: number
 }
 
 const TERMINAL_ITEM_STATUSES = new Set(["completed", "failed", "canceled", "cancelled", "error"])
@@ -384,23 +384,6 @@ export function isSameFileStatStamp(a: FileStatStamp | undefined | null, b: File
   return a.mtimeMs === b.mtimeMs && a.size === b.size && a.walMtimeMs === b.walMtimeMs && a.walSize === b.walSize
 }
 
-export function lookupProjectIdByRoot(
-  rootPath: string | null | undefined,
-  projectIdsByRoot?: ReadonlyMap<string, string>,
-): string | undefined {
-  if (!rootPath || !projectIdsByRoot || projectIdsByRoot.size === 0) return undefined
-  const clean = stripTrailingSlashes(rootPath)
-  const direct = projectIdsByRoot.get(clean) ?? projectIdsByRoot.get(rootPath)
-  if (direct !== undefined) return direct
-  const real = safeRealpath(clean)
-  const realHit = projectIdsByRoot.get(real)
-  if (realHit !== undefined) return realHit
-  for (const [k, v] of projectIdsByRoot.entries()) {
-    if (safeRealpath(k) === real) return v
-  }
-  return undefined
-}
-
 export function normalizeObserverPath(
   rawPath: string | null | undefined,
   worktreeRoot?: string,
@@ -451,17 +434,6 @@ export function shouldPreserveTerminalStatus(
   return TERMINAL_ITEM_STATUSES.has(prev) && (!next || IN_PROGRESS_STATUSES.has(next))
 }
 
-export function assertNoRpcError(response: unknown, context: string): void {
-  if (!isPlainRecord(response) || response.error === undefined || response.error === null) return
-  const err = response.error
-  if (isPlainRecord(err)) {
-    const code = err.code !== undefined ? `code=${String(err.code)} ` : ""
-    const msg = asNonEmptyString(err.message) ?? JSON.stringify(err)
-    throw new Error(`${context} returned RPC error (${code}${msg})`)
-  }
-  throw new Error(`${context} returned RPC error: ${String(err)}`)
-}
-
 export function deriveProjectIdForRoot(canonicalRoot: string): string {
   const clean = canonicalRoot.replace(/\/+$/, "") || "/"
   const base = path.basename(clean) || "repo"
@@ -470,10 +442,6 @@ export function deriveProjectIdForRoot(canonicalRoot: string): string {
 
 export function deriveRunId(harness: string, nativeUriOrId: string): string {
   return mintRunId(harness, sha256Hex(nativeUriOrId).slice(0, 12))
-}
-
-export function deriveEpochId(runId: string, seq: number): string {
-  return mintEpochId(runId, Math.max(0, Math.trunc(seq)))
 }
 
 export function orderExecutionRunsTopologically(runs: readonly ExecutionRunRecord[]): ExecutionRunRecord[] {

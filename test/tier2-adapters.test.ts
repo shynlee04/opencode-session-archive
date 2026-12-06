@@ -1089,4 +1089,491 @@ describe("E32-04 Edge Cases & Security Regressions", () => {
       worktreePath: projectRoot,
     })
   })
+
+  test("12. E46-03: T3 enforces 6h orphan ceiling & Jan-2001 epoch clamp and populates turnAnchors/taskDispatches when includeBatch:true", () => {
+    const tmpDir = makeTempDir("hm-e4603-t3-")
+    const repoDir = path.join(tmpDir, "repo")
+    mkdirSync(repoDir, { recursive: true })
+    const t3DbPath = path.join(tmpDir, "statev2.sqlite")
+    const nowMs = Date.UTC(2026, 11, 7, 12, 0, 0)
+    const staleIso = new Date(nowMs - 8 * 60 * 60 * 1000).toISOString()
+    const freshIso = new Date(nowMs - 10 * 60 * 1000).toISOString()
+
+    const seed = new Database(t3DbPath)
+    seed.exec(`
+      CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT, default_model TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+      CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, model TEXT, branch TEXT, worktree_path TEXT, latest_turn_id TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+      CREATE TABLE projection_thread_sessions (thread_id TEXT PRIMARY KEY, status TEXT, provider_name TEXT, provider_session_id TEXT, provider_thread_id TEXT, active_turn_id TEXT, last_error TEXT, updated_at TEXT);
+      CREATE TABLE projection_turns (row_id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT, turn_id TEXT, state TEXT, requested_at TEXT, started_at TEXT, completed_at TEXT, checkpoint_turn_count INTEGER, checkpoint_ref TEXT, checkpoint_files_json TEXT);
+      CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, turn_id TEXT, role TEXT, text TEXT, is_streaming INTEGER, created_at TEXT, updated_at TEXT);
+      CREATE TABLE projection_thread_activities (activity_id TEXT PRIMARY KEY, thread_id TEXT, turn_id TEXT, tone TEXT, kind TEXT, summary TEXT, payload_json TEXT, created_at TEXT);
+    `)
+    seed.query("INSERT INTO projection_projects VALUES ('p1', 'Repo', ?, 'sonnet', ?, ?, NULL)").run(repoDir, staleIso, freshIso)
+    seed.query("INSERT INTO projection_threads VALUES ('t_stale', 'p1', 'Stale running thread', 'sonnet', 'main', ?, 'turn_s1', '2001-01-01T00:00:00Z', ?, NULL)").run(repoDir, staleIso)
+    seed.query("INSERT INTO projection_threads VALUES ('t_live', 'p1', 'Live running thread', 'sonnet', 'main', ?, 'turn_l1', ?, ?, NULL)").run(repoDir, freshIso, freshIso)
+    seed.query("INSERT INTO projection_thread_sessions VALUES ('t_stale', 'running', 'codex', 'ps_s', 'pt_s', 'turn_s1', NULL, ?)").run(staleIso)
+    seed.query("INSERT INTO projection_thread_sessions VALUES ('t_live', 'running', 'codex', 'ps_l', 'pt_l', 'turn_l1', NULL, ?)").run(freshIso)
+    seed.query("INSERT INTO projection_turns (thread_id, turn_id, state, requested_at, started_at, completed_at, checkpoint_turn_count, checkpoint_ref, checkpoint_files_json) VALUES ('t_live', 'turn_l1', 'completed', ?, ?, ?, 1, NULL, '[]')").run(freshIso, freshIso, freshIso)
+    seed.query("INSERT INTO projection_thread_messages VALUES ('m_u1', 't_live', 'turn_l1', 'user', 'Fix retry timeout handling in src/client.ts', 0, ?, ?)").run(freshIso, freshIso)
+    seed.query("INSERT INTO projection_thread_messages VALUES ('m_a1', 't_live', 'turn_l1', 'assistant', 'Added bounded retry timeout and verified tests.', 0, ?, ?)").run(freshIso, freshIso)
+    seed.query("INSERT INTO projection_thread_activities VALUES ('act_sub1', 't_live', 'turn_l1', 'info', 'subagent.spawn', 'Delegate review of src/client.ts', ?, ?)").run(
+      JSON.stringify({ role: "reviewer", prompt: "Review src/client.ts retry loop", output: "Verified at src/client.ts:28" }),
+      freshIso,
+    )
+    seed.close()
+
+    const obs = observeT3CodeDb(t3DbPath, { projectRoot: repoDir, nowMs, includeBatch: true })
+    const byUri = new Map(obs.runs.map((r) => [r.native_uri, r]))
+    const staleRun = byUri.get("t3code://thread/t_stale")!
+    const liveRun = byUri.get("t3code://thread/t_live")!
+    expect(staleRun.status).toBe("stale_snapshot")
+    expect(staleRun.started_at).toBeGreaterThanOrEqual(Date.UTC(2020, 0, 1))
+    expect(liveRun.status).toBe("running")
+    expect(obs.turnAnchors).toHaveLength(1)
+    expect(obs.turnAnchors![0]!.intentSummary).toContain("retry timeout handling")
+    expect(obs.turnAnchors![0]!.assistantOutcomeSummary).toContain("bounded retry timeout")
+    expect(obs.taskDispatches).toHaveLength(1)
+    expect(obs.taskDispatches![0]!.role).toBe("reviewer")
+  })
+
+  test("13. E46-03: Tier-2 emits turnAnchors & taskDispatches (Claude/Cursor/Codex), handles Codex kebab-case thread-id & cross-POST startedAt, and never defaults Cursor missing exit_code to pass on error", () => {
+    const projectRoot = "/workspace/sample-project"
+    const t0 = Date.UTC(2026, 11, 7, 10, 0, 0)
+
+    // 1. Claude: UserPromptSubmit + Task subagent tool + SubagentStop + Stop -> emits root turnAnchor, child turn_anchor(turn_seq=1), & taskDispatch
+    const claudeRes = normalizeTier2HookPayload(
+      "claude",
+      [
+        {
+          hook_event_name: "UserPromptSubmit",
+          session_id: "ses_claude_t2_io",
+          cwd: projectRoot,
+          turn_id: "turn_c1",
+          prompt: "Audit src/auth/jwt.ts for replay vulnerabilities and fix them.",
+          timestamp: t0,
+        },
+        {
+          hook_event_name: "PostToolUse",
+          session_id: "ses_claude_t2_io",
+          cwd: projectRoot,
+          turn_id: "turn_c1",
+          tool_name: "Task",
+          tool_use_id: "toolu_task_01",
+          tool_input: {
+            subagent_type: "reviewer",
+            description: "Review JWT nonce check",
+            prompt: "You are a subagent. STRICT SAFETY: DO NOT edit files. Review src/auth/jwt.ts.",
+            session_id: "sub_claude_rev_01",
+          },
+          tool_response: {
+            output: "Verdict: CHANGES_REQUESTED — missing jti check at src/auth/jwt.ts:44.",
+          },
+          timestamp: t0 + 5_000,
+        },
+        {
+          hook_event_name: "SubagentStop",
+          session_id: "ses_claude_t2_io",
+          cwd: projectRoot,
+          turn_id: "turn_c1",
+          subagent_id: "sub_claude_rev_01",
+          stop_reason: "completed",
+          prompt: "Review src/auth/jwt.ts",
+          last_assistant_message: "Verdict: CHANGES_REQUESTED — missing jti check at src/auth/jwt.ts:44.",
+          timestamp: t0 + 6_000,
+        },
+        {
+          hook_event_name: "Stop",
+          session_id: "ses_claude_t2_io",
+          cwd: projectRoot,
+          turn_id: "turn_c1",
+          stop_reason: "end_turn",
+          last_assistant_message: "Added jti replay cache and verified JWT tests.",
+          timestamp: t0 + 10_000,
+        },
+      ],
+      { projectRoot, nowMs: t0 },
+    )
+    const claudeRootRun = claudeRes.bundle.runs.find((r) => r.parent_run_id === null)!
+    const claudeChildRun = claudeRes.bundle.runs.find((r) => r.parent_run_id !== null)!
+    expect(claudeChildRun).toBeDefined()
+    const claudeRootTurn = claudeRes.turnAnchors.find((t) => t.runId === claudeRootRun.run_id)
+    expect(claudeRootTurn).toBeDefined()
+    expect(claudeRootTurn!.intentSummary).toContain("src/auth/jwt.ts")
+    expect(claudeRootTurn!.assistantOutcomeSummary).toContain("jti replay cache")
+    const claudeChildTurn = claudeRes.turnAnchors.find((t) => t.runId === claudeChildRun.run_id && t.turnSeq === 1)
+    expect(claudeChildTurn).toBeDefined()
+    expect(claudeChildTurn!.assistantOutcomeSummary).toContain("CHANGES_REQUESTED")
+    expect(claudeChildTurn!.rejectedClaims).toEqual([])
+    expect(claudeRes.taskDispatches.length).toBeGreaterThanOrEqual(1)
+    expect(claudeRes.taskDispatches[0]!.reportedOutcome).toBe("changes_requested")
+
+    // 2. Codex: kebab-case thread-id / turn-id / input-messages / last-assistant-message + cross-POST item/started -> item/completed
+    const codexNotify = normalizeTier2HookPayload(
+      "codex",
+      {
+        type: "agent-turn-complete",
+        "thread-id": "thr_kebab_42",
+        "turn-id": "turn_kebab_1",
+        cwd: projectRoot,
+        "input-messages": ["Harden SQLite readonly opener for # paths"],
+        "last-assistant-message": "Switched URI construction to pathToFileURL and added regression tests.",
+        timestamp: t0 + 20_000,
+      },
+      { projectRoot, nowMs: t0 + 20_000 },
+    )
+    expect(codexNotify.bundle.runs[0]?.native_uri).toBe("hm://trajectory/codex/thr_kebab_42")
+    expect(codexNotify.turnAnchors).toHaveLength(1)
+    expect(codexNotify.turnAnchors[0]!.intentSummary).toContain("SQLite readonly opener")
+    expect(codexNotify.turnAnchors[0]!.assistantOutcomeSummary).toContain("pathToFileURL")
+
+    // Cross-POST startedAt preservation across two separate normalizeTier2HookPayload calls!
+    normalizeTier2HookPayload(
+      "codex",
+      {
+        method: "item/started",
+        params: {
+          threadId: "thr_cross_post",
+          turnId: "turn_cp_1",
+          startedAtMs: t0 + 30_000,
+          item: {
+            type: "commandExecution",
+            id: "item_cross_post_1",
+            command: "bun test test/observers.test.ts",
+            cwd: projectRoot,
+            status: "inProgress",
+          },
+        },
+      },
+      { projectRoot, nowMs: t0 + 30_000 },
+    )
+    const codexPost2 = normalizeTier2HookPayload(
+      "codex",
+      {
+        method: "item/completed",
+        params: {
+          threadId: "thr_cross_post",
+          turnId: "turn_cp_1",
+          completedAtMs: t0 + 32_500,
+          item: {
+            type: "commandExecution",
+            id: "item_cross_post_1",
+            command: "bun test test/observers.test.ts",
+            status: "completed",
+            exitCode: 0,
+            aggregatedOutput: "24 pass, 0 fail",
+          },
+        },
+      },
+      { projectRoot, nowMs: t0 + 32_500 },
+    )
+    expect(codexPost2.commandEvents).toHaveLength(1)
+    expect(codexPost2.commandEvents[0]!.startedAt).toBe(t0 + 30_000)
+    expect(codexPost2.commandEvents[0]!.durationMs).toBe(2_500)
+
+    // 3. Cursor: beforeSubmitPrompt + afterAgentResponse emits turnAnchor, and afterShellExecution missing exit_code with error output MUST NOT mint pass!
+    const cursorRes = normalizeTier2HookPayload(
+      "cursor",
+      [
+        {
+          hook_event_name: "beforeSubmitPrompt",
+          conversation_id: "conv_cur_e46",
+          generation_id: "gen_cur_1",
+          workspace_roots: [projectRoot],
+          prompt: "Fix invoice tax rounding in src/payments/invoice.ts",
+          timestamp: t0 + 40_000,
+        },
+        {
+          hook_event_name: "afterShellExecution",
+          conversation_id: "conv_cur_e46",
+          generation_id: "gen_cur_1",
+          workspace_roots: [projectRoot],
+          command: "bun test test/invoice.test.ts",
+          // exit_code intentionally omitted!
+          output: "AssertionError: expected 105 to equal 104\n1 fail",
+          duration_ms: 210,
+          timestamp: t0 + 42_000,
+        },
+        {
+          hook_event_name: "afterAgentResponse",
+          conversation_id: "conv_cur_e46",
+          generation_id: "gen_cur_1",
+          workspace_roots: [projectRoot],
+          response: "Investigated tax rounding failure in test/invoice.test.ts.",
+          timestamp: t0 + 43_000,
+        },
+      ],
+      { projectRoot, nowMs: t0 + 40_000 },
+    )
+    expect(cursorRes.turnAnchors).toHaveLength(1)
+    expect(cursorRes.turnAnchors[0]!.intentSummary).toContain("invoice tax rounding")
+    expect(cursorRes.turnAnchors[0]!.assistantOutcomeSummary).toContain("tax rounding failure")
+    expect(cursorRes.commandEvents).toHaveLength(1)
+    expect(cursorRes.commandEvents[0]!.outcome).toBe("fail")
+    expect(cursorRes.commandEvents[0]!.exitCode).not.toBe(0)
+    const cursorShellItem = cursorRes.batch.items.find((i) => i.toolName === "shell")
+    expect(cursorShellItem?.status).toBe("failed")
+  })
+
+  test("14. E46-03 remediation: Tier-2 merges PostToolUse+SubagentStop fields independently, honors turnSeqOffset, fixes receipt errorText/thread.id/pending eviction, scrubs secrets, and T3 flags corrupt running epochs & clamps message/turn timestamps", () => {
+    const projectRoot = "/workspace/sample-project"
+    const t0 = Date.UTC(2026, 11, 7, 12, 0, 0)
+
+    // 1. Claude: PostToolUse has LONG prompt + EMPTY output, SubagentStop has SHORT prompt + CHANGES_REQUESTED output & citation!
+    const mergedClaude = normalizeTier2HookPayload(
+      "claude",
+      [
+        {
+          hook_event_name: "PostToolUse",
+          session_id: "ses_merge_01",
+          cwd: projectRoot,
+          turn_id: "turn_m1",
+          tool_name: "Task",
+          tool_use_id: "toolu_m1",
+          tool_input: {
+            subagent_type: "reviewer",
+            description: "Review auth refresh module",
+            prompt:
+              "Perform a thorough independent security review of src/auth/refresh.ts checking replay nonce validation, expiry skew, and secret scrubbing with sk-ant-api03-secretKeyValue1234567890 in /Users/alice/repo.",
+            session_id: "sub_merge_01",
+          },
+          tool_response: { output: "" },
+          started_at: t0 + 1_000,
+          completed_at: t0 + 2_000,
+          timestamp: t0 + 2_000,
+        },
+        {
+          hook_event_name: "SubagentStop",
+          session_id: "ses_merge_01",
+          cwd: projectRoot,
+          turn_id: "turn_m1",
+          subagent_id: "sub_merge_01",
+          stop_reason: "completed",
+          prompt: "Review auth",
+          last_assistant_message:
+            "Verdict: CHANGES_REQUESTED — missing nonce replay check at src/auth/refresh.ts:84 for alice@example.com.",
+          started_at: t0 + 2_500,
+          timestamp: t0 + 5_000,
+        },
+      ],
+      { projectRoot, nowMs: t0 },
+    )
+    expect(mergedClaude.taskDispatches).toHaveLength(1)
+    const td = mergedClaude.taskDispatches[0]!
+    expect(td.taskPromptAnchor).toContain("security review of src/auth/refresh.ts")
+    expect(td.taskPromptAnchor).not.toContain("sk-ant-api03")
+    expect(td.taskPromptAnchor).not.toContain("/Users/alice")
+    expect(td.deliverableSummary).toContain("CHANGES_REQUESTED")
+    expect(td.deliverableSummary).not.toContain("alice@example.com")
+    expect(td.deliverableCitations.map((c) => c.citation)).toContain("src/auth/refresh.ts:84")
+    expect(td.reportedOutcome).toBe("changes_requested")
+    expect(td.verifiedOutcome).toBe("changes_requested")
+    expect(td.startedAt).toBe(t0 + 1_000)
+    expect(td.endedAt).toBe(t0 + 5_000)
+    expect(td.durationMs).toBe(4_000)
+
+    // 1b. Reverse order: SubagentStop (CHANGES_REQUESTED) arrives BEFORE PostToolUse(Task) with generic stub output -> MUST preserve CHANGES_REQUESTED
+    const reverseClaude = normalizeTier2HookPayload(
+      "claude",
+      [
+        {
+          hook_event_name: "SubagentStop",
+          session_id: "ses_rev_01",
+          cwd: projectRoot,
+          turn_id: "turn_r1",
+          subagent_id: "sub_rev_01",
+          stop_reason: "completed",
+          prompt: "Review auth",
+          last_assistant_message: "Verdict: CHANGES_REQUESTED — missing nonce replay check at src/auth/refresh.ts:84.",
+          started_at: t0 + 1_000,
+          timestamp: t0 + 4_000,
+        },
+        {
+          hook_event_name: "PostToolUse",
+          session_id: "ses_rev_01",
+          cwd: projectRoot,
+          turn_id: "turn_r1",
+          tool_name: "Task",
+          tool_use_id: "toolu_r1",
+          tool_input: {
+            subagent_type: "reviewer",
+            description: "Review auth refresh module",
+            prompt: "Perform a thorough independent security review of src/auth/refresh.ts checking replay nonce validation.",
+            session_id: "sub_rev_01",
+          },
+          tool_response: { output: "Done." },
+          started_at: t0 + 500,
+          completed_at: t0 + 4_500,
+          timestamp: t0 + 4_500,
+        },
+      ],
+      { projectRoot, nowMs: t0 },
+    )
+    expect(reverseClaude.taskDispatches).toHaveLength(1)
+    const revTd = reverseClaude.taskDispatches[0]!
+    expect(revTd.reportedOutcome).toBe("changes_requested")
+    expect(revTd.verifiedOutcome).toBe("changes_requested")
+    expect(revTd.deliverableSummary).toContain("CHANGES_REQUESTED")
+    expect(revTd.taskPromptAnchor).toContain("security review of src/auth/refresh.ts")
+
+    // 2. Multi-POST turnSeqOffset prevents UNIQUE (run_id, turn_seq) collisions
+    const post1 = normalizeTier2HookPayload(
+      "claude",
+      [
+        { hook_event_name: "UserPromptSubmit", session_id: "ses_multi_post", cwd: projectRoot, turn_id: "t1", prompt: "First turn", timestamp: t0 },
+      ],
+      { projectRoot, nowMs: t0, turnSeqOffset: 0 },
+    )
+    const post2 = normalizeTier2HookPayload(
+      "claude",
+      [
+        { hook_event_name: "UserPromptSubmit", session_id: "ses_multi_post", cwd: projectRoot, turn_id: "t2", prompt: "Second turn", timestamp: t0 + 5_000 },
+      ],
+      { projectRoot, nowMs: t0 + 5_000, turnSeqOffset: 1 },
+    )
+    expect(post1.turnAnchors[0]!.turnSeq).toBe(1)
+    expect(post2.turnAnchors[0]!.turnSeq).toBe(2)
+
+    // 3. tier2-receipts: Claude no stderr duplication, PostToolBatch consumes pending start, non-shell PreToolUse does not evict real test starts
+    const claudeReceipts = extractTier2CommandEvents(
+      "claude",
+      [
+        {
+          hook_event_name: "PreToolUse",
+          session_id: "ses_rcpt_cl",
+          cwd: projectRoot,
+          tool_name: "Bash",
+          tool_use_id: "call_real_test",
+          tool_input: { command: "bun test test/observers.test.ts" },
+          timestamp: t0 + 1_000,
+        },
+        ...Array.from({ length: 520 }, (_, i) => ({
+          hook_event_name: "PreToolUse",
+          session_id: "ses_rcpt_cl",
+          cwd: projectRoot,
+          tool_name: "Read",
+          tool_use_id: `call_read_${i}`,
+          tool_input: { file_path: `src/f${i}.ts` },
+          timestamp: t0 + 1_100 + i,
+        })),
+        {
+          hook_event_name: "PostToolBatch",
+          session_id: "ses_rcpt_cl",
+          cwd: projectRoot,
+          timestamp: t0 + 4_000,
+          batch: [
+            {
+              tool_name: "Bash",
+              tool_use_id: "call_real_test",
+              tool_input: { command: "bun test test/observers.test.ts" },
+              tool_response: { exit_code: 1, stdout: "stdout line", stderr: "UNIQUE_STDERR_LINE" },
+            },
+          ],
+        },
+      ],
+      { projectRoot, nowMs: t0 },
+    )
+    expect(claudeReceipts).toHaveLength(1)
+    expect(claudeReceipts[0]!.startedAt).toBe(t0 + 1_000)
+    expect(claudeReceipts[0]!.outputExcerpt.split("UNIQUE_STDERR_LINE").length - 1).toBe(1)
+
+    // 4. Cursor passes errorText into outputExcerpt/errorSig; Codex reads params.thread.id first, passes errorText, and non-verification commands don't evict real test starts
+    const cursorReceipt = extractTier2CommandEvents(
+      "cursor",
+      {
+        hook_event_name: "afterShellExecution",
+        conversation_id: "conv_cur_err",
+        generation_id: "gen_err",
+        workspace_roots: [projectRoot],
+        command: "bun run typecheck",
+        exit_code: 1,
+        stdout: "",
+        stderr: "error TS2345: Argument of type string is not assignable",
+        duration_ms: 400,
+        timestamp: t0 + 6_000,
+      },
+      { projectRoot, nowMs: t0 },
+    )
+    expect(cursorReceipt).toHaveLength(1)
+    expect(cursorReceipt[0]!.outputExcerpt).toContain("TS2345")
+    expect(cursorReceipt[0]!.errorSig).toBeTruthy()
+
+    const codexReceipts = extractTier2CommandEvents(
+      "codex",
+      [
+        {
+          method: "item/started",
+          params: {
+            thread: { id: "thr_nested_01" },
+            startedAtMs: t0 + 10_000,
+            item: { type: "commandExecution", id: "cmd_real_1", command: "bun run lint:boundaries", cwd: projectRoot },
+          },
+        },
+        ...Array.from({ length: 520 }, (_, i) => ({
+          method: "item/started",
+          params: {
+            thread: { id: "thr_nested_01" },
+            startedAtMs: t0 + 10_100 + i,
+            item: { type: "commandExecution", id: `cmd_ls_${i}`, command: "ls -la", cwd: projectRoot },
+          },
+        })),
+        {
+          method: "item/completed",
+          params: {
+            thread: { id: "thr_nested_01" },
+            completedAtMs: t0 + 13_000,
+            item: {
+              type: "commandExecution",
+              id: "cmd_real_1",
+              command: "bun run lint:boundaries",
+              status: "failed",
+              exitCode: 1,
+              output: "",
+              error: "Circular dependency detected in src/observers",
+            },
+          },
+        },
+      ],
+      { projectRoot, nowMs: t0 },
+    )
+    expect(codexReceipts).toHaveLength(1)
+    expect(codexReceipts[0]!.sessionId).toBe("thr_nested_01")
+    expect(codexReceipts[0]!.startedAt).toBe(t0 + 10_000)
+    expect(codexReceipts[0]!.durationMs).toBe(3_000)
+    expect(codexReceipts[0]!.outputExcerpt).toContain("Circular dependency detected")
+
+    // 5. T3: corrupt updated_at on running thread -> stale_snapshot, and corrupt message/turn/activity timestamps clamped!
+    const tmpDir = makeTempDir("hm-e4603-t3-corrupt-")
+    const repoDir = path.join(tmpDir, "repo")
+    mkdirSync(repoDir, { recursive: true })
+    const t3DbPath = path.join(tmpDir, "statev2.sqlite")
+    const seed = new Database(t3DbPath)
+    seed.exec(`
+      CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT, default_model TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+      CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, model TEXT, branch TEXT, worktree_path TEXT, latest_turn_id TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+      CREATE TABLE projection_thread_sessions (thread_id TEXT PRIMARY KEY, status TEXT, provider_name TEXT, provider_session_id TEXT, provider_thread_id TEXT, active_turn_id TEXT, last_error TEXT, updated_at TEXT);
+      CREATE TABLE projection_turns (row_id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT, turn_id TEXT, state TEXT, requested_at TEXT, started_at TEXT, completed_at TEXT, checkpoint_turn_count INTEGER, checkpoint_ref TEXT, checkpoint_files_json TEXT);
+      CREATE TABLE projection_thread_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, turn_id TEXT, role TEXT, text TEXT, is_streaming INTEGER, created_at TEXT, updated_at TEXT);
+      CREATE TABLE projection_thread_activities (activity_id TEXT PRIMARY KEY, thread_id TEXT, turn_id TEXT, tone TEXT, kind TEXT, summary TEXT, payload_json TEXT, created_at TEXT);
+    `)
+    seed.query("INSERT INTO projection_projects VALUES ('p1', 'Repo', ?, 'sonnet', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', NULL)").run(repoDir)
+    seed.query("INSERT INTO projection_threads VALUES ('t_corrupt_run', 'p1', 'Corrupt running', 'sonnet', 'main', ?, 'turn_c1', '2001-01-01T00:00:00Z', '2001-01-01T00:00:00Z', NULL)").run(repoDir)
+    seed.query("INSERT INTO projection_thread_sessions VALUES ('t_corrupt_run', 'running', 'codex', 'ps_c', 'pt_c', 'turn_c1', NULL, '2001-01-01T00:00:00Z')").run()
+    seed.query("INSERT INTO projection_turns (thread_id, turn_id, state, requested_at, started_at, completed_at, checkpoint_turn_count, checkpoint_ref, checkpoint_files_json) VALUES ('t_corrupt_run', 'turn_c1', 'completed', '2001-01-01T00:00:00Z', '2001-01-01T00:00:00Z', '2099-01-01T00:00:00Z', 1, NULL, '[]')").run()
+    seed.query("INSERT INTO projection_thread_messages VALUES ('m_c1', 't_corrupt_run', 'turn_c1', 'user', 'Check Bearer secret_token_1234567890', 0, '2001-01-01T00:00:00Z', '2001-01-01T00:00:00Z')").run()
+    seed.query("INSERT INTO projection_thread_activities VALUES ('act_c1', 't_corrupt_run', 'turn_c1', 'info', 'subagent.spawn', 'Delegate', ?, '2001-01-01T00:00:00Z')").run(
+      JSON.stringify({ role: "executor", prompt: "Inspect /Users/alice/app.ts", output: "" }),
+    )
+    seed.close()
+
+    const t3Obs = observeT3CodeDb(t3DbPath, { projectRoot: repoDir, nowMs: t0, includeBatch: true })
+    const cRun = t3Obs.runs.find((r) => r.native_uri === "t3code://thread/t_corrupt_run")!
+    expect(cRun.status).toBe("stale_snapshot")
+    expect(t3Obs.batch.turns[0]!.startedAt).toBeGreaterThanOrEqual(Date.UTC(2020, 0, 1))
+    expect(t3Obs.batch.turns[0]!.endedAt!).toBeLessThanOrEqual(t0 + 24 * 60 * 60 * 1000)
+    expect(t3Obs.turnAnchors[0]!.startedAt).toBeGreaterThanOrEqual(Date.UTC(2020, 0, 1))
+    expect(t3Obs.turnAnchors[0]!.intentSummary).not.toContain("secret_token_1234567890")
+    expect(t3Obs.taskDispatches[0]!.startedAt).toBeGreaterThanOrEqual(Date.UTC(2020, 0, 1))
+    expect(t3Obs.taskDispatches[0]!.deliverableSummary).toBe("")
+    expect(t3Obs.taskDispatches[0]!.taskPromptAnchor).not.toContain("/Users/alice")
+  })
 })

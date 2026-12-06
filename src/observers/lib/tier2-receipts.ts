@@ -19,6 +19,36 @@ import {
 export type Tier2ReceiptHarness = "claude" | "cursor" | "codex"
 
 const SHELL_TOOL_NAMES = new Set(["bash", "shell", "execute_command", "run_command", "commandexecution"])
+const MAX_PENDING_STARTS = 512
+const PENDING_START_TTL_MS = 6 * 60 * 60 * 1000
+
+interface PendingCommandStart {
+  readonly startedAt: number
+  readonly workdir: string | null
+  readonly recordedAt: number
+}
+
+const pendingCommandStarts = new Map<string, PendingCommandStart>()
+
+function rememberPendingCommandStart(key: string, startedAt: number, workdir: string | null, nowMs: number): void {
+  if (pendingCommandStarts.size >= MAX_PENDING_STARTS) {
+    for (const [k, v] of pendingCommandStarts.entries()) {
+      if (nowMs - v.recordedAt > PENDING_START_TTL_MS || pendingCommandStarts.size >= MAX_PENDING_STARTS) {
+        pendingCommandStarts.delete(k)
+        if (pendingCommandStarts.size < MAX_PENDING_STARTS) break
+      }
+    }
+  }
+  pendingCommandStarts.set(key, { startedAt, workdir, recordedAt: nowMs })
+}
+
+function consumePendingCommandStart(key: string, nowMs: number): PendingCommandStart | null {
+  const entry = pendingCommandStarts.get(key)
+  if (!entry) return null
+  pendingCommandStarts.delete(key)
+  if (nowMs - entry.recordedAt > PENDING_START_TTL_MS) return null
+  return entry
+}
 
 function extractClaudeToolCommandEvent(
   sessionId: string,
@@ -52,6 +82,7 @@ function extractClaudeToolCommandEvent(
   const { outcome, exitCode } = resolveCommandOutcome({
     exitCode: exitVal,
     status: rawStatus ?? (toolResponse.success === false ? "failed" : "completed"),
+    outputText: stdout,
     errorText: stderr,
     timedOut: toolResponse.timedOut === true || toolResponse.timeout === true,
     cancelled: toolResponse.cancelled === true || toolResponse.canceled === true,
@@ -63,7 +94,7 @@ function extractClaudeToolCommandEvent(
     captureTiming: "synchronous",
     outcome,
     exitCode,
-    outputText: [stdout, stderr].filter(Boolean).join("\n"),
+    outputText: stdout,
     errorText: stderr,
     startedAt,
     completedAt,
@@ -111,12 +142,13 @@ export function extractTier2CommandEvents(
           const callId = asNonEmptyString(entry.tool_use_id)
           const toolInput = isPlainRecord(entry.tool_input) ? entry.tool_input : {}
           const toolResponse = isPlainRecord(entry.tool_response) ? entry.tool_response : {}
-          const startedAt = parseTimestampMs(entry.started_at ?? entry.startedAtMs, ts + bi)
+          const pending = callId ? consumePendingCommandStart(`claude:${sessionId}\0${callId}`, baseNow) : null
+          const startedAt = parseTimestampMs(entry.started_at ?? entry.startedAtMs ?? pending?.startedAt, ts + bi)
           const completedAt = parseTimestampMs(entry.completed_at ?? entry.completedAtMs, Math.max(startedAt, ts + bi))
           const ev = extractClaudeToolCommandEvent(
             sessionId,
             "claude_code",
-            worktreeRoot,
+            pending?.workdir ?? worktreeRoot,
             callId,
             toolName,
             toolInput,
@@ -131,17 +163,36 @@ export function extractTier2CommandEvents(
         continue
       }
 
+      if (eventName === "PreToolUse") {
+        const toolName = (asNonEmptyString(raw.tool_name) ?? "").toLowerCase()
+        const callId = asNonEmptyString(raw.tool_use_id)
+        if (callId && SHELL_TOOL_NAMES.has(toolName)) {
+          const toolInput = isPlainRecord(raw.tool_input) ? raw.tool_input : {}
+          const command = asNonEmptyString(toolInput.command) ?? asNonEmptyString(toolInput.cmd)
+          if (!command || isRecognizedVerificationCommand(command)) {
+            rememberPendingCommandStart(
+              `claude:${sessionId}\0${callId}`,
+              ts,
+              asNonEmptyString(toolInput.workdir) ?? asNonEmptyString(toolInput.cwd) ?? worktreeRoot,
+              baseNow,
+            )
+          }
+        }
+        continue
+      }
+
       if (eventName === "PostToolUse") {
         const toolName = asNonEmptyString(raw.tool_name) ?? ""
         const callId = asNonEmptyString(raw.tool_use_id)
         const toolInput = isPlainRecord(raw.tool_input) ? raw.tool_input : {}
         const toolResponse = isPlainRecord(raw.tool_response) ? raw.tool_response : {}
-        const startedAt = parseTimestampMs(raw.started_at ?? raw.startedAtMs, ts)
+        const pending = callId ? consumePendingCommandStart(`claude:${sessionId}\0${callId}`, baseNow) : null
+        const startedAt = parseTimestampMs(raw.started_at ?? raw.startedAtMs ?? pending?.startedAt, ts)
         const completedAt = parseTimestampMs(raw.completed_at ?? raw.completedAtMs, Math.max(startedAt, ts))
         const ev = extractClaudeToolCommandEvent(
           sessionId,
           "claude_code",
-          worktreeRoot,
+          pending?.workdir ?? worktreeRoot,
           callId,
           toolName,
           toolInput,
@@ -174,12 +225,15 @@ export function extractTier2CommandEvents(
       const ts = parseTimestampMs(raw.timestamp ?? raw.created_at, baseNow + idx)
       const durationMs = typeof raw.duration_ms === "number" && Number.isFinite(raw.duration_ms) ? Math.max(0, Math.trunc(raw.duration_ms)) : 0
       const startedAt = Math.max(0, ts - durationMs)
-      const exitVal = typeof raw.exit_code === "number" ? raw.exit_code : typeof raw.exitCode === "number" ? raw.exitCode : 0
+      const exitVal =
+        typeof raw.exit_code === "number" ? raw.exit_code : typeof raw.exitCode === "number" ? raw.exitCode : null
       const output = asNonEmptyString(raw.output) ?? asNonEmptyString(raw.stdout) ?? ""
+      const errorText = asNonEmptyString(raw.stderr) ?? asNonEmptyString(raw.error)
       const { outcome, exitCode } = resolveCommandOutcome({
         exitCode: exitVal,
         status: asNonEmptyString(raw.status),
-        errorText: asNonEmptyString(raw.stderr) ?? asNonEmptyString(raw.error),
+        outputText: output,
+        errorText,
         timedOut: raw.timedOut === true || raw.timeout === true,
         cancelled: raw.cancelled === true || raw.canceled === true,
       })
@@ -191,6 +245,7 @@ export function extractTier2CommandEvents(
           outcome,
           exitCode,
           outputText: output,
+          errorText,
           startedAt,
           completedAt: ts,
           durationMs,
@@ -205,9 +260,7 @@ export function extractTier2CommandEvents(
     return events
   }
 
-  // Codex app-server item/started + item/completed correlation
-  const startedAtByItemId = new Map<string, number>()
-  const workdirByItemId = new Map<string, string>()
+  // Codex app-server item/started + item/completed correlation (supports same-batch and cross-POST)
   for (let idx = 0; idx < rawList.length; idx += 1) {
     const raw = rawList[idx]
     if (!isPlainRecord(raw)) continue
@@ -219,35 +272,52 @@ export function extractTier2CommandEvents(
     const itemId = asNonEmptyString(itemObj.id)
     if (itemType !== "commandexecution") continue
 
-    if (method === "item/started" && itemId) {
+    const threadObj = isPlainRecord(params.thread) ? params.thread : {}
+    const sessionId =
+      asNonEmptyString(threadObj.id) ??
+      asNonEmptyString(params.threadId) ??
+      asNonEmptyString(params.thread_id) ??
+      asNonEmptyString(params["thread-id"]) ??
+      asNonEmptyString(raw.threadId) ??
+      asNonEmptyString(raw.thread_id) ??
+      asNonEmptyString(raw["thread-id"]) ??
+      asNonEmptyString(raw.session_id) ??
+      "codex_default"
+    const pendingKey = itemId ? `codex:${sessionId}\0${itemId}` : null
+
+    if (method === "item/started" && pendingKey) {
+      const startCommand = asNonEmptyString(itemObj.command)
+      if (startCommand && !isRecognizedVerificationCommand(startCommand)) continue
       const startMs = parseTimestampMs(params.startedAtMs ?? raw.timestamp, baseNow + idx)
-      startedAtByItemId.set(itemId, startMs)
       const cwd = asNonEmptyString(itemObj.cwd) ?? asNonEmptyString(params.cwd)
-      if (cwd) workdirByItemId.set(itemId, cwd)
+      rememberPendingCommandStart(pendingKey, startMs, cwd, baseNow)
       continue
     }
 
     if (method === "item/completed") {
+      const pending = pendingKey ? consumePendingCommandStart(pendingKey, baseNow) : null
       const command = asNonEmptyString(itemObj.command)
       if (!command || !isRecognizedVerificationCommand(command)) continue
-      const sessionId =
-        asNonEmptyString(params.threadId) ??
-        asNonEmptyString(raw.threadId) ??
-        asNonEmptyString(raw.session_id) ??
-        "codex_default"
       const completedAt = parseTimestampMs(params.completedAtMs ?? raw.timestamp, baseNow + idx)
-      const startedAt = (itemId ? startedAtByItemId.get(itemId) : undefined) ?? parseTimestampMs(params.startedAtMs, completedAt)
+      const startedAt = pending?.startedAt ?? parseTimestampMs(params.startedAtMs, completedAt)
       const worktreeRoot =
         asNonEmptyString(itemObj.cwd) ??
-        (itemId ? workdirByItemId.get(itemId) : undefined) ??
+        pending?.workdir ??
         asNonEmptyString(params.cwd) ??
         options.projectRoot
-      const exitVal = typeof itemObj.exitCode === "number" ? itemObj.exitCode : typeof itemObj.exit_code === "number" ? itemObj.exit_code : null
+      const exitVal =
+        typeof itemObj.exitCode === "number"
+          ? itemObj.exitCode
+          : typeof itemObj.exit_code === "number"
+            ? itemObj.exit_code
+            : null
       const output = asNonEmptyString(itemObj.aggregatedOutput) ?? asNonEmptyString(itemObj.output) ?? ""
+      const errorText = asNonEmptyString(itemObj.error) ?? asNonEmptyString(itemObj.stderr)
       const { outcome, exitCode } = resolveCommandOutcome({
         exitCode: exitVal,
         status: asNonEmptyString(itemObj.status),
-        errorText: asNonEmptyString(itemObj.error),
+        outputText: output,
+        errorText,
       })
 
       events.push(
@@ -257,6 +327,7 @@ export function extractTier2CommandEvents(
           outcome,
           exitCode,
           outputText: output,
+          errorText,
           startedAt,
           completedAt,
           runId: deriveRunId("codex", `codex:${sessionId}`),
@@ -303,6 +374,7 @@ export function extractAcpCommandEvents(
         const { outcome, exitCode } = resolveCommandOutcome({
           exitCode: ev.exitCode,
           status: ev.status,
+          outputText: ev.output,
           errorText: ev.errorMessage,
         })
         events.push(
