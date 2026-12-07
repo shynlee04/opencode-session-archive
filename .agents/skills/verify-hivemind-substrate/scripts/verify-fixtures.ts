@@ -1,6 +1,6 @@
 // Audited disposable fixture builders for `.agents/skills/verify-hivemind-substrate` (Drive B).
 import { Database } from "bun:sqlite"
-import { mkdirSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 
 export interface CommandOutput {
@@ -36,23 +36,23 @@ export interface EvidenceReport {
 }
 
 export const OPENCODE_V244_DDL = `
-CREATE TABLE project (
+CREATE TABLE IF NOT EXISTS project (
   id text PRIMARY KEY, worktree text NOT NULL, vcs text, name text,
   icon_url text, icon_url_override text, icon_color text,
   time_created integer NOT NULL, time_updated integer NOT NULL,
   time_initialized integer, time_active integer DEFAULT 0 NOT NULL,
   sandboxes text NOT NULL, commands text, time_archived integer
 );
-CREATE TABLE workspace (
+CREATE TABLE IF NOT EXISTS workspace (
   id text PRIMARY KEY, provider text NOT NULL, binding text,
   created_at integer NOT NULL, last_used_at integer NOT NULL
 );
-CREATE TABLE worktree (
+CREATE TABLE IF NOT EXISTS worktree (
   project_id text NOT NULL, directory text NOT NULL, strategy text, time_created integer NOT NULL,
   CONSTRAINT worktree_pk PRIMARY KEY(project_id, directory),
   CONSTRAINT fk_worktree_project_id_project_id_fk FOREIGN KEY (project_id) REFERENCES project(id) ON DELETE CASCADE
 );
-CREATE TABLE session_v2 (
+CREATE TABLE IF NOT EXISTS session_v2 (
   id text PRIMARY KEY, project_id text NOT NULL, workspace_id text, parent_id text,
   fork_session_id text, fork_boundary text, slug text NOT NULL, directory text NOT NULL,
   path text, title text, version text NOT NULL, share_url text,
@@ -67,23 +67,23 @@ CREATE TABLE session_v2 (
   time_archived integer, time_suspended integer, resume_attempts integer DEFAULT 0 NOT NULL, time_busy integer,
   CONSTRAINT fk_session_v2_project_id_project_id_fk FOREIGN KEY (project_id) REFERENCES project(id) ON DELETE CASCADE
 );
-CREATE TABLE session_message (
+CREATE TABLE IF NOT EXISTS session_message (
   id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, seq integer NOT NULL,
   time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL,
   CONSTRAINT fk_session_message_session_id_session_v2_id_fk FOREIGN KEY (session_id) REFERENCES session_v2(id) ON DELETE CASCADE
 );
-CREATE TABLE session_part (
+CREATE TABLE IF NOT EXISTS session_part (
   message_id text NOT NULL, session_id text NOT NULL, ordinal integer NOT NULL,
   type text NOT NULL, call_id text, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL,
   CONSTRAINT session_part_pk PRIMARY KEY(message_id, ordinal),
   CONSTRAINT fk_session_part_message_id_session_message_id_fk FOREIGN KEY (message_id) REFERENCES session_message(id) ON DELETE CASCADE,
   CONSTRAINT fk_session_part_session_id_session_v2_id_fk FOREIGN KEY (session_id) REFERENCES session_v2(id) ON DELETE CASCADE
 );
-CREATE TABLE blob (
+CREATE TABLE IF NOT EXISTS blob (
   hash text PRIMARY KEY, mime text NOT NULL, bytes integer NOT NULL,
   width integer, height integer, data blob NOT NULL, time_created integer NOT NULL
 );
-CREATE TABLE kv (
+CREATE TABLE IF NOT EXISTS kv (
   key text PRIMARY KEY, value text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL
 );
 `
@@ -143,12 +143,29 @@ export function collectRevision(repoRoot: string): EvidenceReport["revision"] {
   }
 }
 
+const BEARER_TOKEN_RE = /Bearer\s+[A-Za-z0-9._~+/-]{8,}/g
+const GITHUB_TOKEN_RE = /ghp_[A-Za-z0-9_]{8,}/g
+
+export function collectDaemonTokenSecret(hmHome: string, secrets: string[]): void {
+  const tokenPath = path.join(hmHome, "token")
+  if (!existsSync(tokenPath)) return
+  try {
+    const token = readFileSync(tokenPath, "utf8").trim()
+    if (token.length >= 8 && !secrets.includes(token)) {
+      secrets.push(token)
+    }
+  } catch {
+    // intentional: unreadable token file cannot be added to redaction list
+  }
+}
+
 export function redactReport(value: unknown, secrets: readonly string[]): unknown {
   if (typeof value === "string") {
     let out = value
     for (const s of secrets) {
       if (s && s.length >= 8) out = out.split(s).join("[REDACTED]")
     }
+    out = out.replace(BEARER_TOKEN_RE, "Bearer [REDACTED]").replace(GITHUB_TOKEN_RE, "[REDACTED]")
     return out
   }
   if (Array.isArray(value)) return value.map((v) => redactReport(v, secrets))
@@ -354,4 +371,159 @@ export function seedSyntheticOpencodeDb(dbPath: string, repoAlpha: string): {
     db.close()
   }
   return { rootSessionId, childSessionId, noiseSessionId }
+}
+
+export interface NoisyOpenCodeFixtureOptions {
+  readonly repoCold: string
+  readonly repoNestedSubdir: string
+  readonly extractedNoiseRepo?: string
+  readonly stewardNoiseCount?: number
+  readonly uploadsNoiseCount?: number
+  readonly extractedNoiseCount?: number
+}
+
+export interface NoisyOpenCodeFixtureResult {
+  readonly noiseRowsInserted: number
+  readonly nestedSessionId: string
+}
+
+export function seedNoisyOpenCodeProjectsFixture(
+  dbPath: string,
+  opts: NoisyOpenCodeFixtureOptions,
+): NoisyOpenCodeFixtureResult {
+  mkdirSync(path.dirname(dbPath), { recursive: true })
+  const db = new Database(dbPath)
+  const now = Date.now()
+  const stewardCount = opts.stewardNoiseCount ?? 35
+  const uploadsCount = opts.uploadsNoiseCount ?? 25
+  const extractedCount = opts.extractedNoiseCount ?? 15
+  const nestedSessionId = "ses_cold_nested"
+  let noiseRowsInserted = 0
+  try {
+    db.exec(OPENCODE_V244_DDL)
+    const insertProj = db.query(
+      "INSERT OR REPLACE INTO project (id, worktree, sandboxes, time_created, time_updated) VALUES (?, ?, '[]', ?, ?)",
+    )
+    const insertSes = db.query(
+      `INSERT OR REPLACE INTO session_v2 (id, project_id, parent_id, slug, directory, title, version, agent, model,
+        idle_outcome, cost, time_created, time_updated, time_idle, time_busy)
+       VALUES (?, ?, NULL, ?, ?, ?, '2.4.4', 'build', ?, 'succeeded', 0.01, ?, ?, ?, NULL)`,
+    )
+    const insertMsg = db.query(
+      "INSERT OR REPLACE INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    const insertPart = db.query(
+      "INSERT OR REPLACE INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    const modelJson = JSON.stringify({ id: "gemini-4-neon", providerID: "google" })
+
+    // Seed 75+ noisy temp/uploads/extracted/worktree rows with NEWER timestamps ahead of the real repos
+    for (let i = 0; i < stewardCount; i += 1) {
+      const ts = now + 2_000 + i
+      insertProj.run(`oc_noise_steward_${i}`, `/private/tmp/steward-run-${String(i).padStart(2, "0")}`, ts, ts)
+      noiseRowsInserted += 1
+    }
+    for (let i = 0; i < uploadsCount; i += 1) {
+      const ts = now + 2_100 + i
+      insertProj.run(
+        `oc_noise_uploads_${i}`,
+        `/private/var/folders/zz/hm-verify/T/opencode/uploads/run-${String(i).padStart(2, "0")}`,
+        ts,
+        ts,
+      )
+      noiseRowsInserted += 1
+    }
+    for (let i = 0; i < extractedCount; i += 1) {
+      const ts = now + 2_200 + i
+      if (i % 2 === 0) {
+        insertProj.run(
+          `oc_noise_extracted_${i}`,
+          `/Users/dev/work/.hivemind-extracted/snap-${String(i).padStart(2, "0")}`,
+          ts,
+          ts,
+        )
+      } else {
+        insertSes.run(
+          `ses_noise_wt_${i}`,
+          "oc_noise_steward_0",
+          `slug-noise-wt-${i}`,
+          `/Users/dev/.local/share/opencode/worktree/verify/wt-${String(i).padStart(2, "0")}`,
+          `Worktree noise ${i}`,
+          modelJson,
+          ts,
+          ts,
+          ts,
+        )
+      }
+      noiseRowsInserted += 1
+    }
+    if (opts.extractedNoiseRepo) {
+      const ts = now + 2_500
+      insertProj.run("oc_noise_in_prefix_extracted", opts.extractedNoiseRepo, ts, ts)
+      noiseRowsInserted += 1
+    }
+
+    // Real isolated Git repos have OLDER timestamps than all 75+ noise rows to prove pre-cap filtering
+    insertProj.run("oc_proj_cold_root", opts.repoCold, now + 10, now + 10)
+    insertProj.run("oc_proj_cold_nested", opts.repoNestedSubdir, now + 15, now + 15)
+    insertSes.run(
+      nestedSessionId,
+      "oc_proj_cold_nested",
+      "slug-cold-nested",
+      opts.repoNestedSubdir,
+      "Cold-start nested subdir session",
+      modelJson,
+      now + 16,
+      now + 20,
+      now + 20,
+    )
+    insertMsg.run(
+      "msg_cold_nested_u1",
+      nestedSessionId,
+      "user",
+      1,
+      now + 17,
+      now + 17,
+      JSON.stringify({ metadata: { displayText: "Inspect nested module under src/sub." } }),
+    )
+    insertMsg.run(
+      "msg_cold_nested_a1",
+      nestedSessionId,
+      "assistant",
+      2,
+      now + 18,
+      now + 19,
+      JSON.stringify({ finish: "stop" }),
+    )
+    insertPart.run(
+      "msg_cold_nested_a1",
+      nestedSessionId,
+      0,
+      "text",
+      null,
+      now + 19,
+      now + 19,
+      JSON.stringify({ type: "text", text: "Verified nested subdir walk-up." }),
+    )
+  } finally {
+    db.close()
+  }
+  return { noiseRowsInserted, nestedSessionId }
+}
+
+export async function waitForCondition(
+  predicate: () => Promise<boolean> | boolean,
+  timeoutMs: number,
+  intervalMs = 50,
+): Promise<{ readonly matched: boolean; readonly elapsedMs: number }> {
+  const t0 = performance.now()
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() <= deadline) {
+    if (await predicate()) {
+      return { matched: true, elapsedMs: Math.round((performance.now() - t0) * 100) / 100 }
+    }
+    await Bun.sleep(intervalMs)
+  }
+  const matched = Boolean(await predicate())
+  return { matched, elapsedMs: Math.round((performance.now() - t0) * 100) / 100 }
 }
