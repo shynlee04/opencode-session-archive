@@ -1,82 +1,28 @@
 import type { Cleanup, IpcProvider, MainContext } from "@opencode/plugin/gui/main"
-import { evaluateAutoSplit } from "../../../core/index.ts"
 import {
-  DaemonIpc,
-  type DaemonBridgeState,
-  type DaemonStatus,
-  type EvaluateAutoSplitInput,
-  type EvaluateAutoSplitResponse,
-  type GetEcosystemDiagnosticsInput,
-  type GetEcosystemDiagnosticsResponse,
-  type GetOrientChipInput,
-  type GetOrientChipResponse,
-  type HubResponse,
-  type InstallSkillsInput,
-  type InstallSkillsResponse,
-  type QueryGraphInput,
-  type QueryGraphResponse,
-  type ReassignWorkstreamInput,
-  type ReassignWorkstreamResponse,
-  type RunImpactedTestsInput,
-  type RunImpactedTestsResponse,
-  type RunStageAInitInput,
-  type RunStageAInitResponse,
-  type SetupReadinessResponse,
-  type StageHandoffPacketInput,
-  type StageHandoffPacketResponse,
-  type StartDaemonResponse,
-  type WireHarnessesInput,
-  type WireHarnessesResponse,
+  DaemonIpc, type DaemonBridgeState, type DaemonStatus, type GetEcosystemDiagnosticsInput, type GetEcosystemDiagnosticsResponse,
+  type GetRecentHumanSessionsInput, type GetSessionTrajectoryInput, type HubResponse, type InstallSkillsInput, type InstallSkillsResponse,
+  type PrefetchModelsInput, type PrefetchModelsResponse, type ReassignWorkstreamInput, type ReassignWorkstreamResponse,
+  type RecentHumanSessionsResponse, type RunImpactedTestsInput, type RunImpactedTestsResponse, type RunStageAInitInput,
+  type RunStageAInitResponse, type SessionTrajectoryResponse, type SetupReadinessResponse, type StageHandoffPacketInput,
+  type StageHandoffPacketResponse, type StartDaemonResponse, type WireHarnessesInput, type WireHarnessesResponse,
 } from "./ipc-contract.ts"
 import {
-  resolveDaemonSpawnSpec,
-  spawnDaemonDetached,
-  type ChildProcessLike,
-  type DaemonMainBridgeDeps,
-  type DaemonMainBridgeOptions,
-  type FsLike,
-  type OsLike,
-  type PathLike,
-  type SpawnedProcessLike,
+  dirNameOf, resolveDaemonSpawnSpec, spawnDaemonDetached, type ChildProcessLike, type DaemonMainBridgeDeps, type DaemonMainBridgeOptions,
+  type FsLike, type OsLike, type PathLike, type SpawnedProcessLike,
 } from "./launcher.ts"
 import {
-  buildStageHandoffBody,
-  execCliSubprocessJson,
-  extractProjectId,
-  inspectLocalSkillsReadiness,
-  isAttentionReceiptBadge,
-  isRecord,
-  makeEmptyHub,
-  makeOfflineSetup,
-  mapAutoSplitResponse,
-  mapEcosystemDiagnosticsResponse,
-  mapGraphResponse,
-  mapHandoffFromDaemon,
-  mapHubResponse,
-  mapInstallSkillsResponse,
-  mapOrientChipResponse,
-  mapReassignWorkstreamResponse,
-  mapRunTestsResponse,
-  mapSetupReadinessResponse,
-  mapStageAResponse,
-  mapWireHarnessesResponse,
-  nstr,
-  num,
-  recs,
-  str,
-  toAutoSplitInput,
-  type ExecFileChildProcessLike,
+  buildStageHandoffBody, execCliSubprocessJson, extractProjectId, inspectLocalSkillsReadiness, isAttentionReceiptBadge, isRecord,
+  makeEmptyHub, makeOfflineSetup, mapEcosystemDiagnosticsResponse, mapHandoffFromDaemon, mapHubResponse, mapInstallSkillsResponse,
+  mapPrefetchModelsResponse, mapReassignWorkstreamResponse, mapRunTestsResponse, mapSetupReadinessResponse, mapStageAResponse,
+  mapWireHarnessesResponse, num, parseSseEventBlock, recs, sanitizeScrubbedError, str, type ExecFileChildProcessLike,
 } from "./response-mappers.ts"
+import {
+  buildRecentSessionsQueryString, makeBlankFallbackTrajectory, makeOfflineTrajectory,
+  mapRecentHumanSessionsResponse, mapSessionTrajectoryResponse, matchProjectByDirectory,
+} from "./trajectory-mappers.ts"
 
-export type {
-  ChildProcessLike,
-  DaemonMainBridgeDeps,
-  DaemonMainBridgeOptions,
-  FsLike,
-  OsLike,
-  PathLike,
-  SpawnedProcessLike,
-}
+export type { ChildProcessLike, DaemonMainBridgeDeps, DaemonMainBridgeOptions, FsLike, OsLike, PathLike, SpawnedProcessLike }
 
 // Narrow module-scoped Electron Main globals so tsconfig.gui.json keeps `"types": []`
 // and browser renderer files never gain access to Node/Bun globals.
@@ -87,11 +33,22 @@ interface MainProcessLike {
   kill(pid: number, signal?: number): boolean
 }
 
+interface MainModuleLike {
+  readonly filename?: string
+  readonly path?: string
+}
+
+interface MainRequireLike {
+  (id: "node:fs"): FsLike
+  (id: "node:os"): OsLike
+  (id: "node:path"): PathLike
+  (id: "node:child_process"): ExecFileChildProcessLike
+  readonly resolve?: (id: string) => string
+}
+
 declare const process: MainProcessLike
-declare function require(id: "node:fs"): FsLike
-declare function require(id: "node:os"): OsLike
-declare function require(id: "node:path"): PathLike
-declare function require(id: "node:child_process"): ExecFileChildProcessLike
+declare const module: MainModuleLike | undefined
+declare const require: MainRequireLike
 
 export interface DaemonMainBridgeHandle {
   readonly provider: IpcProvider<typeof DaemonIpc.spec>
@@ -118,6 +75,19 @@ function defaultIsPidAlive(pid: number): boolean {
   }
 }
 
+function resolveRuntimeModuleDir(pathMod: PathLike): string | undefined {
+  const resolveFn = typeof require === "function" ? require.resolve : undefined
+  if (typeof resolveFn === "function") {
+    try {
+      const pkgJson = resolveFn(["hivemind-substrate", "package.json"].join("/"))
+      if (typeof pkgJson === "string" && pkgJson.trim()) return dirNameOf(pkgJson.trim(), pathMod)
+    } catch {
+      // intentional: sandboxed OpenCode require() does not expose external package resolution
+    }
+  }
+  return undefined
+}
+
 export function createDaemonMainBridge(
   ctx: MainContext,
   options: DaemonMainBridgeOptions = {},
@@ -132,6 +102,7 @@ export function createDaemonMainBridge(
   const versionsObj: unknown = options.deps?.versions ?? process.versions
   const execPathStr = options.deps?.execPath ?? process.execPath
   const envObj = options.deps?.env ?? process.env
+  const moduleDir = options.deps?.moduleDir ?? resolveRuntimeModuleDir(pathMod)
 
   const healthTimeoutMs = Math.max(40, Math.trunc(options.healthTimeoutMs ?? 250))
   const startTimeoutMs = Math.max(250, Math.trunc(options.startTimeoutMs ?? 5000))
@@ -154,9 +125,11 @@ export function createDaemonMainBridge(
     updatedAt: nowFn(),
   }
 
+  const resolveUserHome = (): string => envObj.HOME?.trim() || osMod.homedir()
+
   const resolveHomeDir = (): string => {
     const raw = options.homeDir?.trim() || envObj.HIVEMIND_HOME?.trim()
-    return raw ? pathMod.resolve(raw) : pathMod.join(osMod.homedir(), ".hivemind")
+    return raw ? pathMod.resolve(raw) : pathMod.join(resolveUserHome(), ".hivemind")
   }
 
   const readDaemonConnection = (): DaemonConnection | null => {
@@ -260,7 +233,11 @@ export function createDaemonMainBridge(
 
   const requestDaemonJson = async (
     pathname: string,
-    opts: { readonly method?: "GET" | "POST"; readonly body?: unknown; readonly signal?: AbortSignal } = {},
+    opts: {
+      readonly method?: "GET" | "POST"
+      readonly body?: unknown
+      readonly signal?: AbortSignal
+    } = {},
   ): Promise<{
     readonly ok: boolean
     readonly status: number
@@ -359,49 +336,38 @@ export function createDaemonMainBridge(
     updateState({ status: "running", repoCount: projects.length, runningCount, attentionCount, lastError: null })
   }
 
-  const resolveProjectIdOrFirst = async (
+  const resolveProjectIdForRequest = async (
     explicitId: string | undefined,
+    directory: string | undefined,
     signal?: AbortSignal,
+    needProjects = true,
   ): Promise<{
     readonly projectId: string | null
     readonly projects: Record<string, unknown>[]
     readonly error: string | null
     readonly daemonStatus: DaemonStatus
   }> => {
+    const cleanExplicit = explicitId?.trim() || undefined
+    if (cleanExplicit && !needProjects) {
+      return { projectId: cleanExplicit, projects: [], error: null, daemonStatus: "running" }
+    }
     const listRes = await requestDaemonJson("/api/projects", { signal })
     if (!listRes.ok || !listRes.data) {
-      return { projectId: explicitId ?? null, projects: [], error: listRes.error, daemonStatus: listRes.daemonStatus }
+      return { projectId: cleanExplicit ?? null, projects: [], error: listRes.error, daemonStatus: listRes.daemonStatus }
     }
     const projects = recs(listRes.data, "projects")
-    if (explicitId) return { projectId: explicitId, projects, error: null, daemonStatus: "running" }
+    if (cleanExplicit) return { projectId: cleanExplicit, projects, error: null, daemonStatus: "running" }
+    const byDir = directory ? matchProjectByDirectory(projects, directory) : null
+    if (byDir) return { projectId: byDir, projects, error: null, daemonStatus: "running" }
     const firstId = projects[0] ? (str(projects[0], "project_id") ?? null) : null
     return { projectId: firstId, projects, error: null, daemonStatus: "running" }
   }
 
   const parseSseBlock = (block: string): void => {
-    let eventName = "message"
-    const dataLines: string[] = []
-    let sawCommentOnly = true
-    for (const line of block.split(/\r?\n/)) {
-      if (line.startsWith(":")) continue
-      sawCommentOnly = false
-      if (line.startsWith("event:")) eventName = line.slice("event:".length).trim() || "message"
-      else if (line.startsWith("data:")) dataLines.push(line.slice("data:".length).trimStart())
-    }
-    if (sawCommentOnly || dataLines.length === 0 || disposed) return
-
-    let projectId: string | null = null
-    let kind = eventName
-    try {
-      const parsed: unknown = JSON.parse(dataLines.join("\n"))
-      if (isRecord(parsed)) {
-        projectId = nstr(parsed, "projectId")
-        kind = str(parsed, "kind") ?? kind
-      }
-    } catch {
-      // intentional: non-JSON SSE payload still triggers hubUpdated notification
-    }
-    provider.emit("hubUpdated", { ...(projectId !== null ? { projectId } : {}), kind, ts: nowFn() })
+    if (disposed) return
+    const parsed = parseSseEventBlock(block)
+    if (!parsed) return
+    provider.emit("hubUpdated", { ...(parsed.projectId !== null ? { projectId: parsed.projectId } : {}), kind: parsed.kind, ts: nowFn() })
     void refreshCounts()
   }
 
@@ -473,21 +439,24 @@ export function createDaemonMainBridge(
     }
   }
 
-  const runCliJson = async (
-    cliArgs: readonly string[],
-    opts: { readonly signal?: AbortSignal; readonly allowNonZeroJson?: boolean } = {},
-  ) => {
-    const homeDir = resolveHomeDir()
-    const spec = resolveDaemonSpawnSpec({
-      homeDir,
-      userHome: osMod.homedir(),
+  const buildSpawnSpec = () =>
+    resolveDaemonSpawnSpec({
+      homeDir: resolveHomeDir(),
+      userHome: resolveUserHome(),
       env: envObj,
       versions: versionsObj,
       execPath: execPathStr,
       fsMod,
       pathMod,
       spawnCommand: options.spawnCommand,
+      moduleDir,
     })
+
+  const runCliJson = async (
+    cliArgs: readonly string[],
+    opts: { readonly signal?: AbortSignal; readonly allowNonZeroJson?: boolean } = {},
+  ) => {
+    const spec = buildSpawnSpec()
     const daemonIdx = spec.args.indexOf("daemon")
     const prefixArgs = daemonIdx >= 0 ? spec.args.slice(0, daemonIdx) : []
     return await execCliSubprocessJson({
@@ -517,7 +486,7 @@ export function createDaemonMainBridge(
     state: () => currentState,
 
     async getHub(input, caller): Promise<HubResponse> {
-      const resolved = await resolveProjectIdOrFirst(extractProjectId(input), caller.signal)
+      const resolved = await resolveProjectIdForRequest(extractProjectId(input), undefined, caller.signal)
       if (resolved.error) return makeEmptyHub(resolved.daemonStatus, resolved.error)
       if (!resolved.projectId) {
         const setupRes = await requestDaemonJson("/api/setup", { signal: caller.signal })
@@ -528,24 +497,60 @@ export function createDaemonMainBridge(
       return mapHubResponse(hubRes.data, resolved.projects)
     },
 
-    async queryGraph(input: QueryGraphInput, caller): Promise<QueryGraphResponse> {
-      const resolved = await resolveProjectIdOrFirst(input.projectId ?? undefined, caller.signal)
-      const emptyTables = { exists: false, totalRows: 0, tables: {} }
+    async getSessionTrajectory(input: GetSessionTrajectoryInput, caller): Promise<SessionTrajectoryResponse> {
+      const resolved = await resolveProjectIdForRequest(input.projectId?.trim() || undefined, input.directory, caller.signal, false)
+      if (resolved.error) return makeOfflineTrajectory(resolved.daemonStatus, input.sessionId, resolved.error)
+      if (!resolved.projectId) return makeBlankFallbackTrajectory(input.sessionId, input.directory, pathMod)
+      const sidSeg = input.sessionId.trim() || "_"
+      const res = await requestDaemonJson(
+        `/api/projects/${encodeURIComponent(resolved.projectId)}/sessions/${encodeURIComponent(sidSeg)}/trajectory`,
+        { signal: caller.signal },
+      )
+      if (!res.ok || !res.data) return makeOfflineTrajectory(res.daemonStatus, input.sessionId, res.error)
+      return mapSessionTrajectoryResponse(res.data, resolved.projectId, input.sessionId)
+    },
+
+    async getRecentHumanSessions(input: GetRecentHumanSessionsInput, caller): Promise<RecentHumanSessionsResponse> {
+      const resolved = await resolveProjectIdForRequest(input.projectId?.trim() || undefined, input.directory, caller.signal, false)
       if (resolved.error || !resolved.projectId) {
-        return { ok: false, exists: false, error: resolved.error ?? "No registered project available", nodes: [], edges: [], ftsHits: [], tableCounts: emptyTables }
+        return {
+          ok: !resolved.error,
+          daemonStatus: resolved.daemonStatus,
+          ...(resolved.error ? { error: resolved.error } : {}),
+          project_id: resolved.projectId ?? "",
+          sessions: [],
+          total: 0,
+        }
       }
-      const params = new URLSearchParams()
-      if (input.query) params.set("q", input.query)
-      if (input.nodeId) params.set("node_id", input.nodeId)
-      if (input.depth) params.set("depth", String(input.depth))
-      if (input.kinds && input.kinds.length > 0) params.set("kinds", input.kinds.join(","))
-      if (input.limit) params.set("limit", String(input.limit))
-      const qs = params.toString()
-      const res = await requestDaemonJson(`/api/projects/${encodeURIComponent(resolved.projectId)}/graph${qs ? `?${qs}` : ""}`, { signal: caller.signal })
+      const qs = buildRecentSessionsQueryString(input)
+      const res = await requestDaemonJson(
+        `/api/projects/${encodeURIComponent(resolved.projectId)}/sessions/recent${qs ? `?${qs}` : ""}`,
+        { signal: caller.signal },
+      )
       if (!res.ok || !res.data) {
-        return { ok: false, exists: false, error: res.error ?? "Graph query failed", nodes: [], edges: [], ftsHits: [], tableCounts: emptyTables }
+        return {
+          ok: false,
+          daemonStatus: res.daemonStatus,
+          ...(res.error ? { error: res.error } : {}),
+          project_id: resolved.projectId,
+          sessions: [],
+          total: 0,
+        }
       }
-      return mapGraphResponse(res.data)
+      return mapRecentHumanSessionsResponse(res.data, resolved.projectId)
+    },
+
+    async prefetchModels(input: PrefetchModelsInput, caller): Promise<PrefetchModelsResponse> {
+      const body: Record<string, unknown> = {}
+      if (isRecord(input)) {
+        if (input.offline === true) body.offline = true
+        if (typeof input.repo === "string" && input.repo.trim()) body.repo = input.repo.trim()
+      }
+      const res = await requestDaemonJson("/api/models/prefetch", { method: "POST", body, signal: caller.signal })
+      if (!res.ok && !res.data) {
+        return mapPrefetchModelsResponse({}, res.error ?? "Model prefetch failed")
+      }
+      return mapPrefetchModelsResponse(res.data ?? {}, res.ok ? null : res.error)
     },
 
     async runStageAInit(input: RunStageAInitInput, caller): Promise<RunStageAInitResponse> {
@@ -560,30 +565,6 @@ export function createDaemonMainBridge(
       return mapStageAResponse(res.data)
     },
 
-    async evaluateAutoSplit(input: EvaluateAutoSplitInput, caller): Promise<EvaluateAutoSplitResponse> {
-      const projectId = input.projectId?.trim()
-      if (projectId) {
-        const res = await requestDaemonJson(`/api/projects/${encodeURIComponent(projectId)}/autosplit`, {
-          method: "POST",
-          body: toAutoSplitInput(input),
-          signal: caller.signal,
-        })
-        if (res.ok && res.data) return mapAutoSplitResponse(res.data, input)
-      }
-      const local = evaluateAutoSplit(toAutoSplitInput(input))
-      return {
-        ok: true,
-        verdict: local.verdict,
-        activeSignals: [...local.activeSignals],
-        signals: [...local.signals],
-        tokenRatio: local.tokenRatio,
-        reasons: [...local.reasons],
-        gitContinuityPacket: { ...local.gitContinuityPacket },
-        afkPacket: { ...local.afkPacket },
-        packet: { ...local.packet },
-      }
-    },
-
     async startDaemon(_input, caller): Promise<StartDaemonResponse> {
       const existing = await probeDaemon()
       if (existing) {
@@ -592,16 +573,7 @@ export function createDaemonMainBridge(
         return { ok: true, status: "running", port: existing.port, pid: existing.pid }
       }
       const homeDir = resolveHomeDir()
-      const spec = resolveDaemonSpawnSpec({
-        homeDir,
-        userHome: osMod.homedir(),
-        env: envObj,
-        versions: versionsObj,
-        execPath: execPathStr,
-        fsMod,
-        pathMod,
-        spawnCommand: options.spawnCommand,
-      })
+      const spec = buildSpawnSpec()
 
       let spawned: { readonly getFailure: () => string | null }
       try {
@@ -623,13 +595,15 @@ export function createDaemonMainBridge(
         }
         const failure = spawned.getFailure()
         if (failure) {
-          updateState({ status: "error", lastError: failure })
-          return { ok: false, status: "error", port: null, pid: null, error: failure }
+          const cleanFail = sanitizeScrubbedError(failure, "Hivemind daemon failed to start.")
+          updateState({ status: "error", lastError: cleanFail })
+          return { ok: false, status: "error", port: null, pid: null, error: cleanFail }
         }
         await new Promise((resolve) => setTimeout(resolve, 40))
       }
 
-      const timeoutMsg = spawned.getFailure() ?? `Timed out waiting for Hivemind daemon in ${homeDir}`
+      const rawTimeout = spawned.getFailure() ?? `Timed out waiting for Hivemind daemon in ${homeDir}`
+      const timeoutMsg = sanitizeScrubbedError(rawTimeout, "Timed out waiting for Hivemind daemon.")
       updateState({ status: "stopped", daemonPort: null, lastError: timeoutMsg })
       return { ok: false, status: "stopped", port: null, pid: null, error: timeoutMsg }
     },
@@ -693,17 +667,6 @@ export function createDaemonMainBridge(
         return { ok: false, error: res.error ?? "Handoff packet staging failed", packet: null, manifest_markdown: null, bundle_path: null, attachments: [] }
       }
       return mapHandoffFromDaemon(res.data, input, fsMod, pathMod)
-    },
-
-    async getOrientChip(input: GetOrientChipInput, caller): Promise<GetOrientChipResponse> {
-      const params = new URLSearchParams()
-      if (input.runId) params.set("run_id", input.runId)
-      if (input.paths && input.paths.length > 0) params.set("paths", input.paths.join(","))
-      if (input.maxTokens !== undefined) params.set("max_tokens", String(input.maxTokens))
-      const qs = params.toString()
-      const res = await requestDaemonJson(`/api/projects/${encodeURIComponent(input.projectId)}/orient${qs ? `?${qs}` : ""}`, { signal: caller.signal })
-      if (!res.ok || !res.data) return { ok: false, error: res.error ?? "Failed to fetch orient chip", payload: null }
-      return mapOrientChipResponse(res.data)
     },
 
     async reassignWorkstream(input: ReassignWorkstreamInput, caller): Promise<ReassignWorkstreamResponse> {

@@ -2,15 +2,29 @@
 import type { ComposerPill, ComposerPillMenuProps, ComposerPillProps, ComposerPillView, Context, IpcClient } from "@opencode/plugin/gui"
 import { For, Show, createMemo, createSignal } from "solid-js"
 import {
-  evaluateStageBoundaryAutoSplit, sanitizeActionCopy, sanitizeHumanText,
-  type E4AutoSplitEvaluation, type HandoffAttachmentRef, type HandoffDeliverableItem, type PivotKind,
+  evaluateStageBoundaryAutoSplit,
+  sanitizeHumanMarkdown,
+  sanitizeHumanText,
+  scrubPortableText,
+  type E4AutoSplitEvaluation,
+  type HandoffAttachmentRef,
+  type HandoffDeliverableItem,
+  type PivotKind,
 } from "../../../core/index.ts"
-import type { DaemonIpc, HubResponse, StageHandoffAttachment } from "./ipc-contract.ts"
+import type {
+  DaemonIpc,
+  HubResponse,
+  SessionTrajectoryDto,
+  SessionTrajectoryResponse,
+  StageHandoffAttachment,
+} from "./ipc-contract.ts"
+import { sanitizeScrubbedError } from "./response-mappers.ts"
 
 export interface CreateComposerPillOptions {
   readonly ctx: Context
   readonly ipc: IpcClient<typeof DaemonIpc.spec> | undefined
   readonly getHubSnapshot: (directory: string) => HubResponse | undefined
+  readonly getTrajectorySnapshot: (sessionId: string, directory: string) => SessionTrajectoryResponse | undefined
   readonly onRefresh: () => void
 }
 
@@ -19,8 +33,6 @@ interface MatchedRunInfo {
   readonly workstreamId: string | null
   readonly status: string
   readonly harness: string
-  readonly driver: string
-  readonly role: string
   readonly modelRef: string
   readonly stepCount: number
   readonly newerCommits: number
@@ -45,108 +57,6 @@ interface PromptFileAttachment {
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
 const readStr = (obj: Record<string, unknown>, key: string): string => (typeof obj[key] === "string" ? obj[key] : "")
-const readNum = (obj: Record<string, unknown>, key: string): number =>
-  typeof obj[key] === "number" && Number.isFinite(obj[key]) ? obj[key] : 0
-
-function readJsonStrArray(obj: Record<string, unknown>, key: string): string[] {
-  const v = obj[key]
-  if (Array.isArray(v)) {
-    return v.filter((x): x is string => typeof x === "string")
-  }
-  if (typeof v === "string" && v.trim().length > 0) {
-    try {
-      const parsed: unknown = JSON.parse(v)
-      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : []
-    } catch {
-      // intentional: malformed JSON array field falls back to empty array
-      return []
-    }
-  }
-  return []
-}
-
-function matchesSessionUri(uri: string, sessionId: string): boolean {
-  if (!uri || !sessionId) return false
-  return uri === sessionId || uri === `opencode://session/${sessionId}` || uri.endsWith(`/${sessionId}`)
-}
-
-function matchesRunSession(rec: Record<string, unknown>, sessionId: string): boolean {
-  if (!sessionId) return false
-  if (readStr(rec, "native_ref") === sessionId) return true
-  return (
-    matchesSessionUri(readStr(rec, "native_uri"), sessionId) ||
-    matchesSessionUri(readStr(rec, "source_uri"), sessionId)
-  )
-}
-
-function resolveStewardHarnessFromLinks(
-  runId: string,
-  baseHarness: string,
-  nestedLinks: readonly Record<string, unknown>[],
-  hubLinks: readonly Record<string, unknown>[],
-  runById: ReadonlyMap<string, Record<string, unknown>>,
-): string {
-  const normalizedBase = baseHarness.trim().toLowerCase()
-  if (normalizedBase && normalizedBase !== "opencode") return baseHarness
-  for (const fl of nestedLinks) {
-    const h = readStr(fl, "harness") || (isRecord(fl.foreign_run) ? readStr(fl.foreign_run, "harness") : "")
-    if (h && h.toLowerCase() !== "opencode") return h
-  }
-  for (const link of hubLinks) {
-    const hostId = readStr(link, "host_run_id")
-    const foreignId = readStr(link, "foreign_run_id")
-    if (hostId === runId) {
-      const foreignRun = foreignId ? runById.get(foreignId) : undefined
-      const h = readStr(link, "harness") || (foreignRun ? readStr(foreignRun, "harness") : "")
-      if (h && h.toLowerCase() !== "opencode") return h
-    }
-    if (foreignId === runId) {
-      const hostRun = hostId ? runById.get(hostId) : undefined
-      const h = (hostRun ? readStr(hostRun, "harness") : "") || readStr(link, "harness")
-      if (h && h.toLowerCase() !== "opencode") return h
-    }
-  }
-  return baseHarness
-}
-
-function resolveMatchedRun(hub: HubResponse | undefined, sessionId: string, metadata: unknown): MatchedRunInfo {
-  const metaRec = isRecord(metadata) ? metadata : null
-  const metaSteward = metaRec && isRecord(metaRec.steward) ? metaRec.steward : null
-  const metaHarness = (metaSteward ? readStr(metaSteward, "harness") : "") || (metaRec ? readStr(metaRec, "harness") : "")
-  const emptyInfo = (workstreamId: string | null): MatchedRunInfo => ({
-    runId: null, workstreamId, status: "", harness: metaHarness, driver: "", role: "", modelRef: "",
-    stepCount: 0, newerCommits: 0, externalOverlapRatio: 0, precedentInvalidated: false,
-  })
-  if (!hub) return emptyInfo(null)
-
-  const runById = new Map<string, Record<string, unknown>>()
-  for (const r of hub.runs) {
-    const id = readStr(r, "run_id")
-    if (id) runById.set(id, r)
-  }
-
-  for (const r of hub.runs) {
-    const runId = readStr(r, "run_id")
-    const foreignLinks = Array.isArray(r.foreign_links) ? r.foreign_links.filter(isRecord) : []
-    const matchedDirect = matchesRunSession(r, sessionId)
-    const matchedForeign = foreignLinks.some((fl) => matchesRunSession(fl, sessionId) || (isRecord(fl.foreign_run) && matchesRunSession(fl.foreign_run, sessionId)))
-    if (matchedDirect || matchedForeign) {
-      const staleness = isRecord(r.staleness) ? r.staleness : null
-      const verdict = (staleness ? readStr(staleness, "verdict") : "") || readStr(r, "staleness_verdict")
-      return {
-        runId: runId || null,
-        workstreamId: readStr(r, "workstream_id") || readStr(r, "work_unit_id") || null,
-        status: readStr(r, "status").trim().toLowerCase(),
-        harness: resolveStewardHarnessFromLinks(runId, readStr(r, "harness"), foreignLinks, hub.foreign_run_links, runById) || metaHarness,
-        driver: readStr(r, "driver"), role: readStr(r, "role"), modelRef: readStr(r, "model_ref"), stepCount: readNum(r, "step_count"),
-        newerCommits: staleness ? readNum(staleness, "newerCommits") : readNum(r, "newer_commits"),
-        externalOverlapRatio: staleness ? readNum(staleness, "externalOverlapRatio") : 0,
-        precedentInvalidated: verdict === "PRECEDENT_INVALIDATED",
-      }
-    }
-  }
-  return emptyInfo(hub.workstreams[0] ? readStr(hub.workstreams[0], "workstream_id") || null : null)
-}
 
 function isFailedStatusRecord(rec: Record<string, unknown>): boolean {
   if (rec.error !== undefined && rec.error !== null && rec.error !== false) return true
@@ -270,30 +180,7 @@ function parsePivotKind(raw: string): PivotKind | undefined {
 }
 
 const IDLE_TURN_STATUSES = new Set(["completed", "idle", "waiting_human"])
-const FORENSIC_TRAILER_KEYS = new Set(["ticket", "issue", "adr", "spec", "verified-by"])
 const DRAFT_PATH_TOKEN_RE = /(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+|[A-Za-z0-9_.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|sql|json|md|toml|yaml|yml))/g
-
-function hasForensicTrailer(commitBatch: Record<string, unknown>): boolean {
-  const raw = commitBatch.trailers_json
-  let parsed: unknown = isRecord(raw) ? raw : null
-  if (typeof raw === "string" && raw.trim()) {
-    try {
-      parsed = JSON.parse(raw)
-    } catch {
-      // intentional: malformed trailers_json falls back to summary scan
-      parsed = null
-    }
-  }
-  if (isRecord(parsed)) {
-    for (const [k, v] of Object.entries(parsed)) {
-      if (FORENSIC_TRAILER_KEYS.has(k.toLowerCase()) && v !== null && v !== undefined && String(v).trim().length > 0) {
-        return true
-      }
-    }
-  }
-  const summary = readStr(commitBatch, "summary") || readStr(commitBatch, "message")
-  return /\b(?:Ticket|Issue|ADR|Spec|Verified-by):/i.test(summary)
-}
 
 function computeDraftTargetsNewSlice(draftText: string, sessionPaths: readonly string[]): boolean {
   const targets = draftText.match(DRAFT_PATH_TOKEN_RE) ?? []
@@ -302,9 +189,56 @@ function computeDraftTargetsNewSlice(draftText: string, sessionPaths: readonly s
   return targets.some((t) => !known.has(t))
 }
 
+function resolveMatchedFromTrajectory(
+  traj: SessionTrajectoryDto | null,
+  hub: HubResponse | undefined,
+  metadata: unknown,
+): MatchedRunInfo {
+  const metaRec = isRecord(metadata) ? metadata : null
+  const metaSteward = metaRec && isRecord(metaRec.steward) ? metaRec.steward : null
+  const metaHarness = (metaSteward ? readStr(metaSteward, "harness") : "") || (metaRec ? readStr(metaRec, "harness") : "")
+
+  const runId = traj?.runId || null
+  const activeStaleness = hub?.active_staleness
+  const affectedByStaleness = Boolean(
+    activeStaleness &&
+      activeStaleness.verdict !== "VALID" &&
+      (activeStaleness.affected_run_ids.length === 0 ||
+        (runId !== null && activeStaleness.affected_run_ids.includes(runId)) ||
+        (traj?.foreignBridge?.foreignRunId !== undefined &&
+          activeStaleness.affected_run_ids.includes(traj.foreignBridge.foreignRunId))),
+  )
+  const newerCommits = affectedByStaleness && activeStaleness ? activeStaleness.newer_commits : 0
+  const precedentInvalidated = Boolean(affectedByStaleness && activeStaleness?.verdict === "PRECEDENT_INVALIDATED")
+  const externalOverlapRatio =
+    affectedByStaleness && (activeStaleness?.verdict === "PARTIAL_DRIFT" || activeStaleness?.verdict === "PRECEDENT_INVALIDATED")
+      ? 0.5
+      : 0
+
+  const resolvedHarness =
+    traj?.foreignBridge?.foreignHarness?.trim() ||
+    (traj?.harness && traj.harness.toLowerCase() !== "opencode" ? traj.harness : "") ||
+    metaHarness ||
+    traj?.harness ||
+    ""
+
+  return {
+    runId,
+    workstreamId: traj?.workstreamId ?? null,
+    status: (traj?.status ?? "").trim().toLowerCase(),
+    harness: resolvedHarness,
+    modelRef: traj?.modelRef ?? "",
+    stepCount: traj ? traj.turns.length + traj.totalSubagents : 0,
+    newerCommits,
+    externalOverlapRatio,
+    precedentInvalidated,
+  }
+}
+
 function evaluateSessionSplit(
   props: ComposerPillProps,
   hub: HubResponse | undefined,
+  trajRes: SessionTrajectoryResponse | undefined,
 ): {
   readonly evaluation: E4AutoSplitEvaluation
   readonly matched: MatchedRunInfo
@@ -313,54 +247,45 @@ function evaluateSessionSplit(
   readonly modelLabel: string
 } {
   const sCtx = readSessionContext(props)
-  const matched = resolveMatchedRun(hub, props.session.id, sCtx.metadata)
-  const projectRec = hub?.project && isRecord(hub.project) ? hub.project : null
-  const projectId = projectRec ? readStr(projectRec, "project_id") || null : null
-  const repoName = (projectRec ? readStr(projectRec, "name") : "") || "repository"
-  const branch = projectRec ? readStr(projectRec, "default_branch") || null : null
-  const headSha = projectRec ? readStr(projectRec, "last_head_sha") || null : null
+  const traj = trajRes?.state === "active" && trajRes.trajectory ? trajRes.trajectory : null
+  const matched = resolveMatchedFromTrajectory(traj, hub, sCtx.metadata)
 
-  const deltaRows = hub?.material_deltas !== undefined
-    ? hub.material_deltas
-    : (hub?.deltas ?? []).filter((d) => readStr(d, "materiality").toLowerCase() === "material")
-  const deltaPaths = deltaRows.map((d) => readStr(d, "rel_path")).filter(Boolean)
-  const commitBatches = hub?.commit_batches ?? []
-  const commitPaths = commitBatches.flatMap((c) => readJsonStrArray(c, "paths_json"))
-  const recentCommits = commitBatches.slice(0, 3).map((c) => `${readStr(c, "commit_sha").slice(0, 8)} ${readStr(c, "summary")}`.trim()).filter(Boolean)
+  const projectRec = hub?.project && isRecord(hub.project) ? hub.project : null
+  const projectId = traj?.projectId || (projectRec ? readStr(projectRec, "project_id") || null : null) || (trajRes?.project_id || null)
+  const repoName = (projectRec ? readStr(projectRec, "name") : "") || trajRes?.pulse?.repoName || "repository"
+  const branch = traj?.branch ?? (projectRec ? readStr(projectRec, "default_branch") || null : null)
+  const headSha = traj?.headSha ?? (projectRec ? readStr(projectRec, "last_head_sha") || null : null)
+
+  const deltaPaths = (hub?.material_deltas ?? []).map((d) => readStr(d, "rel_path")).filter(Boolean)
+  const commits = traj?.commits ?? []
+  const commitPaths = commits.flatMap((c) => c.paths)
+  const recentCommits = commits.slice(0, 3).map((c) => `${c.shortSha} ${c.summary}`.trim()).filter(Boolean)
   const pitfalls = (hub?.patterns ?? []).slice(0, 3).map((p) => readStr(p, "fix_rule")).filter(Boolean)
 
-  const wsRec = (hub?.workstreams ?? []).find((w) => readStr(w, "workstream_id") === matched.workstreamId) ?? hub?.workstreams[0]
-  const activeWsId = matched.workstreamId ?? (wsRec ? readStr(wsRec, "workstream_id") || null : null)
-  const wsSlug = wsRec ? readStr(wsRec, "slug") : ""
-  const stageFrom = wsRec ? readStr(wsRec, "current_stage") || "implement" : "implement"
+  const turns = traj?.turns ?? []
+  const latestTurn = turns.at(-1)
+  const latestPivot = latestTurn ? parsePivotKind(latestTurn.pivotKind) : undefined
+  const intentPivots = turns
+    .filter((t) => t.pivotKind === "pivot" || t.pivotKind === "reject" || t.pivotKind === "steer")
+    .map((t) => t.promptHeadline || t.inputPrompt)
+    .filter(Boolean)
+    .slice(-3)
 
-  const runTurns = matched.runId ? (hub?.turn_anchors ?? []).filter((t) => readStr(t, "run_id") === matched.runId) : (hub?.turn_anchors ?? [])
-  const latestTurn = runTurns.at(-1)
-  const latestPivot = latestTurn ? parsePivotKind(readStr(latestTurn, "pivot_kind")) : undefined
-  const rejectedClaims = runTurns.flatMap((t) => readJsonStrArray(t, "rejected_claims_json")).slice(-4)
-  const intentPivots = runTurns
-    .filter((t) => { const pk = readStr(t, "pivot_kind"); return pk === "pivot" || pk === "reject" || pk === "steer" })
-    .map((t) => readStr(t, "intent_summary")).filter(Boolean).slice(-3)
-
-  const completedDispatches = (hub?.task_dispatches ?? []).filter(
-    (d) => (!matched.runId || readStr(d, "parent_run_id") === matched.runId) && readStr(d, "verified_outcome") === "completed",
-  )
-  const deliverables: HandoffDeliverableItem[] = completedDispatches.slice(0, 4).map((d) => ({
-    dispatchId: readStr(d, "dispatch_id"),
-    role: readStr(d, "role") || "subagent",
-    modelRef: readStr(d, "model_ref") || null,
-    taskTitle: readStr(d, "task_title"),
-    promptAnchor: readStr(d, "task_prompt_anchor"),
-    cardPath: readStr(d, "deliverable_card_path") || "deliverables/summary.md",
-    verdict: readStr(d, "verified_outcome") || undefined,
+  const allSubagents = turns.flatMap((t) => t.subagents)
+  const completedSubagents = allSubagents.filter((s) => s.status.toLowerCase() === "completed")
+  const deliverables: HandoffDeliverableItem[] = completedSubagents.slice(0, 4).map((sub) => ({
+    dispatchId: sub.dispatchId,
+    role: sub.role || "subagent",
+    modelRef: sub.modelRef,
+    taskTitle: sub.title,
+    promptAnchor: sub.inputPrompt,
+    cardPath: sub.deliverableCardPath || "deliverables/summary.md",
+    verdict: sub.status,
   }))
 
-  const matchedLoops = (hub?.workflow_loops ?? []).filter((l) =>
-    (matched.runId && readStr(l, "primary_run_id") === matched.runId) ||
-    (activeWsId && readStr(l, "workstream_id") === activeWsId) ||
-    (!matched.runId && !activeWsId),
-  )
-  const passedLoop = matchedLoops.some((l) => readStr(l, "exit_gate_status").toLowerCase() === "passed")
+  const matchedLoops = turns.flatMap((t) => t.loops)
+  const stageFrom = matchedLoops.at(-1)?.stage ?? "implement"
+  const passedLoop = matchedLoops.some((l) => l.exitGateStatus.toLowerCase() === "passed")
   const closeoutVerified = Boolean(hub?.closeout_gate && isRecord(hub.closeout_gate) && hub.closeout_gate.verified === true)
   const healthStatus = hub?.receipt_health && isRecord(hub.receipt_health) ? readStr(hub.receipt_health, "status") : ""
   const hasPassingGateReceipt = healthStatus === "pass" || closeoutVerified
@@ -369,39 +294,32 @@ function evaluateSessionSplit(
     deltaPaths.length > 0 &&
     !closeoutVerified &&
     matchedLoops.some((l) => {
-      const exitStatus = readStr(l, "exit_gate_status").toLowerCase()
-      return readStr(l, "loop_kind").toLowerCase() === "tdd" && (exitStatus === "failed" || exitStatus === "open")
+      const exitStatus = l.exitGateStatus.toLowerCase()
+      return l.loopKind.toLowerCase() === "tdd" && (exitStatus === "failed" || exitStatus === "open")
     })
 
-  const hasActiveWorkstreamRun = (hub?.runs ?? []).some((r) => {
-    const st = readStr(r, "status").trim().toLowerCase()
-    if (st !== "running" && st !== "compacting") return false
-    const rWsId = readStr(r, "workstream_id") || readStr(r, "work_unit_id")
-    return activeWsId ? rWsId === activeWsId : true
-  })
-  const turnIdle = (matched.runId !== null && IDLE_TURN_STATUSES.has(matched.status)) || (!hasActiveWorkstreamRun && commitBatches.length > 0)
-
-  const wsCommits = commitBatches.filter((c) =>
-    (matched.runId && readStr(c, "attributed_run_id") === matched.runId) ||
-    (activeWsId && readStr(c, "workstream_id") === activeWsId) ||
-    (!matched.runId && !activeWsId),
-  )
-  const attributedCommits = wsCommits.filter((c) => (matched.runId && readStr(c, "attributed_run_id") === matched.runId) || hasForensicTrailer(c))
-  const fallbackTrailerCommits = wsCommits.length === 0 ? commitBatches.filter(hasForensicTrailer) : []
-  const atomicCommitCount = attributedCommits.length > 0 ? attributedCommits.length : wsCommits.length > 0 ? wsCommits.length : fallbackTrailerCommits.length
+  const atomicCommitCount = commits.length
+  const turnIdle =
+    (matched.runId !== null && IDLE_TURN_STATUSES.has(matched.status)) ||
+    (matched.status !== "running" && matched.status !== "compacting" && atomicCommitCount > 0)
 
   const attachments: HandoffAttachmentRef[] = []
   const draftText = props.screen.composer.text()
-  const sessionPaths = [...deltaPaths, ...commitPaths]
+  const sessionPaths = [...deltaPaths, ...(traj?.touchedFiles ?? []), ...commitPaths]
   const draftTargetsNewSlice = computeDraftTargetsNewSlice(draftText, sessionPaths)
   const compModel = props.screen.composer.model()
-  const modelLabel = compModel ? `${compModel.providerID}/${compModel.modelID}${compModel.variant ? `#${compModel.variant}` : ""}` : matched.modelRef || "Model unset"
+  const modelLabel = compModel
+    ? `${compModel.providerID}/${compModel.modelID}${compModel.variant ? `#${compModel.variant}` : ""}`
+    : matched.modelRef || "Model unset"
 
   const evaluation = evaluateStageBoundaryAutoSplit({
-    repoName, branch, headSha,
-    workstreamNamespace: wsSlug ? `${repoName}/${wsSlug}/${stageFrom}` : null,
-    stageFrom, stageTo: stageFrom,
-    goal: draftText.trim() || `Continue active work on ${repoName}`,
+    repoName,
+    branch,
+    headSha,
+    workstreamNamespace: traj?.workstreamTitle ? `${repoName}/${traj.workstreamTitle}/${stageFrom}` : null,
+    stageFrom,
+    stageTo: stageFrom,
+    goal: draftText.trim() || traj?.title || `Continue active work on ${repoName}`,
     mode: "interactive",
     turnIdle,
     atomicCommitCount,
@@ -411,19 +329,25 @@ function evaluateSessionSplit(
     draftTargetsNewSlice,
     hasMidBurstTddRed,
     majorLoopExitPassed: passedLoop,
-    completedDeliverableCount: completedDispatches.length,
+    completedDeliverableCount: completedSubagents.length,
     stepCount: matched.stepCount,
     pivotKind: latestPivot,
     newerCommits: matched.newerCommits,
     externalOverlapRatio: matched.externalOverlapRatio,
-    precedentInvalidated: matched.precedentInvalidated || (wsRec ? readStr(wsRec, "staleness_verdict") === "PRECEDENT_INVALIDATED" : false),
+    precedentInvalidated: matched.precedentInvalidated,
     compactionEpochs: sCtx.compactionEpochs,
     liveTokens: sCtx.liveTokens,
     activeModelContextLimit: sCtx.contextLimit,
     consecutiveFailingToolLoops: sCtx.consecutiveFailingToolLoops,
     draftText,
     sessionAndCochangePaths: sessionPaths,
-    intentPivots, rejectedClaims, deliverables, recentCommits, unverifiedFiles: deltaPaths, pitfalls, attachments,
+    intentPivots,
+    rejectedClaims: [],
+    deliverables,
+    recentCommits,
+    unverifiedFiles: deltaPaths,
+    pitfalls,
+    attachments,
   })
 
   return { evaluation, matched, projectId, repoName, modelLabel }
@@ -448,11 +372,18 @@ function ComposerPillMenuBody(props: {
   readonly ipc: IpcClient<typeof DaemonIpc.spec> | undefined
   readonly menuProps: ComposerPillMenuProps
   readonly getHubSnapshot: (directory: string) => HubResponse | undefined
+  readonly getTrajectorySnapshot: (sessionId: string, directory: string) => SessionTrajectoryResponse | undefined
   readonly onRefresh: () => void
 }) {
   const [busy, setBusy] = createSignal(false)
   const [actionError, setActionError] = createSignal<string | null>(null)
-  const snapshot = createMemo(() => evaluateSessionSplit(props.menuProps, props.getHubSnapshot(props.menuProps.session.directory)))
+  const snapshot = createMemo(() =>
+    evaluateSessionSplit(
+      props.menuProps,
+      props.getHubSnapshot(props.menuProps.session.directory),
+      props.getTrajectorySnapshot(props.menuProps.session.id, props.menuProps.session.directory),
+    ),
+  )
 
   const handleSplitAndBundle = async () => {
     const snap = snapshot()
@@ -490,7 +421,8 @@ function ComposerPillMenuBody(props: {
         }
       }
       const metadata: Record<string, string | boolean> = {
-        hivemind_linked: true, hivemind_verdict: snap.evaluation.verdict,
+        hivemind_linked: true,
+        hivemind_verdict: snap.evaluation.verdict,
         ...(snap.projectId ? { hivemind_project_id: snap.projectId } : {}),
         ...(snap.matched.workstreamId ? { hivemind_workstream_id: snap.matched.workstreamId } : {}),
         ...(snap.matched.runId ? { hivemind_supersedes_run_id: snap.matched.runId } : {}),
@@ -498,7 +430,9 @@ function ComposerPillMenuBody(props: {
       }
       const created = await session.server.client.session.create({
         location: { directory: session.directory },
-        ...(compModel ? { model: { id: compModel.modelID, providerID: compModel.providerID, ...(compModel.variant ? { variant: compModel.variant } : {}) } } : {}),
+        ...(compModel
+          ? { model: { id: compModel.modelID, providerID: compModel.providerID, ...(compModel.variant ? { variant: compModel.variant } : {}) } }
+          : {}),
         ...(sCtx.agent ? { agent: sCtx.agent } : {}),
         metadata,
       })
@@ -517,7 +451,7 @@ function ComposerPillMenuBody(props: {
       props.onRefresh()
       props.menuProps.close()
     } catch (err) {
-      const msg = sanitizeActionCopy(err instanceof Error ? err.message : String(err), "Failed to start fresh linked session; draft preserved.")
+      const msg = sanitizeScrubbedError(err instanceof Error ? err.message : String(err), "Failed to start fresh linked session; draft preserved.")
       setActionError(msg)
       props.ctx.toast.show({ title: "Split handoff failed", description: msg, variant: "error" })
     } finally {
@@ -537,11 +471,19 @@ function ComposerPillMenuBody(props: {
   }
 
   const handleContinueHereAttach = () => {
+    const scrubbedManifest = scrubPortableText(snapshot().evaluation.handoffManifest.manifestMarkdown, { allowSecretOnly: true })
     props.menuProps.screen.composer.attach({
-      type: "note", origin: props.ctx.id, commentID: `hm-drift-${Date.now()}`,
-      label: "Drift Summary", title: "Workstream drift summary", subtitle: "Trajectory continuity", icon: "split",
-      subject: sanitizeHumanText(snapshot().evaluation.handoffManifest.manifestMarkdown), comment: "",
+      type: "note",
+      origin: props.ctx.id,
+      commentID: `hm-drift-${Date.now()}`,
+      label: "Drift Summary",
+      title: "Session drift summary",
+      subtitle: "Trajectory continuity",
+      icon: "split",
+      subject: sanitizeHumanMarkdown(scrubbedManifest),
+      comment: "",
     })
+    props.menuProps.screen.composer.focus()
     props.ctx.toast.show({ title: "Attached drift summary", description: "Added continuity note to current composer.", variant: "success" })
     props.menuProps.close()
   }
@@ -553,7 +495,8 @@ function ComposerPillMenuBody(props: {
     try {
       const models = session.server.data.location.model.list({ directory: session.directory }) ?? []
       options = models.map((m) => ({
-        title: `${m.providerID}/${m.modelID}`, description: sanitizeHumanText(m.name),
+        title: `${m.providerID}/${m.modelID}`,
+        description: sanitizeHumanText(m.name),
         value: { providerID: m.providerID, modelID: m.modelID, ...(m.variants[0]?.id ? { variant: m.variants[0].id } : {}) },
       }))
     } catch {
@@ -579,7 +522,7 @@ function ComposerPillMenuBody(props: {
           {snapshot().matched.harness ? `${sanitizeHumanText(snapshot().matched.harness)} · ` : ""}
           {sanitizeHumanText(snapshot().modelLabel)}
         </span>
-        <span class="hm-badge" data-tone={snapshot().evaluation.verdict === "strong_split" ? "error" : "warning"}>
+        <span class="hm-badge" data-tone={snapshot().evaluation.verdict === "strong_split" ? "error" : "warn"}>
           {snapshot().evaluation.verdict === "strong_split" ? "Strong split suggested" : "Split suggested"}
         </span>
       </div>
@@ -594,16 +537,24 @@ function ComposerPillMenuBody(props: {
       <Show when={actionError()}>{(msg) => <div class="hm-error-banner">{msg()}</div>}</Show>
       <div class="hm-quick-actions">
         <span data-testid="pill-send-fresh">
-          <props.ctx.ui.Button variant="contrast" size="small" busy={busy()} disabled={busy()} onClick={() => void handleSplitAndBundle()}>Split + Bundle Handoff</props.ctx.ui.Button>
+          <props.ctx.ui.Button variant="contrast" size="small" busy={busy()} disabled={busy()} onClick={() => void handleSplitAndBundle()}>
+            Split + Bundle Handoff
+          </props.ctx.ui.Button>
         </span>
         <span data-testid="pill-open-draft">
-          <props.ctx.ui.Button variant="neutral" size="small" disabled={busy()} onClick={() => handleOpenFreshDraft()}>Open Fresh Draft</props.ctx.ui.Button>
+          <props.ctx.ui.Button variant="neutral" size="small" disabled={busy()} onClick={() => handleOpenFreshDraft()}>
+            Open Fresh Draft
+          </props.ctx.ui.Button>
         </span>
         <span data-testid="pill-continue-attach">
-          <props.ctx.ui.Button variant="neutral" size="small" disabled={busy()} onClick={() => handleContinueHereAttach()}>Continue Here + Attach Drift Summary</props.ctx.ui.Button>
+          <props.ctx.ui.Button variant="neutral" size="small" disabled={busy()} onClick={() => handleContinueHereAttach()}>
+            Continue Here + Attach Drift Summary
+          </props.ctx.ui.Button>
         </span>
         <span data-testid="pill-switch-model">
-          <props.ctx.ui.Button variant="neutral" size="small" disabled={busy()} onClick={() => void handleSwitchHarnessOrModel()}>Switch Harness / Model</props.ctx.ui.Button>
+          <props.ctx.ui.Button variant="neutral" size="small" disabled={busy()} onClick={() => void handleSwitchHarnessOrModel()}>
+            Switch Harness / Model
+          </props.ctx.ui.Button>
         </span>
       </div>
     </div>
@@ -615,7 +566,11 @@ export function createHivemindComposerPill(options: CreateComposerPillOptions): 
     id: "hivemind-autosplit",
     order: 10,
     show(input: ComposerPillProps): ComposerPillView | undefined {
-      const evaluated = evaluateSessionSplit(input, options.getHubSnapshot(input.session.directory))
+      const evaluated = evaluateSessionSplit(
+        input,
+        options.getHubSnapshot(input.session.directory),
+        options.getTrajectorySnapshot(input.session.id, input.session.directory),
+      )
       if (evaluated.evaluation.verdict === "stay") return undefined
       const firstReason = sanitizeHumanText(evaluated.evaluation.reasons[0] ?? "Context or stage boundary recommends a fresh session.")
       const isStrong = evaluated.evaluation.verdict === "strong_split"
@@ -627,7 +582,16 @@ export function createHivemindComposerPill(options: CreateComposerPillOptions): 
       }
     },
     menu(input: ComposerPillMenuProps) {
-      return <ComposerPillMenuBody ctx={options.ctx} ipc={options.ipc} menuProps={input} getHubSnapshot={options.getHubSnapshot} onRefresh={options.onRefresh} />
+      return (
+        <ComposerPillMenuBody
+          ctx={options.ctx}
+          ipc={options.ipc}
+          menuProps={input}
+          getHubSnapshot={options.getHubSnapshot}
+          getTrajectorySnapshot={options.getTrajectorySnapshot}
+          onRefresh={options.onRefresh}
+        />
+      )
     },
   }
 }

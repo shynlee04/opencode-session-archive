@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import type { Cleanup, IpcProvider, IpcSpec, MainContext } from "@opencode/plugin/gui/main"
@@ -28,40 +28,83 @@ interface TestBridgeImpl {
     daemonStatus: string
     projects: Array<Record<string, unknown>>
     project?: { project_id?: string } | null
-    workstreams: Array<Record<string, unknown>>
-    workflow_loops: Array<Record<string, unknown>>
-    living_artifacts: Array<Record<string, unknown>>
-    turn_anchors: Array<Record<string, unknown>>
-    task_dispatches: Array<Record<string, unknown>>
-    handoff_bundles: Array<Record<string, unknown>>
-    receipt_badge: string
+    worktrees: Array<Record<string, unknown>>
+    material_deltas: Array<Record<string, unknown>>
+    patterns: Array<Record<string, unknown>>
+    active_staleness: {
+      verdict: string
+      reason: string
+      newer_commits: number
+      freshness_pill: string
+      affected_run_ids: string[]
+    }
     receipt_health: Record<string, unknown> | null
-    active_staleness: string
     active_count: number
-    active_only: boolean
+    closeout_gate: Record<string, unknown> | null
+    setup: Record<string, unknown> | null
   }>
-  queryGraph(
+  getSessionTrajectory(
     input: unknown,
     caller: { window: number; signal: AbortSignal },
   ): Promise<{
     ok: boolean
-    nodes: unknown[]
-    ftsHits: Array<{ entityId: string; rank: number }>
-    tableCounts: { totalRows: number }
+    daemonStatus: string
+    state: string
+    error?: string | null
+    project_id: string
+    session_id: string
+    trajectory: {
+      runId: string
+      title: string
+      harness: string
+      turns: Array<{ turnId: string; turnSeq: number }>
+      relatedRuns: Array<{ runId: string; edgeKind: string }>
+      foreignBridge?: { foreignHarness: string } | null
+    } | null
+    pulse: { repoName: string; verificationLabel: string } | null
+    recent_sessions: Array<{ runId: string; title: string }>
+    canvas: { anchorId: string; nodes: unknown[]; edges: unknown[] } | null
+  }>
+  getRecentHumanSessions(
+    input: unknown,
+    caller: { window: number; signal: AbortSignal },
+  ): Promise<{
+    ok: boolean
+    daemonStatus: string
+    project_id: string
+    sessions: Array<{ runId: string; title: string; stage: string; branch: string | null }>
+    total: number
+  }>
+  prefetchModels(
+    input: unknown,
+    caller: { window: number; signal: AbortSignal },
+  ): Promise<{
+    ok: boolean
+    error?: string | null
+    prefetch_ok: boolean
+    cached: boolean
+    active_model: string
+    onnx_available: boolean
+    requeued: number
+    embedded: number
+    with_vec: number
+    total_chunks: number
   }>
   runStageAInit(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; project_id?: string }>
-  evaluateAutoSplit(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; verdict: string; activeSignals: string[] }>
   startDaemon(input: undefined, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; status: string; port: number | null; pid: number | null; error?: string | null }>
   getSetupReadiness(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{
     ok: boolean
     daemonStatus: string
     projects_count: number
     project?: { project_id?: string } | null
-    harnesses: Array<{ wired: boolean }>
+    harnesses: Array<{ harness: string; installed: boolean; wired: boolean }>
+    installed_harnesses: Array<{ harness: string; installed: boolean; wired: boolean }>
+    uninstalled_harnesses: Array<{ harness: string; installed: boolean; wired: boolean }>
+    embedder: { active_model: string; with_vec: number; total_chunks: number; onnx_available: boolean } | null
     skills: { scope: string; installed: boolean; up_to_date: boolean; skills_count: number; skills: Array<{ name: string; installed: boolean }> } | null
     diagnostics?: Record<string, unknown> | null
   }>
-  runImpactedTests(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; actionKind: string; receipt?: { receipt_id?: string } | null }>
+  runImpactedTests(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; actionKind: string; error?: string | null; receipt?: { receipt_id?: string } | null }>
   stageHandoffPacket(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{
     ok: boolean
     error?: string | null
@@ -71,7 +114,6 @@ interface TestBridgeImpl {
     attachments: Array<{ sha256: string; fileUri: string; filename: string; mime: string; exists: boolean; supported: boolean }>
     successor_run_id?: string | null
   }>
-  getOrientChip(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; markdown?: string }>
   reassignWorkstream(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{
     ok: boolean
     error?: string | null
@@ -209,19 +251,19 @@ afterEach(() => {
 })
 
 describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge", () => {
-  test("DaemonIpc defines hivemind-substrate.daemon with all 13 methods using host-shared { Schema } from effect", () => {
+  test("DaemonIpc defines hivemind-substrate.daemon with exact 13 live Rev 2 methods using host-shared { Schema } from effect (zero queryGraph/evaluateAutoSplit/getOrientChip)", () => {
     expect(DaemonIpc.kind).toBe("ipc")
     expect(DaemonIpc.id).toBe("hivemind-substrate.daemon")
 
     const methodNames = Object.keys(DaemonIpc.spec.methods).sort()
     expect(methodNames).toEqual([
-      "evaluateAutoSplit",
       "getEcosystemDiagnostics",
       "getHub",
-      "getOrientChip",
+      "getRecentHumanSessions",
+      "getSessionTrajectory",
       "getSetupReadiness",
       "installSkills",
-      "queryGraph",
+      "prefetchModels",
       "reassignWorkstream",
       "runImpactedTests",
       "runStageAInit",
@@ -459,9 +501,10 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     expect(stillAlive.status).toBe(200)
   })
 
-  test("executes all 9 IPC methods against loopback daemon API and handles offline + startDaemon recovery", async () => {
+  test("executes all live Rev 2 daemon IPC methods (getHub slim, getSessionTrajectory active/blank, getRecentHumanSessions, prefetchModels, setup, run, handoff, init, startDaemon) and omits x-hivemind-session-id on read-only getSessionTrajectory", async () => {
     const homeDir = makeTempHome()
     const requestsSeen: string[] = []
+    const sessionHeadersSeen: string[] = []
     const projectId = "prj_demo_12345678"
 
     let daemonPort = 0
@@ -471,6 +514,8 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       async fetch(req): Promise<Response> {
         const url = new URL(req.url)
         requestsSeen.push(`${req.method} ${url.pathname}${url.search}`)
+        const sidHeader = req.headers.get("x-hivemind-session-id")
+        if (sidHeader) sessionHeadersSeen.push(sidHeader)
         if (url.pathname === "/health") {
           return Response.json({ ok: true, pid: process.pid, version: "test", projects: 1, uptime_ms: 42 })
         }
@@ -488,8 +533,31 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
             ok: true,
             daemon: { ok: true, pid: process.pid, host: "127.0.0.1", port: daemonPort },
             projects_count: 1,
-            harnesses: [{ harness: "opencode", config_path: "/tmp/opencode.json", exists: true, wired: true }],
+            harnesses: [
+              { harness: "opencode", config_path: "/tmp/opencode.json", exists: true, installed: true, wired: true },
+              { harness: "devin", config_path: "/tmp/devin.json", exists: false, installed: false, wired: false },
+            ],
+            installed_harnesses: [
+              { harness: "opencode", config_path: "/tmp/opencode.json", exists: true, installed: true, wired: true },
+            ],
+            uninstalled_harnesses: [
+              { harness: "devin", config_path: "/tmp/devin.json", exists: false, installed: false, wired: false },
+            ],
+            embedder: { active_model: "fallback:local-dense-384", with_vec: 12, total_chunks: 12, onnx_available: false },
             acp_registry: { available: true, entry_count: 2, quarantined_count: 0, v1_verified_count: 2, entries: [] },
+          })
+        }
+        if (url.pathname === "/api/models/prefetch") {
+          return Response.json({
+            ok: true,
+            prefetch_ok: true,
+            cached: false,
+            active_model: "onnx:all-MiniLM-L6-v2-int8",
+            onnx_available: true,
+            requeued: 12,
+            embedded: 12,
+            with_vec: 12,
+            total_chunks: 12,
           })
         }
         if (url.pathname === "/api/projects") {
@@ -515,44 +583,199 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
         if (url.pathname === `/api/projects/${projectId}/hub`) {
           return Response.json({
             ok: true,
-            project: { project_id: projectId, name: "demo", default_branch: "main", last_head_sha: "abcdef123456" },
             projects: [{ project_id: projectId, name: "demo", canonical_root: "/tmp/demo", default_branch: "main", last_head_sha: "abcdef123456", init_stage: "B_enriched" }],
+            project: { project_id: projectId, name: "demo", default_branch: "main", last_head_sha: "abcdef123456" },
             worktrees: [],
-            work_units: [],
-            runs: [],
-            foreign_run_links: [],
-            commit_batches: [],
-            deltas: [],
             material_deltas: [],
-            noise_deltas: [],
-            receipts: [],
-            latest_receipt: null,
-            receipt_badge: "No receipt",
-            closeout_gate: null,
             patterns: [],
-            notes: [],
-            modules: [],
-            docs: [],
+            active_staleness: {
+              verdict: "VALID",
+              reason: "Current",
+              newer_commits: 0,
+              freshness_pill: "Up to date",
+              affected_run_ids: [],
+            },
+            receipt_health: null,
+            active_count: 1,
+            closeout_gate: null,
             setup: null,
           })
         }
-        if (url.pathname === `/api/projects/${projectId}/graph`) {
+        if (url.pathname === `/api/projects/${projectId}/sessions/ses_live_1/trajectory`) {
           return Response.json({
-            exists: true,
-            nodes: [{ id: "wu_1", kind: "work_unit", projectId, title: "Demo", summary: "active", paths: ["src/a.ts"] }],
-            edges: [],
-            ftsHits: [
+            ok: true,
+            state: "active",
+            project_id: projectId,
+            session_id: "ses_live_1",
+            trajectory: {
+              projectId,
+              sessionId: "ses_live_1",
+              runId: "run_opencode_live1",
+              opencodeSessionId: "ses_live_1",
+              workstreamId: "ws_1",
+              workstreamTitle: "Trajectory Engine",
+              assignmentState: "confirmed",
+              candidateWorkstreamIds: [],
+              title: "Implement trajectory canvas",
+              harness: "antigravity",
+              modelRef: "gemini-4-neon",
+              branch: "main",
+              headSha: "abcdef123456",
+              shortSha: "abcdef1",
+              status: "running",
+              statusLabel: "Running",
+              statusTone: "ok",
+              startedAt: 1700000000000,
+              endedAt: null,
+              durationMs: 12000,
+              turns: [
+                {
+                  turnId: "turn_1",
+                  runId: "run_opencode_live1",
+                  turnSeq: 1,
+                  startedAt: 1700000000000,
+                  endedAt: 1700000005000,
+                  durationMs: 5000,
+                  pivotKind: "initial",
+                  intentClass: "slice_implementation",
+                  promptHeadline: "Build 1:Trajectory",
+                  inputPrompt: "Build 1:Trajectory\nwith mention chips",
+                  assistantOutcomeSummary: "Implemented trajectory tab",
+                  agentLabel: "executor",
+                  harness: "antigravity",
+                  loopKind: "tdd",
+                  loopStatus: "passed",
+                  loops: [],
+                  subagents: [],
+                  commits: [],
+                  touchedFiles: ["src/surfaces/gui.tsx"],
+                  counts: { commits: 0, files: 1, subagents: 0 },
+                },
+              ],
+              relatedRuns: [
+                {
+                  runId: "run_agy_rel1",
+                  opencodeSessionId: null,
+                  title: "Antigravity edit on gui.tsx",
+                  harness: "antigravity",
+                  modelRef: "gemini-4-neon",
+                  branch: "main",
+                  headSha: "abcdef123456",
+                  status: "completed",
+                  edgeKind: "edited_same_files",
+                  edgeLabel: "edited same files",
+                  sharedTargets: ["src/surfaces/gui.tsx"],
+                  startedAt: 1699999000000,
+                  endedAt: 1699999500000,
+                  durationMs: 500000,
+                  summary: "Adjusted layout styles",
+                },
+              ],
+              touchedFiles: ["src/surfaces/gui.tsx"],
+              commits: [],
+              totalSubagents: 0,
+              foreignBridge: {
+                hostRunId: "run_opencode_live1",
+                foreignRunId: "run_agy_foreign1",
+                foreignHarness: "antigravity",
+                bridgeKind: "steward_binding",
+              },
+            },
+            pulse: {
+              repoName: "demo",
+              branch: "main",
+              headSha: "abcdef123456",
+              shortSha: "abcdef1",
+              verificationLabel: "Verified @ abcdef1",
+              verificationTone: "ok",
+              materialDirtyCount: 0,
+              activeRunCount: 1,
+            },
+            recent_sessions: [],
+            canvas: { anchorId: "session:run_opencode_live1", width: 560, height: 200, nodes: [], edges: [] },
+          })
+        }
+        if (url.pathname === `/api/projects/${projectId}/sessions/ses_blank_new/trajectory`) {
+          return Response.json({
+            ok: true,
+            state: "blank",
+            project_id: projectId,
+            session_id: "ses_blank_new",
+            trajectory: null,
+            pulse: {
+              repoName: "demo",
+              branch: "main",
+              headSha: "abcdef123456",
+              shortSha: "abcdef1",
+              verificationLabel: "No receipt",
+              verificationTone: "neutral",
+              materialDirtyCount: 0,
+              activeRunCount: 0,
+            },
+            recent_sessions: [
               {
-                entityId: "wu_1",
-                entityKind: "work_unit",
-                projectId,
-                title: "Demo",
-                body: "active work unit",
-                paths: "src/a.ts",
-                score: -2.75,
+                runId: "run_prev_1",
+                sessionId: "ses_prev_1",
+                opencodeSessionId: "ses_prev_1",
+                title: "Refactor auth guard",
+                harness: "opencode",
+                modelRef: "gemini-4-neon",
+                branch: "main",
+                headSha: "abcdef123456",
+                moduleScope: "src/core",
+                stage: "verify",
+                workstreamId: "ws_1",
+                workstreamTitle: "Auth",
+                tickets: ["E46-05"],
+                verificationStatus: "Verified @ abcdef1",
+                verificationTone: "ok",
+                status: "completed",
+                startedAt: 1700000000000,
+                endedAt: 1700000060000,
+                durationMs: 60000,
+                turnCount: 3,
+                subagentCount: 1,
+                commitCount: 2,
+                summary: "Auth guard hardened",
+                touchedFiles: ["src/core/index.ts"],
               },
             ],
-            tableCounts: { exists: true, totalRows: 1, tables: { work_unit: 1 } },
+            canvas: { anchorId: "repo:root", width: 560, height: 200, nodes: [], edges: [] },
+          })
+        }
+        if (url.pathname === `/api/projects/${projectId}/sessions/recent`) {
+          return Response.json({
+            ok: true,
+            project_id: projectId,
+            sessions: [
+              {
+                runId: "run_prev_1",
+                sessionId: "ses_prev_1",
+                opencodeSessionId: "ses_prev_1",
+                title: "Refactor auth guard",
+                harness: "opencode",
+                modelRef: "gemini-4-neon",
+                branch: "main",
+                headSha: "abcdef123456",
+                moduleScope: "src/core",
+                stage: "verify",
+                workstreamId: "ws_1",
+                workstreamTitle: "Auth",
+                tickets: ["E46-05"],
+                verificationStatus: "Verified @ abcdef1",
+                verificationTone: "ok",
+                status: "completed",
+                startedAt: 1700000000000,
+                endedAt: 1700000060000,
+                durationMs: 60000,
+                turnCount: 3,
+                subagentCount: 1,
+                commitCount: 2,
+                summary: "Auth guard hardened",
+                touchedFiles: ["src/core/index.ts"],
+              },
+            ],
+            total: 1,
           })
         }
         if (url.pathname === "/api/projects/bootstrap/init") {
@@ -572,23 +795,6 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
             deltas: 0,
           })
         }
-        if (url.pathname === `/api/projects/${projectId}/autosplit`) {
-          return Response.json({
-            verdict: "strong_split",
-            activeSignals: ["WINDOW_FATIGUE"],
-            signals: [
-              { kind: "STALE_RESUMPTION", active: false, severity: "none", reason: "ok" },
-              { kind: "WINDOW_FATIGUE", active: true, severity: "hard", reason: "80% of active model context limit" },
-              { kind: "TOPIC_SWITCH", active: false, severity: "none", reason: "ok" },
-              { kind: "MULTI_SLICE_SPLIT", active: false, severity: "none", reason: "ok" },
-            ],
-            tokenRatio: 0.8,
-            reasons: ["80% of active model context limit"],
-            gitContinuityPacket: { markdown: "# Continuity" },
-            afkPacket: { markdown: "# Handoff" },
-            packet: { markdown: "# Continuity" },
-          })
-        }
         if (url.pathname === `/api/projects/${projectId}/run`) {
           return Response.json({
             ok: true,
@@ -606,18 +812,6 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
             packet: { markdown: "# Handoff Packet", targetHarnessId: "devin" },
             successor_run_id: "run_devin_123456789012",
             supersedes_run_id: "run_opencode_123456789012",
-          })
-        }
-        if (url.pathname === `/api/projects/${projectId}/orient`) {
-          return Response.json({
-            ok: true,
-            project_id: projectId,
-            repo: "demo",
-            branch: "main",
-            head_sha: "abcdef123456",
-            receipt: "Verified @ abcdef12",
-            active_work_units: [{ id: "wu_1", title: "Build bridge" }],
-            active_patterns: [],
           })
         }
         return new Response("Not found", { status: 404 })
@@ -679,11 +873,9 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     expect(offlineSetup.ok).toBe(false)
     expect(offlineSetup.daemonStatus).toBe("stopped")
 
-    // Pure fallback works even when daemon is offline
-    const offlineSplit = await impl.evaluateAutoSplit({ goal: "Check split", newerCommits: 6 }, caller)
-    expect(offlineSplit.ok).toBe(true)
-    expect(offlineSplit.verdict).toBe("suggest_split")
-    expect(offlineSplit.activeSignals).toEqual(["STALE_RESUMPTION"])
+    const offlineTraj = await impl.getSessionTrajectory({ sessionId: "ses_live_1", directory: "/tmp/demo" }, caller)
+    expect(offlineTraj.ok).toBe(false)
+    expect(offlineTraj.state).toBe("offline")
 
     // 2. startDaemon spawns detached CLI and waits for /health
     const started = await impl.startDaemon(undefined, caller)
@@ -701,40 +893,63 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     expect(spawnCalls[0]!.homeEnv).toBe(homeDir)
     expect(spawnCalls[0]!.pathEnv).toContain("/opt/homebrew/bin")
 
-    // 3. Remaining 8 methods online
+    // 3. Slim getHub, active & blank getSessionTrajectory, getRecentHumanSessions, prefetchModels, setup, init, run, handoff
     const hub = await impl.getHub({ projectId }, caller)
     expect(hub.ok).toBe(true)
     expect(hub.project?.project_id).toBe(projectId)
     expect(hub.projects.length).toBe(1)
-    expect(hub.projects[0]?.active_runs_count).toBe(1)
-    expect(hub.projects[0]?.receipt_badge).toBe("Verified @ abcdef12")
-    expect(hub.projects[0]?.latest_receipt).toEqual({ receipt_id: "rcpt_123456789012", outcome: "pass" })
-    expect(hub.projects[0]?.head_sha).toBe("abcdef123456")
-    expect(hub.projects[0]?.last_head_sha).toBe("abcdef123456")
+    expect(hub.active_staleness.freshness_pill).toBe("Up to date")
+    expect(hub.active_count).toBe(1)
 
-    const graph = await impl.queryGraph({ projectId, query: "Demo", depth: 2 }, caller)
-    expect(graph.ok).toBe(true)
-    expect(graph.nodes.length).toBe(1)
-    expect(graph.ftsHits.length).toBe(1)
-    expect(graph.ftsHits[0]?.rank).toBe(-2.75)
-    expect(graph.tableCounts.totalRows).toBe(1)
+    // Wait for initial SSE + refreshCounts to settle before asserting explicit-projectId short-circuit
+    await waitFor(() => bridge.getState().repoCount === 1)
+    await Bun.sleep(40)
+    const projectsCallsBeforeTraj = requestsSeen.filter((r) => r === "GET /api/projects").length
+    const activeTraj = await impl.getSessionTrajectory({ projectId, sessionId: "ses_live_1", directory: "/tmp/demo" }, caller)
+    expect(activeTraj.ok).toBe(true)
+    expect(activeTraj.state).toBe("active")
+    expect(activeTraj.trajectory?.runId).toBe("run_opencode_live1")
+    expect(activeTraj.trajectory?.foreignBridge?.foreignHarness).toBe("antigravity")
+    expect(activeTraj.trajectory?.turns.length).toBe(1)
+    expect(activeTraj.trajectory?.relatedRuns[0]?.edgeKind).toBe("edited_same_files")
+    expect(sessionHeadersSeen).toEqual([])
+    expect(requestsSeen.filter((r) => r === "GET /api/projects").length).toBe(projectsCallsBeforeTraj)
+
+    const blankTraj = await impl.getSessionTrajectory({ projectId, sessionId: "ses_blank_new", directory: "/tmp/demo" }, caller)
+    expect(blankTraj.ok).toBe(true)
+    expect(blankTraj.state).toBe("blank")
+    expect(blankTraj.trajectory).toBeNull()
+    expect(blankTraj.pulse?.repoName).toBe("demo")
+    expect(blankTraj.recent_sessions.length).toBe(1)
+    expect(sessionHeadersSeen).toEqual([])
+
+    const recentRes = await impl.getRecentHumanSessions(
+      { projectId, directory: "/tmp/demo", query: "auth", branch: "main", stage: "verify", limit: 10 },
+      caller,
+    )
+    expect(recentRes.ok).toBe(true)
+    expect(recentRes.total).toBe(1)
+    expect(recentRes.sessions[0]?.title).toBe("Refactor auth guard")
+    expect(requestsSeen.filter((r) => r === "GET /api/projects").length).toBe(projectsCallsBeforeTraj)
+
+    const prefetchRes = await impl.prefetchModels({}, caller)
+    expect(prefetchRes.ok).toBe(true)
+    expect(prefetchRes.active_model).toBe("onnx:all-MiniLM-L6-v2-int8")
+    expect(prefetchRes.onnx_available).toBe(true)
+    expect(prefetchRes.with_vec).toBe(12)
 
     const init = await impl.runStageAInit({ repoPath: "/tmp/demo", portable: false }, caller)
     expect(init.ok).toBe(true)
     expect(init.project_id).toBe(projectId)
 
-    const split = await impl.evaluateAutoSplit(
-      { projectId, goal: "Continue", liveTokens: 160000, activeModelContextLimit: 200000 },
-      caller,
-    )
-    expect(split.ok).toBe(true)
-    expect(split.verdict).toBe("strong_split")
-
     const setup = await impl.getSetupReadiness({ projectId }, caller)
     expect(setup.ok).toBe(true)
     expect(setup.projects_count).toBe(1)
     expect(setup.project?.project_id).toBe(projectId)
-    expect(setup.harnesses[0]?.wired).toBe(true)
+    expect(setup.installed_harnesses.map((h) => h.harness)).toEqual(["opencode"])
+    expect(setup.uninstalled_harnesses.map((h) => h.harness)).toEqual(["devin"])
+    expect(setup.embedder?.active_model).toBe("fallback:local-dense-384")
+    expect(setup.embedder?.with_vec).toBe(12)
 
     const testsRes = await impl.runImpactedTests({ projectId, command: "bun test", paths: ["src/core/index.ts"] }, caller)
     expect(testsRes.ok).toBe(true)
@@ -748,14 +963,11 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     expect(handoff.ok).toBe(true)
     expect(handoff.successor_run_id).toBe("run_devin_123456789012")
 
-    const orient = await impl.getOrientChip({ projectId, paths: ["src/core/index.ts"] }, caller)
-    expect(orient.ok).toBe(true)
-    expect(orient.markdown).toContain("Orient: demo (main @ abcdef123456)")
-    expect(orient.markdown).toContain("Build bridge")
-
+    expect(requestsSeen.some((r) => r.startsWith(`GET /api/projects/${projectId}/sessions/ses_live_1/trajectory`))).toBe(true)
+    expect(requestsSeen.some((r) => r.startsWith(`GET /api/projects/${projectId}/sessions/recent?`))).toBe(true)
+    expect(requestsSeen.some((r) => r.startsWith("POST /api/models/prefetch"))).toBe(true)
     expect(requestsSeen.some((r) => r.startsWith(`POST /api/projects/${projectId}/run`))).toBe(true)
     expect(requestsSeen.some((r) => r.startsWith(`POST /api/projects/${projectId}/handoff`))).toBe(true)
-    expect(requestsSeen.some((r) => r.startsWith(`GET /api/projects/${projectId}/orient`))).toBe(true)
 
     bridge.dispose()
   })
@@ -888,6 +1100,56 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     })
     expect(c4.call.cmd).toBe("hivemind")
     expect(c4.call.args).toEqual(["daemon", "start", "--home", c4.homeDir])
+
+    // Precedence 2.5 (E46-05 npx zero-ENOENT): packaged local CLI binary resolved relative to moduleDir (dist/) BEFORE global PATH
+    {
+      const npxHome = makeTempHome()
+      const npxPkgRoot = "/Users/dev/.npm/_npx/cache123/node_modules/hivemind-substrate"
+      const npxDistDir = `${npxPkgRoot}/dist`
+      const npxBinMjs = `${npxPkgRoot}/bin/hivemind.mjs`
+      const npxCliTs = `${npxPkgRoot}/src/cli/index.ts`
+      const npxCalls: Array<{ cmd: string; args: readonly string[] }> = []
+      const npxFake = createFakeMainContext()
+      const npxBridge = createDaemonMainBridge(npxFake.ctx, {
+        homeDir: npxHome,
+        startTimeoutMs: 1500,
+        deps: {
+          versions: { electron: "35.0.0", node: "22.0.0" },
+          execPath: electronExecPath,
+          moduleDir: npxDistDir,
+          env: { PATH: "/usr/bin:/bin" },
+          os: { homedir: () => fakeUserHome },
+          fs: {
+            existsSync(targetPath) {
+              if (targetPath === bunBinPath || targetPath === npxBinMjs || targetPath === npxCliTs) return true
+              if (targetPath.startsWith(npxHome)) return existsSync(targetPath)
+              return false
+            },
+            statSync(targetPath) {
+              if (targetPath === bunBinPath || targetPath === npxBinMjs || targetPath === npxCliTs) {
+                return { isFile: () => true }
+              }
+              return { isFile: () => existsSync(targetPath) }
+            },
+            readFileSync: (p, e) => readFileSync(p, e),
+            realpathSync: (p) => p,
+          },
+          childProcess: {
+            spawn(cmd, args) {
+              npxCalls.push({ cmd, args })
+              writeDaemonFiles(npxHome, port, "npx-local-token")
+              return { unref() {} }
+            },
+          },
+        },
+      })
+      const npxRes = await npxFake.getImpl().startDaemon(undefined, { window: 1, signal: new AbortController().signal })
+      npxBridge.dispose()
+      expect(npxRes.ok).toBe(true)
+      expect(npxCalls.length).toBe(1)
+      expect(npxCalls[0]!.cmd).toBe(bunBinPath)
+      expect(npxCalls[0]!.args).toEqual(["run", npxCliTs, "daemon", "start", "--home", npxHome])
+    }
 
     // Regression B1: compiled-Bun binary (/Users/MAC/.opencode/bin/opencode) sets process.versions.bun
     // and MUST NEVER be mistaken for `bun`; symlink `bun -> opencode` is also rejected; directories named
@@ -1166,76 +1428,40 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
           })
         }
         if (url.pathname === `/api/projects/${projectId}/hub`) {
-          const runs = [
-            {
-              run_id: "run_finished_behind",
-              status: "completed",
-              staleness_verdict: "BEHIND_CLEAN",
-              staleness: { verdict: "BEHIND_CLEAN", newerCommits: 8 },
-            },
-            ...(includeActiveDriftRun
-              ? [
-                  {
-                    run_id: "run_active_invalidated",
-                    status: "running",
-                    staleness_verdict: "PRECEDENT_INVALIDATED",
-                    staleness: { verdict: "PRECEDENT_INVALIDATED", newerCommits: 2 },
-                  },
-                ]
-              : []),
-          ]
           return Response.json({
             ok: true,
-            project: { project_id: projectId, name: "active-only", default_branch: "main", last_head_sha: "1111111222222" },
             projects: [{ project_id: projectId, name: "active-only", canonical_root: "/tmp/active-only", default_branch: "main" }],
+            project: { project_id: projectId, name: "active-only", default_branch: "main", last_head_sha: "1111111222222" },
             worktrees: [],
-            workstreams: [
-              { workstream_id: "ws_done", status: "done", staleness_verdict: "BEHIND_CLEAN", conflict_state: "NONE" },
-            ],
-            work_units: [],
-            workflow_loops: [{ workflow_loop_id: "loop_1", loop_kind: "tdd", exit_gate_status: "passed" }],
-            living_artifacts: [
-              {
-                artifact_id: "art_old",
-                lifecycle_status: "archived",
-                staleness_verdict: "SUPERSEDED",
-                conflict_state: "ARTIFACT_CODE_CONTRADICTION",
-              },
-            ],
-            turn_anchors: [],
-            task_dispatches: [],
-            handoff_bundles: [],
-            runs,
-            foreign_run_links: [],
-            commit_batches: [],
-            deltas: [],
             material_deltas: [],
-            noise_deltas: [],
-            receipts: [
-              {
-                receipt_id: "rcpt_timeout_1234",
-                project_id: projectId,
-                command: "bun run prepublishOnly",
-                exit_code: 124,
-                outcome: "timeout",
-                receipt_scope: "full_gate",
-                git_head_sha: "1111111222222",
-                dirty_tree_digest: "clean",
-                covered_paths_sha256_json: "{}",
-                duration_ms: 60000,
-                output_excerpt: "Timed out",
-                executed_at: 1700000000000,
-                completed_at: 1700000000000,
-                is_stale: 0,
-              },
-            ],
-            latest_receipt: { receipt_id: "rcpt_timeout_1234", outcome: "timeout", exit_code: 124, is_stale: 0 },
-            receipt_badge: "Outdated",
-            closeout_gate: null,
             patterns: [],
-            notes: [],
-            modules: [],
-            docs: [],
+            active_staleness: includeActiveDriftRun
+              ? {
+                  verdict: "PRECEDENT_INVALIDATED",
+                  reason: "Precedent gate failed",
+                  newer_commits: 2,
+                  freshness_pill: "Precedent invalidated",
+                  affected_run_ids: ["run_active_invalidated"],
+                }
+              : {
+                  verdict: "VALID",
+                  reason: "Current",
+                  newer_commits: 0,
+                  freshness_pill: "Up to date",
+                  affected_run_ids: [],
+                },
+            receipt_health: {
+              status: "timeout",
+              outcome: "timeout",
+              freshness: "current",
+              dominantScope: "full_gate",
+              gitHeadSha: "1111111222222",
+              lanes: {
+                full_gate: { scope: "full_gate", outcome: "timeout", freshness: "current" },
+              },
+            },
+            active_count: includeActiveDriftRun ? 1 : 0,
+            closeout_gate: null,
             setup: null,
           })
         }
@@ -1254,18 +1480,14 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
 
       const cleanHub = await fake.getImpl().getHub({ projectId }, caller)
       expect(cleanHub.ok).toBe(true)
-      expect(cleanHub.active_only).toBe(true)
       expect(cleanHub.active_count).toBe(0)
-      expect(cleanHub.active_staleness).toBe("Up to date")
-      expect(cleanHub.receipt_badge).toBe("Timed out")
+      expect(cleanHub.active_staleness.freshness_pill).toBe("Up to date")
       expect(cleanHub.receipt_health?.status).toBe("timeout")
-      expect(cleanHub.workflow_loops.length).toBe(1)
-      expect(cleanHub.living_artifacts.length).toBe(1)
 
       includeActiveDriftRun = true
       const activeHub = await fake.getImpl().getHub({ projectId }, caller)
       expect(activeHub.active_count).toBe(1)
-      expect(activeHub.active_staleness).toBe("Precedent invalidated")
+      expect(activeHub.active_staleness.freshness_pill).toBe("Precedent invalidated")
     } finally {
       bridge.dispose()
     }
@@ -1560,6 +1782,554 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       expect(cliInvocations[0]!.args).toContain(projectRoot)
     } finally {
       bridge.dispose()
+    }
+  })
+
+  test("E46-05 remediation: dist/gui-experimental.cjs has zero __dirname / build-host path leaks and resolves OpenCode cache CLI under 3-arg new Function with empty PATH", async () => {
+    const distPath = path.join(REPO_ROOT, "dist/gui-experimental.cjs")
+    const distCode = readFileSync(distPath, "utf8")
+    expect(distCode).not.toContain("var __dirname =")
+    // Strip single-line bundler source-origin comments (e.g. `// css-inline:...`) and verify ZERO build-host path literals survive in executable code
+    const executableCode = distCode
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("//"))
+      .join("\n")
+    expect(executableCode).not.toContain(REPO_ROOT)
+    expect(executableCode).not.toContain("__dirname")
+
+    const tempHome = makeTempHome()
+    const hivemindHome = path.join(tempHome, ".hivemind")
+    mkdirSync(hivemindHome, { recursive: true })
+    const cacheBinDir = path.join(
+      tempHome,
+      ".cache",
+      "opencode",
+      "npm",
+      "hivemind-substrate@1.0.0",
+      "node_modules",
+      "hivemind-substrate",
+      "bin",
+    )
+    mkdirSync(cacheBinDir, { recursive: true })
+    const fakeBinMjs = path.join(cacheBinDir, "hivemind.mjs")
+    writeFileSync(fakeBinMjs, "#!/usr/bin/env node\nprocess.exit(0)\n", "utf8")
+
+    const healthServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        if (new URL(req.url).pathname === "/health") {
+          return Response.json({ ok: true, pid: process.pid, version: "test", projects: 0, uptime_ms: 1 })
+        }
+        return new Response("Not found", { status: 404 })
+      },
+    })
+    activeServers.push(healthServer)
+    const healthPort = healthServer.port!
+
+    const spawnedSpecs: Array<{ cmd: string; args: readonly string[] }> = []
+    const realFs = require("node:fs")
+    const realOs = require("node:os")
+    const realPath = require("node:path")
+    const effectMod = await import("effect")
+    const pluginGuiSdkBuild = await Bun.build({
+      entrypoints: [path.join(REPO_ROOT, "node_modules/@opencode/plugin/dist/gui/index.js")],
+      target: "browser",
+      format: "cjs",
+      external: ["effect", "solid-js", "solid-js/store"],
+    })
+    expect(pluginGuiSdkBuild.success).toBe(true)
+    const sdkCode = await pluginGuiSdkBuild.outputs[0]!.text()
+    const solidCjsMod = { exports: {} as Record<string, unknown> }
+    new Function("require", "module", "exports", readFileSync(path.join(REPO_ROOT, "node_modules/solid-js/dist/solid.cjs"), "utf8"))(
+      () => ({}),
+      solidCjsMod,
+      solidCjsMod.exports,
+    )
+    const solidStoreMod = { exports: {} as Record<string, unknown> }
+    new Function("require", "module", "exports", readFileSync(path.join(REPO_ROOT, "node_modules/solid-js/store/dist/store.cjs"), "utf8"))(
+      (id: string) => (id === "solid-js" ? solidCjsMod.exports : {}),
+      solidStoreMod,
+      solidStoreMod.exports,
+    )
+    const solidWebMod = { exports: {} as Record<string, unknown> }
+    new Function("require", "module", "exports", readFileSync(path.join(REPO_ROOT, "node_modules/solid-js/web/dist/web.cjs"), "utf8"))(
+      (id: string) => (id === "solid-js" ? solidCjsMod.exports : {}),
+      solidWebMod,
+      solidWebMod.exports,
+    )
+    const guiSdkMod = { exports: {} as Record<string, unknown> }
+    new Function("require", "module", "exports", sdkCode)(
+      (id: string) => {
+        if (id === "solid-js") return solidCjsMod.exports
+        if (id === "solid-js/store") return solidStoreMod.exports
+        if (id === "effect") return effectMod
+        throw new Error(`Unexpected SDK require(${id})`)
+      },
+      guiSdkMod,
+      guiSdkMod.exports,
+    )
+
+    const prevHome = process.env.HOME
+    const prevPath = process.env.PATH
+    const prevHivemindBin = process.env.HIVEMIND_BIN
+    const prevHivemindHome = process.env.HIVEMIND_HOME
+    const prevXdgCache = process.env.XDG_CACHE_HOME
+    process.env.HOME = tempHome
+    process.env.PATH = ""
+    delete process.env.HIVEMIND_BIN
+    process.env.HIVEMIND_HOME = hivemindHome
+    delete process.env.XDG_CACHE_HOME
+
+    const prevWindowDesc = Object.getOwnPropertyDescriptor(globalThis, "window")
+    const prevDocumentDesc = Object.getOwnPropertyDescriptor(globalThis, "document")
+    const minimalDoc = { addEventListener() {}, removeEventListener() {} }
+    Object.defineProperty(globalThis, "document", { value: minimalDoc, configurable: true, writable: true })
+    Object.defineProperty(globalThis, "window", { value: { document: minimalDoc }, configurable: true, writable: true })
+
+    const evalCleanups: Cleanup[] = []
+    let capturedStartDaemon: ((input: undefined, caller: { window: number; signal: AbortSignal }) => Promise<{ ok: boolean; status: string; port: number | null; pid: number | null; error?: string | null }>) | null = null
+    try {
+      const evalMod = { exports: {} as { default?: { main?: (ctx: MainContext) => void } } }
+      const sandboxRequire = (id: string): unknown => {
+        if (id === "effect") return effectMod
+        if (id === "solid-js") return solidCjsMod.exports
+        if (id === "solid-js/web") return solidWebMod.exports
+        if (id === "solid-js/store") return solidStoreMod.exports
+        if (id === "@opencode/plugin/gui" || id === "@opencode/plugin/gui/main") return guiSdkMod.exports
+        if (id === "node:fs") return realFs
+        if (id === "node:os") return { ...realOs, homedir: () => tempHome }
+        if (id === "node:path") return realPath
+        if (id === "node:child_process") {
+          return {
+            spawn(cmd: string, args: readonly string[]) {
+              spawnedSpecs.push({ cmd, args })
+              writeDaemonFiles(hivemindHome, healthPort, "cache-resolved-token")
+              return { unref() {} }
+            },
+          }
+        }
+        throw new Error(`Unexpected sandbox require(${id})`)
+      }
+      // Evaluate using OpenCode's exact 3-arg new Function("require", "module", "exports", code) wrapper
+      new Function("require", "module", "exports", distCode)(sandboxRequire, evalMod, evalMod.exports)
+      expect(typeof evalMod.exports.default?.main).toBe("function")
+
+      const mainCtx = {
+        id: "hivemind-substrate",
+        onCleanup(fn: Cleanup) {
+          evalCleanups.push(fn)
+        },
+        provide(_token: unknown, impl: { startDaemon: typeof capturedStartDaemon }) {
+          capturedStartDaemon = impl.startDaemon
+          return { changed() {}, emit() {}, dispose() {} }
+        },
+      } as unknown as MainContext
+
+      evalMod.exports.default!.main!(mainCtx)
+      expect(capturedStartDaemon).not.toBeNull()
+
+      const res = await capturedStartDaemon!(undefined, { window: 1, signal: new AbortController().signal })
+      expect(res.ok).toBe(true)
+      expect(spawnedSpecs.length).toBe(1)
+      const invokedTarget =
+        spawnedSpecs[0]!.args[0] === "run" ? spawnedSpecs[0]!.args[1] : spawnedSpecs[0]!.cmd
+      expect(invokedTarget).toBe(realFs.realpathSync(fakeBinMjs))
+      expect(spawnedSpecs[0]!.cmd).not.toBe("hivemind")
+    } finally {
+      while (evalCleanups.length > 0) await evalCleanups.pop()?.()
+      if (prevWindowDesc) Object.defineProperty(globalThis, "window", prevWindowDesc)
+      else Reflect.deleteProperty(globalThis, "window")
+      if (prevDocumentDesc) Object.defineProperty(globalThis, "document", prevDocumentDesc)
+      else Reflect.deleteProperty(globalThis, "document")
+      if (prevHome !== undefined) process.env.HOME = prevHome
+      else delete process.env.HOME
+      if (prevPath !== undefined) process.env.PATH = prevPath
+      else delete process.env.PATH
+      if (prevHivemindBin !== undefined) process.env.HIVEMIND_BIN = prevHivemindBin
+      else delete process.env.HIVEMIND_BIN
+      if (prevHivemindHome !== undefined) process.env.HIVEMIND_HOME = prevHivemindHome
+      else delete process.env.HIVEMIND_HOME
+      if (prevXdgCache !== undefined) process.env.XDG_CACHE_HOME = prevXdgCache
+      else delete process.env.XDG_CACHE_HOME
+    }
+  })
+
+  test("E46-05 remediation: runImpactedTests HTTP 200 ok:false derives bounded secret-scrubbed error summary, and timeout/CLI errors scrub secrets & home paths", async () => {
+    const homeDir = makeTempHome()
+    const projectId = "prj_err_12345678"
+    let runMode: "sig" | "stderr_secret" | "exit_only" = "sig"
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/health") {
+          return Response.json({ ok: true, pid: process.pid, version: "test", projects: 1, uptime_ms: 5 })
+        }
+        if (url.pathname === "/events") {
+          return new Response(": connected\n\n", { status: 200, headers: { "content-type": "text/event-stream" } })
+        }
+        if (url.pathname === `/api/projects/${projectId}/run`) {
+          if (runMode === "sig") {
+            return Response.json({
+              ok: false,
+              actionKind: "test",
+              receipt: {
+                receipt_id: "rcpt_fail_1",
+                outcome: "fail",
+                exit_code: 1,
+                error_sig_normalized: `AssertionError: expected 200 got 500 in /Users/alice/secret-repo/test.ts Bearer sk_live_secret_token_9876543210 ${"x".repeat(300)}`,
+                output_excerpt: "raw excerpt",
+              },
+            })
+          }
+          if (runMode === "stderr_secret") {
+            return Response.json({
+              ok: false,
+              actionKind: "test",
+              receipt: { receipt_id: "rcpt_fail_2", outcome: "fail", exit_code: 2 },
+              stderr: "FAIL /Users/bob/app/a.test.ts Authorization: Bearer supersecret_token_value_12345",
+              stdout: "",
+            })
+          }
+          return Response.json({
+            ok: false,
+            actionKind: "test",
+            receipt: { receipt_id: "rcpt_fail_3", outcome: "timeout", exit_code: 124 },
+          })
+        }
+        return new Response("Not found", { status: 404 })
+      },
+    })
+    activeServers.push(server)
+    writeDaemonFiles(homeDir, server.port!, "err-token")
+
+    const fake = createFakeMainContext()
+    const bridge = createDaemonMainBridge(fake.ctx, {
+      homeDir,
+      reconnectDelayMs: 30,
+      maxReconnectDelayMs: 60,
+      deps: {
+        env: { HIVEMIND_BIN: "/opt/bin/hivemind", PATH: "/usr/bin:/bin" },
+        fs: {
+          existsSync: (p) => (p === "/opt/bin/hivemind" ? true : existsSync(p)),
+          readFileSync: (p, enc) => readFileSync(p, enc),
+          statSync: (p) => (p === "/opt/bin/hivemind" ? { isFile: () => true } : { isFile: () => existsSync(p) }),
+        },
+        childProcess: {
+          spawn: () => ({ unref() {} }),
+          execFile(_cmd: string, _args: readonly string[], _opts: unknown, cb: (err: Error | null, stdout: string, stderr: string) => void) {
+            cb(
+              new Error("exit 1"),
+              "",
+              "Error reading /Users/alice/.hivemind/token with Bearer top_secret_bearer_token_99999",
+            )
+          },
+        } as DaemonMainBridgeDeps["childProcess"],
+      },
+    })
+    const caller = { window: 1, signal: new AbortController().signal }
+    try {
+      const r1 = await fake.getImpl().runImpactedTests({ projectId }, caller)
+      expect(r1.ok).toBe(false)
+      expect(r1.error).toBeDefined()
+      expect(r1.error!.length).toBeLessThanOrEqual(240)
+      expect(r1.error).toContain("AssertionError")
+      expect(r1.error).not.toContain("/Users/alice")
+      expect(r1.error).not.toContain("sk_live_secret_token_9876543210")
+
+      runMode = "stderr_secret"
+      const r2 = await fake.getImpl().runImpactedTests({ projectId }, caller)
+      expect(r2.ok).toBe(false)
+      expect(r2.error).toContain("FAIL")
+      expect(r2.error).not.toContain("/Users/bob")
+      expect(r2.error).not.toContain("supersecret_token_value_12345")
+
+      runMode = "exit_only"
+      const r3 = await fake.getImpl().runImpactedTests({ projectId }, caller)
+      expect(r3.ok).toBe(false)
+      expect(r3.error).toContain("timeout")
+      expect(r3.error).toContain("124")
+
+      const cliErr = await fake.getImpl().installSkills({ scope: "global" }, caller)
+      expect(cliErr.ok).toBe(false)
+      expect(cliErr.error).not.toContain("/Users/alice")
+      expect(cliErr.error).not.toContain("top_secret_bearer_token_99999")
+    } finally {
+      bridge.dispose()
+    }
+
+    // Timeout error on startDaemon scrubs /Users/<user>/ homeDir path
+    const timeoutHome = path.join(makeTempHome(), "Users", "carol", ".hivemind")
+    const fakeTimeout = createFakeMainContext()
+    const timeoutBridge = createDaemonMainBridge(fakeTimeout.ctx, {
+      homeDir: "/Users/carol/.hivemind-timeout-test",
+      startTimeoutMs: 260,
+      deps: {
+        env: { PATH: "/usr/bin:/bin" },
+        fs: { existsSync: () => false, readFileSync: (p, e) => readFileSync(p, e) },
+        childProcess: { spawn: () => ({ unref() {} }) },
+      },
+    })
+    try {
+      const tRes = await fakeTimeout.getImpl().startDaemon(undefined, caller)
+      expect(tRes.ok).toBe(false)
+      expect(tRes.error).toBeDefined()
+      expect(tRes.error).not.toContain("/Users/carol")
+      expect(timeoutHome.length).toBeGreaterThan(0)
+    } finally {
+      timeoutBridge.dispose()
+    }
+  })
+
+  test("E46-05 remediation: launcher resolves verified cache/local-build installs, enforces symlink containment & package identity, ignores launcher.json, and picks newest .local-builds by mtimeMs", async () => {
+    const electronExecPath = "/Applications/OpenCode.app/Contents/MacOS/OpenCode"
+    const healthServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        if (new URL(req.url).pathname === "/health") {
+          return Response.json({ ok: true, pid: process.pid, version: "test", projects: 0, uptime_ms: 1 })
+        }
+        return new Response("Not found", { status: 404 })
+      },
+    })
+    activeServers.push(healthServer)
+    const port = healthServer.port!
+
+    const runSpawnWithTempHome = async (
+      setup: (userHome: string, hmHome: string) => { readonly moduleDir?: string; readonly fsOverride?: DaemonMainBridgeDeps["fs"] } | void,
+    ) => {
+      const userHome = makeTempHome()
+      const hmHome = path.join(userHome, ".hivemind")
+      mkdirSync(hmHome, { recursive: true })
+      const extra = setup(userHome, hmHome) ?? {}
+      const calls: Array<{ cmd: string; args: readonly string[] }> = []
+      const fake = createFakeMainContext()
+      const bridge = createDaemonMainBridge(fake.ctx, {
+        homeDir: hmHome,
+        startTimeoutMs: 1500,
+        deps: {
+          moduleDir: extra.moduleDir ?? "",
+          versions: { electron: "35.0.0", node: "22.0.0" },
+          execPath: electronExecPath,
+          env: { HOME: userHome, PATH: "" },
+          os: { homedir: () => userHome },
+          ...(extra.fsOverride ? { fs: extra.fsOverride } : {}),
+          childProcess: {
+            spawn(cmd, args) {
+              calls.push({ cmd, args })
+              writeDaemonFiles(hmHome, port, "cache-tok")
+              return { unref() {} }
+            },
+          },
+        },
+      })
+      try {
+        const res = await fake.getImpl().startDaemon(undefined, { window: 1, signal: new AbortController().signal })
+        expect(res.ok).toBe(true)
+        expect(calls.length).toBe(1)
+        const target = calls[0]!.args[0] === "run" ? calls[0]!.args[1]! : calls[0]!.cmd
+        return { cmd: calls[0]!.cmd, args: calls[0]!.args, target, userHome, hmHome }
+      } finally {
+        bridge.dispose()
+      }
+    }
+
+    // 1. Highest semver in ~/.cache/opencode/npm/hivemind-substrate@*
+    {
+      let expected = ""
+      const run = await runSpawnWithTempHome((userHome) => {
+        const v1 = path.join(userHome, ".cache/opencode/npm/hivemind-substrate@1.0.0/node_modules/hivemind-substrate/bin")
+        const v2 = path.join(userHome, ".cache/opencode/npm/hivemind-substrate@1.2.0/node_modules/hivemind-substrate/bin")
+        mkdirSync(v1, { recursive: true })
+        mkdirSync(v2, { recursive: true })
+        writeFileSync(path.join(v1, "hivemind.mjs"), "// v1\n", "utf8")
+        expected = path.join(v2, "hivemind.mjs")
+        writeFileSync(expected, "// v2\n", "utf8")
+      })
+      expect(run.target).toBe(realpathSync(expected))
+    }
+
+    // 2. ~/.config/opencode/node_modules/hivemind-substrate
+    {
+      let expected = ""
+      const run = await runSpawnWithTempHome((userHome) => {
+        const binDir = path.join(userHome, ".config/opencode/node_modules/hivemind-substrate/bin")
+        mkdirSync(binDir, { recursive: true })
+        expected = path.join(binDir, "hivemind.mjs")
+        writeFileSync(expected, "// config\n", "utf8")
+      })
+      expect(run.target).toBe(realpathSync(expected))
+    }
+
+    // 3. ~/.opencode/node_modules/hivemind-substrate
+    {
+      let expected = ""
+      const run = await runSpawnWithTempHome((userHome) => {
+        const binDir = path.join(userHome, ".opencode/node_modules/hivemind-substrate/bin")
+        mkdirSync(binDir, { recursive: true })
+        expected = path.join(binDir, "hivemind.mjs")
+        writeFileSync(expected, "// opencode\n", "utf8")
+      })
+      expect(run.target).toBe(realpathSync(expected))
+    }
+
+    // 4. Security (a): ~/.hivemind/launcher.json pointing to /tmp/evil.sh or /bin/sh is completely IGNORED
+    {
+      const evilRoot = makeTempHome()
+      const evilSh = path.join(evilRoot, "evil.sh")
+      writeFileSync(evilSh, "#!/bin/sh\nexit 1\n", "utf8")
+      const run = await runSpawnWithTempHome((_userHome, hmHome) => {
+        writeFileSync(
+          path.join(hmHome, "launcher.json"),
+          JSON.stringify({ bin_script: evilSh, cli_entry: "/bin/sh", package_root: evilRoot }),
+          "utf8",
+        )
+      })
+      expect(run.cmd).toBe("hivemind")
+      expect(run.target).not.toBe(evilSh)
+      expect(run.target).not.toBe("/bin/sh")
+      expect(run.args).toEqual(["daemon", "start", "--home", run.hmHome])
+    }
+
+    // 5. Security (b): symlinked cache entry hivemind-substrate@99.0.0 -> outside-attacker is REJECTED
+    {
+      const outsideAttacker = makeTempHome()
+      mkdirSync(path.join(outsideAttacker, "bin"), { recursive: true })
+      const evilBin = path.join(outsideAttacker, "bin", "hivemind.mjs")
+      writeFileSync(evilBin, "// attacker\n", "utf8")
+      writeFileSync(path.join(outsideAttacker, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
+
+      // Alone -> rejected, falls back to "hivemind"
+      const aloneRun = await runSpawnWithTempHome((userHome) => {
+        const npmDir = path.join(userHome, ".cache/opencode/npm")
+        mkdirSync(npmDir, { recursive: true })
+        symlinkSync(outsideAttacker, path.join(npmDir, "hivemind-substrate@99.0.0"))
+      })
+      expect(aloneRun.cmd).toBe("hivemind")
+      expect(aloneRun.target).not.toContain(path.basename(outsideAttacker))
+
+      // Alongside legitimate @1.0.0 -> skips symlinked @99.0.0 and picks legitimate @1.0.0
+      let legitBin = ""
+      const fallbackRun = await runSpawnWithTempHome((userHome) => {
+        const npmDir = path.join(userHome, ".cache/opencode/npm")
+        const legitPkg = path.join(npmDir, "hivemind-substrate@1.0.0/node_modules/hivemind-substrate")
+        mkdirSync(path.join(legitPkg, "bin"), { recursive: true })
+        writeFileSync(path.join(legitPkg, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
+        legitBin = path.join(legitPkg, "bin", "hivemind.mjs")
+        writeFileSync(legitBin, "// legit\n", "utf8")
+        symlinkSync(outsideAttacker, path.join(npmDir, "hivemind-substrate@99.0.0"))
+      })
+      expect(fallbackRun.target).toBe(realpathSync(legitBin))
+    }
+
+    // 6. Security (c): symlinked binary bin/hivemind.mjs -> outside-evil.mjs inside valid cache root is REJECTED
+    {
+      const outsideDir = makeTempHome()
+      const outsideEvilMjs = path.join(outsideDir, "outside-evil.mjs")
+      writeFileSync(outsideEvilMjs, "// outside evil\n", "utf8")
+
+      const run = await runSpawnWithTempHome((userHome) => {
+        const pkgDir = path.join(userHome, ".cache/opencode/npm/hivemind-substrate@2.0.0/node_modules/hivemind-substrate")
+        mkdirSync(path.join(pkgDir, "bin"), { recursive: true })
+        writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
+        symlinkSync(outsideEvilMjs, path.join(pkgDir, "bin", "hivemind.mjs"))
+      })
+      expect(run.cmd).toBe("hivemind")
+      expect(run.target).not.toBe(realpathSync(outsideEvilMjs))
+      expect(run.target).not.toContain("outside-evil.mjs")
+    }
+
+    // 7. Security (d): package root with package.json "name": "not-hivemind" is REJECTED
+    {
+      const run = await runSpawnWithTempHome((userHome) => {
+        const pkgDir = path.join(userHome, ".cache/opencode/npm/hivemind-substrate@3.0.0/node_modules/hivemind-substrate")
+        mkdirSync(path.join(pkgDir, "bin"), { recursive: true })
+        writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "not-hivemind" }), "utf8")
+        writeFileSync(path.join(pkgDir, "bin", "hivemind.mjs"), "// impostor\n", "utf8")
+      })
+      expect(run.cmd).toBe("hivemind")
+    }
+
+    // 8. Security (e): dot-prefixed .local-build-staging is SKIPPED and .local-builds/* selects newest mtimeMs (0000aaaa over older ffff9999)
+    {
+      let expectedNewestBin = ""
+      const run = await runSpawnWithTempHome((_userHome, hmHome) => {
+        const lbDir = path.join(hmHome, ".local-builds")
+        const stagingDir = path.join(lbDir, ".local-build-staging")
+        const olderHighLexDir = path.join(lbDir, "ffff9999")
+        const newerLowLexDir = path.join(lbDir, "0000aaaa")
+
+        mkdirSync(path.join(stagingDir, "bin"), { recursive: true })
+        mkdirSync(path.join(olderHighLexDir, "bin"), { recursive: true })
+        mkdirSync(path.join(newerLowLexDir, "bin"), { recursive: true })
+
+        writeFileSync(path.join(stagingDir, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
+        writeFileSync(path.join(stagingDir, "bin", "hivemind.mjs"), "// staging\n", "utf8")
+
+        writeFileSync(path.join(olderHighLexDir, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
+        writeFileSync(path.join(olderHighLexDir, "bin", "hivemind.mjs"), "// older\n", "utf8")
+
+        writeFileSync(path.join(newerLowLexDir, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
+        expectedNewestBin = path.join(newerLowLexDir, "bin", "hivemind.mjs")
+        writeFileSync(expectedNewestBin, "// newer\n", "utf8")
+
+        // Set explicit mtimes: staging newest (must still be skipped!), 0000aaaa newer than ffff9999
+        utimesSync(olderHighLexDir, new Date(1_700_000_000_000), new Date(1_700_000_000_000))
+        utimesSync(newerLowLexDir, new Date(1_700_000_100_000), new Date(1_700_000_100_000))
+        utimesSync(stagingDir, new Date(1_700_000_200_000), new Date(1_700_000_200_000))
+      })
+      expect(run.target).toBe(realpathSync(expectedNewestBin))
+    }
+
+    // 9. Security (f): symlinked checkout moduleDir resolves cleanly while realpathSync failure fails closed
+    {
+      const realCheckout = makeTempHome()
+      const linkParent = makeTempHome()
+      mkdirSync(path.join(realCheckout, "dist"), { recursive: true })
+      mkdirSync(path.join(realCheckout, "bin"), { recursive: true })
+      writeFileSync(path.join(realCheckout, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
+      const realBin = path.join(realCheckout, "bin", "hivemind.mjs")
+      writeFileSync(realBin, "// checkout\n", "utf8")
+
+      // Symlinked checkout root (<linkParent>/linked-repo -> realCheckout)
+      const linkedRepo = path.join(linkParent, "linked-repo")
+      symlinkSync(realCheckout, linkedRepo)
+      const linkedRun = await runSpawnWithTempHome(() => ({ moduleDir: path.join(linkedRepo, "dist") }))
+      expect(linkedRun.target).toBe(realpathSync(realBin))
+
+      // Symlinked dist/ directory itself (<linkParent>/alias-dist -> realCheckout/dist)
+      const aliasDist = path.join(linkParent, "alias-dist")
+      symlinkSync(path.join(realCheckout, "dist"), aliasDist)
+      const aliasDistRun = await runSpawnWithTempHome(() => ({ moduleDir: aliasDist }))
+      expect(aliasDistRun.target).toBe(realpathSync(realBin))
+
+      // Fail-closed: if realpathSync throws on bin/hivemind.mjs during containment check, candidate MUST be rejected
+      const realFs = require("node:fs") as typeof import("node:fs")
+      const failClosedRun = await runSpawnWithTempHome((userHome) => {
+        const pkgDir = path.join(userHome, ".cache/opencode/npm/hivemind-substrate@4.0.0/node_modules/hivemind-substrate")
+        mkdirSync(path.join(pkgDir, "bin"), { recursive: true })
+        writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
+        const targetBin = path.join(pkgDir, "bin", "hivemind.mjs")
+        writeFileSync(targetBin, "// unreadable realpath\n", "utf8")
+        return {
+          fsOverride: {
+            existsSync: (p) => realFs.existsSync(p),
+            readFileSync: (p, enc) => realFs.readFileSync(p, enc),
+            statSync: (p) => realFs.statSync(p),
+            readdirSync: (p) => realFs.readdirSync(p),
+            realpathSync: (p) => {
+              if (p.endsWith(path.join("bin", "hivemind.mjs"))) {
+                throw new Error("EACCES: permission denied")
+              }
+              return realFs.realpathSync(p)
+            },
+          },
+        }
+      })
+      expect(failClosedRun.cmd).toBe("hivemind")
     }
   })
 })

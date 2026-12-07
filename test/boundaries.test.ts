@@ -698,7 +698,7 @@ describe("E33-03 boundaries: Blueprint Section 5 negative-case enforcement (RED 
   test("rejects bun:sqlite, electron, @opentui/*, node:*, src/{store,observers,git-intel,daemon,cli}/, src/core/crypto.ts, and src/surfaces/opencode.ts imports from GUI surface files", () => {
     const synthetic: SourceFileSnapshot[] = [
       {
-        relPath: "src/surfaces/lib/gui/hub-tab.tsx",
+        relPath: "src/surfaces/lib/gui/trajectory-tab.tsx",
         content: [
           'import { Database } from "bun:sqlite"',
           'import { openControlPlaneStore } from "../../../store/index.ts"',
@@ -731,12 +731,12 @@ describe("E33-03 boundaries: Blueprint Section 5 negative-case enforcement (RED 
     const violations = checkBoundaries(synthetic, { monolithAllowlist: {}, readonlyAllowlist: {} })
     const guiViolations = violations.filter((v) => v.rule === "gui-forbidden-import")
     expect(guiViolations.length).toBe(13)
-    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/hub-tab.tsx" && v.detail.includes("bun:sqlite"))).toBe(true)
-    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/hub-tab.tsx" && v.detail.includes("src/store"))).toBe(true)
-    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/hub-tab.tsx" && v.detail.includes("src/observers"))).toBe(true)
-    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/hub-tab.tsx" && v.detail.includes("src/surfaces/opencode.ts"))).toBe(true)
-    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/hub-tab.tsx" && v.detail.includes("non-lazy node builtin"))).toBe(true)
-    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/hub-tab.tsx" && v.detail.includes("@opentui/solid"))).toBe(true)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/trajectory-tab.tsx" && v.detail.includes("bun:sqlite"))).toBe(true)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/trajectory-tab.tsx" && v.detail.includes("src/store"))).toBe(true)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/trajectory-tab.tsx" && v.detail.includes("src/observers"))).toBe(true)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/trajectory-tab.tsx" && v.detail.includes("src/surfaces/opencode.ts"))).toBe(true)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/trajectory-tab.tsx" && v.detail.includes("non-lazy node builtin"))).toBe(true)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/trajectory-tab.tsx" && v.detail.includes("@opentui/solid"))).toBe(true)
     expect(guiViolations.some((v) => v.file === "src/surfaces/gui.tsx" && v.detail.includes("electron"))).toBe(true)
     expect(guiViolations.some((v) => v.file === "src/surfaces/gui.tsx" && v.detail.includes("src/daemon"))).toBe(true)
     expect(guiViolations.some((v) => v.file === "src/surfaces/gui.tsx" && v.detail.includes("src/core/crypto"))).toBe(true)
@@ -940,7 +940,7 @@ describe("E33-03 boundaries: Blueprint Section 5 negative-case enforcement (RED 
   test("ignores comments and string literals mentioning forbidden module names", () => {
     const synthetic: SourceFileSnapshot[] = [
       {
-        relPath: "src/surfaces/lib/gui/hub-tab.tsx",
+        relPath: "src/surfaces/lib/gui/trajectory-tab.tsx",
         content: [
           '// import { Database } from "bun:sqlite"',
           '/* import plugin from "../../opencode.ts" */',
@@ -1015,7 +1015,7 @@ describe("E33-03 boundaries: live repository structural enforcement", () => {
     }
   })
 
-  test("E33-03 hard-delete verification: all legacy E2/UI dirs/files and stale dist artifacts are removed", () => {
+  test("E33-03 hard-delete verification: all legacy E2/UI dirs/files and stale dist artifacts are removed", async () => {
     const retiredPaths = [
       "tui.tsx",
       "src/tui",
@@ -1038,14 +1038,36 @@ describe("E33-03 boundaries: live repository structural enforcement", () => {
       "dist/tui.tsx",
       "dist/src",
       "src/surfaces/lib/gui/graph-tab.tsx",
+      "src/surfaces/lib/gui/hub-tab.tsx",
     ]
     for (const rel of retiredPaths) {
       expect(existsSync(path.join(REPO_ROOT, rel))).toBe(false)
     }
     const guiEntry = readFileSync(path.join(REPO_ROOT, "src/surfaces/gui.tsx"), "utf8")
-    expect(guiEntry).toContain("1:Workstreams")
-    expect(guiEntry).toContain("2:Setup & Harnesses")
+    expect(guiEntry).toContain("1:Trajectory")
+    expect(guiEntry).toContain("2:Map")
+    expect(guiEntry).toContain("3:Setup")
+    expect(guiEntry).not.toContain("1:Workstreams")
+    expect(guiEntry).not.toContain("2:Setup & Harnesses")
     expect(guiEntry).not.toContain("2:Graph & DB")
+    expect(guiEntry).not.toContain("hub-tab")
+
+    const { DaemonIpc } = await import("../src/surfaces/gui-bridge.ts")
+    expect(Object.keys(DaemonIpc.spec.methods).sort()).toEqual([
+      "getEcosystemDiagnostics",
+      "getHub",
+      "getRecentHumanSessions",
+      "getSessionTrajectory",
+      "getSetupReadiness",
+      "installSkills",
+      "prefetchModels",
+      "reassignWorkstream",
+      "runImpactedTests",
+      "runStageAInit",
+      "stageHandoffPacket",
+      "startDaemon",
+      "wireHarnesses",
+    ])
   })
 
   test("E44-03 bundle isolation: dist/session-archive.ts excludes daemon server, bun:sqlite, store, observers, git-intel, ONNX/tokenizers & native engines", () => {
@@ -1076,6 +1098,13 @@ describe("E33-03 boundaries: live repository structural enforcement", () => {
     const guiBundlePath = path.join(REPO_ROOT, "dist/gui-experimental.cjs")
     expect(existsSync(guiBundlePath)).toBe(true)
     const guiCode = readFileSync(guiBundlePath, "utf8")
+    expect(guiCode).not.toContain("styles.css?inline")
+    expect(guiCode).not.toContain("var __dirname =")
+    const executableGuiCode = guiCode
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("//"))
+      .join("\n")
+    expect(executableGuiCode).not.toContain(REPO_ROOT)
 
     const guiModuleLists = (await import("../node_modules/@opencode/plugin/dist/gui/modules.js")) as {
       readonly pluginSharedModules: readonly string[]
@@ -1577,6 +1606,7 @@ export interface E4DocInputs {
   readonly adr011?: string
   readonly adr012?: string
   readonly adr013?: string
+  readonly adr014?: string
   readonly storeDdl?: string
   readonly vectorsDdl?: string
 }
@@ -1692,6 +1722,12 @@ export function checkE4DocConsistency(docs: E4DocInputs): readonly BoundaryViola
       docs.adr013,
     ])
   }
+  if (docs.adr014 !== undefined) {
+    docPairs.push([
+      ".planning/architecture/ADR-014-session-bound-trajectory-canvas-mention-and-ecosystem-truth.md",
+      docs.adr014,
+    ])
+  }
   for (const [docPath, content] of docPairs) {
     const m = volatileCitationRe.exec(content)
     if (m) {
@@ -1804,6 +1840,7 @@ describe("E33-03 Global Wave 3 E3 structural gates (RED proof + live global chec
       blueprint: "CREATE TABLE IF NOT EXISTS project (project_id TEXT PRIMARY KEY);",
       adr007: "clean",
       adr008: "see ../hivemind-steward-oc-devin-dev/src/opencode/runtime/mcp-bridge-session.ts:42",
+      adr014: "see ../hivemind-steward-oc-devin-dev/src/opencode/runtime/adapter.ts:99",
     })
     expect(badViolations.some((v) => v.file === "GLOSSARY.md" && v.detail.includes("src/core/index.ts"))).toBe(true)
     expect(badViolations.some((v) => v.file === "GLOSSARY.md" && v.detail.includes("--portable"))).toBe(true)
@@ -1811,6 +1848,7 @@ describe("E33-03 Global Wave 3 E3 structural gates (RED proof + live global chec
     expect(badViolations.some((v) => v.file.includes("CONTROL-PLANE-BLUEPRINT.md"))).toBe(true)
     expect(badViolations.some((v) => v.file === ".planning/SPEC.md")).toBe(true)
     expect(badViolations.some((v) => v.file.includes("ADR-008") && v.detail.includes(":42"))).toBe(true)
+    expect(badViolations.some((v) => v.file.includes("ADR-014") && v.detail.includes(":99"))).toBe(true)
   })
 
   test("Live Global Wave 3 E4 gate: zero import cycles, zero bare empty catch {}, exact 25-object SQLite schema, GLOSSARY/schema docs, and packaging/snapshot parity", () => {
@@ -1873,6 +1911,7 @@ describe("E33-03 Global Wave 3 E3 structural gates (RED proof + live global chec
       adr011: readFileSync(path.join(REPO_ROOT, ".planning/architecture/ADR-011-stage-boundary-auto-split-durable-handoff-bundles-and-workstream-gui.md"), "utf8"),
       adr012: readFileSync(path.join(REPO_ROOT, ".planning/architecture/ADR-012-living-artifact-skills-nested-loops-and-ecosystem-laws.md"), "utf8"),
       adr013: readFileSync(path.join(REPO_ROOT, ".planning/architecture/ADR-013-local-vector-memory-palace-warmup-and-minimal-mcp-surface.md"), "utf8"),
+      adr014: readFileSync(path.join(REPO_ROOT, ".planning/architecture/ADR-014-session-bound-trajectory-canvas-mention-and-ecosystem-truth.md"), "utf8"),
       ...(existsSync(storeDdlPath) ? { storeDdl: readFileSync(storeDdlPath, "utf8") } : {}),
       ...(existsSync(vectorsDdlPath) ? { vectorsDdl: readFileSync(vectorsDdlPath, "utf8") } : {}),
     })

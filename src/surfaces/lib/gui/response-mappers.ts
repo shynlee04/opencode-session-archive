@@ -1,30 +1,19 @@
 import {
-  aggregateActiveProjectStaleness,
-  evaluateAutoSplit,
-  evaluateReceiptHealth,
-  formatActiveProjectStalenessHuman,
-  formatReceiptHealthBadgeHuman,
-  type AutoSplitInput,
-  type ConflictVerdict,
-  type ExecutionRunStatus,
+  formatFreshnessPillHuman,
+  sanitizeActionCopy,
+  scrubPortableText,
   type MultiFactorStalenessVerdict,
-  type ReceiptFreshness,
-  type ReceiptHealth,
-  type ReceiptOutcome,
-  type VerificationReceiptRecord,
-  type VerificationScope,
-  type WorkstreamStatus,
 } from "../../../core/index.ts"
 import type {
+  ActiveStaleness,
   DaemonStatus,
-  EvaluateAutoSplitInput,
-  EvaluateAutoSplitResponse,
+  EmbedderReadiness,
   GetEcosystemDiagnosticsResponse,
-  GetOrientChipResponse,
+  HarnessCheck,
   HubResponse,
   InstallSkillsResponse,
+  PrefetchModelsResponse,
   ProjectRefInput,
-  QueryGraphResponse,
   ReassignWorkstreamResponse,
   RunImpactedTestsResponse,
   RunStageAInitResponse,
@@ -66,6 +55,8 @@ export const nstr = (o: Record<string, unknown>, k: string): string | null =>
   typeof o[k] === "string" ? o[k] : null
 export const num = (o: Record<string, unknown>, k: string): number | undefined =>
   typeof o[k] === "number" && Number.isFinite(o[k]) ? o[k] : undefined
+export const nnum = (o: Record<string, unknown>, k: string): number | null =>
+  typeof o[k] === "number" && Number.isFinite(o[k]) ? o[k] : null
 export const bool = (o: Record<string, unknown>, k: string): boolean | undefined =>
   typeof o[k] === "boolean" ? o[k] : undefined
 export const recs = (o: Record<string, unknown>, k: string): Record<string, unknown>[] =>
@@ -79,25 +70,6 @@ export function extractProjectId(input: ProjectRefInput): string | undefined {
   return undefined
 }
 
-const RUN_STATUS_MAP: Readonly<Record<string, ExecutionRunStatus>> = {
-  running: "running",
-  waiting_human: "waiting_human",
-  compacting: "compacting",
-  idle: "idle",
-  completed: "completed",
-  failed: "failed",
-  cancelled: "cancelled",
-  stale_snapshot: "stale_snapshot",
-}
-const WS_STATUS_MAP: Readonly<Record<string, WorkstreamStatus>> = {
-  discovered: "discovered",
-  active: "active",
-  blocked: "blocked",
-  engineering_verified: "engineering_verified",
-  uat_pending: "uat_pending",
-  done: "done",
-  superseded: "superseded",
-}
 const VERDICT_MAP: Readonly<Record<string, MultiFactorStalenessVerdict>> = {
   VALID: "VALID",
   BEHIND_CLEAN: "BEHIND_CLEAN",
@@ -105,84 +77,13 @@ const VERDICT_MAP: Readonly<Record<string, MultiFactorStalenessVerdict>> = {
   PRECEDENT_INVALIDATED: "PRECEDENT_INVALIDATED",
   SUPERSEDED: "SUPERSEDED",
 }
-const CONFLICT_MAP: Readonly<Record<string, ConflictVerdict>> = {
-  NONE: "NONE",
-  CONCURRENT_WRITER_OVERLAP: "CONCURRENT_WRITER_OVERLAP",
-  ARTIFACT_CODE_CONTRADICTION: "ARTIFACT_CODE_CONTRADICTION",
-  DECISION_CONTRADICTION: "DECISION_CONTRADICTION",
-  GATE_REGRESSION: "GATE_REGRESSION",
-}
-const OUTCOME_MAP: Readonly<Record<string, ReceiptOutcome>> = {
-  pass: "pass",
-  fail: "fail",
-  timeout: "timeout",
-  cancelled: "cancelled",
-}
-const SCOPE_MAP: Readonly<Record<string, VerificationScope>> = {
-  full_gate: "full_gate",
-  suite_test: "suite_test",
-  targeted_test: "targeted_test",
-  typecheck: "typecheck",
-  lint: "lint",
-  build: "build",
-}
-const FRESHNESS_MAP: Readonly<Record<string, ReceiptFreshness>> = {
-  current: "current",
-  stale_by_commit: "stale_by_commit",
-  stale_by_edit: "stale_by_edit",
-  missing: "missing",
-}
 
-function toReceiptRecord(raw: Record<string, unknown>): VerificationReceiptRecord | null {
-  const receiptId = str(raw, "receipt_id")
-  const command = str(raw, "command")
-  if (!receiptId || !command) return null
-  const scope = SCOPE_MAP[str(raw, "receipt_scope") ?? ""]
-  const freshness = FRESHNESS_MAP[str(raw, "freshness_state") ?? ""]
-  const completedAt = num(raw, "completed_at")
-  const startedAt = num(raw, "started_at")
-  return {
-    receipt_id: receiptId,
-    project_id: str(raw, "project_id") ?? "",
-    work_unit_id: nstr(raw, "work_unit_id"),
-    workstream_id: nstr(raw, "workstream_id"),
-    workflow_loop_id: nstr(raw, "workflow_loop_id"),
-    run_id: nstr(raw, "run_id"),
-    module_id: nstr(raw, "module_id"),
-    command,
-    exit_code: num(raw, "exit_code") ?? 1,
-    outcome: OUTCOME_MAP[str(raw, "outcome") ?? ""] ?? "fail",
-    git_head_sha: str(raw, "git_head_sha") ?? "",
-    dirty_tree_digest: str(raw, "dirty_tree_digest") ?? "",
-    covered_paths_sha256_json: str(raw, "covered_paths_sha256_json") ?? "{}",
-    duration_ms: num(raw, "duration_ms") ?? 0,
-    error_sig_normalized: nstr(raw, "error_sig_normalized"),
-    output_excerpt: str(raw, "output_excerpt") ?? "",
-    origin: "observed_tool",
-    ...(scope ? { receipt_scope: scope } : {}),
-    ...(freshness ? { freshness_state: freshness } : {}),
-    ...(startedAt !== undefined ? { started_at: startedAt } : {}),
-    ...(completedAt !== undefined ? { completed_at: completedAt } : {}),
-    executed_at: num(raw, "executed_at") ?? completedAt ?? 0,
-    is_stale: num(raw, "is_stale") === 0 ? 0 : 1,
-  }
-}
-
-function receiptHealthToPlainRecord(h: ReceiptHealth): Record<string, unknown> {
-  return {
-    status: h.status,
-    outcome: h.outcome,
-    freshness: h.freshness,
-    dominantScope: h.dominantScope,
-    dominantReceiptId: h.dominantReceiptId,
-    gitHeadSha: h.gitHeadSha,
-    closeoutReady: h.closeoutReady,
-    lanes: { ...h.lanes },
-    failingScopes: [...h.failingScopes],
-    timedOutScopes: [...h.timedOutScopes],
-    staleScopes: [...h.staleScopes],
-    summary: h.summary,
-  }
+const DEFAULT_ACTIVE_STALENESS: ActiveStaleness = {
+  verdict: "VALID",
+  reason: "Current",
+  newer_commits: 0,
+  freshness_pill: "Up to date",
+  affected_run_ids: [],
 }
 
 export function isAttentionReceiptBadge(badge: string | undefined): boolean {
@@ -205,31 +106,12 @@ export function makeEmptyHub(daemonStatus: DaemonStatus, error: string | null): 
     projects: [],
     project: null,
     worktrees: [],
-    workstreams: [],
-    work_units: [],
-    workflow_loops: [],
-    living_artifacts: [],
-    turn_anchors: [],
-    task_dispatches: [],
-    handoff_bundles: [],
-    runs: [],
-    foreign_run_links: [],
-    commit_batches: [],
-    deltas: [],
     material_deltas: [],
-    noise_deltas: [],
-    receipts: [],
-    latest_receipt: null,
-    receipt_badge: "No receipt",
-    receipt_health: null,
-    active_staleness: "Up to date",
-    active_count: 0,
-    active_only: true,
-    closeout_gate: null,
     patterns: [],
-    notes: [],
-    modules: [],
-    docs: [],
+    active_staleness: DEFAULT_ACTIVE_STALENESS,
+    receipt_health: null,
+    active_count: 0,
+    closeout_gate: null,
     setup: null,
   }
 }
@@ -243,59 +125,12 @@ export function makeOfflineSetup(daemonStatus: DaemonStatus, error: string): Set
     projects_count: 0,
     project: null,
     harnesses: [],
+    installed_harnesses: [],
+    uninstalled_harnesses: [],
+    embedder: null,
     acp_registry: { available: false, entry_count: 0, quarantined_count: 0, v1_verified_count: 0, entries: [] },
     skills: null,
     diagnostics: null,
-  }
-}
-
-export function toAutoSplitInput(input: EvaluateAutoSplitInput): AutoSplitInput {
-  const { projectId: _omit, ...rest } = input
-  return rest
-}
-
-export function mapAutoSplitResponse(
-  raw: Record<string, unknown>,
-  fallbackInput: EvaluateAutoSplitInput,
-): EvaluateAutoSplitResponse {
-  const fb = evaluateAutoSplit(toAutoSplitInput(fallbackInput))
-  const vRaw = str(raw, "verdict")
-  const verdict = vRaw === "stay" || vRaw === "suggest_split" || vRaw === "strong_split" ? vRaw : fb.verdict
-  const activeSignals = strs(raw, "activeSignals").filter(
-    (s): s is EvaluateAutoSplitResponse["activeSignals"][number] =>
-      s === "STALE_RESUMPTION" || s === "WINDOW_FATIGUE" || s === "TOPIC_SWITCH" || s === "MULTI_SLICE_SPLIT",
-  )
-  const signals = recs(raw, "signals")
-    .map((sig): EvaluateAutoSplitResponse["signals"][number] | null => {
-      const kind = str(sig, "kind")
-      const sev = str(sig, "severity")
-      const active = bool(sig, "active")
-      const reason = str(sig, "reason")
-      if (
-        (kind === "STALE_RESUMPTION" || kind === "WINDOW_FATIGUE" || kind === "TOPIC_SWITCH" || kind === "MULTI_SLICE_SPLIT") &&
-        (sev === "none" || sev === "moderate" || sev === "hard") &&
-        active !== undefined &&
-        reason !== undefined
-      ) {
-        return { kind, active, severity: sev, reason }
-      }
-      return null
-    })
-    .filter((s): s is EvaluateAutoSplitResponse["signals"][number] => s !== null)
-
-  const tokenRatio = raw.tokenRatio === null ? null : (num(raw, "tokenRatio") ?? fb.tokenRatio)
-  const gitContinuityPacket = isRecord(raw.gitContinuityPacket) ? raw.gitContinuityPacket : { ...fb.gitContinuityPacket }
-  const afkPacket = isRecord(raw.afkPacket) ? raw.afkPacket : { ...fb.afkPacket }
-  return {
-    ok: true,
-    verdict,
-    activeSignals: signals.length > 0 ? activeSignals : [...fb.activeSignals],
-    signals: signals.length > 0 ? signals : [...fb.signals],
-    tokenRatio,
-    reasons: signals.length > 0 ? strs(raw, "reasons") : [...fb.reasons],
-    gitContinuityPacket,
-    afkPacket,
-    packet: isRecord(raw.packet) ? raw.packet : gitContinuityPacket,
   }
 }
 
@@ -323,180 +158,58 @@ export function mergeProjectSummaries(
   return merged
 }
 
-export function formatOrientMarkdown(payload: Record<string, unknown>): string {
-  const repo = str(payload, "repo") ?? "repository"
-  const branch = str(payload, "branch") ?? "HEAD"
-  const head = str(payload, "head_sha") ?? "unborn"
-  const receipt = str(payload, "receipt") ?? "No receipt"
-  const lines = [`Orient: ${repo} (${branch} @ ${head}) | ${receipt}`]
-  const alert = str(payload, "sibling_overlap_alert")
-  if (alert) lines.push(`Alert: ${alert}`)
-  const workUnits = recs(payload, "active_work_units")
-  if (workUnits.length > 0) {
-    lines.push(`WorkUnits: ${workUnits.slice(0, 3).map((w) => str(w, "title") ?? str(w, "id") ?? "unit").join(", ")}`)
+function mapActiveStaleness(raw: unknown): ActiveStaleness {
+  if (isRecord(raw)) {
+    const rawVerdict = str(raw, "verdict") ?? "VALID"
+    const parsedVerdict = VERDICT_MAP[rawVerdict]
+    const pill = str(raw, "freshness_pill")?.trim() || (parsedVerdict ? formatFreshnessPillHuman(parsedVerdict) : rawVerdict)
+    return {
+      verdict: rawVerdict,
+      reason: str(raw, "reason") ?? "Current",
+      newer_commits: num(raw, "newer_commits") ?? 0,
+      freshness_pill: pill,
+      affected_run_ids: strs(raw, "affected_run_ids"),
+    }
   }
-  const patterns = recs(payload, "active_patterns")
-  if (patterns.length > 0) {
-    lines.push(`Patterns: ${patterns.slice(0, 2).map((p) => str(p, "fix_rule") ?? "").filter(Boolean).join("; ")}`)
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    const text = raw.trim()
+    return { verdict: text === "Up to date" ? "VALID" : text, reason: text, newer_commits: 0, freshness_pill: text, affected_run_ids: [] }
   }
-  return lines.join("\n")
+  return DEFAULT_ACTIVE_STALENESS
 }
 
 export function mapHubResponse(
   d: Record<string, unknown>,
   summaryProjects: readonly Record<string, unknown>[],
 ): HubResponse {
-  const workstreams = recs(d, "workstreams")
-  const livingArtifacts = recs(d, "living_artifacts")
-  const rawRuns = recs(d, "runs")
-  const foreignRunLinks = recs(d, "foreign_run_links")
-  const linkedForeignIds = new Set(foreignRunLinks.map((fl) => str(fl, "foreign_run_id") ?? "").filter(Boolean))
-  const visibleRuns = rawRuns.filter((r) => {
-    const id = str(r, "run_id")
-    return !id || !linkedForeignIds.has(id)
-  })
-  const activeCount = visibleRuns.filter((r) => {
-    const st = RUN_STATUS_MAP[str(r, "status") ?? ""] ?? "completed"
-    return st === "running" || st === "waiting_human" || st === "compacting"
-  }).length
-
-  const stalenessAgg = aggregateActiveProjectStaleness({
-    runs: visibleRuns.map((r) => {
-      const nested = isRecord(r.staleness) ? r.staleness : null
-      return {
-        status: RUN_STATUS_MAP[str(r, "status") ?? ""] ?? "completed",
-        verdict: VERDICT_MAP[((nested ? str(nested, "verdict") : undefined) ?? str(r, "staleness_verdict")) ?? ""] ?? "VALID",
-        conflict: CONFLICT_MAP[((nested ? str(nested, "conflict") : undefined) ?? str(r, "conflict_state")) ?? ""] ?? "NONE",
-      }
-    }),
-    workstreams: workstreams.map((ws) => ({
-      status: WS_STATUS_MAP[str(ws, "status") ?? ""] ?? "done",
-      verdict: VERDICT_MAP[str(ws, "staleness_verdict") ?? ""] ?? "VALID",
-      conflict: CONFLICT_MAP[str(ws, "conflict_state") ?? ""] ?? "NONE",
-    })),
-    artifactConflicts: livingArtifacts.map((art) => {
-      const lifecycle = str(art, "lifecycle_status")
-      return {
-        active: lifecycle !== "superseded" && lifecycle !== "archived",
-        verdict: VERDICT_MAP[str(art, "staleness_verdict") ?? ""] ?? "VALID",
-        conflict: CONFLICT_MAP[str(art, "conflict_state") ?? ""] ?? "NONE",
-      }
-    }),
-  })
-  const activeStaleness = str(d, "active_staleness")?.trim() || formatActiveProjectStalenessHuman(stalenessAgg)
-
-  const projectObj = isRecord(d.project) ? d.project : null
-  const closeoutGate = isRecord(d.closeout_gate) ? d.closeout_gate : null
-  const rawReceipts = recs(d, "receipts")
-  const latestReceipt = isRecord(d.latest_receipt) ? d.latest_receipt : null
-
-  let receiptHealth: Record<string, unknown> | null = null
-  if (isRecord(d.receipt_health)) {
-    receiptHealth = d.receipt_health
-  } else if (closeoutGate && isRecord(closeoutGate.receiptHealth)) {
-    receiptHealth = closeoutGate.receiptHealth
-  } else {
-    const parsedReceipts = rawReceipts.map(toReceiptRecord).filter((r): r is VerificationReceiptRecord => r !== null)
-    const latestParsed = parsedReceipts.length === 0 && latestReceipt ? toReceiptRecord(latestReceipt) : null
-    const allReceipts = latestParsed ? [latestParsed] : parsedReceipts
-    if (allReceipts.length > 0) {
-      const liveHead = (projectObj ? str(projectObj, "last_head_sha") : undefined) ?? ""
-      receiptHealth = receiptHealthToPlainRecord(evaluateReceiptHealth(allReceipts, liveHead, ""))
-    }
-  }
-
-  const rawBadge = str(d, "receipt_badge")
-  const healthBadge = receiptHealth
-    ? formatReceiptHealthBadgeHuman({
-        status: str(receiptHealth, "status"),
-        outcome: str(receiptHealth, "outcome"),
-        freshness: str(receiptHealth, "freshness"),
-        dominantScope: str(receiptHealth, "dominantScope"),
-        gitHeadSha: nstr(receiptHealth, "gitHeadSha"),
-      })
-    : null
-  const healthStatus = receiptHealth ? str(receiptHealth, "status") : undefined
-  const overrideOutdated =
-    rawBadge === "Outdated" &&
-    (healthStatus === "timeout" || healthStatus === "fail" || healthStatus === "cancelled" || healthStatus === "partial_pass")
-  const receiptBadge = rawBadge && !overrideOutdated ? rawBadge : (healthBadge ?? "No receipt")
-
   return {
     ok: true,
     daemonStatus: "running",
     projects: mergeProjectSummaries(summaryProjects, recs(d, "projects")),
-    project: projectObj,
+    project: isRecord(d.project) ? d.project : null,
     worktrees: recs(d, "worktrees"),
-    workstreams,
-    work_units: recs(d, "work_units"),
-    workflow_loops: recs(d, "workflow_loops"),
-    living_artifacts: livingArtifacts,
-    turn_anchors: recs(d, "turn_anchors"),
-    task_dispatches: recs(d, "task_dispatches"),
-    handoff_bundles: recs(d, "handoff_bundles"),
-    runs: rawRuns,
-    foreign_run_links: foreignRunLinks,
-    commit_batches: recs(d, "commit_batches"),
-    deltas: recs(d, "deltas"),
     material_deltas: recs(d, "material_deltas"),
-    noise_deltas: recs(d, "noise_deltas"),
-    receipts: rawReceipts,
-    latest_receipt: latestReceipt,
-    receipt_badge: receiptBadge,
-    receipt_health: receiptHealth,
-    active_staleness: activeStaleness,
-    active_count: activeCount,
-    active_only: bool(d, "active_only") ?? true,
-    closeout_gate: closeoutGate,
     patterns: recs(d, "patterns"),
-    notes: recs(d, "notes"),
-    modules: recs(d, "modules"),
-    docs: recs(d, "docs"),
+    active_staleness: mapActiveStaleness(d.active_staleness),
+    receipt_health: isRecord(d.receipt_health) ? d.receipt_health : null,
+    active_count: num(d, "active_count") ?? 0,
+    closeout_gate: isRecord(d.closeout_gate) ? d.closeout_gate : null,
     setup: isRecord(d.setup) ? d.setup : null,
   }
 }
 
-export function mapGraphResponse(d: Record<string, unknown>): QueryGraphResponse {
-  const tcRaw = isRecord(d.tableCounts) ? d.tableCounts : {}
-  const tablesRaw = isRecord(tcRaw.tables) ? tcRaw.tables : {}
-  const tables: Record<string, number> = {}
-  for (const [k, v] of Object.entries(tablesRaw)) {
-    if (typeof v === "number" && Number.isFinite(v)) tables[k] = v
-  }
+export function mapPrefetchModelsResponse(d: Record<string, unknown>, error: string | null): PrefetchModelsResponse {
   return {
-    ok: true,
-    exists: bool(d, "exists") ?? true,
-    nodes: recs(d, "nodes").map((n) => ({
-      id: str(n, "id") ?? "",
-      kind: str(n, "kind") ?? "unknown",
-      projectId: nstr(n, "projectId"),
-      title: str(n, "title") ?? "",
-      summary: str(n, "summary") ?? "",
-      paths: strs(n, "paths"),
-      ...(str(n, "status") !== undefined ? { status: str(n, "status") } : {}),
-    })),
-    edges: recs(d, "edges").map((e) => {
-      const edgeSource: "fk" | "graph_edge" = str(e, "source") === "fk" ? "fk" : "graph_edge"
-      return {
-        src_id: str(e, "src_id") ?? "",
-        dst_id: str(e, "dst_id") ?? "",
-        edge_kind: str(e, "edge_kind") ?? "",
-        source: edgeSource,
-        weight: num(e, "weight") ?? 1,
-        confidence: num(e, "confidence") ?? 1,
-        evidence_ref: nstr(e, "evidence_ref"),
-      }
-    }),
-    ftsHits: recs(d, "ftsHits").map((h) => ({
-      entityId: str(h, "entityId") ?? "",
-      entityKind: str(h, "entityKind") ?? "",
-      projectId: nstr(h, "projectId"),
-      title: str(h, "title") ?? "",
-      body: str(h, "body") ?? "",
-      paths: str(h, "paths") ?? "",
-      rank: num(h, "score") ?? num(h, "rank") ?? 0,
-    })),
-    tableCounts: { exists: bool(tcRaw, "exists") ?? true, totalRows: num(tcRaw, "totalRows") ?? 0, tables },
+    ok: bool(d, "ok") ?? (error === null),
+    ...(error ? { error } : str(d, "error") ? { error: str(d, "error") } : {}),
+    prefetch_ok: bool(d, "prefetch_ok") ?? false,
+    cached: bool(d, "cached") ?? false,
+    active_model: str(d, "active_model") ?? "fallback:local-dense-384",
+    onnx_available: bool(d, "onnx_available") ?? false,
+    requeued: num(d, "requeued") ?? 0,
+    embedded: num(d, "embedded") ?? 0,
+    with_vec: num(d, "with_vec") ?? 0,
+    total_chunks: num(d, "total_chunks") ?? 0,
   }
 }
 
@@ -544,11 +257,13 @@ export function inspectLocalSkillsReadiness(opts: {
     const allInstalled = items.every((item) => item.installed)
     return { scope, installed: allInstalled, up_to_date: allInstalled, skills_count: items.length, skills: items }
   }
+  const globalPack = checkRoot("global", opts.userHome)
+  if (globalPack.installed) return globalPack
   if (opts.projectRoot) {
     const projectPack = checkRoot("project", opts.projectRoot)
     if (projectPack.installed) return projectPack
   }
-  return checkRoot("global", opts.userHome)
+  return globalPack
 }
 
 function mapSkillsReadinessRecord(raw: unknown): SkillsReadiness | null {
@@ -569,6 +284,29 @@ function mapSkillsReadinessRecord(raw: unknown): SkillsReadiness | null {
   }
 }
 
+function mapHarnessCheck(h: Record<string, unknown>): HarnessCheck {
+  const exists = bool(h, "exists") ?? false
+  const wired = bool(h, "wired") ?? false
+  const installed = bool(h, "installed") ?? (exists || wired)
+  return {
+    harness: str(h, "harness") ?? "",
+    config_path: str(h, "config_path") ?? "",
+    exists,
+    installed,
+    wired,
+  }
+}
+
+function mapEmbedderReadiness(raw: unknown): EmbedderReadiness | null {
+  if (!isRecord(raw)) return null
+  return {
+    active_model: str(raw, "active_model") ?? "fallback:local-dense-384",
+    with_vec: num(raw, "with_vec") ?? 0,
+    total_chunks: num(raw, "total_chunks") ?? 0,
+    onnx_available: bool(raw, "onnx_available") ?? false,
+  }
+}
+
 export function mapSetupReadinessResponse(
   d: Record<string, unknown>,
   selectedProject: Record<string, unknown> | null,
@@ -577,18 +315,25 @@ export function mapSetupReadinessResponse(
   const acpRaw = isRecord(d.acp_registry) ? d.acp_registry : {}
   const skills = mapSkillsReadinessRecord(d.skills) ?? localSkills
   const diagnostics = isRecord(d.diagnostics) ? d.diagnostics : null
+  const harnesses = recs(d, "harnesses").map(mapHarnessCheck)
+  const installedExplicit = recs(d, "installed_harnesses").map(mapHarnessCheck)
+  const uninstalledExplicit = recs(d, "uninstalled_harnesses").map(mapHarnessCheck)
+  const installedHarnesses = installedExplicit.length > 0 || uninstalledExplicit.length > 0
+    ? installedExplicit
+    : harnesses.filter((h) => h.installed)
+  const uninstalledHarnesses = installedExplicit.length > 0 || uninstalledExplicit.length > 0
+    ? uninstalledExplicit
+    : harnesses.filter((h) => !h.installed)
   return {
     ok: true,
     daemonStatus: "running",
     daemon: isRecord(d.daemon) ? d.daemon : null,
     projects_count: num(d, "projects_count") ?? 0,
     project: selectedProject,
-    harnesses: recs(d, "harnesses").map((h) => ({
-      harness: str(h, "harness") ?? "",
-      config_path: str(h, "config_path") ?? "",
-      exists: bool(h, "exists") ?? false,
-      wired: bool(h, "wired") ?? false,
-    })),
+    harnesses,
+    installed_harnesses: installedHarnesses,
+    uninstalled_harnesses: uninstalledHarnesses,
+    embedder: mapEmbedderReadiness(d.embedder),
     acp_registry: {
       available: bool(acpRaw, "available") ?? false,
       entry_count: num(acpRaw, "entry_count") ?? 0,
@@ -601,16 +346,64 @@ export function mapSetupReadinessResponse(
   }
 }
 
+export function sanitizeScrubbedError(
+  raw: string | null | undefined,
+  fallback = "",
+  maxLen?: number,
+): string {
+  if (!raw) return fallback
+  const scrubbed = scrubPortableText(raw, { allowSecretOnly: true })
+  const clean = sanitizeActionCopy(scrubbed, fallback)
+  if (!clean) return fallback
+  if (typeof maxLen === "number" && maxLen > 1 && clean.length > maxLen) {
+    return `${clean.slice(0, maxLen - 1).trimEnd()}…`
+  }
+  return clean
+}
+
 export function mapRunTestsResponse(
   d: Record<string, unknown>,
   resOk: boolean,
   resError: string | null,
 ): RunImpactedTestsResponse {
+  const ok = bool(d, "ok") ?? resOk
+  const receipt = isRecord(d.receipt) ? d.receipt : null
+  let derivedError: string | null = resError ? sanitizeScrubbedError(resError, "Verification check failed.", 240) : null
+  if (!ok && !derivedError) {
+    const candidates = [
+      receipt ? str(receipt, "error_sig_normalized") : undefined,
+      receipt ? str(receipt, "output_excerpt") : undefined,
+      str(d, "stderr"),
+      str(d, "stdout"),
+    ]
+    for (const raw of candidates) {
+      if (raw && raw.trim()) {
+        const summary = sanitizeScrubbedError(raw, "", 240)
+        if (summary) {
+          derivedError = summary
+          break
+        }
+      }
+    }
+    if (!derivedError) {
+      const outcome = receipt ? str(receipt, "outcome") : undefined
+      const exitCode = receipt ? num(receipt, "exit_code") : undefined
+      if (outcome && outcome !== "pass" && exitCode !== undefined) {
+        derivedError = `Verification ${outcome} (exit ${exitCode}).`
+      } else if (exitCode !== undefined && exitCode !== 0) {
+        derivedError = `Verification failed (exit ${exitCode}).`
+      } else if (outcome && outcome !== "pass") {
+        derivedError = `Verification ${outcome}.`
+      } else {
+        derivedError = "Verification check failed."
+      }
+    }
+  }
   return {
-    ok: bool(d, "ok") ?? resOk,
+    ok,
     actionKind: "test",
-    ...(resError ? { error: resError } : {}),
-    receipt: isRecord(d.receipt) ? d.receipt : null,
+    ...(derivedError ? { error: derivedError } : {}),
+    receipt,
     ...(num(d, "stale_invalidated") !== undefined ? { stale_invalidated: num(d, "stale_invalidated") } : {}),
     ...(d.synthesized_pattern_id !== undefined ? { synthesized_pattern_id: nstr(d, "synthesized_pattern_id") } : {}),
     ...(isRecord(d.closeout_gate) ? { closeout_gate: d.closeout_gate } : {}),
@@ -738,18 +531,7 @@ export function mapHandoffFromDaemon(
     ...(a.mime !== undefined ? { mime: a.mime } : {}),
     path: a.path,
   }))
-  return mapHandoffResponse(d, rawManifestMarkdown, fsMod, pathMod, fallbackAtts)
-}
-
-export function mapHandoffResponse(
-  d: Record<string, unknown>,
-  rawManifestMarkdown: string | null,
-  fsMod: FsLike,
-  pathMod: PathLike,
-  fallbackAttachments: readonly Record<string, unknown>[] = [],
-): StageHandoffPacketResponse {
   const packet = isRecord(d.packet) ? d.packet : null
-  const bundleObj = isRecord(d.handoff_bundle) ? d.handoff_bundle : null
   const bundlePath =
     nstr(d, "manifest_path") ?? (bundleObj ? nstr(bundleObj, "manifest_path") : null) ?? nstr(d, "bundle_path")
   const manifestMarkdown =
@@ -760,7 +542,7 @@ export function mapHandoffResponse(
         : packet && typeof packet.markdown === "string"
           ? packet.markdown
           : null
-  const rawAtts = Array.isArray(d.attachments) ? recs(d, "attachments") : [...fallbackAttachments]
+  const rawAtts = Array.isArray(d.attachments) ? recs(d, "attachments") : fallbackAtts
   return {
     ok: true,
     ...(str(d, "project_id") !== undefined ? { project_id: str(d, "project_id") } : {}),
@@ -771,19 +553,6 @@ export function mapHandoffResponse(
     attachments: mapHandoffAttachments(rawAtts, fsMod, pathMod),
     successor_run_id: nstr(d, "successor_run_id"),
     supersedes_run_id: nstr(d, "supersedes_run_id"),
-  }
-}
-
-export function mapOrientChipResponse(d: Record<string, unknown>): GetOrientChipResponse {
-  return {
-    ok: true,
-    ...(str(d, "project_id") !== undefined ? { project_id: str(d, "project_id") } : {}),
-    ...(str(d, "repo") !== undefined ? { repo: str(d, "repo") } : {}),
-    branch: nstr(d, "branch"),
-    head_sha: nstr(d, "head_sha"),
-    ...(str(d, "receipt") !== undefined ? { receipt: str(d, "receipt") } : {}),
-    markdown: formatOrientMarkdown(d),
-    payload: d,
   }
 }
 
@@ -831,6 +600,31 @@ export function mapEcosystemDiagnosticsResponse(d: Record<string, unknown>): Get
     : [...recs(d, "registry_violations"), ...recs(d, "runtime_violations"), ...recs(d, "warnings")]
   const summary = str(d, "summary") ?? (healthy ? "Ecosystem healthy" : "Ecosystem diagnostics reported issues")
   return { ok: true, healthy, total_objects: totalObjects, checks, summary, report: d }
+}
+
+export function parseSseEventBlock(block: string): { readonly projectId: string | null; readonly kind: string } | null {
+  let eventName = "message"
+  const dataLines: string[] = []
+  let sawCommentOnly = true
+  for (const line of block.split(/\r?\n/)) {
+    if (line.startsWith(":")) continue
+    sawCommentOnly = false
+    if (line.startsWith("event:")) eventName = line.slice("event:".length).trim() || "message"
+    else if (line.startsWith("data:")) dataLines.push(line.slice("data:".length).trimStart())
+  }
+  if (sawCommentOnly || dataLines.length === 0) return null
+  let projectId: string | null = null
+  let kind = eventName
+  try {
+    const parsed: unknown = JSON.parse(dataLines.join("\n"))
+    if (isRecord(parsed)) {
+      projectId = nstr(parsed, "projectId")
+      kind = str(parsed, "kind") ?? kind
+    }
+  } catch {
+    // intentional: non-JSON SSE payload still triggers hubUpdated notification
+  }
+  return { projectId, kind }
 }
 
 export async function execCliSubprocessJson(params: {
@@ -886,7 +680,7 @@ export async function execCliSubprocessJson(params: {
           (parsed && isRecord(parsed.error) ? str(parsed.error, "message") : undefined) ??
           (parsed ? str(parsed, "error") : undefined) ??
           (stderr.trim() || error?.message || "CLI command failed")
-        finish({ ok: false, data: parsed, error: errMsg })
+        finish({ ok: false, data: parsed, error: sanitizeScrubbedError(errMsg, "CLI command failed", 400) })
       },
     )
   })

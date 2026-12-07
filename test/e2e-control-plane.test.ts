@@ -38,10 +38,13 @@ import {
   upsertCompactionEpoch,
   upsertExecutionRun,
   upsertForeignRunLink,
+  upsertTaskDispatch,
+  upsertTurnAnchor,
   upsertWorkflowLoop,
 } from "../src/store/index.ts"
 import {
   closeReadOnlyControlPlane,
+  evaluateProjectRunsStaleness,
   openReadOnlyControlPlane,
   openReadOnlyVectorPalace,
   searchVectorPalaceExact,
@@ -269,7 +272,9 @@ class MiniDocumentFragment extends MiniNode {
 class MiniElement extends MiniNode {
   attrs = new Map<string, string>()
   listeners = new Map<string, Array<(ev: unknown) => void>>()
+  styleObj: Record<string, string> = {}
   value = ""
+  checked = false
   disabled = false
   type = ""
   open = false
@@ -289,6 +294,24 @@ class MiniElement extends MiniNode {
 
   set className(val: string) {
     this.attrs.set("class", val)
+  }
+
+  get style(): { cssText: string; setProperty: (k: string, v: string) => void; removeProperty: (k: string) => void } {
+    const map = this.styleObj
+    return {
+      get cssText() {
+        return Object.entries(map)
+          .map(([k, v]) => `${k}: ${v}`)
+          .join("; ")
+      },
+      set cssText(_v: string) {},
+      setProperty: (k: string, v: string) => {
+        map[k] = v
+      },
+      removeProperty: (k: string) => {
+        delete map[k]
+      },
+    }
   }
 
   get content(): MiniDocumentFragment {
@@ -383,7 +406,7 @@ function parseHtmlInto(html: string, root: MiniNode): void {
         el.setAttribute(m[1]!, m[2] ?? m[3] ?? m[4] ?? "")
       }
       stack[stack.length - 1]!.appendChild(el)
-      const voidTag = tagName.toLowerCase() === "input" || tagName.toLowerCase() === "br"
+      const voidTag = tagName.toLowerCase() === "input" || tagName.toLowerCase() === "br" || tagName.toLowerCase() === "path"
       if (!selfClose && !voidTag) stack.push(el)
       i = end === -1 ? html.length : end + 1
       continue
@@ -447,8 +470,9 @@ function queryByTestId(root: MiniNode, id: string): MiniElement | undefined {
 }
 
 function clickElement(doc: MiniDocument, el: MiniElement): void {
+  const hasOwnClick = (el.listeners.get("click")?.length ?? 0) > 0 || "$$click" in el
   const target =
-    el.tagName !== "BUTTON" && (el.listeners.get("click")?.length ?? 0) === 0
+    el.tagName !== "BUTTON" && !hasOwnClick
       ? (queryAll(el, (c) => c.tagName === "BUTTON")[0] ?? el)
       : el
   const event = {
@@ -499,7 +523,14 @@ async function compileGuiBundle(): Promise<string> {
         })
         return { contents: out?.code ?? source, loader: "js" }
       })
-      build.onLoad({ filter: /\.css$/ }, async (args) => {
+      build.onResolve({ filter: /\.css(?:\?inline)?$/ }, (args) => {
+        const cleanPath = args.path.replace(/\?inline$/, "")
+        return {
+          path: path.resolve(path.dirname(args.importer), cleanPath),
+          namespace: "css-inline",
+        }
+      })
+      build.onLoad({ filter: /.*/, namespace: "css-inline" }, async (args) => {
         const css = await Bun.file(args.path).text()
         return { contents: `export default ${JSON.stringify(css)}`, loader: "js" }
       })
@@ -555,14 +586,14 @@ function loadCjsModule<T>(filePath: string, reqFn: (id: string) => unknown): T {
 interface RealBridgeImpl {
   state(window: number): DaemonBridgeState
   getHub(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
-  queryGraph(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
+  getSessionTrajectory(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
+  getRecentHumanSessions(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
+  prefetchModels(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
   runStageAInit(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
-  evaluateAutoSplit(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
   startDaemon(input: undefined, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
   getSetupReadiness(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
   runImpactedTests(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
   stageHandoffPacket(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
-  getOrientChip(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
   reassignWorkstream(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
   installSkills(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
   wireHarnesses(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<Record<string, unknown>>
@@ -572,6 +603,7 @@ interface RealBridgeImpl {
 async function mountRealGuiWithLiveBridge(opts: {
   readonly homeDir: string
   readonly directory: string
+  readonly sessionId?: string
 }) {
   const [code, sdkCode] = await Promise.all([compileGuiBundle(), compileGuiSdkBundle()])
   const doc = new MiniDocument()
@@ -677,6 +709,11 @@ async function mountRealGuiWithLiveBridge(opts: {
     signal: extra?.signal ?? new AbortController().signal,
   })
 
+  let getHubCallCount = 0
+  const attachedParts: Array<Record<string, unknown>> = []
+  const openedTabs: Array<{ session: { server: string; id: string }; options?: { focus?: boolean } }> = []
+  let composerFocusCount = 0
+
   const liveIpcClient = {
     state: () => bridgeState(),
     on(name: string, fn: (ev: HubUpdatedEvent) => void) {
@@ -685,11 +722,16 @@ async function mountRealGuiWithLiveBridge(opts: {
         hubListeners.delete(fn)
       }
     },
-    getHub: (input: unknown, extra?: { signal?: AbortSignal }) => impl.getHub(input, callOpts(extra)),
-    queryGraph: (input: unknown, extra?: { signal?: AbortSignal }) => impl.queryGraph(input, callOpts(extra)),
+    getHub: (input: unknown, extra?: { signal?: AbortSignal }) => {
+      getHubCallCount += 1
+      return impl.getHub(input, callOpts(extra))
+    },
+    getSessionTrajectory: (input: unknown, extra?: { signal?: AbortSignal }) =>
+      impl.getSessionTrajectory(input, callOpts(extra)),
+    getRecentHumanSessions: (input: unknown, extra?: { signal?: AbortSignal }) =>
+      impl.getRecentHumanSessions(input, callOpts(extra)),
+    prefetchModels: (input: unknown, extra?: { signal?: AbortSignal }) => impl.prefetchModels(input, callOpts(extra)),
     runStageAInit: (input: unknown, extra?: { signal?: AbortSignal }) => impl.runStageAInit(input, callOpts(extra)),
-    evaluateAutoSplit: (input: unknown, extra?: { signal?: AbortSignal }) =>
-      impl.evaluateAutoSplit(input, callOpts(extra)),
     startDaemon: (_input?: unknown, extra?: { signal?: AbortSignal }) => impl.startDaemon(undefined, callOpts(extra)),
     getSetupReadiness: (input: unknown, extra?: { signal?: AbortSignal }) =>
       impl.getSetupReadiness(input, callOpts(extra)),
@@ -697,7 +739,6 @@ async function mountRealGuiWithLiveBridge(opts: {
       impl.runImpactedTests(input, callOpts(extra)),
     stageHandoffPacket: (input: unknown, extra?: { signal?: AbortSignal }) =>
       impl.stageHandoffPacket(input, callOpts(extra)),
-    getOrientChip: (input: unknown, extra?: { signal?: AbortSignal }) => impl.getOrientChip(input, callOpts(extra)),
     reassignWorkstream: (input: unknown, extra?: { signal?: AbortSignal }) =>
       impl.reassignWorkstream(input, callOpts(extra)),
     installSkills: (input: unknown, extra?: { signal?: AbortSignal }) => impl.installSkills(input, callOpts(extra)),
@@ -756,9 +797,15 @@ async function mountRealGuiWithLiveBridge(opts: {
     },
   }
 
+  const initialSid = opts.sessionId ?? "ses_e2e_1"
+  const [activeSid, setActiveSid] = solid.createSignal(initialSid)
   const sessionObj = {
-    key: "sidecar\nses_e2e_1",
-    id: "ses_e2e_1",
+    get key() {
+      return `sidecar\n${activeSid()}`
+    },
+    get id() {
+      return activeSid()
+    },
     tab: "tab_e2e_1",
     server: serverRef,
     pending: false,
@@ -781,9 +828,13 @@ async function mountRealGuiWithLiveBridge(opts: {
       model: () => ({ providerID: "google", modelID: "gemini-4-neon", variant: "high" }),
       setModel: () => true,
       setVariant: () => true,
-      attach: () => {},
+      attach: (part: Record<string, unknown>) => {
+        attachedParts.push(part)
+      },
       quotable: () => true,
-      focus: () => {},
+      focus: () => {
+        composerFocusCount += 1
+      },
       update: () => {},
       detach: () => {},
       delivery: () => "send",
@@ -825,7 +876,13 @@ async function mountRealGuiWithLiveBridge(opts: {
       project: () => {},
       draft: () => {},
     },
-    tabs: { list: () => [], open: () => {}, focus: () => {}, move: () => {}, close: () => {} },
+    tabs: {
+      list: () => [],
+      open: (session: { server: string; id: string }, options?: { focus?: boolean }) => openedTabs.push({ session, options }),
+      focus: () => {},
+      move: () => {},
+      close: () => {},
+    },
     dialogs: {
       open: () => ({ close: () => {} }),
       active: () => false,
@@ -926,8 +983,16 @@ async function mountRealGuiWithLiveBridge(opts: {
     sessionObj,
     screenObj,
     setDraftText,
+    setActiveSid,
     panelDef,
     pillDef,
+    attachedParts,
+    openedTabs,
+    getComposerFocusCount: () => composerFocusCount,
+    getHubCallCount: () => getHubCallCount,
+    emitHubUpdated: (kind = "receipt") => {
+      for (const fn of hubListeners) fn({ projectId: null, kind, ts: Date.now() })
+    },
   }
 }
 
@@ -1072,11 +1137,20 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
 
     await waitFor(() => {
       const card = queryByTestId(panelRoot, "setup-acp-registry-card")
+      return Boolean(card && card.textContent.includes("1 Quarantined"))
+    }, 4000)
+
+    const acpToggle = queryByTestId(panelRoot, "setup-acp-toggle")
+    expect(acpToggle).toBeDefined()
+    clickElement(gui.doc, acpToggle!)
+
+    await waitFor(() => {
+      const card = queryByTestId(panelRoot, "setup-acp-registry-card")
       return Boolean(card && card.textContent.includes("Quarantined Harness"))
     }, 4000)
 
     const registryText = queryByTestId(panelRoot, "setup-acp-registry-card")!.textContent
-    expect(registryText).toContain("1 quarantined")
+    expect(registryText).toContain("1 Quarantined")
     expect(registryText).toContain("VTCode")
     expect(registryText).toContain("Quarantined Harness")
     expect(registryText).toContain(quarantineReason)
@@ -1104,17 +1178,89 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     expect(initRes.ok).toBe(true)
     const projectId = initRes.project_id
 
-    // Verify SQLite commit_batches[].paths_json is a real JSON string containing "src/alpha.ts"
-    const initialHub = (await gui.liveIpcClient.getHub({ projectId })) as {
-      ok: boolean
-      commit_batches: Array<{ paths_json?: unknown }>
+    // Verify SQLite commit_batch.paths_json is a real JSON string containing "src/alpha.ts"
+    const roCommitDb = openReadOnlyControlPlane(path.join(hivemindHome, "control-plane.sqlite"))!
+    try {
+      const cbRow = roCommitDb
+        .query("SELECT paths_json FROM commit_batch WHERE project_id = ? LIMIT 1")
+        .get(projectId) as { paths_json?: unknown } | null
+      expect(typeof cbRow?.paths_json).toBe("string")
+      expect(JSON.parse(cbRow!.paths_json as string)).toContain("src/alpha.ts")
+    } finally {
+      closeReadOnlyControlPlane(roCommitDb)
     }
-    expect(initialHub.ok).toBe(true)
-    expect(initialHub.commit_batches.length).toBeGreaterThanOrEqual(1)
-    expect(typeof initialHub.commit_batches[0]!.paths_json).toBe("string")
-    expect(JSON.parse(initialHub.commit_batches[0]!.paths_json as string)).toContain("src/alpha.ts")
 
-    // Mount real Solid-DOM panel so hubByDirectory[repoDir] hydrates from live getHub
+    // Seed an active session run bound to ses_e2e_1 with a turn touching src/alpha.ts so 1:Trajectory & ComposerPill hydrate live
+    const seedDb = openControlPlaneStore({ homeDir: hivemindHome })
+    try {
+      const nowSeed = Date.now()
+      runImmediate(seedDb, () => {
+        upsertExecutionRun(seedDb, {
+          run_id: "run_opencode_e2e2",
+          project_id: projectId,
+          work_unit_id: null,
+          root_run_id: "run_opencode_e2e2",
+          parent_run_id: null,
+          supersedes_run_id: null,
+          depth: 0,
+          harness: "opencode",
+          driver: "opencode",
+          mode: "interactive",
+          role: "lead",
+          model_ref: "google/gemini-4-neon",
+          worktree_id: null,
+          title: "Refine alpha module",
+          status: "running",
+          native_uri: "opencode://session/ses_e2e_1",
+          start_head_sha: headSha,
+          last_head_sha: headSha,
+          step_count: 1,
+          tok_in: 100,
+          tok_cache_read: 0,
+          tok_out: 50,
+          started_at: nowSeed - 2000,
+          last_active_at: nowSeed,
+        })
+        upsertTurnAnchor(seedDb, {
+          turn_id: "turn_e2e2_1",
+          project_id: projectId,
+          run_id: "run_opencode_e2e2",
+          workflow_loop_id: null,
+          turn_seq: 1,
+          pivot_kind: "initial",
+          intent_class: "slice_implementation",
+          intent_summary: "Update src/alpha.ts",
+          assistant_outcome_summary: "Updated alpha return constant",
+          rejected_claims_json: "[]",
+          attachment_refs_json: "[]",
+          started_at: nowSeed - 2000,
+          ended_at: nowSeed - 1000,
+          duration_ms: 1000,
+        })
+        upsertCompactionEpoch(seedDb, {
+          epoch_id: "ep_e2e2_1",
+          project_id: projectId,
+          run_id: "run_opencode_e2e2",
+          seq: 1,
+          kind: "checkpoint",
+          git_head_sha: headSha,
+          worktree_tree_sha: headSha,
+          touched_paths_json: JSON.stringify(["src/alpha.ts"]),
+          summary_md: "Touched src/alpha.ts",
+          decisions_json: "[]",
+          open_blockers_json: "[]",
+          raw_source_ref: null,
+          created_at: nowSeed - 1000,
+        })
+      })
+    } finally {
+      checkpointAndClose(seedDb)
+    }
+
+    const initialHub = (await gui.liveIpcClient.getHub({ projectId })) as { ok: boolean }
+    expect(initialHub.ok).toBe(true)
+
+    // Mount real Solid-DOM panel so shared hub + trajectory hydrate live
     const panelRoot = new MiniElement("div")
     const tab = gui.panelDef.list({ open: ["control-center"], session: gui.sessionObj })[0]!
     const disposePanel = gui.solidWeb.render(
@@ -1129,11 +1275,11 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     activeCleanups.push(disposePanel)
 
     await waitFor(() => {
-      const changesCard = queryByTestId(panelRoot, "hub-changes-card")
-      return Boolean(changesCard && changesCard.textContent.includes("feat: initial e2e repo"))
+      const header = queryByTestId(panelRoot, "trajectory-header")
+      return Boolean(header && header.textContent.includes("Refine alpha module"))
     }, 4000)
 
-    // 2b. Real paths_json -> ComposerPill TOPIC_SWITCH: zero false positive on matching path, accurate trigger on unrelated path
+    // 2b. Real session touchedFiles -> ComposerPill TOPIC_SWITCH: zero false positive on matching path, accurate trigger on unrelated path
     gui.setDraftText("Update src/alpha.ts return constant")
     const matchingView = gui.pillDef.show({ session: gui.sessionObj, screen: gui.screenObj })
     expect(matchingView).toBeUndefined()
@@ -1159,7 +1305,7 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     expect(menuEl?.getAttribute("data-verdict")).toBe("suggest_split")
     expect(menuEl?.textContent).toContain("0% overlap")
 
-    // 2c. Real FTS5 Search rank > 0 via daemon hivemind_record -> createDaemonMainBridge.queryGraph -> 2:Graph & DB tab
+    // 2c. Real FTS5 Search via daemon hivemind_record -> hivemind_search MCP
     const recRes = await callDaemonMcp<{ ok: boolean; id: string }>(daemon.baseUrl, daemon.token, "hivemind_record", {
       repo: repoDir,
       kind: "decision",
@@ -1172,24 +1318,27 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     expect(recRes.ok).toBe(true)
     expect(recRes.id).toMatch(/^dec_/)
 
-    const graphRes = (await gui.liveIpcClient.queryGraph({
-      projectId,
-      query: "atomic WAL checkpoint",
-      depth: 1,
-    })) as {
+    const searchRes = await callDaemonMcp<{
       ok: boolean
-      ftsHits: Array<{ entityId: string; entityKind: string; title: string; body: string; rank: number }>
-    }
-    expect(graphRes.ok).toBe(true)
-    expect(graphRes.ftsHits.length).toBeGreaterThanOrEqual(1)
-    const decHit = graphRes.ftsHits.find((h) => h.entityId === recRes.id)
+      hits: Array<{ id: string; kind: string; score: number }>
+    }>(daemon.baseUrl, daemon.token, "hivemind_search", {
+      repo: repoDir,
+      query: "atomic WAL checkpoint",
+    })
+    expect(searchRes.ok).toBe(true)
+    const decHit = searchRes.hits.find((h) => h.id === recRes.id)
     expect(decHit).toBeDefined()
-    expect(decHit!.rank).toBeGreaterThan(0)
+    expect(decHit!.score).toBeGreaterThan(0)
 
-    // Verify E4 2-tab GUI (1:Workstreams + 2:Setup & Harnesses, zero 2:Graph & DB primary tab) + diagnostics IPC
+    // Verify Rev 2 3-tab GUI (1:Trajectory, 2:Map, 3:Setup — zero 2:Graph & DB or 1:Workstreams) + collapsed diagnostics drawer
     expect(queryByTestId(panelRoot, "tab-btn-graph")).toBeUndefined()
+    expect(queryByTestId(panelRoot, "tab-btn-workstreams")).toBeUndefined()
+    expect(queryByTestId(panelRoot, "tab-btn-trajectory")).toBeDefined()
+    expect(queryByTestId(panelRoot, "tab-btn-map")).toBeDefined()
     clickElement(gui.doc, queryByTestId(panelRoot, "tab-btn-setup")!)
-    await waitFor(() => Boolean(queryByTestId(panelRoot, "setup-tab-body") && queryByTestId(panelRoot, "btn-ecosystem-diagnostics")), 3000)
+    await waitFor(() => Boolean(queryByTestId(panelRoot, "setup-diagnostics-toggle")), 3000)
+    clickElement(gui.doc, queryByTestId(panelRoot, "setup-diagnostics-toggle")!)
+    await waitFor(() => Boolean(queryByTestId(panelRoot, "btn-ecosystem-diagnostics")), 3000)
 
     const diagRes = (await gui.liveIpcClient.getEcosystemDiagnostics({
       projectId,
@@ -1198,9 +1347,9 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     expect(diagRes.total_objects).toBe(25)
     expect(diagRes.summary.length).toBeGreaterThan(0)
 
-    // Return to 1:Workstreams tab before verifying multi-lane receipt lifecycle
-    clickElement(gui.doc, queryByTestId(panelRoot, "tab-btn-workstreams")!)
-    await waitFor(() => Boolean(queryByTestId(panelRoot, "hub-receipt-badge")), 3000)
+    // Return to 1:Trajectory tab before verifying multi-lane receipt lifecycle
+    clickElement(gui.doc, queryByTestId(panelRoot, "tab-btn-trajectory")!)
+    await waitFor(() => Boolean(queryByTestId(panelRoot, "trajectory-receipt-badge")), 3000)
 
     // 2d. Live Dirty-Tree Receipt Invalidation: passing run -> Verified @ <sha> -> unstaged edit -> Outdated everywhere
     const runRes = (await gui.liveIpcClient.runImpactedTests({
@@ -1212,7 +1361,7 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     expect(runRes.receipt.outcome).toBe("pass")
 
     await waitFor(() => {
-      const badge = queryByTestId(panelRoot, "hub-receipt-badge")
+      const badge = queryByTestId(panelRoot, "trajectory-receipt-badge")
       return Boolean(badge && badge.textContent.startsWith("Verified @ "))
     }, 4000)
 
@@ -1232,12 +1381,11 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
         headers: { Authorization: `Bearer ${daemon.token}` },
       })
     ).json()) as {
-      receipt_badge: string
-      latest_receipt: { is_stale: number }
+      receipt_health: { status: string; freshness: string }
       closeout_gate: { verified: boolean; reason: string }
     }
-    expect(hubAfter.receipt_badge).toBe("Outdated")
-    expect(hubAfter.latest_receipt.is_stale).toBe(1)
+    expect(hubAfter.receipt_health.status).toBe("stale")
+    expect(hubAfter.receipt_health.freshness).toBe("stale_by_edit")
     expect(hubAfter.closeout_gate.verified).toBe(false)
 
     const orientAfter = await callDaemonMcp<{ ok: boolean; receipt: string }>(
@@ -1249,20 +1397,20 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     expect(orientAfter.ok).toBe(true)
     expect(orientAfter.receipt).toBe("Outdated")
 
-    // Trigger panel refresh button and verify rendered Solid-DOM 1:Workstreams reports multi-lane "Stale (new edits/commits)" without raw enum leakage
+    // Trigger panel refresh button and verify rendered Solid-DOM 1:Trajectory reports multi-lane "Stale (new edits/commits)" without raw enum leakage
     const refreshBtn = queryAll(panelRoot, (el) => el.getAttribute("aria-label") === "Refresh control center")[0]
     expect(refreshBtn).toBeDefined()
     clickElement(gui.doc, refreshBtn!)
 
     await waitFor(() => {
-      const badge = queryByTestId(panelRoot, "hub-receipt-badge")
+      const badge = queryByTestId(panelRoot, "trajectory-receipt-badge")
       return Boolean(badge && badge.textContent === "Stale (new edits/commits)")
     }, 4000)
 
-    const hubDomText = queryByTestId(panelRoot, "hub-tab-body")!.textContent
-    expect(hubDomText).toContain("Stale (new edits/commits)")
-    expect(hubDomText).not.toContain("Verified @")
-    expect(hubDomText).not.toContain("stale_dirty_tree_digest")
+    const trajDomText = queryByTestId(panelRoot, "trajectory-tab-body")!.textContent
+    expect(trajDomText).toContain("Stale (new edits/commits)")
+    expect(trajDomText).not.toContain("Verified @")
+    expect(trajDomText).not.toContain("stale_dirty_tree_digest")
   })
 
   test("3. Real StalenessVerdict (BEHIND_CLEAN, PARTIAL_DRIFT, SUPERSEDED) with exact newer_commits > 0 across /api/projects/:id/hub and hivemind_orient", async () => {
@@ -1357,6 +1505,16 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     })
     expect(reinitRes.status).toBe(200)
 
+    // Assert MCP hivemind_orient exposes BEHIND_CLEAN & PARTIAL_DRIFT within its strict 600-token ceiling before adding successor
+    const orientBefore = await callDaemonMcp<{
+      ok: boolean
+      recent_runs: Array<{ run_id: string; verdict: string }>
+    }>(daemon.baseUrl, daemon.token, "hivemind_orient", { repo: repoDir, max_tokens: 600 })
+    expect(orientBefore.ok).toBe(true)
+    const orientBeforeById = new Map(orientBefore.recent_runs.map((r) => [r.run_id, r.verdict]))
+    expect(orientBeforeById.get("run_clean_000001")).toBe("BEHIND_CLEAN")
+    expect(orientBeforeById.get("run_drift_000002")).toBe("PARTIAL_DRIFT")
+
     // Create a real superseding run via POST /api/projects/:id/handoff
     const handoffRes = await fetch(`${daemon.baseUrl}/api/projects/${encodeURIComponent(projectId)}/handoff`, {
       method: "POST",
@@ -1373,44 +1531,63 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     expect(handoffJson.ok).toBe(true)
     expect(handoffJson.successor_run_id).toMatch(/^run_/)
 
-    // Assert /api/projects/:id/hub verdicts & exact newer_commits === 2
+    // Assert slim /api/projects/:id/hub active_staleness & exact per-run staleness verdicts + newer_commits === 2
     const hubJson = (await (
       await fetch(`${daemon.baseUrl}/api/projects/${encodeURIComponent(projectId)}/hub`, {
         headers: { Authorization: `Bearer ${daemon.token}` },
       })
     ).json()) as {
-      runs: Array<{
-        run_id: string
-        staleness_verdict: string
-        newer_commits: number
-        staleness: { verdict: string; newerCommits: number; externalOverlapRatio: number }
-      }>
+      ok: boolean
+      active_staleness: { verdict: string; newer_commits: number; affected_run_ids: string[] }
     }
-    const byId = new Map(hubJson.runs.map((r) => [r.run_id, r]))
+    expect(hubJson.ok).toBe(true)
+    // All seeded behind runs have status="idle", so active-only staleness reports VALID (0 active commits behind)
+    expect(hubJson.active_staleness.verdict).toBe("VALID")
 
-    expect(byId.get("run_clean_000001")?.staleness_verdict).toBe("BEHIND_CLEAN")
-    expect(byId.get("run_clean_000001")?.newer_commits).toBe(2)
+    const roStaleDb = openReadOnlyControlPlane(path.join(hivemindHome, "control-plane.sqlite"))!
+    try {
+      const projRow = roStaleDb
+        .query("SELECT last_head_sha FROM project WHERE project_id = ?")
+        .get(projectId) as { last_head_sha: string | null } | null
+      const runRows = roStaleDb
+        .query("SELECT * FROM execution_run WHERE project_id = ?")
+        .all(projectId) as ExecutionRunRecord[]
+      const epochRows = roStaleDb
+        .query("SELECT * FROM compaction_epoch WHERE project_id = ?")
+        .all(projectId) as CompactionEpochRecord[]
+      const byId = evaluateProjectRunsStaleness(roStaleDb, {
+        projectId,
+        currentHeadSha: projRow?.last_head_sha ?? null,
+        runs: runRows,
+        epochs: epochRows,
+      })
 
-    expect(byId.get("run_drift_000002")?.staleness_verdict).toBe("PARTIAL_DRIFT")
-    expect(byId.get("run_drift_000002")?.newer_commits).toBe(2)
-    expect(byId.get("run_drift_000002")?.staleness.externalOverlapRatio).toBeGreaterThan(0)
+      expect(byId.get("run_clean_000001")?.verdict).toBe("BEHIND_CLEAN")
+      expect(byId.get("run_clean_000001")?.newerCommits).toBe(2)
 
-    expect(byId.get("run_old_00000003")?.staleness_verdict).toBe("SUPERSEDED")
-    expect(byId.get("run_old_00000003")?.newer_commits).toBe(2)
+      expect(byId.get("run_drift_000002")?.verdict).toBe("PARTIAL_DRIFT")
+      expect(byId.get("run_drift_000002")?.newerCommits).toBe(2)
+      expect(byId.get("run_drift_000002")?.externalOverlapRatio).toBeGreaterThan(0)
 
-    expect(byId.get(handoffJson.successor_run_id)?.staleness_verdict).toBe("VALID")
-    expect(byId.get(handoffJson.successor_run_id)?.newer_commits).toBe(0)
+      expect(byId.get("run_old_00000003")?.verdict).toBe("SUPERSEDED")
+      expect(byId.get("run_old_00000003")?.newerCommits).toBe(2)
 
-    // Assert MCP hivemind_orient exposes the exact same real verdicts
+      expect(byId.get(handoffJson.successor_run_id)?.verdict).toBe("VALID")
+      expect(byId.get(handoffJson.successor_run_id)?.newerCommits).toBe(0)
+    } finally {
+      closeReadOnlyControlPlane(roStaleDb)
+    }
+
+    // Assert MCP hivemind_orient exposes SUPERSEDED & VALID after handoff within its strict 600-token ceiling
     const orient = await callDaemonMcp<{
       ok: boolean
       recent_runs: Array<{ run_id: string; verdict: string }>
     }>(daemon.baseUrl, daemon.token, "hivemind_orient", { repo: repoDir, max_tokens: 600 })
     expect(orient.ok).toBe(true)
     const orientById = new Map(orient.recent_runs.map((r) => [r.run_id, r.verdict]))
-    expect(orientById.get("run_clean_000001")).toBe("BEHIND_CLEAN")
     expect(orientById.get("run_drift_000002")).toBe("PARTIAL_DRIFT")
     expect(orientById.get("run_old_00000003")).toBe("SUPERSEDED")
+    expect(orientById.get(handoffJson.successor_run_id)).toBe("VALID")
   })
 
   test("4. Real macOS launchd minimal-PATH + Antigravity SessionStart hook end-to-end (Git repo and non-Git dir)", async () => {
@@ -1522,12 +1699,17 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
         tool_input: { file_path: path.join(repoDir, "src", "alpha.ts") },
       }),
     })
-    const hub = (await (
-      await fetch(`${daemon.baseUrl}/api/projects/${encodeURIComponent(initJson.project_id)}/hub`, {
-        headers: { Authorization: `Bearer ${daemon.token}` },
-      })
-    ).json()) as { runs: Array<{ run_id: string }> }
-    const sourceRunId = hub.runs[0]!.run_id
+    let sourceRunId = ""
+    const roSseDb = openReadOnlyControlPlane(path.join(hivemindHome, "control-plane.sqlite"))!
+    try {
+      const row = roSseDb
+        .query("SELECT run_id FROM execution_run WHERE project_id = ? LIMIT 1")
+        .get(initJson.project_id) as { run_id: string } | null
+      sourceRunId = row?.run_id ?? ""
+    } finally {
+      closeReadOnlyControlPlane(roSseDb)
+    }
+    expect(sourceRunId).toMatch(/^run_/)
 
     // Open real /events SSE TCP stream and pause reads to exert live TCP backpressure
     const sock = net.createConnection({ host: "127.0.0.1", port: daemon.port })
@@ -1581,9 +1763,12 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     const { db: ocDb, dbPath: ocDbPath } = makeDbFile(ocDir)
     const now = Date.now()
 
+    const shotsDir = path.join(repoDir, ".shots")
+    mkdirSync(shotsDir, { recursive: true })
+    writeFileSync(path.join(repoDir, ".git", "info", "exclude"), ".shots/\n", "utf8")
     const shotPaths: string[] = []
     for (let i = 1; i <= 3; i += 1) {
-      const p = path.join(ocDir, `debate-shot-${i}.png`)
+      const p = path.join(shotsDir, `debate-shot-${i}.png`)
       writeFileSync(p, Buffer.from(`FAKE_PNG_BYTES_${i}_${"x".repeat(64)}`))
       shotPaths.push(p)
     }
@@ -1691,6 +1876,10 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     })
     activeDaemons.push(daemon)
 
+    // Register isolated tmpdir repo explicitly (poller-autoreg skips /private/var/folders/ implicitly)
+    const initJ2 = await runCli(["init", "--repo", repoDir, "--home", homeDir, "--json"])
+    expect(initJ2.exitCode).toBe(0)
+
     // First poll: OpenCode zero-commit debate auto-distilled WITHOUT any hivemind_record call!
     const poll1 = await daemon.pollObserversNow()
     expect(poll1.updated).toBe(true)
@@ -1712,26 +1901,42 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
         last_head_sha: string | null
         updated_at: number
       }
-      workstreams: Array<{ workstream_id: string; slug: string; assignment_state: string }>
-      workflow_loops: Array<{ workflow_loop_id: string; workstream_id: string | null }>
-      turn_anchors: Array<{ turn_id: string; rejected_claims_json: string }>
-      task_dispatches: Array<{ dispatch_id: string; deliverable_card_path: string | null }>
     }>(`/api/projects/${encodeURIComponent(matchedProj.project_id)}/hub`, { homeDir })
 
-    expect(hub1.workstreams.length).toBe(1)
-    const ws = hub1.workstreams[0]!
-    expect(hub1.workflow_loops.length).toBeGreaterThanOrEqual(1)
-    expect(hub1.task_dispatches.length).toBe(3)
-    const allRejected = hub1.turn_anchors.flatMap((t) => JSON.parse(t.rejected_claims_json) as string[])
-    expect(allRejected.length).toBeGreaterThanOrEqual(2)
-    expect(allRejected.some((r) => r.toLowerCase().includes("coarse mutex"))).toBe(true)
-    expect(allRejected.some((r) => r.toLowerCase().includes("polling sqlite every 10ms"))).toBe(true)
+    const roJ2Db = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
+    let ws!: { workstream_id: string; slug: string; assignment_state: string }
+    let dispatches1: Array<{ dispatch_id: string; deliverable_card_path: string | null }> = []
+    try {
+      const workstreams = roJ2Db
+        .query("SELECT workstream_id, slug, assignment_state FROM workstream WHERE project_id = ?")
+        .all(matchedProj.project_id) as Array<{ workstream_id: string; slug: string; assignment_state: string }>
+      const loops = roJ2Db
+        .query("SELECT workflow_loop_id, workstream_id FROM workflow_loop WHERE project_id = ?")
+        .all(matchedProj.project_id) as Array<{ workflow_loop_id: string; workstream_id: string | null }>
+      const turnAnchors = roJ2Db
+        .query("SELECT turn_id, rejected_claims_json FROM turn_anchor WHERE project_id = ?")
+        .all(matchedProj.project_id) as Array<{ turn_id: string; rejected_claims_json: string }>
+      dispatches1 = roJ2Db
+        .query("SELECT dispatch_id, deliverable_card_path FROM task_dispatch WHERE project_id = ?")
+        .all(matchedProj.project_id) as Array<{ dispatch_id: string; deliverable_card_path: string | null }>
+
+      expect(workstreams.length).toBe(1)
+      ws = workstreams[0]!
+      expect(loops.length).toBeGreaterThanOrEqual(1)
+      expect(dispatches1.length).toBe(3)
+      const allRejected = turnAnchors.flatMap((t) => JSON.parse(t.rejected_claims_json) as string[])
+      expect(allRejected.length).toBeGreaterThanOrEqual(2)
+      expect(allRejected.some((r) => r.toLowerCase().includes("coarse mutex"))).toBe(true)
+      expect(allRejected.some((r) => r.toLowerCase().includes("polling sqlite every 10ms"))).toBe(true)
+    } finally {
+      closeReadOnlyControlPlane(roJ2Db)
+    }
 
     const viewDir = path.join(homeDir, "projects", resolveProjectViewDirName(hub1.project))
     const wsCard = path.join(viewDir, "workstreams", `${ws.slug}.md`)
     expect(existsSync(wsCard)).toBe(true)
     expect(estimateTokens(readFileSync(wsCard, "utf8"))).toBeLessThanOrEqual(500)
-    for (const d of hub1.task_dispatches) {
+    for (const d of dispatches1) {
       expect(d.deliverable_card_path).toMatch(/^deliverables\/.+\.md$/)
       const cardPath = path.join(viewDir, d.deliverable_card_path!)
       expect(existsSync(cardPath)).toBe(true)
@@ -1752,13 +1957,13 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     expect(stageRes.attachments.length).toBe(3)
     expect(stageRes.tokens).toBeLessThanOrEqual(800)
 
-    // Now fresh Antigravity session arrives with prompt "Continue with..." on the same repo (still 0 commits!)
+    // Now fresh Antigravity session arrives continuing the concurrency work on the same repo (still 0 commits!)
     writeFileSync(
       path.join(geminiDir, "transcript.jsonl"),
       JSON.stringify({
         conversation_id: "agy_j2_continue",
         cwd: repoDir,
-        title: "Continue with...",
+        title: "Continue with src/alpha.ts concurrency & polling audit",
         updated_at: now + 5_000,
         mode: "interactive",
         model: "gemini-4-neon",
@@ -1769,15 +1974,12 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     const poll2 = await daemon.pollObserversNow()
     expect(poll2.updated).toBe(true)
 
-    const hub2 = await fetchDaemonApi<{
-      workstreams: Array<{ workstream_id: string }>
-      runs: Array<{ run_id: string; harness: string }>
-    }>(`/api/projects/${encodeURIComponent(hub1.project.project_id)}/hub`, { homeDir })
-    expect(hub2.workstreams.length).toBe(1) // Continued into SAME workstream!
-    expect(hub2.runs.some((r) => r.harness === "antigravity")).toBe(true)
-
     const roDb = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
     try {
+      const wsCountRow = roDb
+        .query("SELECT COUNT(*) as c FROM workstream WHERE project_id = ?")
+        .get(hub1.project.project_id) as { c: number }
+      expect(wsCountRow.c).toBe(1) // Continued into SAME workstream!
       const agyRun = roDb
         .query("SELECT workstream_id, assignment_state FROM execution_run WHERE project_id = ? AND harness = 'antigravity' LIMIT 1")
         .get(hub1.project.project_id) as { workstream_id: string | null; assignment_state: string } | null
@@ -1819,7 +2021,10 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     const { db: ocDb, dbPath: ocDbPath } = makeDbFile(ocDir)
     const now = Date.now()
 
-    const screenshotPath = path.join(ocDir, "j3-verify-screen.png")
+    const j3ShotsDir = path.join(repoDir, ".shots")
+    mkdirSync(j3ShotsDir, { recursive: true })
+    writeFileSync(path.join(repoDir, ".git", "info", "exclude"), ".shots/\n", "utf8")
+    const screenshotPath = path.join(j3ShotsDir, "j3-verify-screen.png")
     writeFileSync(screenshotPath, Buffer.from("J3_VERIFY_PNG_BYTES"))
 
     // Seed dirty WIP delta so working_tree_delta has live row during init before commits clear it
@@ -1909,13 +2114,20 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     activeDaemons.push(daemon)
     await daemon.pollObserversNow()
 
-    const hub1 = await fetchDaemonApi<{
-      workstreams: Array<{ workstream_id: string; slug: string }>
-      runs: Array<{ run_id: string }>
-      handoff_bundles: Array<{ handoff_id: string }>
-    }>(`/api/projects/${encodeURIComponent(initPayload.project_id)}/hub`, { homeDir })
-    const ws = hub1.workstreams[0]!
-    const primaryRunId = hub1.runs[0]!.run_id
+    let ws!: { workstream_id: string; slug: string }
+    let primaryRunId = ""
+    const roJ3Init = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
+    try {
+      ws = roJ3Init
+        .query("SELECT workstream_id, slug FROM workstream WHERE project_id = ? LIMIT 1")
+        .get(initPayload.project_id) as { workstream_id: string; slug: string }
+      const r = roJ3Init
+        .query("SELECT run_id FROM execution_run WHERE project_id = ? LIMIT 1")
+        .get(initPayload.project_id) as { run_id: string }
+      primaryRunId = r.run_id
+    } finally {
+      closeReadOnlyControlPlane(roJ3Init)
+    }
 
     // Seed checkpoint + decision + failing->passing receipt chain to populate Layer 2 tables organically
     await callMcpTool("hivemind_record", { repo: repoDir, kind: "checkpoint", run_id: primaryRunId, payload: { summary_md: "Audit stage complete", kind: "checkpoint" } }, { homeDir })
@@ -1937,11 +2149,15 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
       },
     )
     expect(midSplit.autoFork).toBe(false)
-    const hubMid = await fetchDaemonApi<{ handoff_bundles: Array<{ handoff_id: string }> }>(
-      `/api/projects/${encodeURIComponent(initPayload.project_id)}/hub`,
-      { homeDir },
-    )
-    expect(hubMid.handoff_bundles.length).toBe(0)
+    const roJ3Mid = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
+    try {
+      const hbMid = roJ3Mid
+        .query("SELECT COUNT(*) as c FROM handoff_bundle WHERE project_id = ?")
+        .get(initPayload.project_id) as { c: number }
+      expect(hbMid.c).toBe(0)
+    } finally {
+      closeReadOnlyControlPlane(roJ3Mid)
+    }
 
     // Multi-commit /atomic-git-commit green wave (18 attributed commits across implement->verify vs 2 setup commits => >= 90% attribution!) + passing receipt + docs(state) closure
     for (let step = 1; step <= 18; step += 1) {
@@ -1965,17 +2181,30 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
         last_head_sha: string | null
         updated_at: number
       }
-      commit_batches: Array<{ commit_sha: string; workstream_id?: string | null; attribution_method?: string }>
-      handoff_bundles: Array<{ handoff_id: string; trigger_signal: string; manifest_path: string }>
-      living_artifacts: Array<{ artifact_id: string; rel_path: string }>
     }>(`/api/projects/${encodeURIComponent(initPayload.project_id)}/hub`, { homeDir })
 
-    expect(hubClosed.living_artifacts.length).toBeGreaterThan(0)
-    const attributed = hubClosed.commit_batches.filter((c) => c.workstream_id === ws.workstream_id)
-    expect(attributed.length / hubClosed.commit_batches.length).toBeGreaterThanOrEqual(0.9)
-    expect(hubClosed.handoff_bundles.length).toBeGreaterThanOrEqual(1)
-    const hb = hubClosed.handoff_bundles[0]!
-    expect(hb.trigger_signal).toBe("COMMIT_STAGE_CLOSED")
+    let hb!: { handoff_id: string; trigger_signal: string; manifest_path: string }
+    const roJ3Closed = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
+    try {
+      const livingArtifacts = roJ3Closed
+        .query("SELECT artifact_id, rel_path FROM living_artifact WHERE project_id = ?")
+        .all(initPayload.project_id) as Array<{ artifact_id: string; rel_path: string }>
+      const commitBatches = roJ3Closed
+        .query("SELECT commit_sha, workstream_id, attribution_method FROM commit_batch WHERE project_id = ?")
+        .all(initPayload.project_id) as Array<{ commit_sha: string; workstream_id?: string | null; attribution_method?: string }>
+      const handoffBundles = roJ3Closed
+        .query("SELECT handoff_id, trigger_signal, manifest_path FROM handoff_bundle WHERE project_id = ? ORDER BY created_at DESC")
+        .all(initPayload.project_id) as Array<{ handoff_id: string; trigger_signal: string; manifest_path: string }>
+
+      expect(livingArtifacts.length).toBeGreaterThan(0)
+      const attributed = commitBatches.filter((c) => c.workstream_id === ws.workstream_id)
+      expect(attributed.length / commitBatches.length).toBeGreaterThanOrEqual(0.9)
+      expect(handoffBundles.length).toBeGreaterThanOrEqual(1)
+      hb = handoffBundles[0]!
+      expect(hb.trigger_signal).toBe("COMMIT_STAGE_CLOSED")
+    } finally {
+      closeReadOnlyControlPlane(roJ3Closed)
+    }
 
     const viewDir = path.join(homeDir, "projects", resolveProjectViewDirName(hubClosed.project))
     const manifestAbs = path.join(viewDir, hb.manifest_path)
@@ -2083,7 +2312,7 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
       expect(md).not.toContain("alwaysLoad")
       expect(md).not.toContain("eager: true")
       expect(md).toContain("hivemind_traverse")
-      expect(md).toContain("hivemind doctor --ecosystem --strict")
+      expect(md).toContain("hivemind doctor --strict --json")
     }
 
     const skillsCheck = await runCli(["setup-skills", "--project", repoA, "--check", "--json"], { hivemindHome: homeDir, homeDir: fakeUserHome })
@@ -2189,12 +2418,15 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     // Seed dirty delta, checkpoint, decision, fail->pass receipt (LearnedPattern), and stage handoff so ALL 25 objects are live
     writeFileSync(path.join(repoA, "packages/auth/src/wip.ts"), "export const wip = true\n")
     await runCli(["init", "--repo", repoA, "--home", homeDir, "--json"])
-    const hubA1 = await fetchDaemonApi<{
-      runs: Array<{ run_id: string }>
-      workstreams: Array<{ workstream_id: string; slug: string }>
-    }>(`/api/projects/${encodeURIComponent(projA.project_id)}/hub`, { homeDir })
-    const runAId = hubA1.runs[0]!.run_id
-    const wsAId = hubA1.workstreams[0]!.workstream_id
+    let runAId = ""
+    let wsAId = ""
+    const roJ4A = openReadOnlyControlPlane(path.join(homeDir, "control-plane.sqlite"))!
+    try {
+      runAId = (roJ4A.query("SELECT run_id FROM execution_run WHERE project_id = ? LIMIT 1").get(projA.project_id) as { run_id: string }).run_id
+      wsAId = (roJ4A.query("SELECT workstream_id FROM workstream WHERE project_id = ? LIMIT 1").get(projA.project_id) as { workstream_id: string }).workstream_id
+    } finally {
+      closeReadOnlyControlPlane(roJ4A)
+    }
 
     await callMcpTool("hivemind_record", { repo: repoA, kind: "workflow_init", payload: { workflow_contract_tier: "1_standardized" } }, { homeDir })
     await callMcpTool("hivemind_record", { repo: repoA, kind: "checkpoint", run_id: runAId, payload: { summary_md: "J4 checkpoint" } }, { homeDir })
@@ -2560,4 +2792,350 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
       else process.env.HIVEMIND_OFFLINE = prevOffline
     }
   }, 20_000)
+
+  test("9. E46-05 J5 + S15..S20 (Unmocked): session-bound 1:Trajectory + Steward bridge, 2:Map canvas + inspector, Click-to-@ Mention, blank-session picker, 3:Setup Prefetch Models, and <=1 /hub per SSE tick", async () => {
+    const hivemindHome = makeTempDir("hm-e46-j5-home-")
+    const { repoDir, headSha } = createTempGitRepo("hm-e46-j5-repo-")
+
+    // Seed offline cached model files so live POST /api/models/prefetch via [Prefetch Models] succeeds offline deterministically
+    const modelsDir = resolveModelsCacheDir(hivemindHome)
+    mkdirSync(modelsDir, { recursive: true })
+    writeFileSync(path.join(modelsDir, "model_quantized.onnx"), "FAKE_ONNX_J5")
+    writeFileSync(path.join(modelsDir, "tokenizer.json"), "{}")
+
+    const db = openControlPlaneStore({ homeDir: hivemindHome })
+    let projectId = ""
+    const now = Date.now()
+    try {
+      const scan = runStageADeterministicScan({ repoRoot: repoDir, db })
+      projectId = scan.project.project_id
+      runImmediate(db, () => {
+        // Active OpenCode host run + Steward-bridged Antigravity foreign run
+        upsertExecutionRun(db, {
+          run_id: "run_j5_host",
+          project_id: projectId,
+          work_unit_id: null,
+          root_run_id: "run_j5_host",
+          parent_run_id: null,
+          supersedes_run_id: null,
+          depth: 0,
+          harness: "opencode",
+          driver: "opencode",
+          mode: "interactive",
+          role: "lead",
+          model_ref: "google/gemini-4-neon",
+          worktree_id: null,
+          title: "Build Session Trajectory Canvas",
+          status: "running",
+          native_uri: "opencode://session/ses_j5_live",
+          start_head_sha: headSha,
+          last_head_sha: headSha,
+          step_count: 2,
+          tok_in: 800,
+          tok_cache_read: 0,
+          tok_out: 300,
+          started_at: now - 30_000,
+          last_active_at: now,
+        })
+        upsertExecutionRun(db, {
+          run_id: "run_j5_foreign_ag",
+          project_id: projectId,
+          work_unit_id: null,
+          root_run_id: "run_j5_host",
+          parent_run_id: null,
+          supersedes_run_id: null,
+          depth: 0,
+          harness: "antigravity",
+          driver: "steward",
+          mode: "interactive",
+          role: "executor",
+          model_ref: "gemini-4-neon",
+          worktree_id: null,
+          title: "Build Session Trajectory Canvas",
+          status: "running",
+          native_uri: "antigravity://conversation/j5_ag_1",
+          start_head_sha: headSha,
+          last_head_sha: headSha,
+          step_count: 2,
+          tok_in: 400,
+          tok_cache_read: 0,
+          tok_out: 200,
+          started_at: now - 28_000,
+          last_active_at: now,
+        })
+        upsertForeignRunLink(db, {
+          host_run_id: "run_j5_host",
+          foreign_run_id: "run_j5_foreign_ag",
+          project_id: projectId,
+          harness: "antigravity",
+          link_kind: "steward_kv",
+          foreign_harness: "antigravity",
+          bridge_kind: "steward_binding",
+          observed_at: now,
+          linked_at: now,
+          last_verified_at: now,
+        })
+        upsertWorkflowLoop(db, {
+          workflow_loop_id: "loop_j5_tdd",
+          parent_loop_id: null,
+          root_loop_id: "loop_j5_tdd",
+          preceding_loop_id: null,
+          depth: 0,
+          iteration_seq: 1,
+          project_id: projectId,
+          workstream_id: null,
+          primary_run_id: "run_j5_host",
+          loop_kind: "tdd",
+          orchestration_pattern: "interactive",
+          intent_class: "slice_implementation",
+          stage: "implement",
+          primary_actor_role: "executor",
+          preflight_gate_status: "passed",
+          preflight_evidence_json: "{}",
+          exit_gate_status: "passed",
+          next_recommended_loop_kind: null,
+          next_continuation_target: null,
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          started_at: now - 25_000,
+          ended_at: now - 5_000,
+          duration_ms: 20_000,
+          updated_at: now - 5_000,
+        })
+        upsertTurnAnchor(db, {
+          turn_id: "turn_j5_1",
+          project_id: projectId,
+          run_id: "run_j5_host",
+          workflow_loop_id: "loop_j5_tdd",
+          turn_seq: 1,
+          pivot_kind: "initial",
+          intent_class: "slice_implementation",
+          intent_summary: "Build 1:Trajectory\nAdd 2:Map canvas\nWire Click-to-Mention for src/alpha.ts",
+          assistant_outcome_summary: "Implemented TrajectoryTab and CanvasTab\nVerified raw multi-line mention notes",
+          rejected_claims_json: "[]",
+          attachment_refs_json: "[]",
+          started_at: now - 25_000,
+          ended_at: now - 5_000,
+          duration_ms: 20_000,
+        })
+        upsertTaskDispatch(db, {
+          dispatch_id: "disp_j5_sub1",
+          project_id: projectId,
+          parent_run_id: "run_j5_host",
+          turn_seq: 1,
+          child_run_id: null,
+          workflow_loop_id: "loop_j5_tdd",
+          role: "reviewer",
+          model_ref: "claude-sonnet-4-5",
+          task_title: "Audit Click-to-Mention contract",
+          task_prompt_anchor: "Check raw multi-line subject preservation",
+          scope_paths_json: JSON.stringify(["src/alpha.ts"]),
+          reported_outcome: "completed",
+          verified_outcome: "completed",
+          commit_shas_json: JSON.stringify([headSha]),
+          deliverable_card_path: null,
+          started_at: now - 20_000,
+          ended_at: now - 10_000,
+          duration_ms: 10_000,
+        })
+        // Related cross-harness run touching the same file (src/alpha.ts)
+        upsertExecutionRun(db, {
+          run_id: "run_j5_devin_rel",
+          project_id: projectId,
+          work_unit_id: null,
+          root_run_id: "run_j5_devin_rel",
+          parent_run_id: null,
+          supersedes_run_id: null,
+          depth: 0,
+          harness: "devin",
+          driver: "devin",
+          mode: "interactive",
+          role: "executor",
+          model_ref: "devin-2",
+          worktree_id: null,
+          title: "Harden alpha module types",
+          status: "completed",
+          native_uri: "opencode://session/ses_j5_rel_oc",
+          start_head_sha: headSha,
+          last_head_sha: headSha,
+          step_count: 1,
+          tok_in: 200,
+          tok_cache_read: 0,
+          tok_out: 100,
+          started_at: now - 120_000,
+          last_active_at: now - 90_000,
+        })
+        upsertTurnAnchor(db, {
+          turn_id: "turn_j5_rel_1",
+          project_id: projectId,
+          run_id: "run_j5_devin_rel",
+          workflow_loop_id: null,
+          turn_seq: 1,
+          pivot_kind: "initial",
+          intent_class: "refactor",
+          intent_summary: "Harden src/alpha.ts types",
+          assistant_outcome_summary: "Tightened exported signature",
+          rejected_claims_json: "[]",
+          attachment_refs_json: "[]",
+          started_at: now - 120_000,
+          ended_at: now - 90_000,
+          duration_ms: 30_000,
+        })
+        upsertCompactionEpoch(db, {
+          epoch_id: "ep_j5_host",
+          project_id: projectId,
+          run_id: "run_j5_host",
+          seq: 1,
+          kind: "checkpoint",
+          git_head_sha: headSha,
+          worktree_tree_sha: headSha,
+          touched_paths_json: JSON.stringify(["src/alpha.ts"]),
+          summary_md: "Host edited src/alpha.ts",
+          decisions_json: "[]",
+          open_blockers_json: "[]",
+          raw_source_ref: null,
+          created_at: now - 10_000,
+        })
+        upsertCompactionEpoch(db, {
+          epoch_id: "ep_j5_rel",
+          project_id: projectId,
+          run_id: "run_j5_devin_rel",
+          seq: 1,
+          kind: "checkpoint",
+          git_head_sha: headSha,
+          worktree_tree_sha: headSha,
+          touched_paths_json: JSON.stringify(["src/alpha.ts"]),
+          summary_md: "Devin edited src/alpha.ts",
+          decisions_json: "[]",
+          open_blockers_json: "[]",
+          raw_source_ref: null,
+          created_at: now - 90_000,
+        })
+        // Internal subagent noise run (MUST be excluded from blank-session Recent Human Sessions picker!)
+        upsertExecutionRun(db, {
+          run_id: "run_j5_noise",
+          project_id: projectId,
+          work_unit_id: null,
+          root_run_id: "run_j5_host",
+          parent_run_id: "run_j5_host",
+          supersedes_run_id: null,
+          depth: 1,
+          harness: "opencode",
+          driver: "opencode",
+          mode: "subagent",
+          role: "subagent",
+          model_ref: null,
+          worktree_id: null,
+          title: "You are a subagent checking internal state",
+          status: "completed",
+          native_uri: "opencode://session/ses_j5_noise",
+          start_head_sha: headSha,
+          last_head_sha: headSha,
+          step_count: 1,
+          tok_in: 50,
+          tok_cache_read: 0,
+          tok_out: 20,
+          started_at: now - 15_000,
+          last_active_at: now - 14_000,
+        })
+      })
+    } finally {
+      checkpointAndClose(db)
+    }
+
+    const daemon = await startControlPlaneDaemon({
+      homeDir: hivemindHome,
+      port: 0,
+      pollIntervalMs: 60_000,
+      installSignalHandlers: false,
+    })
+    activeDaemons.push(daemon)
+
+    const gui = await mountRealGuiWithLiveBridge({
+      homeDir: hivemindHome,
+      directory: repoDir,
+      sessionId: "ses_j5_live",
+    })
+
+    const panelRoot = new MiniElement("div")
+    const tab = gui.panelDef.list({ open: ["control-center"], session: gui.sessionObj })[0]!
+    const disposePanel = gui.solidWeb.render(
+      () =>
+        gui.panelDef.render({
+          tab,
+          session: gui.sessionObj,
+          screen: gui.screenObj,
+        }) as unknown as import("solid-js").JSX.Element,
+      panelRoot as unknown as Element,
+    )
+    activeCleanups.push(disposePanel)
+
+    // S15: 1:Trajectory resolves live session + Steward bridge + default-collapsed turns/related
+    await waitFor(() => Boolean(queryByTestId(panelRoot, "trajectory-header")), 4000)
+    expect(queryByTestId(panelRoot, "trajectory-header")!.textContent).toContain("Build Session Trajectory Canvas")
+    expect(queryByTestId(panelRoot, "trajectory-bridge-chip")!.textContent).toContain("antigravity")
+    expect(queryByTestId(panelRoot, "turn-detail-1")).toBeUndefined()
+    expect(queryByTestId(panelRoot, "trajectory-related-list")).toBeUndefined()
+
+    // Expand turn + nested subagent + related cross-harness activity
+    clickElement(gui.doc, queryByTestId(panelRoot, "turn-toggle-1")!)
+    await waitFor(() => Boolean(queryByTestId(panelRoot, "turn-detail-1")), 2000)
+    expect(queryByTestId(panelRoot, "turn-input-1")!.textContent).toContain("Build 1:Trajectory\nAdd 2:Map canvas")
+
+    clickElement(gui.doc, queryByTestId(panelRoot, "subagent-toggle-disp_j5_sub1")!)
+    await waitFor(() => Boolean(queryByTestId(panelRoot, "subagent-detail-disp_j5_sub1")), 2000)
+
+    // S17: Click-to-@ Mention attaches raw multi-line ComposerNote & calls screen.composer.focus()
+    clickElement(gui.doc, queryByTestId(panelRoot, "mention-turn-1")!)
+    expect(gui.attachedParts.length).toBe(1)
+    expect(gui.getComposerFocusCount()).toBe(1)
+    expect(gui.attachedParts[0]!.type).toBe("note")
+    expect(String(gui.attachedParts[0]!.subject)).toContain("\n")
+
+    clickElement(gui.doc, queryByTestId(panelRoot, "trajectory-related-toggle")!)
+    await waitFor(() => Boolean(queryByTestId(panelRoot, "trajectory-related-list")), 2000)
+    expect(queryByTestId(panelRoot, "trajectory-related-list")!.textContent).toContain("Harden alpha module types")
+    clickElement(gui.doc, queryByTestId(panelRoot, "open-related-run_j5_devin_rel")!)
+    expect(gui.openedTabs[0]?.session.id).toBe("ses_j5_rel_oc")
+
+    // S16: 2:Map renders live SVG+HTML canvas, expands active subagent, and opens Docked Node Inspector
+    clickElement(gui.doc, queryByTestId(panelRoot, "tab-btn-map")!)
+    await waitFor(() => Boolean(queryByTestId(panelRoot, "canvas-node-turn:turn_j5_1")), 3000)
+    expect(queryByTestId(panelRoot, "canvas-node-subagent:disp_j5_sub1")).toBeUndefined()
+    clickElement(gui.doc, queryByTestId(panelRoot, "canvas-expand-active-btn")!)
+    await waitFor(() => Boolean(queryByTestId(panelRoot, "canvas-node-subagent:disp_j5_sub1")), 2000)
+    clickElement(gui.doc, queryByTestId(panelRoot, "canvas-node-turn:turn_j5_1")!)
+    await waitFor(() => Boolean(queryByTestId(panelRoot, "canvas-inspector")), 2000)
+    clickElement(gui.doc, queryByTestId(panelRoot, "inspector-mention-btn")!)
+    expect(gui.attachedParts.length).toBe(2)
+    expect(gui.getComposerFocusCount()).toBe(2)
+
+    // S19: 3:Setup renders embedder status & [Prefetch Models] triggers live POST /api/models/prefetch
+    clickElement(gui.doc, queryByTestId(panelRoot, "tab-btn-setup")!)
+    await waitFor(() => Boolean(queryByTestId(panelRoot, "btn-prefetch-models")), 3000)
+    clickElement(gui.doc, queryByTestId(panelRoot, "btn-prefetch-models")!)
+    await waitFor(() => {
+      const status = queryByTestId(panelRoot, "setup-action-status")
+      return Boolean(status && status.textContent.includes("vectors ready"))
+    }, 4000)
+
+    // S20: Single-fetch SSE deduplication (exact 1 getHub call per live hubUpdated tick after settling)
+    await Bun.sleep(150)
+    const hubCallsBeforeSse = gui.getHubCallCount()
+    gui.emitHubUpdated("receipt")
+    await waitFor(() => gui.getHubCallCount() >= hubCallsBeforeSse + 1, 2000)
+    await Bun.sleep(150)
+    expect(gui.getHubCallCount() - hubCallsBeforeSse).toBe(1)
+
+    // S15 + S18: Blank session returns HTTP 200 pulse + Recent Human Sessions excluding noise run
+    const blankTraj = (await gui.liveIpcClient.getSessionTrajectory({
+      projectId,
+      sessionId: "ses_j5_blank",
+      directory: repoDir,
+    })) as { ok: boolean; state: string; recent_sessions: Array<{ runId: string }> }
+    expect(blankTraj.ok).toBe(true)
+    expect(blankTraj.state).toBe("blank")
+    expect(blankTraj.recent_sessions.some((s) => s.runId === "run_j5_host")).toBe(true)
+    expect(blankTraj.recent_sessions.some((s) => s.runId === "run_j5_noise")).toBe(false)
+  }, 25_000)
 })
