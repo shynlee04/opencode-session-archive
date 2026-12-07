@@ -8,18 +8,19 @@ status: uat_pending
 engineering_status: engineering_verified
 engineering: ENGINEERING_VERIFIED
 acceptance: UAT_PENDING   # UAT_PENDING | PARTIAL | DONE (owner only)
-candidate: 41a0ed2
-commit_range: c6ef688..41a0ed2
+candidate: 4964dad
+commit_range: c6ef688..4964dad
+gap_plan: PLAN-E46-UAT-GAPS
 snapshot: .local-builds/aaea72e0970f3b43ca80f99c8b849e6fdbbaf6254ca07ff3d5cd021097ad253a
 date: 2026-12-07
-updated: 2026-12-07T07:40:00Z
+updated: 2026-12-07T08:15:00Z
 ---
 
 # UAT: Phase `E4.6` — `session-trajectory-canvas-and-ecosystem-truth`
 
-- **Engineering Status:** `ENGINEERING_VERIFIED`
-- **Owner Acceptance:** `UAT_PENDING` *(only human acceptance marks `DONE`)*
-- **Spec & Architecture Anchors:** [`SPEC-E4-01` Rev 2](../../SPEC.md) (`REQ-E4-11`, `REQ-E4-12`, `REQ-E4-13`, `REQ-E4-14`, `J5`, `S15..S20`), [`UI-SPEC-E4-01` Rev 2](../../UI-SPEC.md), [`ADR-014`](../../architecture/ADR-014-session-bound-trajectory-canvas-mention-and-ecosystem-truth.md), [`TICKET-INDEX.md`](./TICKET-INDEX.md)
+- **Engineering Status:** `ENGINEERING_VERIFIED` *(initial `4964dad` live Desktop `v2.4.5` UAT surfaced 3 blocking gaps routed to authorized [`PLAN-E46-UAT-GAPS.md`](./PLAN-E46-UAT-GAPS.md))*
+- **Owner Acceptance:** `UAT_PENDING` *(only human acceptance marks `DONE`; gaps open under `PLAN-E46-UAT-GAPS`)*
+- **Spec & Architecture Anchors:** [`SPEC-E4-01` Rev 2.1](../../SPEC.md) (`REQ-E4-11`, `REQ-E4-12`, `REQ-E4-13`, `REQ-E4-14`, `J5`, `J6`, `S15..S23`), [`UI-SPEC-E4-01` Rev 2.1](../../UI-SPEC.md), [`ADR-014`](../../architecture/ADR-014-session-bound-trajectory-canvas-mention-and-ecosystem-truth.md) (`D-14.6..D-14.9`), [`TICKET-INDEX.md`](./TICKET-INDEX.md), [`PLAN-E46-UAT-GAPS.md`](./PLAN-E46-UAT-GAPS.md)
 - **Promoted Snapshot:** `.local-builds/aaea72e0970f3b43ca80f99c8b849e6fdbbaf6254ca07ff3d5cd021097ad253a` (wired in `~/.config/opencode/opencode.json`)
 
 ---
@@ -53,10 +54,10 @@ updated: 2026-12-07T07:40:00Z
 
 | Requirement | Automated Proof | Human Visual / Interactive UAT (`J5`) |
 |---|---|---|
-| `REQ-E4-11` (Packaging, global-default setup, docs) | `prepublishOnly`, Drive A, Drive B (`setup --global --check`, `run` flag/stdout), Drive D (`setup-skills --global`) | Test `6` (`3:Setup` installed-only + global wiring UX) |
-| `REQ-E4-12` (7-module DAG, `25`-object DDL, bundle isolation, dead-code deletion) | `prepublishOnly` (`depcruise` `196` modules / `1,046` deps, `test/boundaries.test.ts`, 3-arg sandbox), Drive A, Drive D (`25/25` objects) | Automated-complete (zero visual-only requirement beyond bundle load verified across Tests `1–8`) |
-| `REQ-E4-13` (`1:Trajectory`, `2:Map`, `3:Setup`, `@ Mention`, exact `13` IPC methods, `ComposerPill`) | `test/gui-ipc.test.ts`, `test/gui-plugin.test.ts`, `test/e2e-control-plane.test.ts`, Drive B, Drive D (`traj: 200`, `blank: 200`) | Tests `1`, `2`, `3`, `4`, `5`, `6`, `8` |
-| `REQ-E4-14` (5-Law `EQL-1..5`, `< 50 ms` scoped search, `fallback:local-dense-384`, pure-NL auto-retrieval) | `test/core.test.ts`, `test/store.test.ts`, `test/observers.test.ts`, `test/daemon-e3.test.ts`, `test/opencode-surface.test.ts`, Drives B–D | Tests `2`, `6`, `7` |
+| `REQ-E4-11` (Packaging, global-default setup, sandboxed CLI launcher, docs) | `prepublishOnly`, Drive A (incl. stripped-`PATH` snapshot launcher), Drive B (`setup --global --check`, `run` flag/stdout), Drive D (`setup-skills --global`) | Tests `0a`, `6` (`3:Setup` installed-only + global wiring UX) |
+| `REQ-E4-12` (7-module DAG, `25`-object DDL, bundle isolation, dead-code deletion) | `prepublishOnly` (`depcruise` `196` modules / `1,046` deps, `test/boundaries.test.ts`, 3-arg sandbox + `main(ctx)` Effect 4 `Schema` check), Drive A, Drive D (`25/25` objects) | Automated-complete (zero visual-only requirement beyond bundle load verified across Tests `0a`, `0b`, `1–8`) |
+| `REQ-E4-13` (`1:Trajectory`, `2:Map`, `3:Setup`, `@ Mention`, exact `13` IPC methods on `v2`, `ComposerPill`, stopped-daemon recovery) | `test/gui-ipc.test.ts` (Effect 4 `Schema`), `test/gui-plugin.test.ts`, `test/e2e-control-plane.test.ts` (`J5`, `J6`), Drive A–B, Drive D (`traj: 200`, `blank: 200`) | Tests `0a`, `0b`, `1`, `2`, `3`, `4`, `5`, `6`, `8` |
+| `REQ-E4-14` (5-Law `EQL-1..5`, `DAEMON_API_VERSION = 2` handshake, 3-layer auto-detection, `< 50 ms` scoped search, `fallback:local-dense-384`, pure-NL auto-retrieval) | `test/core.test.ts`, `test/store.test.ts`, `test/observers.test.ts`, `test/poller-autoreg.test.ts`, `test/daemon-e3.test.ts`, `test/opencode-surface.test.ts`, Drives B–D | Tests `0a`, `0b`, `2`, `6`, `7` |
 
 ---
 
@@ -72,7 +73,19 @@ The promoted snapshot (`aaea72e0970f3b43ca80f99c8b849e6fdbbaf6254ca07ff3d5cd0210
 
 ## Tests
 
-> Only human-only visual, interactive, and live OpenCode Desktop feel checks (`J5`) are listed below. All backend, DB, MCP, CLI, bundle, and live-API contracts are already verified in the Engineering Evidence section above.
+> Only human-only visual, interactive, and live OpenCode Desktop feel checks (`J5`, `J6`) are listed below. All backend, DB, MCP, CLI, bundle, and live-API contracts are verified in the Engineering Evidence section above (and extended under [`PLAN-E46-UAT-GAPS.md`](./PLAN-E46-UAT-GAPS.md)).
+
+### 0a. Cold-Start & Stopped-Daemon Recovery / Zero Stale Schema (`REQ-E4-11`, `REQ-E4-13`, `REQ-E4-14`, `J6`, `S21`, `S22`)
+
+do: Reload or cold-launch OpenCode Desktop `v2.4.5` (including after a hot-reload over an older daemon or with the Hivemind daemon stopped), open the Hivemind Multi-Project Control Center dialog (`TitlebarItem` / `Open Hub`), and click **`Add Repository Folder`** on a Git repository (or subfolder) as well as testing a non-Git folder.
+expect: Zero red `Missing key at ["workstreams"]` banners and zero `setup-tab.tsx` `TypeError` crashes (channel `"hivemind-substrate.daemon.v2"` + stale `api_version < 2` daemon auto-recycled); when stopped, the dialog shows a calm stopped state (never a false `Registered Repositories (0)`), keeps **`Add Repository Folder`** visible, auto-starts the daemon cleanly under macOS GUI `PATH` on boot or folder pick, initializes a Git repo/subfolder cleanly into the list, and gives clear actionable guidance if a non-Git folder is selected.
+result: issue   # pending | pass | issue | skipped | blocked — failed during initial 4964dad UAT; routed to PLAN-E46-UAT-GAPS
+
+### 0b. Zero-Ceremony Active OpenCode Project Auto-Detection (`REQ-E4-13`, `REQ-E4-14`, `J6`, `S23`)
+
+do: With OpenCode Desktop open on one or more active Git projects (including Steward-hosted Antigravity/Devin sessions and noisy temp/worktree rows in `opencode.db`), open the Hivemind Multi-Project Control Center and right-hand panel without manually running `hivemind init` or clicking `Add Repository Folder`.
+expect: Currently open OpenCode projects and recently active real Git repositories are detected and registered automatically out-of-repo within seconds of daemon start/GUI load (never starved by `/tmp`, `/var/folders`, `.hivemind-extracted`, `.desk-gate*`, or OpenCode worktrees), appearing in the Project Switcher and Hub dialog with accurate branch, HEAD, and active-session trajectory binding.
+result: issue   # pending | pass | issue | skipped | blocked — failed during initial 4964dad UAT; routed to PLAN-E46-UAT-GAPS
 
 ### 1. Clean 3-Tab Shell & Zero Legacy Wall Spam (`REQ-E4-13`, `J5`, `S15`)
 
@@ -141,19 +154,27 @@ result: pending   # pending | pass | issue | skipped | blocked
 
 ## Summary
 
-total: 8 · pass: 0 · issue: 0 · pending: 8 · skipped: 0 · blocked: 0
+total: 10 · pass: 0 · issue: 2 · pending: 8 · skipped: 0 · blocked: 0
 
 ---
 
 ## Gaps
 
-<!--
-- truth: "<expected behavior>"
-  test: <n>
-  severity: <blocker|major|minor|cosmetic>
-  reason: "<owner's verbatim words>"
-  resolved_by: <plan id, written when the plan lands>
--->
+- truth: "Reloading or launching OpenCode Desktop loads the Rev 2 Multi-Project Control Center and 3:Setup cleanly with zero stale IPC schema errors (`Missing key at [\"workstreams\"]`) and zero renderer crashes (`TypeError: Cannot read properties of undefined (reading 'length')`)."
+  test: 0a
+  severity: blocker
+  reason: "stale (Or borken? key \"workstreams\"???)"
+  resolved_by: PLAN-E46-UAT-GAPS
+- truth: "Starting the daemon and adding/initializing a repository folder from the Desktop Control Center succeeds reliably under Electron's sandboxed macOS GUI environment (even when the daemon starts stopped) and never displays false `Registered Repositories (0)` or hides `Add Repository Folder`."
+  test: 0a
+  severity: blocker
+  reason: "Even try to add this folder's folder as project repo -> fail to start deamon ; fail to init"
+  resolved_by: PLAN-E46-UAT-GAPS
+- truth: "Active and recently opened OpenCode Git projects are automatically detected and registered out-of-repo without manual `hivemind init` ceremony, including on Steward-hosted sessions and noisy `opencode.db` histories."
+  test: 0b
+  severity: blocker
+  reason: "No auto detection of what have been running as project already on OpenCOde"
+  resolved_by: PLAN-E46-UAT-GAPS
 
 ---
 
@@ -161,7 +182,7 @@ total: 8 · pass: 0 · issue: 0 · pending: 8 · skipped: 0 · blocked: 0
 
 > Mark acceptance only after completing the visual & interactive checks above in OpenCode Desktop.
 
-- **Decision:** `[ ] Accepted (promote E4.6 to DONE)`  |  `[ ] Gaps Found (record verbatim under ## Gaps and route to gap PLAN.md)`
-- **Reviewed by:** _pending owner_
-- **Date:** _pending_
-- **Notes:** _none_
+- **Decision:** `[ ] Accepted (promote E4.6 to DONE)`  |  `[x] Gaps Found (record verbatim under ## Gaps and route to gap PLAN.md)`
+- **Reviewed by:** owner (initial live OpenCode Desktop `v2.4.5` UAT at `4964dad` -> 3 blocking gaps routed to `PLAN-E46-UAT-GAPS.md`; re-test pending)
+- **Date:** `2026-12-07`
+- **Notes:** Forensic root causes `RC-1..RC-6` diagnosed and routed into authorized [`PLAN-E46-UAT-GAPS.md`](./PLAN-E46-UAT-GAPS.md) (`GAP-01..GAP-04`) + `ADR-014` Rev 2.1 Addendum (`D-14.6..D-14.9`).

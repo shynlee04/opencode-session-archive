@@ -2,9 +2,9 @@
 id: UI-SPEC-E4-01
 kind: ui-spec
 uri: hm://coding-projects/hivemind-substrate/spec/UI-SPEC-E4-01
-title: "Hivemind Substrate — Session-Bound Trajectory, Interactive Map Canvas & Clean Setup Desktop Control Center UI Specification (E4 Rev 2)"
+title: "Hivemind Substrate — Session-Bound Trajectory, Interactive Map Canvas & Clean Setup Desktop Control Center UI Specification (E4 Rev 2.1)"
 status: approved
-revision: 2
+revision: 2.1
 epic: E4
 supersedes: UI-SPEC-E3-01
 date: 2026-12-07
@@ -18,11 +18,11 @@ depends_on:
   - RF-SUB-13
 ---
 
-# Hivemind Substrate — Session-Bound Trajectory, Interactive Map Canvas & Clean Setup UI Specification (`UI-SPEC-E4-01` Rev 2)
+# Hivemind Substrate — Session-Bound Trajectory, Interactive Map Canvas & Clean Setup UI Specification (`UI-SPEC-E4-01` Rev 2.1)
 
-> **Subordinate Companion Notice:** This document is the subordinate UX, interaction, and visual design companion to the sole authoritative product specification [`.planning/SPEC.md`](./SPEC.md) (`SPEC-E4-01` Rev 2, `status: approved`, cleared via [`SPEC-REVIEW-E4-REV2.md`](./reviews/SPEC-REVIEW-E4-REV2.md) Pass #2 `PASS`) and accepted [`ADR-014`](./architecture/ADR-014-session-bound-trajectory-canvas-mention-and-ecosystem-truth.md) (partially superseding `ADR-011`'s `1:Workstreams` & `2:Setup & Harnesses` layout while preserving `ADR-008` Electron IPC and `ADR-011`'s `ComposerPill` handoff flow). It introduces **zero competing requirements**; if any detail conflicts, `SPEC-E4-01` governs.
+> **Subordinate Companion Notice:** This document is the subordinate UX, interaction, and visual design companion to the sole authoritative product specification [`.planning/SPEC.md`](./SPEC.md) (`SPEC-E4-01` Rev 2.1, `status: approved`, cleared via [`SPEC-REVIEW-E4-REV2.md`](./reviews/SPEC-REVIEW-E4-REV2.md) Pass #2 `PASS` + authorized [`PLAN-E46-UAT-GAPS.md`](./phases/session-trajectory-canvas-and-ecosystem-truth/PLAN-E46-UAT-GAPS.md)) and accepted [`ADR-014`](./architecture/ADR-014-session-bound-trajectory-canvas-mention-and-ecosystem-truth.md) (`D-14.6..D-14.9`, partially superseding `ADR-011`'s `1:Workstreams` & `2:Setup & Harnesses` layout while preserving `ADR-008` Electron IPC and `ADR-011`'s `ComposerPill` handoff flow). It introduces **zero competing requirements**; if any detail conflicts, `SPEC-E4-01` governs.
 >
-> **Runtime Target (`E4.6`):** OpenCode Desktop GUI (`@opencode/plugin@2.4.4/gui` -> `./gui-experimental` CJS bundle `dist/gui-experimental.cjs`, `solid-js@1.9.17`, `effect@4.1.0` devDep for host-shared `Schema`) plus the unified `hivemind` CLI binary.
+> **Runtime Target (`E4.6` Rev 2.1):** OpenCode Desktop GUI (`@opencode/plugin@2.4.4/gui` / live `v2.4.5` Desktop host -> `./gui-experimental` CJS bundle `dist/gui-experimental.cjs`, `solid-js@1.9.17`, `effect@4.1.0` devDep for host-shared `Schema`) plus the unified `hivemind` CLI binary.
 
 ---
 
@@ -41,33 +41,34 @@ OpenCode Desktop and Antigravity IDE **already** provide the left session list, 
 
 ---
 
-## 2. Preserved `ADR-008` Electron Dual-Process Boundary & `DaemonIpc` Rev 2
+## 2. Preserved `ADR-008` Electron Dual-Process Boundary & `DaemonIpc` Rev 2.1 (`v2`)
 
 All proven `ADR-008` Electron/Solid-DOM isolation guarantees remain strictly intact:
 
-1. **Dual-Process Entrypoint & Typed IPC (`src/surfaces/gui.tsx`, `src/surfaces/gui-bridge.ts`, `src/surfaces/lib/gui/ipc-contract.ts`):**
-   - Export `Plugin.define({ main(ctx), setup(ctx) })` from `src/surfaces/gui.tsx` using `Ipc.define({ id: "hivemind-substrate.daemon", ... })` and host-shared `{ Schema } from "effect"` (`effect@4.1.0` devDep; zero `effect/*` subpath imports).
-   - **Rev 2 `DaemonIpc` Methods — Exact 13 Live Methods, Zero Orphans (Every Method Has an Explicit UI Caller):**
+1. **Dual-Process Entrypoint & Versioned Typed IPC (`src/surfaces/gui.tsx`, `src/surfaces/gui-bridge.ts`, `src/surfaces/lib/gui/ipc-contract.ts`, `ADR-014` `D-14.6`):**
+   - Export `Plugin.define({ main(ctx), setup(ctx) })` from `src/surfaces/gui.tsx` using **`Ipc.define({ id: "hivemind-substrate.daemon.v2", ... })`** (versioned `.v2` suffix prevents OpenCode Desktop `v2.4.5`'s `IpcClient` hot-reload cache from decoding Rev 2 payloads against stale pre-Rev-2 Effect `Schema` objects while satisfying `id.startsWith("hivemind-substrate.")` ownership) and host-shared `{ Schema } from "effect"` (`effect@4.1.0` devDep; zero `effect/*` subpath imports). All `13` method inputs, outputs, state, and events MUST pass real Effect 4 `Schema` round-trip validation in `test/gui-ipc.test.ts` and verifier Drive A.
+   - **Rev 2.1 `DaemonIpc` Methods — Exact 13 Live Methods, Zero Orphans (Every Method Has an Explicit UI Caller):**
      - **Deleted (3 Obsolete IPC Methods Removed):** `queryGraph`, `evaluateAutoSplit`, AND `getOrientChip` (superseded by native `TrajectoryMentionChip` `@ Mention` + `1:Trajectory`!).
      - **Added (3 New Methods):**
        1. `getSessionTrajectory` (`{ projectId?: string | null, sessionId: string, directory: string }` -> `SessionTrajectoryResponse` `< 50 KB`; callers: `1:Trajectory`, `2:Map`, `ComposerPill`): resolves native OpenCode + Steward `foreign_run_link`, returning compact header + one status badge, ordered `turns[]`, nested `loops[]`, nested `subagents[]` (input/output backed zero-DDL by `turn_anchor(run_id = child_run_id, turn_seq = 1)` with `deliverable_card_path`/`hivemind_fts` fallback, files, commits), and `relatedRuns[]` (`edited_same_files | foreign_bridge | shared_artifact | same_branch`). Whenever `sessionId` is empty, brand-new (0 turns), or unobserved in `execution_run`, the daemon endpoint MUST return **`HTTP 200`** `{ ok: true, state: "blank", project_id, session_id, trajectory: null, pulse, recent_sessions, canvas }` (never `404`; `404` reserved strictly for unknown `projectId`).
-       2. `getRecentHumanSessions` (`{ projectId?: string | null, directory: string, query?: string, branch?: string, moduleId?: string, stage?: string, status?: string, limit?: number }` -> 4-layer categorized top-level human sessions strictly excluding subagent/prompt noise; callers: `1:Trajectory` blank-session searchable 4-layer picker & `2:Map` blank-session live filtering).
+       2. `getRecentHumanSessions` (`{ projectId?: string | null, directory?: string | null, query?: string, branch?: string, moduleId?: string, stage?: string, status?: string, harness?: string, limit?: number }` — `directory` optional matching `main-bridge.ts` runtime handling -> 4-layer categorized top-level human sessions strictly excluding subagent/prompt noise; callers: `1:Trajectory` blank-session searchable 4-layer picker & `2:Map` blank-session live filtering).
        3. `prefetchModels` (`{}` -> triggers `POST /api/models/prefetch`, executes upgrade re-queue `UPDATE memory_chunk SET embed_status = 'pending' WHERE embed_model IS NULL OR embed_model != ?`, and reports embedder progress/availability; caller: `3:Setup` `[Prefetch Models]`).
      - **Retained (10 Live Methods, Zero Orphans):**
-       4. `getHub` (slimmed to `projects`, `project`, `worktrees`, `material_deltas`, `patterns`, `active_staleness`, `receipt_health`, `active_count`, `closeout_gate`, `setup` — dropping unrendered `work_units`/`notes`/`modules`/`docs` bloat; callers: `gui.tsx` single shared hub resource -> `ComposerPill`, `MultiProjectHubDialog`, header pulse).
+       4. `getHub` (accepts `{ projectId?: string | null, directory?: string | null, openDirectories?: readonly string[] } | string | null | undefined` — additive `openDirectories` forwards live OpenCode sidebar projects from `ctx.servers.get(id)?.data.project.list()` and `ctx.sessions.*` for passive out-of-repo registration; slimmed output to `projects`, `project`, `worktrees`, `material_deltas`, `patterns`, `active_staleness`, `receipt_health`, `active_count`, `closeout_gate`, `setup` — dropping unrendered `work_units`/`notes`/`modules`/`docs` bloat; callers: `gui.tsx` single shared hub resource -> `ComposerPill`, `MultiProjectHubDialog`, header pulse).
        5. `getSetupReadiness` (local embedder status, installed vs uninstalled harness split, global wiring truth; caller: `3:Setup` resource).
-       6. `runStageAInit` (callers: `MultiProjectHubDialog` `[Init / Refresh Atlas]` & `3:Setup` `[Refresh Atlas]`).
+       6. `runStageAInit` (auto-starts/recycles daemon if stopped before calling `/api/projects/:id/init`, resolves enclosing Git roots cleanly for nested subfolders while surfacing actionable copy on `NotAGitRepoError`; callers: `MultiProjectHubDialog` `[Add Repository Folder]` / `[Refresh Atlas]` & `3:Setup` `[Refresh Atlas]`).
        7. `runImpactedTests` (caller: `1:Trajectory` compact verification status pill/button `[Run Checks]`, rendered when a test command is discovered and checks are missing/outdated/failed, displaying bounded error summary on failure).
        8. `stageHandoffPacket` (zero HTTP 500 on 0-workstream repos; caller: `ComposerPill` `[Split + Bundle Handoff]`).
        9. `reassignWorkstream` (caller: `1:Trajectory` compact session header whenever `activeSession.assignment_state === "ambiguous"`, preserving `S8`'s 1-click GUI reassign).
        10. `installSkills` (caller: `3:Setup` `[Install 4 Skills (Global)]` / opt-in project).
        11. `wireHarnesses` (`--global` default matching `/api/setup`; caller: `3:Setup` `[Wire Harnesses (Global)]` / opt-in project).
        12. `getEcosystemDiagnostics` (caller: `3:Setup` collapsed `[▸] Health Diagnostics (Doctor)` drawer).
-       13. `startDaemon` (callers: `TitlebarItem`, `Slot["window.bottom"]`, `3:Setup` `[Start Daemon]`).
+       13. `startDaemon` (recycles stale `api_version < 2` daemons cleanly & spawns via validated `opencode.json(c)` package root + direct `bunAbs`; callers: `TitlebarItem`, `Slot["window.bottom"]`, `MultiProjectHubDialog`, `3:Setup` `[Start Daemon]`).
      *(Internal main-process `refreshCounts()` remains a private `main-bridge.ts` helper updating `DaemonBridgeState`, not an exposed IPC method.)*
-2. **Main-Process Owner (`main(ctx)`):**
+2. **Main-Process Owner (`main(ctx)`, `ADR-014` `D-14.7`, `D-14.8`):**
    - Lazy CJS `require("node:*")` strictly inside `main(ctx)` (`src/surfaces/lib/gui/main-bridge.ts`) within `["node:child_process", "node:fs", "node:os", "node:path"]` — zero top-level `node:*` imports, zero dynamic `import(...)`.
-   - `launcher.ts` resolves the local packaged CLI binary cleanly (never failing `ENOENT` for `npx` users who did not install `hivemind` globally on `PATH`).
+   - `launcher.ts` resolves validated `hivemind-substrate` package roots from `~/.config/opencode/opencode.json{,c}` (and `XDG_CONFIG_HOME`, strict `realpathSync` + `package.json` `name === "hivemind-substrate"`, zero `launcher.json` regression) when Electron's 3-arg sandbox leaves `moduleDir === undefined`, expands `trustedBunDirs` (`~/.bun/bin`, `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.mise/shims`, `~/.asdf/shims`, `~/.volta/bin` — mirrored in `bin/hivemind.mjs`), invokes packaged CLI scripts directly via `bunAbs` (`["run", ...]`), and captures SIGPIPE-safe bounded scrubbed stderr (`<= 4 KB`, optional `SpawnedProcessLike.stderr`) on early exit.
+   - Verifies `api_version >= 2` on `GET /health` (recycling stale pre-Rev-2 daemons once via fail-closed `isVerifiedHivemindDaemonPidForSignal(pid)` in pure-DI `src/surfaces/lib/gui/daemon-lifecycle.ts`, keeping `main-bridge.ts < 800` LOC), attempts one non-blocking daemon auto-start on boot (`autoStartOnBoot?: boolean`, default `true` unless `HIVEMIND_NO_AUTOSTART === "1"` or `disposed`), uses a `10_000 ms` start timeout, and passively registers valid Git directories forwarded in `getHub({ openDirectories })` (honoring `allowAutoRegisterPrefixes` for isolated tests).
    - Maintains one Node `fetch`-based Bearer SSE stream (`Authorization: Bearer <token>`) to `http://127.0.0.1:<port>/events`; `gui.tsx` subscribes via **one deduplicated reactive resource** per `(session.id, directory, refreshTick)` (eliminating the `4×` `/hub` fetch storm!).
 3. **Synchronous Window Setup (`setup(ctx)`), Build & Sandbox Invariants:**
    - `setup(ctx)` stays strictly synchronous, binds directly to `PanelProps.session: MountedSession` (`session.id`, `session.key`, `session.directory`, `session.server`, `session.background`) and `PanelProps.screen: SessionScreen` (`screen.composer`), and degrades honestly in Web mode (`ctx.desktop === undefined`).
@@ -78,9 +79,18 @@ All proven `ADR-008` Electron/Solid-DOM isolation guarantees remain strictly int
 
 ## 3. Global Surfaces & 3-Tab Active-Session Side Panel (`Panel(region: "side", width: 480)`)
 
-### 3.1 Global Multi-Project Surfaces (Home, Draft, Active)
+### 3.1 Global Multi-Project Surfaces (Home, Draft, Active) & Degraded State Matrix (`ADR-014` `D-14.8`, `D-14.9`)
 - **`TitlebarItem` & `Slot["window.bottom"]`:** Show truthful live pulse (`Hivemind · N repos · M active`, counting real live/waiting sessions and excluding dotfiles/temp dirs from attention noise) or `Daemon Off` with `[Start Daemon]` (`busy` + toast). Collapsing `Slot["window.bottom"]` compacts it cleanly rather than keeping a full-height placeholder bar.
-- **Multi-Project Hub Dialog (`ctx.dialogs.open`):** Lists registered `~/.hivemind/` repositories (`branch@head_sha`, truthful active count, single clean status pill, `[Open Draft]`, `[Init / Refresh Atlas]`).
+- **Multi-Project Hub Dialog (`ctx.dialogs.open`) & Live Sidebar Project Discovery:**
+  - Lists registered `~/.hivemind/` repositories (`branch@head_sha`, truthful active count, single clean status pill, `[Open Draft]`, `[Refresh Atlas]`, `[Focus]`), and forwards live OpenCode sidebar projects (`ctx.servers.get(id)?.data.project.list()` `.canonical` & `.sandboxes` plus `ctx.sessions.*` directories) via `getHub({ openDirectories })` so active OpenCode Git projects auto-register out-of-repo without manual ceremony.
+  - **Degraded Stopped-Daemon & Error State Matrix (Zero False Empty Lists or Hidden Actions):**
+    | Dialog / Setup State | Required Visual Truth | Actionable Recovery Controls | Explicitly Forbidden |
+    |---|---|---|---|
+    | **Daemon Stopped** | Calm stopped banner (`Hivemind daemon is currently stopped. Start it or pick a Git repository folder to launch automatically.`) | `[Start Daemon]` AND always-visible **`[Add Repository Folder]`** (clicking auto-starts daemon before calling `runStageAInit`) | Rendering false `Registered Repositories (0)` / `"No repositories registered yet"`, or hiding `Add Repository Folder` while referencing it in copy |
+    | **Hub / IPC Error** | Scrubbed error banner with exact cause (`[Retry]` + `[Start Daemon]` when connection/stale failure) | `[Retry]`, `[Start Daemon]`, **`[Add Repository Folder]`** | Rendering false `Registered Repositories (0)` under an active error banner |
+    | **Non-Git Folder Selected** | Inline scrubbed notice/toast explaining `"Selected folder is not inside a Git repository. Choose a Git repository folder or subfolder."` (`NotAGitRepoError`) | Keep dialog open so user can pick another folder; nested subfolders inside a Git repo auto-resolve to enclosing Git root | Generic opaque failure or silent swallow |
+    | **Daemon Running + 0 Repos** | Honest `Registered Repositories (0)` empty state after live `openDirectories` discovery completes | **`[Add Repository Folder]`** + `hivemind init` hint | Blocking forever on initial load |
+    | **`3:Setup` Partial / Degraded Payload** | Defensive guards on `installed_harnesses` / `uninstalled_harnesses` / `harnesses`, `acp_registry?.entries`, `acp_registry?.quarantined_count`, and `skillsPack()?.skills` (optional chaining + `Array.isArray` fallback) | Clean error banner + `[Retry]` + `[Start Daemon]` | Uncaught `TypeError: Cannot read properties of undefined (reading 'length')` |
 - **Global Command & Menu:** `Command` (`id: "hivemind-control-center"`, `bind: "mod+shift+h"`, `suggested: true`, `slash: { name: "hivemind" }`) and `MenuItem` (`menu: "session.panel"`).
 
 ### 3.2 Three-Tab Side Panel Header & Navigation
