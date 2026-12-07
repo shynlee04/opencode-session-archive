@@ -11,7 +11,8 @@
         "stack-opencode",
         "stack-opentui",
         "stack-bun",
-        "stack-typescript"
+        "stack-typescript",
+        "verify-hivemind-substrate"
       ]
     },
     {
