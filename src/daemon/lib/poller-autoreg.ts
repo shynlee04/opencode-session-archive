@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite"
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import {
   type CoChangeEdgeRecord,
@@ -13,7 +13,9 @@ import {
   computeCoveredPathsSha256,
   exportPortableLayer,
   inspectRepositoryGitIdentity,
+  persistStageAScanResult,
   runStageADeterministicScan,
+  type StageAScanResult,
 } from "../../git-intel/index.ts"
 import {
   assertExternalPathAllowed,
@@ -21,7 +23,6 @@ import {
   defaultT3StateDbPath,
   discoverAntigravityRoots,
   queryExternalSqliteReadOnly,
-  safeRealpath,
   type ObservedRunBundle,
 } from "../../observers/index.ts"
 import {
@@ -34,20 +35,28 @@ import {
   writeMarkdownViews,
 } from "../../store/index.ts"
 import { queryHubSnapshot } from "../../store/readonly.ts"
+import {
+  IGNORED_REPOS_FILENAME,
+  findEnclosingGitRoot,
+  isAutoRegisterExcludedPath,
+  isIgnoredRepoPath,
+  normalizeRepoFilterPath,
+  readIgnoredReposSync,
+  setBoundedMapEntry,
+} from "./client-autostart.ts"
 
-export const IGNORED_REPOS_FILENAME = "ignored-repos.json"
-const MAX_CANDIDATE_ROOTS_PER_POLL = 64
-const MAX_PERSISTED_RUN_DIGESTS = 8_192
-
-export function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
-  if (map.has(key)) map.delete(key)
-  map.set(key, value)
-  while (map.size > maxSize) {
-    const oldestKey = map.keys().next().value
-    if (oldestKey === undefined) break
-    map.delete(oldestKey)
-  }
+export {
+  IGNORED_REPOS_FILENAME,
+  findEnclosingGitRoot,
+  isAutoRegisterExcludedPath,
+  isIgnoredRepoPath,
+  normalizeRepoFilterPath,
+  setBoundedMapEntry,
 }
+
+const MAX_CANDIDATE_ROOTS_PER_POLL = 64
+const DEFAULT_MAX_AUTO_REGISTER_PER_POLL = 8
+const MAX_PERSISTED_RUN_DIGESTS = 8_192
 
 export interface IgnoredReposManifest {
   readonly version: 1
@@ -62,6 +71,8 @@ export interface AutoRegisterObservedReposOptions {
   readonly geminiDirs?: readonly string[]
   readonly stewardAccountsDir?: string
   readonly t3DbPath?: string
+  readonly allowAutoRegisterPrefixes?: readonly string[]
+  readonly maxRegistrationsPerPoll?: number
   readonly attemptedFailedRoots?: Set<string>
   readonly ensureWatched?: (canonicalRoot: string) => void
   readonly scheduleAsyncWrite?: (fn: () => void) => Promise<void>
@@ -76,54 +87,17 @@ export interface AutoRegisteredRepoEntry {
 }
 
 export function resolveIgnoredReposPath(homeDirInput?: string): string {
-  const homeDir = resolveHivemindHome(homeDirInput)
-  return path.join(homeDir, IGNORED_REPOS_FILENAME)
-}
-
-export function normalizeRepoFilterPath(rawPath: string): string {
-  const trimmed = rawPath.trim()
-  if (!trimmed) return ""
-  const resolved = path.resolve(trimmed)
-  try {
-    return safeRealpath(resolved)
-  } catch {
-    // intentional: fall back to path.resolve when target path no longer exists on disk
-    return resolved
-  }
+  return path.join(resolveHivemindHome(homeDirInput), IGNORED_REPOS_FILENAME)
 }
 
 export function loadIgnoredRepos(homeDirInput?: string): string[] {
-  const filePath = resolveIgnoredReposPath(homeDirInput)
-  if (!existsSync(filePath)) return []
-  try {
-    const raw = JSON.parse(readFileSync(filePath, "utf8")) as unknown
-    const list = Array.isArray(raw)
-      ? raw
-      : raw && typeof raw === "object" && Array.isArray((raw as { paths?: unknown }).paths)
-        ? (raw as { paths: unknown[] }).paths
-        : []
-    const deduped = new Set<string>()
-    for (const item of list) {
-      if (typeof item !== "string") continue
-      const normalized = normalizeRepoFilterPath(item)
-      if (normalized) deduped.add(normalized)
-    }
-    return [...deduped].sort()
-  } catch {
-    // intentional: corrupt ignored-repos.json degrades safely to empty ignore set
-    return []
-  }
+  return readIgnoredReposSync(resolveHivemindHome(homeDirInput))
 }
 
 function writeIgnoredReposList(filePath: string, pathsList: readonly string[]): string[] {
-  const dir = path.dirname(filePath)
-  mkdirSync(dir, { recursive: true })
+  mkdirSync(path.dirname(filePath), { recursive: true })
   const normalized = [...new Set(pathsList.map(normalizeRepoFilterPath).filter(Boolean))].sort()
-  const payload: IgnoredReposManifest = {
-    version: 1,
-    updated_at: Date.now(),
-    paths: normalized,
-  }
+  const payload: IgnoredReposManifest = { version: 1, updated_at: Date.now(), paths: normalized }
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`
   writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 })
   renameSync(tmpPath, filePath)
@@ -135,13 +109,12 @@ export function addIgnoredRepo(
   homeDirInput?: string,
 ): { readonly added: boolean; readonly canonicalPath: string; readonly paths: readonly string[] } {
   const canonicalPath = normalizeRepoFilterPath(repoPath)
-  if (!canonicalPath) {
-    throw new Error("Repo path must not be empty")
-  }
-  const filePath = resolveIgnoredReposPath(homeDirInput)
+  if (!canonicalPath) throw new Error("Repo path must not be empty")
   const existing = loadIgnoredRepos(homeDirInput)
   const alreadyPresent = existing.includes(canonicalPath)
-  const updated = alreadyPresent ? existing : writeIgnoredReposList(filePath, [...existing, canonicalPath])
+  const updated = alreadyPresent
+    ? existing
+    : writeIgnoredReposList(resolveIgnoredReposPath(homeDirInput), [...existing, canonicalPath])
   return { added: !alreadyPresent, canonicalPath, paths: updated }
 }
 
@@ -151,89 +124,11 @@ export function removeIgnoredRepo(
 ): { readonly removed: boolean; readonly canonicalPath: string; readonly paths: readonly string[] } {
   const canonicalPath = normalizeRepoFilterPath(repoPath)
   const rawResolved = path.resolve(repoPath.trim() || ".")
-  const filePath = resolveIgnoredReposPath(homeDirInput)
   const existing = loadIgnoredRepos(homeDirInput)
   const next = existing.filter((p) => p !== canonicalPath && p !== rawResolved)
   const removed = next.length !== existing.length
-  const updated = removed ? writeIgnoredReposList(filePath, next) : existing
+  const updated = removed ? writeIgnoredReposList(resolveIgnoredReposPath(homeDirInput), next) : existing
   return { removed, canonicalPath, paths: updated }
-}
-
-export function isIgnoredRepoPath(candidatePath: string, ignoredPaths: readonly string[]): boolean {
-  if (ignoredPaths.length === 0) return false
-  const normalized = normalizeRepoFilterPath(candidatePath)
-  const resolved = path.resolve(candidatePath.trim() || ".")
-  for (const ignored of ignoredPaths) {
-    if (!ignored) continue
-    if (
-      normalized === ignored ||
-      normalized.startsWith(`${ignored}/`) ||
-      resolved === ignored ||
-      resolved.startsWith(`${ignored}/`)
-    ) {
-      return true
-    }
-  }
-  return false
-}
-
-const AUTOREG_EXCLUDED_SEGMENTS = new Set([
-  ".hivemind",
-  ".git",
-  "node_modules",
-  ".agents",
-  ".claude",
-  ".codex",
-  ".cursor",
-  ".gemini",
-  ".opencode",
-  ".config",
-  ".local",
-  ".audit",
-  ".obsidian",
-  ".local-builds",
-  "dist",
-  "build",
-])
-
-export function isAutoRegisterExcludedPath(candidatePath: string): boolean {
-  const trimmed = candidatePath.trim()
-  if (!trimmed || trimmed === "/") return true
-  const rawSlashed = trimmed.replaceAll("\\", "/")
-  const normalized = normalizeRepoFilterPath(rawSlashed).replaceAll("\\", "/")
-  const checks = [rawSlashed, path.resolve(rawSlashed).replaceAll("\\", "/"), normalized]
-
-  for (const p of checks) {
-    if (!p || p === "/") return true
-    if (
-      p === "/tmp" ||
-      p.startsWith("/tmp/") ||
-      p === "/private/tmp" ||
-      p.startsWith("/private/tmp/") ||
-      p === "/var/folders" ||
-      p.startsWith("/var/folders/") ||
-      p === "/private/var/folders" ||
-      p.startsWith("/private/var/folders/") ||
-      p === "/var/tmp" ||
-      p.startsWith("/var/tmp/") ||
-      p === "/private/var/tmp" ||
-      p.startsWith("/private/var/tmp/")
-    ) {
-      return true
-    }
-    const segments = p.split("/").filter(Boolean)
-    if (
-      segments.some(
-        (seg) =>
-          AUTOREG_EXCLUDED_SEGMENTS.has(seg) ||
-          seg.includes("-rollback-") ||
-          seg.startsWith(".desk-gate"),
-      )
-    ) {
-      return true
-    }
-  }
-  return false
 }
 
 export function isPortableEnabledForRepo(canonicalRoot: string, explicitFlag = false): boolean {
@@ -254,50 +149,26 @@ export function refreshProjectViewsFromDb(
   explicitPortable = false,
 ): { readonly viewsWritten: readonly string[]; readonly portableExported: boolean } {
   const hub = queryHubSnapshot(db, { projectId })
-  if (!hub.project) {
-    return { viewsWritten: [], portableExported: false }
-  }
-  const epochRows = db
-    .query("SELECT * FROM compaction_epoch WHERE project_id = ? ORDER BY ended_at DESC LIMIT 20")
-    .all(projectId) as Array<Record<string, unknown>>
-  const epochs: CompactionEpochRecord[] = epochRows.map((row) => ({
-    ...(row as unknown as CompactionEpochRecord),
-    created_at: Number(row.ended_at ?? row.started_at ?? 0),
-  }))
+  if (!hub.project) return { viewsWritten: [], portableExported: false }
+  const epochs: CompactionEpochRecord[] = (
+    db.query("SELECT * FROM compaction_epoch WHERE project_id = ? ORDER BY ended_at DESC LIMIT 20").all(projectId) as Array<Record<string, unknown>>
+  ).map((row) => ({ ...(row as unknown as CompactionEpochRecord), created_at: Number(row.ended_at ?? row.started_at ?? 0) }))
   const cochangeEdges = db
     .query("SELECT * FROM cochange_edge WHERE project_id = ? ORDER BY co_commits DESC LIMIT 200")
     .all(projectId) as CoChangeEdgeRecord[]
   const decisions = hub.notes.filter((n: { kind: string }) => n.kind === "decision")
   const views = writeMarkdownViews(homeDir, {
-    project: hub.project,
-    worktrees: hub.worktrees,
-    workUnits: hub.workUnits,
-    workstreams: hub.workstreams,
-    runs: hub.runs,
-    foreignRunLinks: hub.foreignRunLinks,
-    epochs,
-    patterns: hub.patterns,
-    decisions,
-    receipts: hub.receipts,
-    modules: hub.modules,
-    livingArtifacts: hub.livingArtifacts,
-    cochangeEdges,
-    deltas: hub.deltas,
+    project: hub.project, worktrees: hub.worktrees, workUnits: hub.workUnits, workstreams: hub.workstreams,
+    runs: hub.runs, foreignRunLinks: hub.foreignRunLinks, epochs, patterns: hub.patterns, decisions,
+    receipts: hub.receipts, modules: hub.modules, livingArtifacts: hub.livingArtifacts, cochangeEdges, deltas: hub.deltas,
   })
-
   let portableExported = false
   if (isPortableEnabledForRepo(canonicalRoot, explicitPortable)) {
     exportPortableLayer({
-      repoRoot: canonicalRoot,
-      project: hub.project,
-      modules: hub.modules,
-      decisions,
-      patterns: hub.patterns,
-      ensureGitattributes: true,
+      repoRoot: canonicalRoot, project: hub.project, modules: hub.modules, decisions, patterns: hub.patterns, ensureGitattributes: true,
     })
     portableExported = true
   }
-
   return { viewsWritten: views.filesWritten, portableExported }
 }
 
@@ -329,49 +200,83 @@ export function readFileHeadShaFast(
   }
 }
 
-function collectOpenCodeCandidateRoots(opencodeDbPath: string, out: Set<string>): void {
+interface RankedCandidate {
+  readonly rawPath: string
+  readonly recency: number
+  readonly seq: number
+}
+
+function getTableColumns(db: Database, tableName: string): Set<string> {
+  const rows = db.query(`PRAGMA table_info(${tableName})`).all() as Array<{ name?: string }>
+  return new Set(rows.map((r) => String(r.name ?? "").toLowerCase()).filter(Boolean))
+}
+
+function toRecencyEpochMs(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value
+  if (typeof value === "string" && value.trim()) {
+    const num = Number(value)
+    if (Number.isFinite(num)) return num
+    const parsed = Date.parse(value)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return 0
+}
+
+function collectTablePathCandidates(
+  db: Database,
+  table: string,
+  pathCol: string,
+  timeCol: string,
+  whereSql: string,
+  pushCandidate: (rawPath: string, recency: number) => void,
+): void {
+  const cols = getTableColumns(db, table)
+  const sql = cols.has(timeCol)
+    ? `SELECT ${pathCol} AS p, MAX(COALESCE(${timeCol}, 0)) AS recency FROM ${table} WHERE ${whereSql} GROUP BY ${pathCol} ORDER BY recency DESC`
+    : `SELECT DISTINCT ${pathCol} AS p, 0 AS recency FROM ${table} WHERE ${whereSql}`
+  const rows = db.query(sql).all() as Array<{ p: string; recency: unknown }>
+  for (const r of rows) pushCandidate(r.p, toRecencyEpochMs(r.recency))
+}
+
+function collectOpenCodeCandidateRoots(
+  opencodeDbPath: string,
+  pushCandidate: (rawPath: string, recency: number) => void,
+): void {
   if (!existsSync(opencodeDbPath)) return
   assertExternalPathAllowed(opencodeDbPath, "openCodeDbPath")
   queryExternalSqliteReadOnly(opencodeDbPath, (db) => {
-    const tableRows = db
-      .query("SELECT name FROM sqlite_master WHERE type = 'table'")
-      .all() as Array<{ name: string }>
-    const tables = new Set(tableRows.map((r) => r.name))
+    const tables = new Set(
+      (db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map(
+        (r) => r.name,
+      ),
+    )
     if (tables.has("project")) {
-      const rows = db
-        .query("SELECT DISTINCT worktree FROM project WHERE worktree IS NOT NULL AND worktree != '' AND worktree != '/'")
-        .all() as Array<{ worktree: string }>
-      for (const r of rows) out.add(r.worktree)
+      collectTablePathCandidates(db, "project", "worktree", "time_updated", "worktree IS NOT NULL AND worktree != '' AND worktree != '/'", pushCandidate)
     }
     const sessionTable = tables.has("session_v2") ? "session_v2" : tables.has("session") ? "session" : null
     if (sessionTable) {
-      const rows = db
-        .query(`SELECT DISTINCT directory FROM ${sessionTable} WHERE directory IS NOT NULL AND directory != '' AND directory != '/'`)
-        .all() as Array<{ directory: string }>
-      for (const r of rows) out.add(r.directory)
+      collectTablePathCandidates(db, sessionTable, "directory", "time_updated", "directory IS NOT NULL AND directory != '' AND directory != '/'", pushCandidate)
     }
   })
 }
 
-function collectT3CandidateRoots(t3DbPath: string, out: Set<string>): void {
+function collectT3CandidateRoots(
+  t3DbPath: string,
+  pushCandidate: (rawPath: string, recency: number) => void,
+): void {
   if (!existsSync(t3DbPath)) return
   assertExternalPathAllowed(t3DbPath, "t3StateDbPath")
   queryExternalSqliteReadOnly(t3DbPath, (db) => {
-    const tableRows = db
-      .query("SELECT name FROM sqlite_master WHERE type = 'table'")
-      .all() as Array<{ name: string }>
-    const tables = new Set(tableRows.map((r) => r.name))
+    const tables = new Set(
+      (db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map(
+        (r) => r.name,
+      ),
+    )
     if (tables.has("projection_projects")) {
-      const rows = db
-        .query("SELECT DISTINCT workspace_root FROM projection_projects WHERE deleted_at IS NULL AND workspace_root IS NOT NULL AND workspace_root != ''")
-        .all() as Array<{ workspace_root: string }>
-      for (const r of rows) out.add(r.workspace_root)
+      collectTablePathCandidates(db, "projection_projects", "workspace_root", "updated_at", "deleted_at IS NULL AND workspace_root IS NOT NULL AND workspace_root != ''", pushCandidate)
     }
     if (tables.has("projection_threads")) {
-      const rows = db
-        .query("SELECT DISTINCT worktree_path FROM projection_threads WHERE deleted_at IS NULL AND worktree_path IS NOT NULL AND worktree_path != ''")
-        .all() as Array<{ worktree_path: string }>
-      for (const r of rows) out.add(r.worktree_path)
+      collectTablePathCandidates(db, "projection_threads", "worktree_path", "updated_at", "deleted_at IS NULL AND worktree_path IS NOT NULL AND worktree_path != ''", pushCandidate)
     }
   })
 }
@@ -379,7 +284,7 @@ function collectT3CandidateRoots(t3DbPath: string, out: Set<string>): void {
 function collectAntigravityCandidateRoots(
   geminiDirs: readonly string[] | undefined,
   stewardAccountsDir: string | undefined,
-  out: Set<string>,
+  pushCandidate: (rawPath: string, recency: number) => void,
 ): void {
   const roots = discoverAntigravityRoots({ geminiDirs, stewardAccountsDir })
   for (const spec of roots) {
@@ -393,8 +298,16 @@ function collectAntigravityCandidateRoots(
           assertExternalPathAllowed(metaPath, "antigravityMetaPath")
           try {
             const parsed = JSON.parse(readFileSync(metaPath, "utf8")) as { cwd?: unknown; workspace?: unknown }
-            if (typeof parsed.cwd === "string" && parsed.cwd.trim()) out.add(parsed.cwd.trim())
-            if (typeof parsed.workspace === "string" && parsed.workspace.trim()) out.add(parsed.workspace.trim())
+            let mtime = 0
+            try {
+              mtime = statSync(metaPath).mtimeMs
+            } catch {
+              // intentional: unreadable mtime falls back to 0 recency
+            }
+            if (typeof parsed.cwd === "string" && parsed.cwd.trim()) pushCandidate(parsed.cwd.trim(), mtime)
+            if (typeof parsed.workspace === "string" && parsed.workspace.trim()) {
+              pushCandidate(parsed.workspace.trim(), mtime)
+            }
           } catch {
             // intentional: skip malformed or partial Antigravity .meta files
           }
@@ -411,101 +324,248 @@ export function discoverCandidateRepoRootsFromHarnesses(options: {
   readonly geminiDirs?: readonly string[]
   readonly stewardAccountsDir?: string
   readonly t3DbPath?: string
+  readonly ignoredPaths?: readonly string[]
+  readonly allowAutoRegisterPrefixes?: readonly string[]
 }): string[] {
-  const candidates = new Set<string>()
+  const rankedByNorm = new Map<string, RankedCandidate>()
+  let seq = 0
+  const pushCandidate = (rawPath: string, recency: number): void => {
+    const trimmed = rawPath.trim()
+    if (!trimmed) return
+    const norm = normalizeRepoFilterPath(trimmed) || trimmed
+    const prev = rankedByNorm.get(norm)
+    if (!prev || recency > prev.recency) {
+      rankedByNorm.set(norm, { rawPath: trimmed, recency, seq: prev ? prev.seq : seq++ })
+    }
+  }
+
   try {
-    collectOpenCodeCandidateRoots(options.opencodeDbPath ?? defaultOpenCodeDbPath(), candidates)
+    collectOpenCodeCandidateRoots(options.opencodeDbPath ?? defaultOpenCodeDbPath(), pushCandidate)
   } catch {
     // intentional: unreadable or absent OpenCode DB must not block auto-registration
   }
   try {
-    collectT3CandidateRoots(options.t3DbPath ?? defaultT3StateDbPath(), candidates)
+    collectT3CandidateRoots(options.t3DbPath ?? defaultT3StateDbPath(), pushCandidate)
   } catch {
     // intentional: unreadable or absent T3 DB must not block auto-registration
   }
   try {
-    collectAntigravityCandidateRoots(options.geminiDirs, options.stewardAccountsDir, candidates)
+    collectAntigravityCandidateRoots(options.geminiDirs, options.stewardAccountsDir, pushCandidate)
   } catch {
     // intentional: unreadable or absent Antigravity roots must not block auto-registration
   }
-  return [...candidates].slice(0, MAX_CANDIDATE_ROOTS_PER_POLL)
+
+  const ignoredPaths = options.ignoredPaths ?? []
+  const ordered = [...rankedByNorm.values()].sort((a, b) =>
+    b.recency !== a.recency ? b.recency - a.recency : a.seq - b.seq,
+  )
+
+  const filtered: string[] = []
+  for (const item of ordered) {
+    if (isAutoRegisterExcludedPath(item.rawPath, options.allowAutoRegisterPrefixes)) continue
+    if (isIgnoredRepoPath(item.rawPath, ignoredPaths)) continue
+    filtered.push(item.rawPath)
+    if (filtered.length >= MAX_CANDIDATE_ROOTS_PER_POLL) break
+  }
+  return filtered
 }
 
-export function autoRegisterObservedRepos(
-  options: AutoRegisterObservedReposOptions,
-): AutoRegisteredRepoEntry[] {
+function prepareAutoRegisterState(options: AutoRegisterObservedReposOptions) {
   const ignoredPaths = loadIgnoredRepos(options.homeDir)
   const existingRows = options.db
     .query("SELECT project_id, canonical_root FROM project")
     .all() as Array<{ project_id: string; canonical_root: string }>
   const knownRoots = new Set<string>(existingRows.map((r) => normalizeRepoFilterPath(r.canonical_root)))
   const knownIds = new Set<string>(existingRows.map((r) => r.project_id))
-
   const candidates = discoverCandidateRepoRootsFromHarnesses({
     opencodeDbPath: options.opencodeDbPath,
     geminiDirs: options.geminiDirs,
     stewardAccountsDir: options.stewardAccountsDir,
     t3DbPath: options.t3DbPath,
+    ignoredPaths,
+    allowAutoRegisterPrefixes: options.allowAutoRegisterPrefixes,
   })
+  return { ignoredPaths, knownRoots, knownIds, candidates }
+}
 
+function resolveCandidateIdentity(
+  candidate: string,
+  ignoredPaths: readonly string[],
+  knownRoots: Set<string>,
+  knownIds: Set<string>,
+  options: AutoRegisterObservedReposOptions,
+): ReturnType<typeof inspectRepositoryGitIdentity> | null {
+  if (
+    isAutoRegisterExcludedPath(candidate, options.allowAutoRegisterPrefixes) ||
+    isIgnoredRepoPath(candidate, ignoredPaths)
+  ) {
+    return null
+  }
+  const normalizedCandidate = normalizeRepoFilterPath(candidate)
+  if (!normalizedCandidate || knownRoots.has(normalizedCandidate)) return null
+  if (options.attemptedFailedRoots?.has(normalizedCandidate)) return null
+  const gitRoot = findEnclosingGitRoot(normalizedCandidate, options.allowAutoRegisterPrefixes)
+  if (!gitRoot) {
+    options.attemptedFailedRoots?.add(normalizedCandidate)
+    return null
+  }
+  if (knownRoots.has(gitRoot) || options.attemptedFailedRoots?.has(gitRoot)) return null
+  let identity: ReturnType<typeof inspectRepositoryGitIdentity>
+  try {
+    identity = inspectRepositoryGitIdentity(gitRoot)
+  } catch {
+    // intentional: non-git or inaccessible directory is cached and skipped on future ticks
+    options.attemptedFailedRoots?.add(normalizedCandidate)
+    options.attemptedFailedRoots?.add(gitRoot)
+    return null
+  }
+  if (
+    isAutoRegisterExcludedPath(identity.canonicalRoot, options.allowAutoRegisterPrefixes) ||
+    isIgnoredRepoPath(identity.canonicalRoot, ignoredPaths) ||
+    knownRoots.has(identity.canonicalRoot) ||
+    knownIds.has(identity.projectId)
+  ) {
+    knownRoots.add(identity.canonicalRoot)
+    return null
+  }
+  return identity
+}
+
+function finalizeRegisteredScan(
+  scan: StageAScanResult,
+  knownRoots: Set<string>,
+  knownIds: Set<string>,
+  options: AutoRegisterObservedReposOptions,
+): AutoRegisteredRepoEntry {
+  refreshProjectViewsFromDb(options.db, options.homeDir, scan.project.project_id, scan.project.canonical_root, false)
+  options.ensureWatched?.(scan.project.canonical_root)
+  knownRoots.add(scan.project.canonical_root)
+  knownIds.add(scan.project.project_id)
+  return {
+    projectId: scan.project.project_id,
+    canonicalRoot: scan.project.canonical_root,
+    name: scan.project.name,
+    modulesCount: scan.modules.length,
+  }
+}
+
+function registerResolvedIdentity(
+  identity: ReturnType<typeof inspectRepositoryGitIdentity>,
+  knownRoots: Set<string>,
+  knownIds: Set<string>,
+  options: AutoRegisterObservedReposOptions,
+): AutoRegisteredRepoEntry {
+  const scan = runStageADeterministicScan({
+    repoRoot: identity.canonicalRoot,
+    db: options.db,
+    computeAsyncPatchIds: true,
+    scheduleAsyncWrite: options.scheduleAsyncWrite,
+  })
+  if (scan.pendingPatchIdPromise) options.trackBackgroundTask?.(scan.pendingPatchIdPromise)
+  return finalizeRegisteredScan(scan, knownRoots, knownIds, options)
+}
+
+function markFailedCandidate(attemptedFailedRoots: Set<string> | undefined, candidate: string, canonicalRoot?: string): void {
+  if (!attemptedFailedRoots) return
+  if (canonicalRoot) attemptedFailedRoots.add(canonicalRoot)
+  const norm = normalizeRepoFilterPath(candidate)
+  if (norm) attemptedFailedRoots.add(norm)
+}
+
+export function autoRegisterObservedRepos(
+  options: AutoRegisterObservedReposOptions,
+): AutoRegisteredRepoEntry[] {
+  const { ignoredPaths, knownRoots, knownIds, candidates } = prepareAutoRegisterState(options)
+  const maxPerPoll = Math.max(1, Math.trunc(options.maxRegistrationsPerPoll ?? MAX_CANDIDATE_ROOTS_PER_POLL))
   const registered: AutoRegisteredRepoEntry[] = []
   for (const candidate of candidates) {
-    if (isAutoRegisterExcludedPath(candidate) || isIgnoredRepoPath(candidate, ignoredPaths)) {
-      continue
-    }
-    const normalizedCandidate = normalizeRepoFilterPath(candidate)
-    if (!normalizedCandidate || knownRoots.has(normalizedCandidate)) continue
-    if (options.attemptedFailedRoots?.has(normalizedCandidate)) continue
-    if (!existsSync(normalizedCandidate) || !existsSync(path.join(normalizedCandidate, ".git"))) {
-      options.attemptedFailedRoots?.add(normalizedCandidate)
-      continue
-    }
-
-    let identity: ReturnType<typeof inspectRepositoryGitIdentity>
+    if (registered.length >= maxPerPoll) break
+    const identity = resolveCandidateIdentity(candidate, ignoredPaths, knownRoots, knownIds, options)
+    if (!identity) continue
     try {
-      identity = inspectRepositoryGitIdentity(normalizedCandidate)
+      registered.push(registerResolvedIdentity(identity, knownRoots, knownIds, options))
     } catch {
-      // intentional: non-git or inaccessible directory is cached and skipped on future ticks
-      options.attemptedFailedRoots?.add(normalizedCandidate)
-      continue
+      // intentional: corrupt or unreadable repo is cached as failed without aborting remaining candidates
+      markFailedCandidate(options.attemptedFailedRoots, candidate, identity.canonicalRoot)
     }
+  }
+  return registered
+}
 
-    if (
-      isAutoRegisterExcludedPath(identity.canonicalRoot) ||
-      isIgnoredRepoPath(identity.canonicalRoot, ignoredPaths) ||
-      knownRoots.has(identity.canonicalRoot) ||
-      knownIds.has(identity.projectId)
-    ) {
-      knownRoots.add(identity.canonicalRoot)
-      continue
+export async function autoRegisterObservedReposAsync(
+  options: AutoRegisterObservedReposOptions,
+  helpers: {
+    readonly runSerialWrite: <T>(fn: () => T | Promise<T>) => Promise<T>
+    readonly yieldEventLoop: () => Promise<void>
+    readonly isClosed: () => boolean
+    readonly stageAScanOffThread?: (canonicalRoot: string) => Promise<StageAScanResult>
+  },
+): Promise<AutoRegisteredRepoEntry[]> {
+  if (helpers.isClosed()) return []
+  const { ignoredPaths, knownRoots, knownIds, candidates } = prepareAutoRegisterState(options)
+  const maxPerPoll = Math.max(1, Math.trunc(options.maxRegistrationsPerPoll ?? DEFAULT_MAX_AUTO_REGISTER_PER_POLL))
+  const registered: AutoRegisteredRepoEntry[] = []
+  const runInThreadFallback = async (
+    candidate: string,
+    identity: ReturnType<typeof inspectRepositoryGitIdentity>,
+  ): Promise<AutoRegisteredRepoEntry | null> => {
+    try {
+      return await helpers.runSerialWrite(() => {
+        if (helpers.isClosed()) return null
+        if (options.db.query("SELECT project_id FROM project WHERE project_id = ? LIMIT 1").get(identity.projectId)) {
+          knownRoots.add(identity.canonicalRoot)
+          knownIds.add(identity.projectId)
+          options.ensureWatched?.(identity.canonicalRoot)
+          return null
+        }
+        return registerResolvedIdentity(identity, knownRoots, knownIds, options)
+      })
+    } catch {
+      // intentional: corrupt or unreadable repo is cached as failed without aborting remaining candidates
+      if (!helpers.isClosed()) markFailedCandidate(options.attemptedFailedRoots, candidate, identity.canonicalRoot)
+      return null
     }
-
-    const scan = runStageADeterministicScan({
-      repoRoot: identity.canonicalRoot,
-      db: options.db,
-      computeAsyncPatchIds: true,
-      scheduleAsyncWrite: options.scheduleAsyncWrite,
-    })
-    if (scan.pendingPatchIdPromise) {
-      options.trackBackgroundTask?.(scan.pendingPatchIdPromise)
+  }
+  for (const candidate of candidates) {
+    if (helpers.isClosed() || registered.length >= maxPerPoll) break
+    await helpers.yieldEventLoop()
+    if (helpers.isClosed()) break
+    const identity = resolveCandidateIdentity(candidate, ignoredPaths, knownRoots, knownIds, options)
+    if (!identity || helpers.isClosed()) continue
+    await helpers.yieldEventLoop()
+    if (helpers.isClosed()) break
+    let entry: AutoRegisteredRepoEntry | null = null
+    if (helpers.stageAScanOffThread) {
+      try {
+        // Pure read-only Git/FS scan in worker (0 SQLite handles in worker, 0 writeChain lock during scan)
+        const scan = await helpers.stageAScanOffThread(identity.canonicalRoot)
+        if (!helpers.isClosed()) {
+          entry = await helpers.runSerialWrite(() => {
+            if (helpers.isClosed()) return null
+            if (options.db.query("SELECT project_id FROM project WHERE project_id = ? LIMIT 1").get(scan.project.project_id)) {
+              knownRoots.add(scan.project.canonical_root)
+              knownIds.add(scan.project.project_id)
+              options.ensureWatched?.(scan.project.canonical_root)
+              return null
+            }
+            persistStageAScanResult(options.db, scan)
+            return finalizeRegisteredScan(scan, knownRoots, knownIds, options)
+          })
+        }
+      } catch (err) {
+        if (!helpers.isClosed()) {
+          if (err instanceof Error && err.name === "PollerWorkerUnavailableError") {
+            entry = await runInThreadFallback(candidate, identity)
+          } else {
+            markFailedCandidate(options.attemptedFailedRoots, candidate, identity.canonicalRoot)
+          }
+        }
+      }
+    } else {
+      entry = await runInThreadFallback(candidate, identity)
     }
-    refreshProjectViewsFromDb(
-      options.db,
-      options.homeDir,
-      scan.project.project_id,
-      identity.canonicalRoot,
-      false,
-    )
-    options.ensureWatched?.(identity.canonicalRoot)
-
-    knownRoots.add(scan.project.canonical_root)
-    knownIds.add(scan.project.project_id)
-    registered.push({
-      projectId: scan.project.project_id,
-      canonicalRoot: scan.project.canonical_root,
-      name: scan.project.name,
-      modulesCount: scan.modules.length,
-    })
+    if (entry && !helpers.isClosed()) registered.push(entry)
+    await helpers.yieldEventLoop()
   }
   return registered
 }

@@ -14,6 +14,14 @@ import {
 import path from "node:path"
 import { StoreLockError, ValidationError } from "../../core/index.ts"
 import { resolveHivemindHome } from "../../store/index.ts"
+import {
+  DAEMON_API_VERSION,
+  DAEMON_CAPABILITIES,
+  HIVEMIND_DAEMON_CMD_RE,
+  type DaemonCapability,
+} from "./client-autostart.ts"
+
+export { DAEMON_API_VERSION, DAEMON_CAPABILITIES, type DaemonCapability }
 
 export interface DaemonDescriptor {
   readonly pid: number
@@ -21,6 +29,8 @@ export interface DaemonDescriptor {
   readonly port: number
   readonly token_file: string
   readonly version: string
+  readonly api_version?: number
+  readonly capabilities?: readonly string[]
   readonly started_at: number
 }
 
@@ -28,6 +38,8 @@ export interface DaemonHealthPayload {
   readonly ok: boolean
   readonly pid: number
   readonly version: string
+  readonly api_version: number
+  readonly capabilities: readonly string[]
   readonly projects: number
   readonly uptime_ms: number
 }
@@ -43,7 +55,6 @@ const DEFAULT_HEALTH_PROBE_TIMEOUT_MS = 1_000
 const STARTUP_LOCK_GRACE_MS = 5_000
 const STARTUP_CONTENTION_WAIT_MS = 400
 const STARTUP_CONTENTION_STEP_MS = 100
-const HIVEMIND_DAEMON_CMD_RE = /hivemind|src[\\/]daemon[\\/]index\.ts/i
 
 export function ensureDaemonHomeDir(homeDirInput?: string): string {
   const homeDir = resolveHivemindHome(homeDirInput)
@@ -112,12 +123,21 @@ export function readDaemonDescriptor(homeDirInput?: string): DaemonDescriptor | 
       parsed.port > 0 &&
       typeof parsed.token_file === "string"
     ) {
+      const parsedCapabilities = Array.isArray(parsed.capabilities)
+        ? parsed.capabilities.filter((item): item is string => typeof item === "string")
+        : []
+      const parsedApiVersion =
+        typeof parsed.api_version === "number" && Number.isFinite(parsed.api_version) && parsed.api_version >= 0
+          ? Math.trunc(parsed.api_version)
+          : 0
       return {
         pid: parsed.pid,
         host: parsed.host,
         port: parsed.port,
         token_file: parsed.token_file,
         version: typeof parsed.version === "string" ? parsed.version : "0.0.0",
+        api_version: parsedApiVersion,
+        capabilities: parsedCapabilities,
         started_at: typeof parsed.started_at === "number" ? parsed.started_at : 0,
       }
     }
@@ -174,10 +194,19 @@ export async function probeDaemonHealth(
       const body = (await res.json()) as Partial<DaemonHealthPayload>
       if (body?.ok !== true || typeof body.pid !== "number") return null
       if (descriptor.pid > 0 && body.pid !== descriptor.pid) return null
+      const apiVersion =
+        typeof body.api_version === "number" && Number.isFinite(body.api_version) && body.api_version >= 0
+          ? Math.trunc(body.api_version)
+          : 0
+      const capabilities = Array.isArray(body.capabilities)
+        ? body.capabilities.filter((item): item is string => typeof item === "string")
+        : []
       return {
         ok: true,
         pid: body.pid,
         version: typeof body.version === "string" ? body.version : "0.0.0",
+        api_version: apiVersion,
+        capabilities,
         projects: typeof body.projects === "number" ? body.projects : 0,
         uptime_ms: typeof body.uptime_ms === "number" ? body.uptime_ms : 0,
       }

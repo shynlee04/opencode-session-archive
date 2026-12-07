@@ -5,8 +5,14 @@ import type { Plugin } from "@opencode/plugin"
 import type { Mcp } from "@opencode/schema/mcp"
 import { ValidationError, estimateTokens } from "../core/index.ts"
 import {
+  DAEMON_API_VERSION,
+  DEFAULT_DAEMON_START_TIMEOUT_MS,
   discoverDaemon,
   ensureDaemonRunning,
+  isAutoRegisterExcludedPath,
+  isIgnoredRepoPath,
+  normalizeRepoFilterPath,
+  readIgnoredReposSync,
   type DaemonConnectionInfo,
   type DaemonDiscoveryOptions,
   type EnsureDaemonOptions,
@@ -100,6 +106,7 @@ export interface HivemindMcpRemoteConfig {
 
 export interface OpenCodePluginDeps {
   readonly autoStart?: boolean
+  readonly allowAutoRegisterPrefixes?: readonly string[]
   readonly discoverDaemon?: (options?: DaemonDiscoveryOptions) => Promise<DaemonConnectionInfo | null>
   readonly ensureDaemonRunning?: (options?: EnsureDaemonOptions) => Promise<DaemonConnectionInfo>
 }
@@ -131,6 +138,22 @@ function toMcpRemoteConfig(conn: DaemonConnectionInfo, projectRoot: string): Mcp
   return config as unknown as Mcp.ServerConfig
 }
 
+function normalizeSlashRoot(raw: string): string {
+  const slashed = raw.trim().replaceAll("\\", "/")
+  return slashed.length > 1 ? slashed.replace(/\/+$/, "") : slashed
+}
+
+function isProjectRootMatched(projectRoot: string, canonicalRoot: string): boolean {
+  const normProj = normalizeSlashRoot(normalizeRepoFilterPath(projectRoot) || projectRoot)
+  const normCanon = normalizeSlashRoot(normalizeRepoFilterPath(canonicalRoot) || canonicalRoot)
+  if (!normProj || !normCanon) return false
+  return normProj === normCanon || normProj.startsWith(`${normCanon}/`)
+}
+
+function toCompatibleConnection(conn: DaemonConnectionInfo | null): DaemonConnectionInfo | null {
+  return conn && conn.apiVersion >= DAEMON_API_VERSION ? conn : null
+}
+
 export function createPlugin(deps: OpenCodePluginDeps = {}): Plugin.Plugin {
   return {
     id: "hivemind-substrate",
@@ -141,15 +164,83 @@ export function createPlugin(deps: OpenCodePluginDeps = {}): Plugin.Plugin {
       const shouldAutoStart = ctxOptions?.autoStart !== false && deps.autoStart !== false
       const discoverFn = deps.discoverDaemon ?? discoverDaemon
       const ensureFn = deps.ensureDaemonRunning ?? ensureDaemonRunning
+      const allowAutoRegisterPrefixes = deps.allowAutoRegisterPrefixes
 
       let disposed = false
       let activeConnection: DaemonConnectionInfo | null = null
       let inFlightStart: Promise<DaemonConnectionInfo | null> | null = null
+      let passiveRegDone = false
+      let passiveRegInFlight: Promise<void> | null = null
+      const passiveRegAbort = new AbortController()
+
+      const ensureProjectRegisteredPassively = (conn: DaemonConnectionInfo | null): void => {
+        if (disposed || !conn || passiveRegDone || passiveRegInFlight) return
+        if (
+          !projectRoot ||
+          isAutoRegisterExcludedPath(projectRoot, allowAutoRegisterPrefixes) ||
+          isIgnoredRepoPath(projectRoot, readIgnoredReposSync(homeDir))
+        ) {
+          passiveRegDone = true
+          return
+        }
+        passiveRegInFlight = (async () => {
+          try {
+            const listSignal = AbortSignal.any([passiveRegAbort.signal, AbortSignal.timeout(4_000)])
+            const listRes = await fetch(`${conn.baseUrl}/api/projects`, {
+              method: "GET",
+              headers: {
+                Host: `${conn.host}:${conn.port}`,
+                Authorization: `Bearer ${conn.token}`,
+              },
+              signal: listSignal,
+            })
+            if (disposed) return
+            if (listRes.ok) {
+              const body = (await listRes.json()) as {
+                projects?: ReadonlyArray<{ canonical_root?: unknown }>
+              }
+              const alreadyRegistered = Array.isArray(body?.projects)
+                ? body.projects.some(
+                    (p) => typeof p?.canonical_root === "string" && isProjectRootMatched(projectRoot, p.canonical_root),
+                  )
+                : false
+              if (alreadyRegistered) {
+                passiveRegDone = true
+                return
+              }
+            }
+            if (disposed) return
+            const initSignal = AbortSignal.any([passiveRegAbort.signal, AbortSignal.timeout(8_000)])
+            const initRes = await fetch(`${conn.baseUrl}/api/projects/bootstrap/init`, {
+              method: "POST",
+              headers: {
+                Host: `${conn.host}:${conn.port}`,
+                Authorization: `Bearer ${conn.token}`,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify({ repo_path: projectRoot }),
+              signal: initSignal,
+            })
+            if (initRes.ok || initRes.status === 400) {
+              passiveRegDone = true
+            }
+          } catch {
+            // intentional: passive project registration fails soft when daemon is offline or folder is non-Git
+          } finally {
+            passiveRegInFlight = null
+          }
+        })()
+      }
 
       const syncMcpConnection = async (nextConn: DaemonConnectionInfo | null): Promise<void> => {
         if (disposed) return
-        if (connectionKey(activeConnection) === connectionKey(nextConn)) return
-        activeConnection = nextConn
+        const validConn = toCompatibleConnection(nextConn)
+        const changed = connectionKey(activeConnection) !== connectionKey(validConn)
+        activeConnection = validConn
+        if (validConn) {
+          ensureProjectRegisteredPassively(validConn)
+        }
+        if (!changed) return
         if (typeof ctx.mcp?.reload === "function") {
           try {
             await ctx.mcp.reload()
@@ -164,7 +255,13 @@ export function createPlugin(deps: OpenCodePluginDeps = {}): Plugin.Plugin {
         if (inFlightStart) return inFlightStart
         inFlightStart = (async () => {
           try {
-            const started = await ensureFn({ homeDir, startTimeoutMs: 5000 })
+            const started = toCompatibleConnection(
+              await ensureFn({
+                homeDir,
+                startTimeoutMs: DEFAULT_DAEMON_START_TIMEOUT_MS,
+                minApiVersion: DAEMON_API_VERSION,
+              }),
+            )
             if (!disposed) {
               await syncMcpConnection(started)
               return started
@@ -181,7 +278,9 @@ export function createPlugin(deps: OpenCodePluginDeps = {}): Plugin.Plugin {
       }
 
       try {
-        activeConnection = await discoverFn({ homeDir, timeoutMs: 250 })
+        activeConnection = toCompatibleConnection(
+          await discoverFn({ homeDir, timeoutMs: 250, minApiVersion: DAEMON_API_VERSION }),
+        )
       } catch {
         // intentional: stopped or unreachable daemon fails soft during initial plugin setup
         activeConnection = null
@@ -196,22 +295,26 @@ export function createPlugin(deps: OpenCodePluginDeps = {}): Plugin.Plugin {
         })
       }
 
-      if (!activeConnection && shouldAutoStart) {
+      if (activeConnection) {
+        ensureProjectRegisteredPassively(activeConnection)
+      } else if (shouldAutoStart) {
         void startDaemonInBackground()
       }
 
       const stopLifecycle = await registerOpenCodeLifecycleHooks(ctx, {
         projectRoot,
         homeDir,
-        discoverDaemon: discoverFn,
+        discoverDaemon: async (opts) =>
+          toCompatibleConnection(await discoverFn({ ...opts, minApiVersion: DAEMON_API_VERSION })),
         waitForDaemonStart: async () => {
           if (activeConnection) return activeConnection
           if (inFlightStart) return await inFlightStart
           return null
         },
         onDaemonConnection: async (conn) => {
-          await syncMcpConnection(conn)
-          if (!conn && shouldAutoStart) {
+          const validConn = toCompatibleConnection(conn)
+          await syncMcpConnection(validConn)
+          if (!validConn && shouldAutoStart) {
             void startDaemonInBackground()
           }
         },
@@ -219,6 +322,7 @@ export function createPlugin(deps: OpenCodePluginDeps = {}): Plugin.Plugin {
 
       return async () => {
         disposed = true
+        passiveRegAbort.abort()
         stopLifecycle()
         await mcpRegistration?.dispose()
       }

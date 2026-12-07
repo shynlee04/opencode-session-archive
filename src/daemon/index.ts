@@ -6,12 +6,15 @@ export {
   type StartControlPlaneDaemonOptions,
 } from "./lib/lifecycle.ts"
 export {
+  DAEMON_API_VERSION,
+  DAEMON_CAPABILITIES,
   acquireDaemonLock,
   ensureDaemonHomeDir,
   isHivemindDaemonProcess,
   isPidAlive,
   probeDaemonHealth,
   readDaemonDescriptor,
+  type DaemonCapability,
   type DaemonDescriptor,
   type DaemonHealthPayload,
   type DaemonLockHandle,
@@ -41,6 +44,18 @@ export {
   type DaemonPollerOptions,
   type ReassignWorkstreamResult,
 } from "./lib/poller.ts"
+export {
+  addIgnoredRepo,
+  autoRegisterObservedRepos,
+  autoRegisterObservedReposAsync,
+  discoverCandidateRepoRootsFromHarnesses,
+  findEnclosingGitRoot,
+  isAutoRegisterExcludedPath,
+  loadIgnoredRepos,
+  removeIgnoredRepo,
+  type AutoRegisterObservedReposOptions,
+  type AutoRegisteredRepoEntry,
+} from "./lib/poller-autoreg.ts"
 export {
   assertGitCommitValid,
   assertRepoPathValid,

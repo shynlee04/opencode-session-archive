@@ -563,6 +563,9 @@ describe("E31-05 Wave 1 CLI & bundled skill", () => {
 
     const { discoverDaemon } = await import("../src/daemon/client.ts")
 
+    const prevHome = process.env.HOME
+    process.env.HOME = fakeUserHome
+    try {
     const started = await runCli(["daemon", "start", "--json"], { hivemindHome })
     expect(started.exitCode).toBe(0)
     const beforeDaemon = await discoverDaemon({ homeDir: hivemindHome })
@@ -609,6 +612,10 @@ describe("E31-05 Wave 1 CLI & bundled skill", () => {
       expect(hubA.runs.some((r) => r.harness === "t3code")).toBe(true)
     } finally {
       await runCli(["daemon", "stop", "--json"], { hivemindHome })
+    }
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
     }
   })
 

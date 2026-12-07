@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process"
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
-import { homedir } from "node:os"
+import { existsSync, readFileSync } from "node:fs"
 import path from "node:path"
 import {
   NotAGitRepoError,
@@ -12,21 +11,58 @@ import {
   type SessionTrajectory,
   type TrajectoryCanvasGraph,
 } from "../core/index.ts"
+import {
+  DAEMON_API_VERSION,
+  DEFAULT_DAEMON_START_TIMEOUT_MS,
+  buildLaunchdSafePath,
+  buildRequestSignal,
+  isAbortOrTimeoutError,
+  isPidAlive,
+  recycleStaleDaemonOnce,
+  resolveAutoStartCommand,
+  resolveDaemonHomeDir,
+} from "./lib/client-autostart.ts"
+
+export {
+  DAEMON_API_VERSION,
+  DAEMON_CAPABILITIES,
+  DEFAULT_DAEMON_START_TIMEOUT_MS,
+  HIVEMIND_DAEMON_CMD_RE,
+  discoverHivemindPackageFromOpenCodeConfig,
+  isAutoRegisterExcludedPath,
+  isBunBinaryPath,
+  isIgnoredRepoPath,
+  isVerifiedHivemindDaemonPidForSignal,
+  normalizeRepoFilterPath,
+  readIgnoredReposSync,
+  recycleStaleDaemonOnce,
+  resolveAutoStartCommand,
+  resolveDaemonHomeDir,
+  stripJsoncComments,
+  type DaemonCapability,
+  type DiscoveredOpenCodePackage,
+  type ResolveAutoStartOverrides,
+  type VerifyDaemonPidForSignalOptions,
+} from "./lib/client-autostart.ts"
 
 export interface DaemonConnectionInfo {
   readonly pid: number
+  readonly healthPid?: number
   readonly host: string
   readonly port: number
   readonly tokenFile: string
   readonly token: string
   readonly baseUrl: string
   readonly version: string
+  readonly apiVersion: number
+  readonly capabilities: readonly string[]
   readonly startedAt: number
 }
 
 export interface DaemonDiscoveryOptions {
   readonly homeDir?: string
   readonly timeoutMs?: number
+  readonly minApiVersion?: number
 }
 
 export interface EnsureDaemonOptions extends DaemonDiscoveryOptions {
@@ -73,22 +109,6 @@ export interface DaemonEventSubscription {
   isClosed(): boolean
 }
 
-export function resolveDaemonHomeDir(homeDirOverride?: string): string {
-  const raw = homeDirOverride?.trim() || process.env.HIVEMIND_HOME?.trim()
-  if (raw) return path.resolve(raw)
-  return path.join(homedir(), ".hivemind")
-}
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM"
-  }
-}
-
 export async function discoverDaemon(
   options: DaemonDiscoveryOptions = {},
 ): Promise<DaemonConnectionInfo | null> {
@@ -123,6 +143,9 @@ export async function discoverDaemon(
   if (!token) return null
 
   const baseUrl = `http://${host}:${port}`
+  let verifiedHealthPid = -1
+  let apiVersion = 0
+  let capabilities: readonly string[] = []
   try {
     const res = await fetch(`${baseUrl}/health`, {
       method: "GET",
@@ -130,21 +153,41 @@ export async function discoverDaemon(
       signal: AbortSignal.timeout(Math.max(20, options.timeoutMs ?? DEFAULT_DISCOVER_TIMEOUT_MS)),
     })
     if (!res.ok) return null
-    const health = (await res.json()) as { ok?: boolean; pid?: number }
-    if (health?.ok !== true || health.pid !== pid) return null
+    const health = (await res.json()) as {
+      ok?: boolean
+      pid?: number
+      api_version?: unknown
+      capabilities?: unknown
+    }
+    if (health?.ok !== true || typeof health.pid !== "number" || health.pid !== pid) return null
+    verifiedHealthPid = health.pid
+    apiVersion =
+      typeof health.api_version === "number" && Number.isFinite(health.api_version) && health.api_version >= 0
+        ? Math.trunc(health.api_version)
+        : 0
+    capabilities = Array.isArray(health.capabilities)
+      ? health.capabilities.filter((item): item is string => typeof item === "string")
+      : []
   } catch {
     // intentional: failed /health probe means daemon is stale or unreachable
     return null
   }
 
+  if (options.minApiVersion !== undefined && apiVersion < options.minApiVersion) {
+    return null
+  }
+
   const info: DaemonConnectionInfo = {
     pid,
+    healthPid: verifiedHealthPid,
     host,
     port,
     tokenFile,
     token,
     baseUrl,
     version: typeof parsed.version === "string" ? parsed.version : "0.0.0",
+    apiVersion,
+    capabilities,
     startedAt: typeof parsed.started_at === "number" ? parsed.started_at : 0,
   }
   connectionCache.set(homeDir, { info, cachedAt: Date.now() })
@@ -157,163 +200,32 @@ const DEFAULT_DISCOVER_TIMEOUT_MS = 1_000
 const DEFAULT_RPC_TIMEOUT_MS = 30_000
 const DEFAULT_FETCH_TIMEOUT_MS = 60_000
 
-function trustedBinaryDirs(): string[] {
-  const home = process.env.HOME?.trim() || homedir()
-  return [
-    path.join(home, ".bun", "bin"),
-    path.join(home, ".local", "bin"),
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    path.join(home, ".volta", "bin"),
-    path.join(home, ".npm-global", "bin"),
-  ]
-}
-
-const BUN_BINARY_NAME_RE = /^bun(?:\.exe)?$/i
-
-function isRegularFile(filePath: string): boolean {
-  try {
-    return statSync(filePath).isFile()
-  } catch {
-    // intentional: missing or inaccessible candidate is not a runnable file
-    return false
-  }
-}
-
-export function isBunBinaryPath(execPath: string): boolean {
-  if (!execPath || !isRegularFile(execPath)) return false
-  if (!BUN_BINARY_NAME_RE.test(path.basename(execPath))) return false
-  try {
-    return BUN_BINARY_NAME_RE.test(path.basename(realpathSync(execPath)))
-  } catch {
-    // intentional: unresolvable realpath fails closed so compiled host binaries are never treated as bun
-    return false
-  }
-}
-
-function buildLaunchdSafePath(existingPath: string | undefined): string {
-  const seen = new Set<string>()
-  const dirs: string[] = []
-  const addDir = (dir: string): void => {
-    const trimmed = dir.trim()
-    if (!trimmed || !path.isAbsolute(trimmed) || seen.has(trimmed)) return
-    seen.add(trimmed)
-    dirs.push(trimmed)
-  }
-  for (const part of (existingPath ?? "").split(path.delimiter)) addDir(part)
-  for (const dir of trustedBinaryDirs()) addDir(dir)
-  addDir("/usr/bin")
-  addDir("/bin")
-  return dirs.join(path.delimiter)
-}
-
-function findExecutableInDirs(
-  binName: string,
-  extraPath: string | undefined,
-  includeTrustedDirs = true,
-): string | null {
-  const searchDirs = includeTrustedDirs ? [...trustedBinaryDirs()] : []
-  for (const part of (extraPath ?? "").split(path.delimiter)) {
-    const trimmed = part.trim()
-    if (!trimmed || !path.isAbsolute(trimmed)) continue
-    if (!searchDirs.includes(trimmed)) searchDirs.push(trimmed)
-  }
-  for (const dir of searchDirs) {
-    const candidate = path.join(dir, binName)
-    if (isRegularFile(candidate)) return candidate
-  }
-  return null
-}
-
-function isOwnSourceDaemonDir(dir: string): boolean {
-  if (typeof process.versions.bun !== "string") return false
-  if (path.basename(dir) !== "daemon") return false
-  if (path.basename(path.dirname(dir)) !== "src") return false
-  if (!isRegularFile(path.resolve(dir, "lib", "lifecycle.ts"))) return false
-  const pkgPath = path.resolve(dir, "..", "..", "package.json")
-  if (!isRegularFile(pkgPath)) return false
-  try {
-    const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: unknown }
-    return parsed.name === "hivemind-substrate"
-  } catch {
-    // intentional: unreadable package.json means caller is not the source daemon directory
-    return false
-  }
-}
-
-export function resolveAutoStartCommand(
-  homeDir: string,
-  overrides: {
-    readonly execPath?: string
-    readonly rawPath?: string
-    readonly metaDir?: string
-    readonly hivemindBinEnv?: string
-    readonly includeTrustedDirs?: boolean
-  } = {},
-): { readonly cmd: string; readonly args: string[]; readonly envPath: string } {
-  const rawPath = overrides.rawPath !== undefined ? overrides.rawPath : process.env.PATH
-  const execPath = overrides.execPath ?? process.execPath
-  const includeTrustedDirs = overrides.includeTrustedDirs !== false
-  const envPath = buildLaunchdSafePath(rawPath)
-  const bunBin =
-    (typeof process.versions.bun === "string" && isBunBinaryPath(execPath) ? execPath : null) ??
-    findExecutableInDirs("bun", rawPath, includeTrustedDirs)
-
-  const metaDir = overrides.metaDir !== undefined ? overrides.metaDir : (typeof import.meta.dir === "string" ? import.meta.dir : "")
-  if (metaDir && isOwnSourceDaemonDir(metaDir) && bunBin) {
-    const daemonEntry = path.resolve(metaDir, "index" + ".ts")
-    if (isRegularFile(daemonEntry)) {
-      return { cmd: bunBin, args: ["run", daemonEntry, "--home", homeDir], envPath }
-    }
-  }
-
-  const envBin = (overrides.hivemindBinEnv !== undefined ? overrides.hivemindBinEnv : process.env.HIVEMIND_BIN)?.trim()
-  const hivemindBin =
-    (envBin && path.isAbsolute(envBin) && isRegularFile(envBin) ? envBin : null) ??
-    findExecutableInDirs("hivemind", rawPath, includeTrustedDirs)
-
-  if (hivemindBin) {
-    let realBin = hivemindBin
-    try {
-      realBin = realpathSync(hivemindBin)
-    } catch {
-      // intentional: unresolvable symlink falls back to logical path
-    }
-    if (bunBin && /\.(?:[cm]?[jt]s)$/i.test(realBin)) {
-      return { cmd: bunBin, args: ["run", realBin, "daemon", "start", "--home", homeDir], envPath }
-    }
-    return { cmd: realBin, args: ["daemon", "start", "--home", homeDir], envPath }
-  }
-
-  return { cmd: "hivemind", args: ["daemon", "start", "--home", homeDir], envPath }
-}
-
-function buildRequestSignal(options: DaemonCallOptions, defaultTimeoutMs: number): AbortSignal {
-  const effectiveTimeoutMs = Math.max(
-    20,
-    Math.trunc(
-      options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
-        ? options.timeoutMs
-        : defaultTimeoutMs,
-    ),
-  )
-  const timeoutSignal = AbortSignal.timeout(effectiveTimeoutMs)
-  if (!options.signal) return timeoutSignal
-  return AbortSignal.any([options.signal, timeoutSignal])
-}
-
-function isAbortOrTimeoutError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false
-  return err.name === "AbortError" || err.name === "TimeoutError"
-}
-
 export async function ensureDaemonRunning(
   options: EnsureDaemonOptions = {},
 ): Promise<DaemonConnectionInfo> {
-  const existing = await discoverDaemon(options)
-  if (existing) return existing
+  const requiredApiVersion = options.minApiVersion ?? DAEMON_API_VERSION
+  const startTimeoutMs = Math.max(500, options.startTimeoutMs ?? DEFAULT_DAEMON_START_TIMEOUT_MS)
+  const existing = await discoverDaemon({
+    homeDir: options.homeDir,
+    timeoutMs: options.timeoutMs,
+  })
+  if (existing && existing.apiVersion >= requiredApiVersion) {
+    return existing
+  }
 
   const homeDir = resolveDaemonHomeDir(options.homeDir)
+  if (existing && existing.apiVersion < requiredApiVersion) {
+    await recycleStaleDaemonOnce({
+      pid: existing.pid,
+      healthPid: existing.healthPid ?? -1,
+      apiVersion: existing.apiVersion,
+      requiredApiVersion,
+      homeDir,
+      waitTimeoutMs: startTimeoutMs,
+      onCacheClear: () => connectionCache.delete(homeDir),
+    })
+  }
+
   let cmd: string
   let args: string[]
   let envPath = buildLaunchdSafePath(process.env.PATH)
@@ -346,9 +258,13 @@ export async function ensureDaemonRunning(
   })
   child.unref()
 
-  const deadline = Date.now() + Math.max(500, options.startTimeoutMs ?? 5000)
+  const deadline = Date.now() + startTimeoutMs
   while (Date.now() < deadline) {
-    const info = await discoverDaemon({ homeDir, timeoutMs: options.timeoutMs ?? DEFAULT_DISCOVER_TIMEOUT_MS })
+    const info = await discoverDaemon({
+      homeDir,
+      timeoutMs: options.timeoutMs ?? DEFAULT_DISCOVER_TIMEOUT_MS,
+      minApiVersion: requiredApiVersion,
+    })
     if (info) return info
     if (spawnFailure) {
       throw spawnFailure
@@ -360,16 +276,25 @@ export async function ensureDaemonRunning(
   throw new Error(`Timed out waiting for Hivemind daemon in ${homeDir}`)
 }
 
+function requiredApiVersionForCall(options: DaemonCallOptions): number | undefined {
+  return options.minApiVersion ?? (options.autoStart ? DAEMON_API_VERSION : undefined)
+}
+
 async function resolveConnection(options: DaemonCallOptions): Promise<DaemonConnectionInfo> {
   const homeDir = resolveDaemonHomeDir(options.homeDir)
+  const requiredApiVersion = requiredApiVersionForCall(options)
   const cached = connectionCache.get(homeDir)
-  if (cached && Date.now() - cached.cachedAt < CONNECTION_CACHE_TTL_MS) {
+  if (
+    cached &&
+    Date.now() - cached.cachedAt < CONNECTION_CACHE_TTL_MS &&
+    (requiredApiVersion === undefined || cached.info.apiVersion >= requiredApiVersion)
+  ) {
     return cached.info
   }
   if (options.autoStart) {
-    return await ensureDaemonRunning(options)
+    return await ensureDaemonRunning({ ...options, minApiVersion: requiredApiVersion })
   }
-  const info = await discoverDaemon(options)
+  const info = await discoverDaemon({ ...options, minApiVersion: requiredApiVersion })
   if (!info) {
     connectionCache.delete(homeDir)
     throw new Error(`Hivemind daemon is not running in ${homeDir}`)
@@ -414,30 +339,41 @@ async function postMcpRpc(
   })
 }
 
-export async function listMcpTools(options: DaemonCallOptions = {}): Promise<McpToolDescriptor[]> {
+async function sendWithAuthRetry(
+  options: DaemonCallOptions,
+  send: (conn: DaemonConnectionInfo) => Promise<Response>,
+): Promise<Response> {
   if (options.signal?.aborted) {
     throw options.signal.reason ?? new DOMException("The operation was aborted.", "AbortError")
   }
+  const refreshOpts = { ...options, minApiVersion: requiredApiVersionForCall(options) }
   let conn = await resolveConnection(options)
   let res: Response
   try {
-    res = await postMcpRpc(conn, "tools/list", undefined, buildRequestSignal(options, DEFAULT_RPC_TIMEOUT_MS))
+    res = await send(conn)
   } catch (err) {
     if (options.signal?.aborted || isAbortOrTimeoutError(err)) throw err
     invalidateConnectionCache(options.homeDir)
-    const refreshed = await discoverDaemon(options)
+    const refreshed = await discoverDaemon(refreshOpts)
     if (!refreshed) throw err
     conn = refreshed
-    res = await postMcpRpc(conn, "tools/list", undefined, buildRequestSignal(options, DEFAULT_RPC_TIMEOUT_MS))
+    res = await send(conn)
   }
   if (res.status === 401 && !options.signal?.aborted) {
     invalidateConnectionCache(options.homeDir)
-    const refreshed = await discoverDaemon(options)
+    const refreshed = await discoverDaemon(refreshOpts)
     if (refreshed) {
       conn = refreshed
-      res = await postMcpRpc(conn, "tools/list", undefined, buildRequestSignal(options, DEFAULT_RPC_TIMEOUT_MS))
+      res = await send(conn)
     }
   }
+  return res
+}
+
+export async function listMcpTools(options: DaemonCallOptions = {}): Promise<McpToolDescriptor[]> {
+  const res = await sendWithAuthRetry(options, (conn) =>
+    postMcpRpc(conn, "tools/list", undefined, buildRequestSignal(options, DEFAULT_RPC_TIMEOUT_MS)),
+  )
   if (!res.ok) {
     throw new Error(`MCP tools/list failed with HTTP ${res.status}`)
   }
@@ -454,44 +390,14 @@ export async function callMcpTool<T = Record<string, unknown>>(
   args: Record<string, unknown>,
   options: DaemonCallOptions = {},
 ): Promise<T> {
-  if (options.signal?.aborted) {
-    throw options.signal.reason ?? new DOMException("The operation was aborted.", "AbortError")
-  }
-  let conn = await resolveConnection(options)
-  let res: Response
-  try {
-    res = await postMcpRpc(
+  const res = await sendWithAuthRetry(options, (conn) =>
+    postMcpRpc(
       conn,
       "tools/call",
       { name: toolName, arguments: args },
       buildRequestSignal(options, DEFAULT_RPC_TIMEOUT_MS),
-    )
-  } catch (err) {
-    if (options.signal?.aborted || isAbortOrTimeoutError(err)) throw err
-    invalidateConnectionCache(options.homeDir)
-    const refreshed = await discoverDaemon(options)
-    if (!refreshed) throw err
-    conn = refreshed
-    res = await postMcpRpc(
-      conn,
-      "tools/call",
-      { name: toolName, arguments: args },
-      buildRequestSignal(options, DEFAULT_RPC_TIMEOUT_MS),
-    )
-  }
-  if (res.status === 401 && !options.signal?.aborted) {
-    invalidateConnectionCache(options.homeDir)
-    const refreshed = await discoverDaemon(options)
-    if (refreshed) {
-      conn = refreshed
-      res = await postMcpRpc(
-        conn,
-        "tools/call",
-        { name: toolName, arguments: args },
-        buildRequestSignal(options, DEFAULT_RPC_TIMEOUT_MS),
-      )
-    }
-  }
+    ),
+  )
   if (!res.ok) {
     throw new Error(`MCP tools/call(${toolName}) failed with HTTP ${res.status}`)
   }
@@ -514,12 +420,9 @@ export async function fetchDaemonApi<T = unknown>(
   pathname: string,
   options: DaemonFetchOptions = {},
 ): Promise<T> {
-  if (options.signal?.aborted) {
-    throw options.signal.reason ?? new DOMException("The operation was aborted.", "AbortError")
-  }
   const cleanPath = pathname.startsWith("/") ? pathname : `/${pathname}`
   const method = options.method ?? "GET"
-  const send = async (conn: DaemonConnectionInfo): Promise<Response> => {
+  const res = await sendWithAuthRetry(options, async (conn) => {
     const hasBody = options.body !== undefined && method !== "GET"
     return await fetch(`${conn.baseUrl}${cleanPath}`, {
       method,
@@ -532,29 +435,7 @@ export async function fetchDaemonApi<T = unknown>(
       ...(hasBody ? { body: typeof options.body === "string" ? options.body : JSON.stringify(options.body) } : {}),
       signal: buildRequestSignal(options, DEFAULT_FETCH_TIMEOUT_MS),
     })
-  }
-
-  let conn = await resolveConnection(options)
-  let res: Response
-  try {
-    res = await send(conn)
-  } catch (err) {
-    if (options.signal?.aborted || isAbortOrTimeoutError(err)) throw err
-    invalidateConnectionCache(options.homeDir)
-    const refreshed = await discoverDaemon(options)
-    if (!refreshed) throw err
-    conn = refreshed
-    res = await send(conn)
-  }
-
-  if (res.status === 401 && !options.signal?.aborted) {
-    invalidateConnectionCache(options.homeDir)
-    const refreshed = await discoverDaemon(options)
-    if (refreshed) {
-      conn = refreshed
-      res = await send(conn)
-    }
-  }
+  })
 
   const text = await res.text()
   let parsed: unknown = null

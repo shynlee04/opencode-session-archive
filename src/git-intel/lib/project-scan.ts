@@ -19,14 +19,20 @@ import type {
 } from "../../core/index.ts"
 import {
   runImmediate,
+  upsertBlobParseCacheBatch,
   upsertClassificationTagsBatch,
+  upsertCoChangeEdgesBatch,
+  upsertCommitBatchesBatch,
   upsertEcosystemEdgesBatch,
+  upsertGitFileEventsBatch,
   upsertLivingArtifactsBatch,
   upsertModuleNode,
   upsertProject,
   upsertRetrospectiveNote,
   upsertWorkingTreeDelta,
   upsertWorktree,
+  upsertWorktreeFileEntriesBatch,
+  type BlobParseCacheRecord,
   type WorktreeFileEntryRecord,
 } from "../../store/index.ts"
 import { scanCodeAtlas, type EcosystemEdgeInput } from "./blob-atlas.ts"
@@ -61,6 +67,8 @@ export interface StageAScanResult {
   readonly retrospectiveNotes: readonly RetrospectiveNoteRecord[]
   readonly blobCacheHits: number
   readonly blobCacheMisses: number
+  readonly blobCacheRecords?: readonly BlobParseCacheRecord[]
+  readonly workflowContractTier?: "0_default" | "1_standardized"
   readonly worktreeFileEntries: readonly WorktreeFileEntryRecord[]
   readonly atlasEdges: readonly EcosystemEdgeInput[]
   readonly commitBatches: readonly CommitBatchRecord[]
@@ -252,6 +260,8 @@ export function runStageADeterministicScan(options: StageAScanOptions): StageASc
     retrospectiveNotes: living.retrospectiveNotes,
     blobCacheHits: atlas.cacheHits,
     blobCacheMisses: atlas.cacheMisses,
+    blobCacheRecords: atlas.cacheRecords,
+    workflowContractTier: workflowTier,
     worktreeFileEntries: atlas.fileEntries,
     atlasEdges: [...atlas.edges, ...living.edges],
     commitBatches: history.batches,
@@ -261,4 +271,63 @@ export function runStageADeterministicScan(options: StageAScanOptions): StageASc
     pendingPatchIdPromise: history.pendingPatchIdPromise,
     elapsedMs,
   }
+}
+
+export function persistStageAScanResult(db: Database, scan: StageAScanResult): void {
+  const now = scan.project.updated_at || Date.now()
+  runImmediate(db, () => {
+    upsertProject(db, {
+      ...scan.project,
+      workflow_contract_tier: scan.workflowContractTier ?? "0_default",
+      last_indexed_at: now,
+      last_index_duration_ms: Math.max(0, Math.round(scan.elapsedMs)),
+    })
+    for (const wt of scan.worktrees) upsertWorktree(db, wt)
+    for (const mod of scan.modules) upsertModuleNode(db, mod)
+    db.query("DELETE FROM working_tree_delta WHERE worktree_id IN (SELECT worktree_id FROM worktree WHERE project_id = ?)")
+      .run(scan.project.project_id)
+    for (const d of scan.deltas) upsertWorkingTreeDelta(db, d)
+    if (scan.blobCacheRecords && scan.blobCacheRecords.length > 0) {
+      upsertBlobParseCacheBatch(db, scan.blobCacheRecords)
+    }
+    upsertWorktreeFileEntriesBatch(db, scan.worktreeFileEntries)
+    for (const wt of scan.worktrees) {
+      const activePaths = new Set(scan.worktreeFileEntries.filter((e) => e.worktree_id === wt.worktree_id).map((e) => e.rel_path))
+      const dbPaths = db
+        .query("SELECT rel_path FROM worktree_file_entry WHERE worktree_id = ? AND valid_to IS NULL")
+        .all(wt.worktree_id) as Array<{ rel_path: string }>
+      const retireStmt = db.prepare("UPDATE worktree_file_entry SET valid_to = ? WHERE worktree_id = ? AND rel_path = ?")
+      try {
+        for (const row of dbPaths) {
+          if (!activePaths.has(row.rel_path)) retireStmt.run(now, wt.worktree_id, row.rel_path)
+        }
+      } finally {
+        retireStmt.finalize()
+      }
+    }
+    const admittedIds = new Set(scan.livingArtifacts.map((a) => a.artifact_id))
+    const existingArts = db
+      .query("SELECT artifact_id FROM living_artifact WHERE project_id = ?")
+      .all(scan.project.project_id) as Array<{ artifact_id: string }>
+    const delArt = db.prepare("DELETE FROM living_artifact WHERE artifact_id = ?")
+    try {
+      for (const row of existingArts) {
+        if (!admittedIds.has(row.artifact_id)) delArt.run(row.artifact_id)
+      }
+    } finally {
+      delArt.finalize()
+    }
+    upsertLivingArtifactsBatch(db, scan.livingArtifacts)
+    for (const note of scan.retrospectiveNotes) upsertRetrospectiveNote(db, note)
+    db.query("DELETE FROM classification_tag WHERE project_id = ? AND entity_kind = 'living_artifact'").run(scan.project.project_id)
+    upsertClassificationTagsBatch(db, scan.classificationTags)
+    db.query(
+      "DELETE FROM ecosystem_edge WHERE src_project_id = ? AND src_kind = 'living_artifact' AND edge_kind IN ('breaks_down_to', 'specifies', 'verifies')",
+    ).run(scan.project.project_id)
+    upsertEcosystemEdgesBatch(db, scan.atlasEdges)
+    upsertCommitBatchesBatch(db, scan.commitBatches)
+    upsertGitFileEventsBatch(db, scan.fileEvents)
+    db.query("DELETE FROM cochange_edge WHERE project_id = ?").run(scan.project.project_id)
+    upsertCoChangeEdgesBatch(db, scan.cochangeEdges)
+  })
 }

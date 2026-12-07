@@ -23,15 +23,21 @@ import {
   verifyCloseoutReceipts,
 } from "../src/core/index.ts"
 import {
+  DAEMON_API_VERSION,
+  DAEMON_CAPABILITIES,
   callMcpTool,
   discoverDaemon,
+  discoverHivemindPackageFromOpenCodeConfig,
   ensureDaemonRunning,
   fetchDaemonApi,
   fetchRecentHumanSessions,
   fetchSessionTrajectory,
   fetchSessionWarmup,
+  isVerifiedHivemindDaemonPidForSignal,
   listMcpTools,
   prefetchDaemonModels,
+  recycleStaleDaemonOnce,
+  resolveAutoStartCommand,
   searchMemoryPalace,
   subscribeDaemonEvents,
   traverseControlPlane,
@@ -53,7 +59,7 @@ import {
 } from "../src/daemon/index.ts"
 import { computeCoveredPathsSha256, computeDirtyTreeDigest, runStageADeterministicScan } from "../src/git-intel/index.ts"
 import { Database } from "bun:sqlite"
-import { addMessage, addProject, addSession, addSessionPart, addStewardKv, makeDbFile } from "./helpers.ts"
+import { DDL as OPENCODE_V244_DDL, addMessage, addProject, addSession, addSessionPart, addStewardKv, makeDbFile } from "./helpers.ts"
 import {
   closeReadOnlyControlPlane,
   evaluateProjectRunsStaleness,
@@ -189,6 +195,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       port: 0,
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
     })
     activeDaemons.push(daemon)
 
@@ -247,6 +254,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       port: 0,
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
     })
     activeDaemons.push(reclaimed)
     expect(reclaimed.port).toBeGreaterThan(0)
@@ -291,6 +299,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       port: 0,
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
     })
     activeDaemons.push(daemon)
 
@@ -356,6 +365,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       port: 0,
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
     })
     activeDaemons.push(daemon)
 
@@ -583,6 +593,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       port: 0,
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
     })
     activeDaemons.push(daemon)
 
@@ -789,6 +800,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       heartbeatMs: 80,
       maxSseQueueSize: 3,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
     })
     activeDaemons.push(daemon)
 
@@ -913,6 +925,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       port: 0,
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
     })
     activeDaemons.push(restarted)
     await Bun.sleep(160)
@@ -1031,6 +1044,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       port: 0,
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
     })
     activeDaemons.push(daemon)
 
@@ -1222,6 +1236,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
         port: 0,
         installSignalHandlers: false,
         pollIntervalMs: 60_000,
+        immediateStartupPoll: false,
       })
       activeDaemons.push(daemon)
 
@@ -1533,6 +1548,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       port: 0,
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
       opencodeDbPath: path.join(t3Dir, "missing-oc.db"),
       geminiDirs: [],
       stewardAccountsDir: path.join(t3Dir, "missing-steward"),
@@ -1658,6 +1674,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
         port: 0,
         installSignalHandlers: false,
         pollIntervalMs: 60_000,
+        immediateStartupPoll: false,
         opencodeDbPath: ocDbPath,
         geminiDirs: [agyDir],
         stewardAccountsDir: path.join(fakeHome, "no-steward"),
@@ -1905,6 +1922,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
         port: 0,
         installSignalHandlers: false,
         pollIntervalMs: 60_000,
+        immediateStartupPoll: false,
         opencodeDbPath: ocDbPath,
         geminiDirs: [agyDir],
         stewardAccountsDir: path.join(fakeHome, "no-steward"),
@@ -2007,6 +2025,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
         port: 0,
         installSignalHandlers: false,
         pollIntervalMs: 60_000,
+        immediateStartupPoll: false,
         opencodeDbPath: ocDbPath,
         geminiDirs: [agyDir],
         stewardAccountsDir: path.join(fakeHome, "no-steward"),
@@ -2381,6 +2400,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
         homeDir,
         port: 0,
         pollIntervalMs: 60_000,
+        immediateStartupPoll: false,
         opencodeDbPath: ocDbPath,
         geminiDirs: [path.join(fakeHome, "no-gemini")],
         stewardAccountsDir: path.join(fakeHome, "no-steward"),
@@ -2499,6 +2519,7 @@ describe("E32-02: src/daemon/ Single-Instance Loopback HTTP, /mcp, /api/*, /hook
       homeDir,
       port: 0,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
       opencodeDbPath: ocDbPath,
       geminiDirs: [path.join(homeDir, "no-gemini")],
       stewardAccountsDir: path.join(homeDir, "no-steward"),
@@ -2708,6 +2729,7 @@ describe("E44-02 Local Embedder, Dual Tunnels, Dual-Mode Warm-Up & 4-Tool MCP", 
       port: 0,
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
     })
     activeDaemons.push(daemon)
 
@@ -3010,6 +3032,7 @@ describe("E44-02 Local Embedder, Dual Tunnels, Dual-Mode Warm-Up & 4-Tool MCP", 
       port: 0,
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
     })
     activeDaemons.push(daemon)
 
@@ -3392,6 +3415,7 @@ describe("E44-02 Local Embedder, Dual Tunnels, Dual-Mode Warm-Up & 4-Tool MCP", 
       port: 0,
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
       opencodeDbPath: path.join(homeDir, "missing-oc.db"),
       geminiDirs: [],
       stewardAccountsDir: path.join(homeDir, "missing-steward"),
@@ -3634,6 +3658,7 @@ describe("Daemon scale & /health responsiveness under 10-project / 3,000+ run ba
       stewardAccountsDir: path.join(homeDir, "empty-steward"),
       t3DbPath: path.join(homeDir, "missing-t3.sqlite"),
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
       installSignalHandlers: false,
     })
     activeDaemons.push(daemon)
@@ -3704,6 +3729,7 @@ describe("Daemon scale & /health responsiveness under 10-project / 3,000+ run ba
       stewardAccountsDir: path.join(homeDir, "empty-steward"),
       t3DbPath: path.join(homeDir, "missing-t3.sqlite"),
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
       installSignalHandlers: false,
     })
     activeDaemons.push(daemon)
@@ -3970,6 +3996,7 @@ describe("Daemon scale & /health responsiveness under 10-project / 3,000+ run ba
       stewardAccountsDir: path.join(homeDir, "empty-steward"),
       t3DbPath: path.join(homeDir, "missing-t3.sqlite"),
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
       installSignalHandlers: false,
     })
     activeDaemons.push(daemon)
@@ -4104,6 +4131,7 @@ describe("Daemon scale & /health responsiveness under 10-project / 3,000+ run ba
       stewardAccountsDir: path.join(homeDir, "empty-steward"),
       t3DbPath: path.join(homeDir, "missing-t3.sqlite"),
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
       installSignalHandlers: false,
     })
     activeDaemons.push(daemon)
@@ -4232,6 +4260,7 @@ describe("Daemon scale & /health responsiveness under 10-project / 3,000+ run ba
       host: "127.0.0.1",
       port: 0,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
       installSignalHandlers: false,
       opencodeDbPath: path.join(homeDir, "missing-oc.db"),
       geminiDirs: [],
@@ -4515,6 +4544,7 @@ describe("Daemon scale & /health responsiveness under 10-project / 3,000+ run ba
       host: "127.0.0.1",
       port: 0,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
       installSignalHandlers: false,
       opencodeDbPath: ocDbPath,
       geminiDirs: [],
@@ -4940,6 +4970,7 @@ describe("Lane A Remediation — HTTP MCP relative repo isolation & pure-NL trav
       port: 0,
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
     })
     activeDaemons.push(daemon)
 
@@ -5086,6 +5117,7 @@ describe("Lane A Remediation — HTTP MCP relative repo isolation & pure-NL trav
       port: 0,
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
     })
     activeDaemons.push(daemon)
 
@@ -5214,6 +5246,7 @@ describe("Lane A Remediation — HTTP MCP relative repo isolation & pure-NL trav
       port: 0,
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
     })
     activeDaemons.push(daemon)
 
@@ -5500,6 +5533,7 @@ describe("Lane A Remediation — HTTP MCP relative repo isolation & pure-NL trav
         port: 0,
         installSignalHandlers: false,
         pollIntervalMs: 60_000,
+        immediateStartupPoll: false,
         opencodeDbPath: path.join(homeDir, "no-oc.db"),
         geminiDirs: [],
         stewardAccountsDir: path.join(homeDir, "no-steward"),
@@ -5587,6 +5621,7 @@ describe("Lane A Remediation — HTTP MCP relative repo isolation & pure-NL trav
       port: 0,
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
       opencodeDbPath: path.join(homeDir, "no-oc.db"),
       geminiDirs: [],
       stewardAccountsDir: path.join(homeDir, "no-steward"),
@@ -5793,6 +5828,7 @@ describe("Lane A Remediation — HTTP MCP relative repo isolation & pure-NL trav
       port: 0,
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
       opencodeDbPath: path.join(daemonHome, "no-oc.db"),
       geminiDirs: [],
       stewardAccountsDir: path.join(daemonHome, "no-steward"),
@@ -5901,5 +5937,469 @@ describe("Lane A Remediation — HTTP MCP relative repo isolation & pure-NL trav
       checkpointAndClose(drainDb)
       checkpointAndClose(drainVecDb)
     }
+  })
+})
+
+describe("GAP-01: Wire v2 handshake, fail-CLOSED stale recycling, fast post-listen startup & opencode.json(c) autostart", () => {
+  test("1. GET /health and daemon.json expose api_version = 2 + capabilities; immediateStartupPoll auto-registers without 15s wait and stop() cancels startupTimer cleanly", async () => {
+    const workspace = makeTempDir("hm-gap01-health-")
+    const homeDir = path.join(workspace, "home")
+    const allowedPrefix = path.join(workspace, "repos")
+    mkdirSync(allowedPrefix, { recursive: true })
+    const repoDir = path.join(allowedPrefix, "fast-repo")
+    mkdirSync(repoDir, { recursive: true })
+    runGit(repoDir, ["init", "-b", "main"])
+    runGit(repoDir, ["config", "user.name", "Test"])
+    runGit(repoDir, ["config", "user.email", "test@local"])
+    writeFileSync(path.join(repoDir, "app.ts"), "export const a = 1\n", "utf8")
+    runGit(repoDir, ["add", "."])
+    runGit(repoDir, ["commit", "-m", "feat: init"])
+    const realRepo = realpathSync(repoDir)
+
+    const ocDbPath = path.join(workspace, "opencode.db")
+    const ocSeed = new Database(ocDbPath)
+    ocSeed.exec(OPENCODE_V244_DDL)
+    ocSeed.query("INSERT INTO project (id, worktree, sandboxes, time_created, time_updated) VALUES ('p1', ?, '[]', 1000, 2000)").run(realRepo)
+    ocSeed.close()
+
+    const t0 = performance.now()
+    const daemon = await startControlPlaneDaemon({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      pollIntervalMs: 60_000,
+      installSignalHandlers: false,
+      immediateStartupPoll: true,
+      opencodeDbPath: ocDbPath,
+      geminiDirs: [],
+      stewardAccountsDir: path.join(workspace, "no-steward"),
+      t3DbPath: path.join(workspace, "no-t3.sqlite"),
+      allowAutoRegisterPrefixes: [allowedPrefix],
+    })
+    activeDaemons.push(daemon)
+
+    const healthRes = await fetch(`${daemon.baseUrl}/health`)
+    expect(healthRes.status).toBe(200)
+    const health = (await healthRes.json()) as {
+      ok: boolean
+      pid: number
+      api_version?: number
+      capabilities?: string[]
+    }
+    expect(performance.now() - t0).toBeLessThan(2_000)
+    expect(health.ok).toBe(true)
+    expect(health.api_version).toBe(DAEMON_API_VERSION)
+    expect(health.capabilities).toEqual([...DAEMON_CAPABILITIES])
+
+    const desc = JSON.parse(readFileSync(path.join(homeDir, "daemon.json"), "utf8")) as {
+      api_version?: number
+      capabilities?: string[]
+    }
+    expect(desc.api_version).toBe(DAEMON_API_VERSION)
+    expect(desc.capabilities).toEqual([...DAEMON_CAPABILITIES])
+
+    const disc = await discoverDaemon({ homeDir })
+    expect(disc).not.toBeNull()
+    expect(disc?.apiVersion).toBe(DAEMON_API_VERSION)
+    expect(disc?.capabilities).toEqual([...DAEMON_CAPABILITIES])
+
+    const cliStatus = await runCli(["daemon", "status", "--home", homeDir, "--json"])
+    expect(cliStatus.exitCode).toBe(0)
+    const statusJson = JSON.parse(cliStatus.stdout) as { running: boolean; api_version?: number; capabilities?: string[] }
+    expect(statusJson.running).toBe(true)
+    expect(statusJson.api_version).toBe(DAEMON_API_VERSION)
+    expect(statusJson.capabilities).toEqual([...DAEMON_CAPABILITIES])
+
+    // Immediate startup poll discovers realRepo well before the 60s pollIntervalMs without manual pollObserversNow()
+    const deadline = Date.now() + 4_000
+    let registeredRoots: string[] = []
+    while (Date.now() < deadline) {
+      const listed = await fetchDaemonApi<{ ok: boolean; projects: Array<{ canonical_root: string }> }>(
+        "/api/projects",
+        { homeDir },
+      )
+      registeredRoots = listed.projects.map((p) => p.canonical_root)
+      if (registeredRoots.includes(realRepo)) break
+      await Bun.sleep(50)
+    }
+    expect(registeredRoots).toContain(realRepo)
+
+    // Fast stop cancels startupTimer cleanly without racing checkpointAndClose(db)
+    const fastStopHome = makeTempDir("hm-gap01-faststop-")
+    const fastDaemon = await startControlPlaneDaemon({
+      homeDir: fastStopHome,
+      host: "127.0.0.1",
+      port: 0,
+      pollIntervalMs: 60_000,
+      installSignalHandlers: false,
+      immediateStartupPoll: true,
+      opencodeDbPath: path.join(fastStopHome, "no-oc.db"),
+      geminiDirs: [],
+      stewardAccountsDir: path.join(fastStopHome, "no-steward"),
+      t3DbPath: path.join(fastStopHome, "no-t3.sqlite"),
+    })
+    await fastDaemon.stop()
+    expect(existsSync(path.join(fastStopHome, "daemon.lock"))).toBe(false)
+  })
+
+  test("2. ensureDaemonRunning recycles verified stale api_version < 2 daemon once, fails CLOSED on unverified/self/ps-error PIDs, keeps client.ts < 850 LOC, and resolves validated opencode.jsonc snapshot roots", async () => {
+    // 2a. client.ts & poller-autoreg.ts stay < 850 LOC
+    const clientLoc = readFileSync(path.resolve(import.meta.dir, "../src/daemon/client.ts"), "utf8")
+      .replace(/\r?\n$/, "")
+      .split(/\r?\n/).length
+    expect(clientLoc).toBeLessThan(850)
+
+    // 2a-ii. Direct fail-CLOSED matrix for isVerifiedHivemindDaemonPidForSignal
+    const fakeSpawn = (result: {
+      error?: Error
+      status: number | null
+      signal: NodeJS.Signals | null
+      stdout: string
+    }) => (() => result) as unknown as NonNullable<Parameters<typeof isVerifiedHivemindDaemonPidForSignal>[2]>["spawnSyncFn"]
+
+    expect(isVerifiedHivemindDaemonPidForSignal(process.pid, process.pid)).toBe(false)
+    expect(isVerifiedHivemindDaemonPidForSignal(42424, null)).toBe(false)
+    expect(isVerifiedHivemindDaemonPidForSignal(42424, undefined)).toBe(false)
+    expect(isVerifiedHivemindDaemonPidForSignal(42424, 99999)).toBe(false)
+    expect(
+      isVerifiedHivemindDaemonPidForSignal(42424, 42424, {
+        currentPid: 1,
+        spawnSyncFn: fakeSpawn({ error: new Error("ENOENT"), status: null, signal: null, stdout: "" }),
+      }),
+    ).toBe(false)
+    expect(
+      isVerifiedHivemindDaemonPidForSignal(42424, 42424, {
+        currentPid: 1,
+        spawnSyncFn: fakeSpawn({ status: 1, signal: null, stdout: "bun run hivemind" }),
+      }),
+    ).toBe(false)
+    expect(
+      isVerifiedHivemindDaemonPidForSignal(42424, 42424, {
+        currentPid: 1,
+        spawnSyncFn: fakeSpawn({ status: 0, signal: "SIGTERM", stdout: "bun run hivemind" }),
+      }),
+    ).toBe(false)
+    expect(
+      isVerifiedHivemindDaemonPidForSignal(42424, 42424, {
+        currentPid: 1,
+        spawnSyncFn: fakeSpawn({ status: 0, signal: null, stdout: "   " }),
+      }),
+    ).toBe(false)
+    expect(
+      isVerifiedHivemindDaemonPidForSignal(42424, 42424, {
+        currentPid: 1,
+        spawnSyncFn: fakeSpawn({ status: 0, signal: null, stdout: "node /usr/local/bin/other-app.js" }),
+      }),
+    ).toBe(false)
+    expect(
+      isVerifiedHivemindDaemonPidForSignal(42424, 42424, {
+        currentPid: 1,
+        spawnSyncFn: fakeSpawn({ status: 0, signal: null, stdout: "/Users/dev/.bun/bin/bun run /snap/src/daemon/index.ts --home /tmp/hm" }),
+      }),
+    ).toBe(true)
+
+    // 2b. Self-PID stale api_version=1 mock server -> fail-CLOSED (0 SIGTERM sent to self)
+    const selfHome = makeTempDir("hm-gap01-selfstale-")
+    const selfToken = "tok-self-stale"
+    const selfServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        if (new URL(req.url).pathname === "/health") {
+          return Response.json({ ok: true, pid: process.pid, version: "0.2.0-beta.1", api_version: 1 })
+        }
+        return new Response("not found", { status: 404 })
+      },
+    })
+    try {
+      writeFileSync(path.join(selfHome, "token"), selfToken, { mode: 0o600 })
+      writeFileSync(
+        path.join(selfHome, "daemon.json"),
+        JSON.stringify({
+          pid: process.pid,
+          host: "127.0.0.1",
+          port: selfServer.port,
+          token_file: path.join(selfHome, "token"),
+          version: "0.2.0-beta.1",
+          started_at: Date.now(),
+        }),
+        { mode: 0o600 },
+      )
+      expect(await discoverDaemon({ homeDir: selfHome, minApiVersion: DAEMON_API_VERSION })).toBeNull()
+      expect((await discoverDaemon({ homeDir: selfHome }))?.apiVersion).toBe(1)
+      await expect(ensureDaemonRunning({ homeDir: selfHome, startTimeoutMs: 2_000 })).rejects.toThrow(/refus|stale|verif/i)
+    } finally {
+      selfServer.stop(true)
+    }
+
+    // 2b-ii. Real child process advertising api_version=1 with UNRELATED command line -> ZERO SIGTERM sent!
+    const unrelatedHome = makeTempDir("hm-gap01-unrelated-")
+    writeFileSync(path.join(unrelatedHome, "token"), "tok-unrel", { mode: 0o600 })
+    const unrelScript = [
+      `const srv = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {`,
+      `  if (new URL(req.url).pathname === "/health") return Response.json({ ok: true, pid: process.pid, version: "0.2.0-beta.1", api_version: 1 });`,
+      `  return new Response("not found", { status: 404 });`,
+      `}});`,
+      `const fs = require("node:fs"); const path = require("node:path");`,
+      `fs.writeFileSync(path.join(${JSON.stringify(unrelatedHome)}, "daemon.json"), JSON.stringify({ pid: process.pid, host: "127.0.0.1", port: srv.port, token_file: ${JSON.stringify(path.join(unrelatedHome, "token"))}, version: "0.2.0-beta.1", started_at: Date.now() }));`,
+    ].join(" ")
+    const unrelatedChild = Bun.spawn([process.execPath, "-e", unrelScript, "--", "unrelated-other-service"], {
+      stdout: "ignore",
+      stderr: "ignore",
+    })
+    try {
+      const waitUnrel = Date.now() + 3_000
+      while (!existsSync(path.join(unrelatedHome, "daemon.json")) && Date.now() < waitUnrel) {
+        await Bun.sleep(25)
+      }
+      await expect(ensureDaemonRunning({ homeDir: unrelatedHome, startTimeoutMs: 2_000 })).rejects.toThrow(/refus|verif/i)
+      // Child MUST still be alive (zero SIGTERM sent)
+      expect(() => process.kill(unrelatedChild.pid, 0)).not.toThrow()
+    } finally {
+      try {
+        unrelatedChild.kill("SIGKILL")
+      } catch {
+        // intentional: cleanup unrelated child process
+      }
+      await unrelatedChild.exited.catch(() => undefined)
+    }
+
+    // 2c. Real child process advertising api_version=1 with verified hivemind command line -> recycled cleanly into api_version=2
+    const recycleHome = makeTempDir("hm-gap01-recycle-")
+    const recycleToken = "tok-stale-v1"
+    writeFileSync(path.join(recycleHome, "token"), recycleToken, { mode: 0o600 })
+    const stubScript = [
+      `const srv = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {`,
+      `  if (new URL(req.url).pathname === "/health") return Response.json({ ok: true, pid: process.pid, version: "0.2.0-beta.1", api_version: 1 });`,
+      `  return new Response("not found", { status: 404 });`,
+      `}});`,
+      `const fs = require("node:fs");`,
+      `const path = require("node:path");`,
+      `fs.writeFileSync(path.join(${JSON.stringify(recycleHome)}, "daemon.json"), JSON.stringify({ pid: process.pid, host: "127.0.0.1", port: srv.port, token_file: ${JSON.stringify(path.join(recycleHome, "token"))}, version: "0.2.0-beta.1", started_at: Date.now() }));`,
+      `process.on("SIGTERM", () => { srv.stop(true); try { fs.unlinkSync(path.join(${JSON.stringify(recycleHome)}, "daemon.json")); } catch {} process.exit(0); });`,
+    ].join(" ")
+    const staleChild = Bun.spawn([process.execPath, "-e", stubScript, "--", "hivemind-stale-daemon-stub"], {
+      stdout: "ignore",
+      stderr: "ignore",
+    })
+    let ensuredPid: number | null = null
+    try {
+      const waitDesc = Date.now() + 3_000
+      while (!existsSync(path.join(recycleHome, "daemon.json")) && Date.now() < waitDesc) {
+        await Bun.sleep(25)
+      }
+      const before = await discoverDaemon({ homeDir: recycleHome })
+      expect(before?.pid).toBe(staleChild.pid)
+      expect(before?.apiVersion).toBe(1)
+
+      const recycled = await ensureDaemonRunning({ homeDir: recycleHome, startTimeoutMs: 10_000 })
+      ensuredPid = recycled.pid
+      expect(recycled.pid).not.toBe(staleChild.pid)
+      expect(recycled.apiVersion).toBe(DAEMON_API_VERSION)
+    } finally {
+      try {
+        staleChild.kill("SIGKILL")
+      } catch {
+        // intentional: stale child already exited via SIGTERM recycle
+      }
+      await staleChild.exited.catch(() => undefined)
+      if (ensuredPid) {
+        try {
+          process.kill(ensuredPid, "SIGTERM")
+        } catch {
+          // intentional: ignore if already exited
+        }
+        await Bun.sleep(150)
+      }
+    }
+
+    // 2d. resolveAutoStartCommand resolves validated opencode.jsonc snapshot root (zero launcher.json, rejects fake package)
+    const cfgWorkspace = makeTempDir("hm-gap01-cfg-")
+    const fakePkg = path.join(cfgWorkspace, "fake-pkg")
+    mkdirSync(path.join(fakePkg, "bin"), { recursive: true })
+    writeFileSync(path.join(fakePkg, "package.json"), JSON.stringify({ name: "not-hivemind" }), "utf8")
+    writeFileSync(path.join(fakePkg, "bin", "hivemind.mjs"), "#!/usr/bin/env bun\n", "utf8")
+
+    const validSnap = path.join(cfgWorkspace, "valid-snap")
+    mkdirSync(path.join(validSnap, "src", "cli"), { recursive: true })
+    mkdirSync(path.join(validSnap, "bin"), { recursive: true })
+    writeFileSync(path.join(validSnap, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
+    writeFileSync(path.join(validSnap, "src", "cli", "index.ts"), "export {}\n", "utf8")
+    writeFileSync(path.join(validSnap, "bin", "hivemind.mjs"), "#!/usr/bin/env bun\n", "utf8")
+
+    const fakeHome = path.join(cfgWorkspace, "user-home")
+    const ocConfigDir = path.join(fakeHome, ".config", "opencode")
+    mkdirSync(ocConfigDir, { recursive: true })
+    writeFileSync(
+      path.join(ocConfigDir, "opencode.jsonc"),
+      [
+        "{",
+        "  // JSONC comment with https://example.com URL inside",
+        '  "plugin": [',
+        `    "file://${fakePkg}", /* fake package must be rejected */`,
+        `    { "package": "file://${validSnap}/dist/session-archive.ts" }`,
+        "  ]",
+        "}",
+      ].join("\n"),
+      "utf8",
+    )
+
+    const resolved = resolveAutoStartCommand(path.join(cfgWorkspace, "hm-home"), {
+      metaDir: path.join(cfgWorkspace, "bundled-dist"),
+      rawPath: "/usr/bin:/bin",
+      hivemindBinEnv: "",
+      includeTrustedDirs: false,
+      userHome: fakeHome,
+    })
+    expect(resolved.args.join(" ")).toContain(realpathSync(validSnap))
+    expect(resolved.args.join(" ")).not.toContain(fakePkg)
+  })
+
+  test("3. GAP-01 remediation: resolveConnection rejects stale cached apiVersion < minApiVersion, ensureDaemonRunning caps recycle to 1 attempt, and autostart resolves symlinked opencode plugin & snapshot metaDir", async () => {
+    // 3a. Raw discoverDaemon caching stale api_version=1 MUST NOT cause fetchDaemonApi({ minApiVersion: DAEMON_API_VERSION }) to reuse stale cache
+    const cacheHome = makeTempDir("hm-gap01-cache-ver-")
+    let staleApiHits = 0
+    const staleSrv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/health") {
+          return Response.json({ ok: true, pid: process.pid, version: "0.2.0-beta.1", api_version: 1 })
+        }
+        if (url.pathname === "/api/projects") {
+          staleApiHits += 1
+          return Response.json({ ok: true, projects: [] })
+        }
+        return new Response("not found", { status: 404 })
+      },
+    })
+    try {
+      writeFileSync(path.join(cacheHome, "token"), "tok-cache-v1", { mode: 0o600 })
+      writeFileSync(
+        path.join(cacheHome, "daemon.json"),
+        JSON.stringify({
+          pid: process.pid,
+          host: "127.0.0.1",
+          port: staleSrv.port,
+          token_file: path.join(cacheHome, "token"),
+          version: "0.2.0-beta.1",
+          started_at: Date.now(),
+        }),
+        { mode: 0o600 },
+      )
+      // Populate connectionCache with stale apiVersion = 1 via raw discoverDaemon()
+      const raw = await discoverDaemon({ homeDir: cacheHome })
+      expect(raw?.apiVersion).toBe(1)
+      // Calling fetchDaemonApi with minApiVersion: DAEMON_API_VERSION MUST reject instead of reusing cached v1
+      await expect(
+        fetchDaemonApi("/api/projects", { homeDir: cacheHome, minApiVersion: DAEMON_API_VERSION }),
+      ).rejects.toThrow(/not running/i)
+      expect(staleApiHits).toBe(0)
+    } finally {
+      staleSrv.stop(true)
+    }
+
+    // 3b. Single-attempt recycle cap: recycling a stale v1 daemon into a stub that STILL serves v1 sends SIGTERM once (never loops) and times out cleanly
+    const capHome = makeTempDir("hm-gap01-recap-")
+    writeFileSync(path.join(capHome, "token"), "tok-cap", { mode: 0o600 })
+    const replacementPidFile = path.join(capHome, "replacement.pid")
+    const v1StubScript = [
+      `const fs = require("node:fs"); const path = require("node:path");`,
+      `const srv = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {`,
+      `  if (new URL(req.url).pathname === "/health") return Response.json({ ok: true, pid: process.pid, version: "0.2.0-beta.1", api_version: 1 });`,
+      `  return new Response("not found", { status: 404 });`,
+      `}});`,
+      `if (process.argv.includes("--replacement")) fs.writeFileSync(${JSON.stringify(replacementPidFile)}, String(process.pid));`,
+      `fs.writeFileSync(path.join(${JSON.stringify(capHome)}, "daemon.json"), JSON.stringify({ pid: process.pid, host: "127.0.0.1", port: srv.port, token_file: ${JSON.stringify(path.join(capHome, "token"))}, version: "0.2.0-beta.1", started_at: Date.now() }));`,
+      `process.on("SIGTERM", () => { srv.stop(true); try { fs.unlinkSync(path.join(${JSON.stringify(capHome)}, "daemon.json")); } catch {} process.exit(0); });`,
+    ].join(" ")
+    const firstStub = Bun.spawn([process.execPath, "-e", v1StubScript, "--", "hivemind-stale-cap-1"], {
+      stdout: "ignore",
+      stderr: "ignore",
+    })
+    let replacementPid = -1
+    try {
+      const waitFirst = Date.now() + 3_000
+      while (!existsSync(path.join(capHome, "daemon.json")) && Date.now() < waitFirst) await Bun.sleep(25)
+      await expect(
+        ensureDaemonRunning({
+          homeDir: capHome,
+          startTimeoutMs: 900,
+          spawnCommand: [process.execPath, "-e", v1StubScript, "--", "hivemind-stale-cap-2", "--replacement"],
+        }),
+      ).rejects.toThrow(/timed out/i)
+      // Original stale stub was recycled once; replacement v1 stub was NOT killed in a second recycle loop
+      expect(existsSync(replacementPidFile)).toBe(true)
+      replacementPid = Number.parseInt(readFileSync(replacementPidFile, "utf8").trim(), 10)
+      expect(replacementPid).toBeGreaterThan(0)
+      expect(replacementPid).not.toBe(firstStub.pid)
+      expect(() => process.kill(replacementPid, 0)).not.toThrow()
+    } finally {
+      try { firstStub.kill("SIGKILL") } catch { /* intentional: already exited */ }
+      await firstStub.exited.catch(() => undefined)
+      if (replacementPid > 0) {
+        try { process.kill(replacementPid, "SIGKILL") } catch { /* intentional: cleanup replacement stub */ }
+      }
+    }
+
+    // 3c. discoverHivemindPackageFromOpenCodeConfig follows symlinked dist/session-archive.ts + resolveAutoStartCommand probes snapshot metaDir
+    const snapWs = makeTempDir("hm-gap01-snap-")
+    const realSnap = path.join(snapWs, "real-snap-root")
+    mkdirSync(path.join(realSnap, "dist"), { recursive: true })
+    mkdirSync(path.join(realSnap, "bin"), { recursive: true })
+    writeFileSync(path.join(realSnap, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
+    writeFileSync(path.join(realSnap, "dist", "session-archive.ts"), "export default {}\n", "utf8")
+    writeFileSync(path.join(realSnap, "bin", "hivemind.mjs"), "#!/usr/bin/env bun\n", "utf8")
+
+    const linkDir = path.join(snapWs, "plugins-dir")
+    mkdirSync(linkDir, { recursive: true })
+    const pluginLink = path.join(linkDir, "hivemind.ts")
+    symlinkSync(path.join(realSnap, "dist", "session-archive.ts"), pluginLink)
+
+    const cfgPath = path.join(snapWs, "opencode.json")
+    writeFileSync(cfgPath, JSON.stringify({ plugin: [`file://${pluginLink}`] }), "utf8")
+    const discoveredViaSymlink = discoverHivemindPackageFromOpenCodeConfig({ opencodeConfigPaths: [cfgPath] })
+    expect(discoveredViaSymlink?.packageRoot).toBe(realpathSync(realSnap))
+
+    // Single-file bundle running from realSnap/dist sets metaDir = realSnap (no src/daemon/lib/lifecycle.ts)
+    const fromMetaDir = resolveAutoStartCommand(path.join(snapWs, "hm-home"), {
+      metaDir: realSnap,
+      rawPath: "/usr/bin:/bin",
+      hivemindBinEnv: "",
+      includeTrustedDirs: false,
+      opencodeConfigPaths: [],
+    })
+    expect(fromMetaDir.args.join(" ")).toContain(realpathSync(realSnap))
+
+    // 3d. recycleStaleDaemonOnce: dead PID returns early idempotently (calling onCacheClear) AND mismatched healthPid fails CLOSED
+    const recycleUnitHome = makeTempDir("hm-gap01-rec-unit-")
+    const shortLived = Bun.spawn([process.execPath, "-e", "process.exit(0)"], { stdout: "ignore", stderr: "ignore" })
+    await shortLived.exited
+    let cacheCleared = false
+    await recycleStaleDaemonOnce({
+      pid: shortLived.pid,
+      healthPid: shortLived.pid,
+      apiVersion: 1,
+      requiredApiVersion: DAEMON_API_VERSION,
+      homeDir: recycleUnitHome,
+      waitTimeoutMs: 1_000,
+      onCacheClear: () => {
+        cacheCleared = true
+      },
+    })
+    expect(cacheCleared).toBe(true)
+
+    // Mismatched healthPid against a live PID MUST fail CLOSED without signaling
+    await expect(
+      recycleStaleDaemonOnce({
+        pid: process.pid,
+        healthPid: process.pid + 1,
+        apiVersion: 1,
+        requiredApiVersion: DAEMON_API_VERSION,
+        homeDir: recycleUnitHome,
+        waitTimeoutMs: 1_000,
+      }),
+    ).rejects.toThrow(/refus|verif/i)
   })
 })

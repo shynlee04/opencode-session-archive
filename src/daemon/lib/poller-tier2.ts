@@ -18,19 +18,30 @@ import {
   type OpenCodeObservationResult,
   type T3CodeObservationResult,
 } from "../../observers/index.ts"
+import type { StageAScanResult } from "../../git-intel/index.ts"
 import { runImmediate, upsertTaskDispatchesBatch, upsertTurnAnchorsBatch } from "../../store/index.ts"
 import type { IndexedCommitBatchLite, OffThreadCommitIndexOptions } from "./poller-loops.ts"
+
+export class PollerWorkerUnavailableError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "PollerWorkerUnavailableError"
+  }
+}
 
 export interface PollerWorkerManager {
   readonly canUseWorker: boolean
   observeOpenCodeDbOffThread(dbPath: string | undefined, observeOpts: ObserveOpenCodeDbOptions): Promise<OpenCodeObservationResult>
   indexCommitsOffThread(opts: OffThreadCommitIndexOptions): Promise<{ readonly batches: readonly IndexedCommitBatchLite[] }>
+  stageAScanOffThread(canonicalRoot: string): Promise<StageAScanResult>
   refreshViewsOffThread(
     homeDir: string,
     projectId: string,
     canonicalRoot: string,
     explicitPortable: boolean,
   ): Promise<void>
+  markClosing(): void
+  waitForIdle(): Promise<void>
   terminate(): void
 }
 
@@ -38,17 +49,20 @@ export function createPollerWorkerManager(dbFilePath: string): PollerWorkerManag
   let openCodeWorker: Worker | null = null
   let openCodeWorkerUrl: string | null = null
   let nextWorkerReqId = 1
-  const pendingWorkerReqs = new Map<number, { resolve: (v: unknown) => void; reject: (err: Error) => void }>()
+  let closing = false
+  const pendingWorkerReqs = new Map<
+    number,
+    { resolve: (v: unknown) => void; reject: (err: Error) => void; usesControlPlaneDb: boolean }
+  >()
+  const activeDbTaskPromises = new Set<Promise<unknown>>()
   const canUseWorker = Boolean(dbFilePath && dbFilePath !== ":memory:" && typeof Worker !== "undefined")
 
-  const terminate = (): void => {
-    for (const p of pendingWorkerReqs.values()) p.reject(new Error("Hivemind daemon poller stopped"))
-    pendingWorkerReqs.clear()
+  const disposeWorkerHandle = (): void => {
     if (openCodeWorker) {
       try {
         openCodeWorker.terminate()
       } catch {
-        // intentional: best-effort worker termination during shutdown
+        // intentional: best-effort worker termination during shutdown or crash reset
       }
       openCodeWorker = null
     }
@@ -62,42 +76,78 @@ export function createPollerWorkerManager(dbFilePath: string): PollerWorkerManag
     }
   }
 
+  const failAllPendingAndReset = (failure: Error): void => {
+    for (const p of pendingWorkerReqs.values()) p.reject(failure)
+    pendingWorkerReqs.clear()
+    disposeWorkerHandle()
+  }
+
+  const markClosing = (): void => {
+    closing = true
+    // Pure read-only non-DB tasks (stageAScan, observeOpenCode) hold zero control-plane.sqlite handles:
+    // reject them immediately so daemon.stop() does not stall 3s behind an unrelated cold-start repo scan,
+    // while DB-holding worker tasks (indexCommits, refreshViews) finish and close wdb cleanly before checkpointAndClose.
+    const stopErr = new Error("Hivemind daemon poller stopped")
+    for (const [id, pending] of pendingWorkerReqs) {
+      if (!pending.usesControlPlaneDb) {
+        pendingWorkerReqs.delete(id)
+        pending.reject(stopErr)
+      }
+    }
+  }
+
+  const waitForIdle = async (): Promise<void> => {
+    while (activeDbTaskPromises.size > 0) {
+      await Promise.allSettled([...activeDbTaskPromises])
+    }
+  }
+
+  const terminate = (): void => {
+    closing = true
+    failAllPendingAndReset(new Error("Hivemind daemon poller stopped"))
+  }
+
   const getPollerWorker = (): Worker | null => {
-    if (typeof Worker === "undefined") return null
+    if (closing || typeof Worker === "undefined") return null
     if (openCodeWorker) return openCodeWorker
-    const observersHref = pathToFileURL(path.resolve(import.meta.dir, "../../observers/index.ts")).href
-    const gitIntelHref = pathToFileURL(path.resolve(import.meta.dir, "../../git-intel/index.ts")).href
-    const loopsHref = pathToFileURL(path.resolve(import.meta.dir, "./poller-loops.ts")).href
-    if (
-      !existsSync(path.resolve(import.meta.dir, "../../observers/index.ts")) ||
-      !existsSync(path.resolve(import.meta.dir, "../../git-intel/index.ts"))
-    ) {
+    const observersPath = path.resolve(import.meta.dir, "../../observers/index.ts")
+    const gitIntelPath = path.resolve(import.meta.dir, "../../git-intel/index.ts")
+    const loopsPath = path.resolve(import.meta.dir, "./poller-loops.ts")
+    if (!existsSync(observersPath) || !existsSync(gitIntelPath) || !existsSync(loopsPath)) {
       return null
     }
+    const observersHref = pathToFileURL(observersPath).href
+    const gitIntelHref = pathToFileURL(gitIntelPath).href
+    const loopsHref = pathToFileURL(loopsPath).href
     const workerCode = [
       `import { Database } from "bun:sqlite";`,
       `import { observeOpenCodeDb } from ${JSON.stringify(observersHref)};`,
-      `import { indexCommitHistory } from ${JSON.stringify(gitIntelHref)};`,
+      `import { indexCommitHistory, runStageADeterministicScan } from ${JSON.stringify(gitIntelHref)};`,
       `import { refreshEngineBProjectViews } from ${JSON.stringify(loopsHref)};`,
       `self.onmessage = (ev) => {`,
       `  const id = ev.data.id;`,
       `  try {`,
+      `    if (ev.data.op === "stageAScan") {`,
+      `      const scan = runStageADeterministicScan({ repoRoot: ev.data.canonicalRoot, computeAsyncPatchIds: false });`,
+      `      self.postMessage({ id, ok: true, res: { ...scan, pendingPatchIdPromise: null } });`,
+      `      return;`,
+      `    }`,
       `    if (ev.data.op === "indexCommits") {`,
       `      const wdb = new Database(ev.data.dbPath);`,
-      `      wdb.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");`,
       `      try {`,
+      `        wdb.exec("PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");`,
       `        const r = indexCommitHistory({ ...ev.data.opts, computeAsyncPatchIds: false, db: wdb, workstreamSlugToId: new Map(ev.data.opts.workstreamSlugToIdEntries) });`,
       `        self.postMessage({ id, ok: true, res: { batches: r.batches } });`,
-      `      } finally { wdb.close(); }`,
+      `      } finally { try { wdb.close(); } catch { /* intentional: close worker db handle */ } }`,
       `      return;`,
       `    }`,
       `    if (ev.data.op === "refreshViews") {`,
       `      const wdb = new Database(ev.data.dbPath, { readonly: true });`,
-      `      wdb.exec("PRAGMA busy_timeout = 5000;");`,
       `      try {`,
+      `        wdb.exec("PRAGMA busy_timeout = 5000;");`,
       `        const r = refreshEngineBProjectViews(wdb, ev.data.homeDir, ev.data.projectId, ev.data.canonicalRoot, ev.data.explicitPortable);`,
       `        self.postMessage({ id, ok: true, res: r });`,
-      `      } finally { wdb.close(); }`,
+      `      } finally { try { wdb.close(); } catch { /* intentional: close worker db handle */ } }`,
       `      return;`,
       `    }`,
       `    const obsOpts = ev.data.observeOpts ?? {};`,
@@ -108,8 +158,15 @@ export function createPollerWorkerManager(dbFilePath: string): PollerWorkerManag
       `  }`,
       `};`,
     ].join("\n")
-    openCodeWorkerUrl = URL.createObjectURL(new Blob([workerCode], { type: "application/typescript" }))
-    openCodeWorker = new Worker(openCodeWorkerUrl)
+    try {
+      openCodeWorkerUrl = URL.createObjectURL(new Blob([workerCode], { type: "application/typescript" }))
+      openCodeWorker = new Worker(openCodeWorkerUrl)
+      ;(openCodeWorker as Worker & { unref?: () => void }).unref?.()
+    } catch {
+      // intentional: worker spawn failure degrades to unavailable error
+      disposeWorkerHandle()
+      return null
+    }
     openCodeWorker.onmessage = (
       ev: MessageEvent<{ id: number; ok: boolean; res?: unknown; message?: string; name?: string }>,
     ) => {
@@ -123,23 +180,39 @@ export function createPollerWorkerManager(dbFilePath: string): PollerWorkerManag
         pending.reject(err)
       }
     }
+    openCodeWorker.onmessageerror = () => {
+      failAllPendingAndReset(new PollerWorkerUnavailableError("Poller worker message deserialization error"))
+    }
     openCodeWorker.onerror = (ev) => {
       const msg = ev.message || "Poller worker error"
-      for (const p of pendingWorkerReqs.values()) p.reject(new Error(msg))
-      pendingWorkerReqs.clear()
-      terminate()
+      failAllPendingAndReset(new PollerWorkerUnavailableError(msg))
     }
     return openCodeWorker
   }
 
-  const runWorkerTask = async <T>(payload: Record<string, unknown>): Promise<T> => {
+  const runWorkerTask = async <T>(
+    payload: Record<string, unknown>,
+    usesControlPlaneDb = false,
+  ): Promise<T> => {
+    if (closing) throw new Error("Hivemind daemon poller stopped")
     const worker = getPollerWorker()
-    if (!worker) throw new Error("Poller worker unavailable")
+    if (!worker) throw new PollerWorkerUnavailableError("Poller worker unavailable")
     const id = nextWorkerReqId++
-    return await new Promise<T>((resolve, reject) => {
-      pendingWorkerReqs.set(id, { resolve: resolve as (v: unknown) => void, reject })
-      worker.postMessage({ ...payload, id })
+    const taskPromise = new Promise<T>((resolve, reject) => {
+      pendingWorkerReqs.set(id, { resolve: resolve as (v: unknown) => void, reject, usesControlPlaneDb })
+      try {
+        worker.postMessage({ ...payload, id })
+      } catch (err) {
+        pendingWorkerReqs.delete(id)
+        reject(new PollerWorkerUnavailableError(err instanceof Error ? err.message : String(err)))
+      }
     })
+    if (usesControlPlaneDb) activeDbTaskPromises.add(taskPromise)
+    try {
+      return await taskPromise
+    } finally {
+      if (usesControlPlaneDb) activeDbTaskPromises.delete(taskPromise)
+    }
   }
 
   return {
@@ -156,29 +229,45 @@ export function createPollerWorkerManager(dbFilePath: string): PollerWorkerManag
           dbPath,
           observeOpts: wireOpts,
         })
-      } catch {
-        // intentional: fall back to direct read-only observer if Worker thread fails
-        terminate()
-        return observeOpenCodeDb(dbPath, observeOpts)
+      } catch (err) {
+        if (!closing && err instanceof PollerWorkerUnavailableError) {
+          disposeWorkerHandle()
+          return observeOpenCodeDb(dbPath, observeOpts)
+        }
+        throw err
       }
     },
     async indexCommitsOffThread(opts) {
-      return await runWorkerTask<{ batches: readonly IndexedCommitBatchLite[] }>({
-        op: "indexCommits",
-        dbPath: dbFilePath,
-        opts,
+      return await runWorkerTask<{ batches: readonly IndexedCommitBatchLite[] }>(
+        {
+          op: "indexCommits",
+          dbPath: dbFilePath,
+          opts,
+        },
+        true,
+      )
+    },
+    async stageAScanOffThread(canonicalRoot) {
+      return await runWorkerTask<StageAScanResult>({
+        op: "stageAScan",
+        canonicalRoot,
       })
     },
     async refreshViewsOffThread(homeDir, projectId, canonicalRoot, explicitPortable) {
-      await runWorkerTask({
-        op: "refreshViews",
-        dbPath: dbFilePath,
-        homeDir,
-        projectId,
-        canonicalRoot,
-        explicitPortable,
-      })
+      await runWorkerTask(
+        {
+          op: "refreshViews",
+          dbPath: dbFilePath,
+          homeDir,
+          projectId,
+          canonicalRoot,
+          explicitPortable,
+        },
+        true,
+      )
     },
+    markClosing,
+    waitForIdle,
     terminate,
   }
 }

@@ -2,6 +2,7 @@ import { NotAGitRepoError, ValidationError } from "../../core/index.ts"
 import { ForbiddenPrivateStoreError } from "../../observers/index.ts"
 import { queryGraphInspect } from "../../store/readonly.ts"
 import { authorizeDaemonRequest, jsonResponse, parseRequestUrl } from "./auth.ts"
+import { DAEMON_API_VERSION, DAEMON_CAPABILITIES } from "./client-autostart.ts"
 import { handlePostHook } from "./hook-routes.ts"
 import { executeOrientTool, executeSearchTool, handleMcpHttpRequest } from "./mcp-server.ts"
 import {
@@ -57,6 +58,8 @@ export async function routeDaemonHttpRequest(
         ok: true,
         pid: process.pid,
         version: ctx.version,
+        api_version: DAEMON_API_VERSION,
+        capabilities: [...DAEMON_CAPABILITIES],
         projects,
         uptime_ms: Math.max(0, Date.now() - ctx.startedAt),
       })

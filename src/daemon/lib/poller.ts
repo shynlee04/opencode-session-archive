@@ -41,7 +41,7 @@ import {
 import { mineDualMemoryTunnels } from "./tunnels.ts"
 import { craftSessionWarmup } from "./warmup.ts"
 import {
-  autoRegisterObservedRepos,
+  autoRegisterObservedReposAsync,
   invalidateStaleReceiptsInTx,
   isIgnoredRepoPath,
   isPortableEnabledForRepo,
@@ -95,6 +95,9 @@ export interface DaemonPollerOptions {
   readonly debounceMs?: number
   readonly pollIntervalMs?: number
   readonly maintenanceEveryPolls?: number
+  readonly deferStart?: boolean
+  readonly immediateStartupPoll?: boolean
+  readonly allowAutoRegisterPrefixes?: readonly string[]
   readonly opencodeDbPath?: string
   readonly geminiDirs?: readonly string[]
   readonly stewardAccountsDir?: string
@@ -104,14 +107,18 @@ export interface DaemonPollerOptions {
 }
 
 export interface DaemonPoller {
+  start(): void
   ensureWatched(canonicalRoot: string): void
   syncWatchedProjects(): void
   recordLiveSessionHeartbeat?(sessionId: string): void
   pollObserversNow(): Promise<{ readonly updated: boolean; readonly runsPersisted: number }>
+  beginStop?(): void
+  waitForWorkers?(): Promise<void>
   stop(): void
 }
 
 const DEFAULT_POLL_INTERVAL_MS = 15_000
+const STARTUP_POLL_DELAY_MS = 0
 const DEFAULT_MAINTENANCE_EVERY_POLLS = 5
 const MAX_STEWARD_BINDINGS_CACHE = 4_096
 const LIVE_SESSION_HEARTBEAT_TTL_MS = 15 * 60 * 1000
@@ -120,9 +127,11 @@ const yieldEventLoop = (): Promise<void> => new Promise((resolve) => setTimeout(
 
 export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
   const watchers = new Map<string, GitRepositoryWatcher>()
+  let started = false
   let stopped = false
+  let startupTimer: ReturnType<typeof setTimeout> | null = null
   let observerTimer: ReturnType<typeof setInterval> | null = null
-  let observerInFlight = false
+  let inFlightPollPromise: Promise<{ readonly updated: boolean; readonly runsPersisted: number }> | null = null
 
   let openCodeStat: FileStatStamp | undefined
   let openCodeSinceMs: number | undefined
@@ -151,6 +160,9 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
   const workerManager = createPollerWorkerManager(options.db.filename)
   const indexCommitsOffThread = workerManager.canUseWorker
     ? workerManager.indexCommitsOffThread
+    : undefined
+  const stageAScanOffThread = workerManager.canUseWorker
+    ? (canonicalRoot: string) => workerManager.stageAScanOffThread(canonicalRoot)
     : undefined
   const refreshViewsAsync = async (projectId: string, canonicalRoot: string): Promise<void> => {
     if (workerManager.canUseWorker) {
@@ -266,19 +278,33 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
     }
   }
 
-  const pollObserversNow = async (): Promise<{ readonly updated: boolean; readonly runsPersisted: number }> => {
-    if (isClosed() || observerInFlight) return { updated: false, runsPersisted: 0 }
-    observerInFlight = true
-    try {
-      const autoRegistered = await options.runSerialWrite(() => {
-        if (isClosed()) return []
-        return autoRegisterObservedRepos({
+  const syncWatchedProjectsAsync = async (): Promise<void> => {
+    if (isClosed()) return
+    const ignoredPaths = loadIgnoredRepos(options.homeDir)
+    const rows = options.db.query("SELECT canonical_root FROM project").all() as Array<{ canonical_root: string }>
+    for (const row of rows) {
+      if (isClosed()) return
+      if (isIgnoredRepoPath(row.canonical_root, ignoredPaths)) continue
+      ensureWatched(row.canonical_root)
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 15)
+        t.unref?.()
+      })
+    }
+  }
+
+  const runPollCycle = async (): Promise<{ readonly updated: boolean; readonly runsPersisted: number }> => {
+    if (isClosed()) return { updated: false, runsPersisted: 0 }
+    const autoRegistered = await autoRegisterObservedReposAsync(
+        {
           db: options.db, homeDir: options.homeDir, opencodeDbPath: options.opencodeDbPath,
           geminiDirs: options.geminiDirs, stewardAccountsDir: options.stewardAccountsDir, t3DbPath: options.t3DbPath,
+          allowAutoRegisterPrefixes: options.allowAutoRegisterPrefixes,
           attemptedFailedRoots, ensureWatched, trackBackgroundTask: options.trackBackgroundTask,
           scheduleAsyncWrite: (fn) => options.runSerialWrite(() => { if (!isClosed()) fn() }),
-        })
-      })
+        },
+        { runSerialWrite: options.runSerialWrite, yieldEventLoop, isClosed, stageAScanOffThread },
+      )
       if (autoRegistered.length > 0) {
         options.sse.publish("hubUpdated", { kind: "auto_register", projects: autoRegistered.map((r) => r.projectId) })
       }
@@ -605,21 +631,86 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
         }
       }
       return { updated, runsPersisted }
-    } finally { observerInFlight = false }
   }
-  syncWatchedProjects()
-  const intervalMs = Math.max(250, Math.trunc(options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS))
-  observerTimer = setInterval(() => { void pollObserversNow() }, intervalMs)
-  observerTimer.unref?.()
+
+  const runManagedPoll = (): Promise<{ readonly updated: boolean; readonly runsPersisted: number }> => {
+    const p = runPollCycle().finally(() => {
+      if (inFlightPollPromise === p) inFlightPollPromise = null
+    })
+    inFlightPollPromise = p
+    return p
+  }
+
+  const pollObserversNow = async (): Promise<{ readonly updated: boolean; readonly runsPersisted: number }> => {
+    if (isClosed()) return { updated: false, runsPersisted: 0 }
+    while (inFlightPollPromise) {
+      await inFlightPollPromise.catch(() => undefined)
+      if (isClosed()) return { updated: false, runsPersisted: 0 }
+    }
+    return await runManagedPoll()
+  }
+
+  const scheduleTrackedPoll = (): void => {
+    if (isClosed() || inFlightPollPromise) return
+    const p = runManagedPoll()
+    options.trackBackgroundTask?.(p)
+  }
+
+  const start = (): void => {
+    if (started || stopped) return
+    started = true
+    const intervalMs = Math.max(250, Math.trunc(options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS))
+    observerTimer = setInterval(scheduleTrackedPoll, intervalMs)
+    observerTimer.unref?.()
+    if (options.deferStart) {
+      startupTimer = setTimeout(() => {
+        startupTimer = null
+        if (isClosed()) return
+        const p = (async () => {
+          await syncWatchedProjectsAsync()
+          if (options.immediateStartupPoll !== false && !isClosed() && !inFlightPollPromise) {
+            await runManagedPoll()
+          }
+        })()
+        options.trackBackgroundTask?.(p)
+      }, STARTUP_POLL_DELAY_MS)
+      startupTimer.unref?.()
+    } else {
+      syncWatchedProjects()
+      if (options.immediateStartupPoll === true) {
+        startupTimer = setTimeout(() => {
+          startupTimer = null
+          scheduleTrackedPoll()
+        }, STARTUP_POLL_DELAY_MS)
+        startupTimer.unref?.()
+      }
+    }
+  }
+
+  if (!options.deferStart) {
+    start()
+  }
+
+  let stopFinalized = false
+  const beginStop = (): void => {
+    if (stopped) return
+    stopped = true
+    if (startupTimer) { clearTimeout(startupTimer); startupTimer = null }
+    if (observerTimer) { clearInterval(observerTimer); observerTimer = null }
+    for (const watcher of watchers.values()) watcher.close()
+    watchers.clear()
+    unregisterEmbedderReset()
+    workerManager.markClosing()
+  }
+
   return {
-    ensureWatched, syncWatchedProjects, recordLiveSessionHeartbeat, pollObserversNow,
+    start, ensureWatched, syncWatchedProjects, recordLiveSessionHeartbeat, pollObserversNow,
+    beginStop,
+    waitForWorkers: () => workerManager.waitForIdle(),
     stop(): void {
-      if (stopped) return
-      stopped = true
-      if (observerTimer) { clearInterval(observerTimer); observerTimer = null }
-      for (const watcher of watchers.values()) watcher.close()
-      watchers.clear()
-      unregisterEmbedderReset()
+      beginStop()
+      if (stopFinalized) return
+      stopFinalized = true
       workerManager.terminate()
       if (options.vecDb === undefined) closeDaemonVectorDb(options.db)
     },

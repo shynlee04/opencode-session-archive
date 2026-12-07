@@ -3,7 +3,12 @@ import path from "node:path"
 import { checkpointAndClose, openControlPlaneStore } from "../../store/index.ts"
 import { assertLoopbackHostBind, ensureDaemonToken } from "./auth.ts"
 import { routeDaemonHttpRequest } from "./http-router.ts"
-import { acquireDaemonLock, writeDaemonDescriptorAtomic } from "./lock.ts"
+import {
+  DAEMON_API_VERSION,
+  DAEMON_CAPABILITIES,
+  acquireDaemonLock,
+  writeDaemonDescriptorAtomic,
+} from "./lock.ts"
 import { createDaemonPoller } from "./poller.ts"
 import { SseBroker } from "./sse.ts"
 
@@ -17,6 +22,8 @@ export interface StartControlPlaneDaemonOptions {
   readonly maxSseQueueSize?: number
   readonly debounceMs?: number
   readonly pollIntervalMs?: number
+  readonly immediateStartupPoll?: boolean
+  readonly allowAutoRegisterPrefixes?: readonly string[]
   readonly opencodeDbPath?: string
   readonly geminiDirs?: readonly string[]
   readonly stewardAccountsDir?: string
@@ -117,6 +124,9 @@ export async function startControlPlaneDaemon(
     isStopping: () => stopping,
     debounceMs: options.debounceMs,
     pollIntervalMs: options.pollIntervalMs,
+    deferStart: true,
+    immediateStartupPoll: options.immediateStartupPoll ?? true,
+    allowAutoRegisterPrefixes: options.allowAutoRegisterPrefixes,
     opencodeDbPath: options.opencodeDbPath,
     geminiDirs: options.geminiDirs,
     stewardAccountsDir: options.stewardAccountsDir,
@@ -166,6 +176,8 @@ export async function startControlPlaneDaemon(
       port: boundPort,
       token_file: tokenInfo.tokenFile,
       version,
+      api_version: DAEMON_API_VERSION,
+      capabilities: [...DAEMON_CAPABILITIES],
       started_at: startedAt,
     })
   } catch (err) {
@@ -180,6 +192,9 @@ export async function startControlPlaneDaemon(
     lock.release()
     throw err
   }
+
+  // Defer synchronous multi-repo Git watcher warm-up + initial observer poll until AFTER Bun.serve + daemon.json
+  poller.start()
 
   let stopPromise: Promise<void> | null = null
   const onSigTerm = () => {
@@ -202,10 +217,10 @@ export async function startControlPlaneDaemon(
         process.off("SIGINT", onSigInt)
       }
       stopping = true
-      poller.stop()
+      poller.beginStop?.()
       sse.closeAll()
       server.stop(true)
-      // Drain pending async patch-id tasks and serial WAL writes with a bounded 3s timeout before closing SQLite
+      // Drain pending async tasks, active off-thread workers, and serial WAL writes with a bounded 3s timeout before closing SQLite
       const drainAll = (async () => {
         while (pendingBackgroundTasks.size > 0) {
           await Promise.allSettled([...pendingBackgroundTasks])
@@ -217,14 +232,15 @@ export async function startControlPlaneDaemon(
             // intentional: drain write queue even if a prior write threw
           })
         }
+        await poller.waitForWorkers?.()
       })()
       let drainTimer: ReturnType<typeof setTimeout> | null = null
       try {
         await Promise.race([
           drainAll,
           new Promise<void>((resolve) => {
+            // Keep drainTimer ref'd during active shutdown so Bun never exits before checkpointAndClose(db) & lock.release()
             drainTimer = setTimeout(resolve, 3_000)
-            drainTimer.unref?.()
           }),
         ])
       } finally {
@@ -233,6 +249,7 @@ export async function startControlPlaneDaemon(
           drainTimer = null
         }
       }
+      poller.stop()
       try {
         checkpointAndClose(db)
       } finally {

@@ -1088,7 +1088,6 @@ describe("E33-03 boundaries: live repository structural enforcement", () => {
     const bundleContent = readFileSync(bundlePath, "utf8")
     for (const banned of [
       "src/daemon/index.ts",
-      "src/daemon/lib/",
       "bun:sqlite",
       "src/store/",
       "src/observers/",
@@ -1104,6 +1103,7 @@ describe("E33-03 boundaries: live repository structural enforcement", () => {
     ]) {
       expect(bundleContent).not.toContain(banned)
     }
+    expect(bundleContent).not.toMatch(/src\/daemon\/lib\/(?!client-autostart\.ts\b)/)
   })
 
   test("E33-03 GUI bundle strict window-sandbox eval: zero top-level node:*/electron, zero dynamic import, lazy node:* only inside main(ctx)", async () => {

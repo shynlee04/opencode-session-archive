@@ -2,6 +2,8 @@ import { existsSync, readFileSync, unlinkSync } from "node:fs"
 import path from "node:path"
 import { StoreLockError, ValidationError } from "../../core/index.ts"
 import {
+  DAEMON_API_VERSION,
+  DEFAULT_DAEMON_START_TIMEOUT_MS,
   discoverDaemon,
   ensureDaemonRunning,
   type DaemonConnectionInfo,
@@ -138,7 +140,7 @@ export async function startDaemonDetached(
 ): Promise<{ readonly action: "already_running" | "started"; readonly info: DaemonConnectionInfo }> {
   const homeDir = resolveHivemindHome(homeDirInput)
   const existing = await discoverDaemon({ homeDir, timeoutMs: 1000 })
-  if (existing) {
+  if (existing && existing.apiVersion >= DAEMON_API_VERSION) {
     return { action: "already_running", info: existing }
   }
 
@@ -168,7 +170,8 @@ export async function startDaemonDetached(
   const info = await ensureDaemonRunning({
     homeDir,
     spawnCommand,
-    startTimeoutMs: options.timeoutMs ?? 6000,
+    startTimeoutMs: options.timeoutMs ?? DEFAULT_DAEMON_START_TIMEOUT_MS,
+    minApiVersion: DAEMON_API_VERSION,
   })
   return { action: "started", info }
 }
@@ -202,6 +205,8 @@ export async function runDaemonCommand(
             port: descriptor.port,
             base_url: `http://${descriptor.host}:${descriptor.port}`,
             version: health.version,
+            api_version: health.api_version,
+            capabilities: health.capabilities,
             projects: health.projects,
             uptime_ms: health.uptime_ms,
           }

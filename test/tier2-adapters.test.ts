@@ -610,6 +610,7 @@ describe("E32-04 Tier-2 Observers: End-to-End Daemon /hooks/*, T3 Observer Poll,
       t3DbPath,
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
     })
     activeDaemons.push(daemon)
 
@@ -820,6 +821,7 @@ describe("E32-04 Edge Cases & Security Regressions", () => {
       t3DbPath: path.join(homeDir, "no-t3.sqlite"),
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
     })
     activeDaemons.push(daemon)
 

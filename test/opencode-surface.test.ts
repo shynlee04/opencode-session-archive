@@ -17,11 +17,12 @@ import type { Plugin } from "@opencode/plugin"
 import { MCP_TOOL_DEFINITIONS } from "../src/core/index.ts"
 import { buildMcpStdioServerConfig, runCli } from "../src/cli/index.ts"
 import {
+  DAEMON_API_VERSION,
   discoverDaemon,
   subscribeDaemonEvents,
   type DaemonConnectionInfo,
 } from "../src/daemon/client.ts"
-import { startControlPlaneDaemon } from "../src/daemon/index.ts"
+import { addIgnoredRepo, startControlPlaneDaemon } from "../src/daemon/index.ts"
 import { queryHubSnapshot } from "../src/store/readonly.ts"
 import * as opencodeSurface from "../src/surfaces/opencode.ts"
 import plugin, {
@@ -750,7 +751,9 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
     const hivemindHome = makeTempDir("hm-cli-daemon-")
     trackedDaemonHomes.push(hivemindHome)
     const { repoDir, headSha } = createTempGitRepo("hm-cli-daemon-repo-")
-
+    const prevHome = process.env.HOME
+    process.env.HOME = isolatedHome
+    try {
     const statusBefore = await runCli(["daemon", "status", "--json"], { hivemindHome })
     expect(statusBefore.exitCode).toBe(0)
     expect(JSON.parse(statusBefore.stdout).running).toBe(false)
@@ -931,6 +934,10 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
     expect(JSON.parse(stopRes.stdout).stopped).toBe(true)
     expect(existsSync(path.join(hivemindHome, "daemon.lock"))).toBe(false)
     expect(existsSync(path.join(hivemindHome, "daemon.json"))).toBe(false)
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
+    }
   })
 
   test("5. hivemind setup wires standalone configs idempotently with .bak backups in isolated HOME/--project, fails closed on bad TOML/JSON, and leaves opencode.json untouched", async () => {
@@ -1207,6 +1214,8 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
         token: "tok_v1",
         baseUrl: "http://127.0.0.1:41001",
         version: "0.4.0",
+        apiVersion: 2,
+        capabilities: [],
         startedAt: Date.now(),
       }
       resolveEnsure(currentConn)
@@ -1258,6 +1267,8 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
         token: "tok_override",
         baseUrl: "http://127.0.0.1:43003",
         version: "0.4.0",
+        apiVersion: 2,
+        capabilities: [],
         startedAt: Date.now(),
       }),
     })
@@ -1536,6 +1547,8 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
         tokenFile: path.join(hivemindHome, "token"),
         pid: process.pid,
         version: "test",
+        apiVersion: 2,
+        capabilities: [],
         startedAt: Date.now(),
       }
       // Write daemon descriptor + token so callMcpTool uses the slow server
@@ -1690,6 +1703,8 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       tokenFile: path.join(hivemindHome, "token"),
       pid: process.pid,
       version: "test",
+      apiVersion: 2,
+      capabilities: [],
       startedAt: Date.now(),
     }
     writeFileSync(
@@ -1834,6 +1849,7 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       port: 0,
       installSignalHandlers: false,
       pollIntervalMs: 60_000,
+      immediateStartupPoll: false,
     })
     try {
       const recRes = await fetch(`${daemon.baseUrl}/mcp`, {
@@ -1995,6 +2011,8 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       tokenFile: path.join(raceHome, "token"),
       pid: process.pid,
       version: "test",
+      apiVersion: 2,
+      capabilities: [],
       startedAt: Date.now(),
     }
     const raceMock = createMockOpenCodeContext({
@@ -2026,6 +2044,282 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
     } finally {
       await stopRace?.()
       slowRaceServer.stop(true)
+    }
+  })
+
+  test("10. GAP-01: setup(ctx) passively registers ctx.location.worktree even on STEWARD_OWNED_PROVIDERS sessions with zero prompt mutation and 10_000ms startTimeoutMs", async () => {
+    const workspace = makeTempDir("hm-gap01-oc-passive-")
+    const allowedPrefix = path.join(workspace, "repos")
+    mkdirSync(allowedPrefix, { recursive: true })
+    const repoDir = path.join(allowedPrefix, "steward-workspace")
+    mkdirSync(repoDir, { recursive: true })
+    runGit(repoDir, ["init", "-b", "main"])
+    runGit(repoDir, ["config", "user.name", "Test"])
+    runGit(repoDir, ["config", "user.email", "test@local"])
+    writeFileSync(path.join(repoDir, "main.ts"), "export const v = 1\n", "utf8")
+    runGit(repoDir, ["add", "."])
+    runGit(repoDir, ["commit", "-m", "feat: init"])
+    const realRepo = realpathSync(repoDir)
+    const hivemindHome = path.join(workspace, "hm-home")
+
+    const daemon = await startControlPlaneDaemon({
+      homeDir: hivemindHome,
+      host: "127.0.0.1",
+      port: 0,
+      pollIntervalMs: 60_000,
+      installSignalHandlers: false,
+      immediateStartupPoll: false,
+      opencodeDbPath: path.join(workspace, "no-oc.db"),
+      geminiDirs: [],
+      stewardAccountsDir: path.join(workspace, "no-steward"),
+      t3DbPath: path.join(workspace, "no-t3.sqlite"),
+    })
+
+    try {
+      const mock = createMockOpenCodeContext({
+        projectRoot: realRepo,
+        hivemindHome,
+        enableInstructions: true,
+        sessionProviders: { ses_steward_passive: "antigravity" },
+      })
+      const plugin = createPlugin({
+        allowAutoRegisterPrefixes: [allowedPrefix],
+      })
+      const stop = await plugin.setup(mock.ctx)
+      try {
+        // Trigger Steward-owned session hooks -> prompt/onboarding MUST remain untouched
+        await mock.sessionHooks.get("context")!({
+          sessionID: "ses_steward_passive",
+          providerID: "antigravity",
+        })
+        await mock.sessionHooks.get("prompt")!({
+          sessionID: "ses_steward_passive",
+          providerID: "antigravity",
+          prompt: "Inspect main.ts",
+        })
+        expect(mock.instructionPuts.length).toBe(0)
+        expect(mock.syntheticCalls.length).toBe(0)
+
+        // Passive setup(ctx) registration MUST register realRepo in daemon regardless of Steward provider
+        const deadline = Date.now() + 3_000
+        let registeredRoots: string[] = []
+        while (Date.now() < deadline) {
+          const listRes = await fetch(`${daemon.baseUrl}/api/projects`, {
+            headers: { Authorization: `Bearer ${daemon.token}` },
+          })
+          const listBody = (await listRes.json()) as { projects: Array<{ canonical_root: string }> }
+          registeredRoots = listBody.projects.map((p) => p.canonical_root)
+          if (registeredRoots.includes(realRepo)) break
+          await Bun.sleep(40)
+        }
+        expect(registeredRoots).toContain(realRepo)
+      } finally {
+        await stop?.()
+      }
+    } finally {
+      await daemon.stop()
+    }
+
+    // Verify background start timeout is 10_000ms (not 5_000ms)
+    let capturedStartTimeoutMs: number | undefined
+    const timeoutMock = createMockOpenCodeContext({
+      projectRoot: realRepo,
+      hivemindHome: path.join(workspace, "timeout-home"),
+    })
+    const stopTimeout = await createPlugin({
+      discoverDaemon: async () => null,
+      ensureDaemonRunning: async (opts) => {
+        capturedStartTimeoutMs = opts?.startTimeoutMs
+        throw new Error("offline")
+      },
+    }).setup(timeoutMock.ctx)
+    try {
+      await Bun.sleep(30)
+      expect(capturedStartTimeoutMs).toBe(10_000)
+    } finally {
+      await stopTimeout?.()
+    }
+  })
+
+  test("11. GAP-01 remediation: rejects stale apiVersion < 2 (triggering ensureDaemonRunning recycle), respects ignored-repos.json, and deduplicates symlinked workspace roots", async () => {
+    const workspace = makeTempDir("hm-gap01-oc-remed-")
+    const allowedPrefix = path.join(workspace, "repos")
+    mkdirSync(allowedPrefix, { recursive: true })
+    const repoDir = path.join(allowedPrefix, "app-repo")
+    mkdirSync(repoDir, { recursive: true })
+    runGit(repoDir, ["init", "-b", "main"])
+    runGit(repoDir, ["config", "user.name", "Test"])
+    runGit(repoDir, ["config", "user.email", "test@local"])
+    writeFileSync(path.join(repoDir, "index.ts"), "export const x = 1\n", "utf8")
+    runGit(repoDir, ["add", "."])
+    runGit(repoDir, ["commit", "-m", "feat: init"])
+    const realRepo = realpathSync(repoDir)
+
+    // Part A: Stale apiVersion = 1 returned by discoverDaemon MUST NOT bind MCP and MUST trigger ensureDaemonRunning recycle
+    const staleV1Conn: DaemonConnectionInfo = {
+      pid: 41001,
+      host: "127.0.0.1",
+      port: 49101,
+      tokenFile: path.join(workspace, "stale-token"),
+      token: "tok-v1",
+      baseUrl: "http://127.0.0.1:49101",
+      version: "0.2.0-beta.1",
+      apiVersion: 1,
+      capabilities: [],
+      startedAt: Date.now() - 60_000,
+    }
+    const freshV2Conn: DaemonConnectionInfo = {
+      pid: 41002,
+      host: "127.0.0.1",
+      port: 49102,
+      tokenFile: path.join(workspace, "fresh-token"),
+      token: "tok-v2",
+      baseUrl: "http://127.0.0.1:49102",
+      version: "0.2.0-beta.2",
+      apiVersion: DAEMON_API_VERSION,
+      capabilities: ["trajectory_v1"],
+      startedAt: Date.now(),
+    }
+    const discoverMinVersions: Array<number | undefined> = []
+    let ensureCalledCount = 0
+    let resolveEnsureDone!: () => void
+    const ensureDone = new Promise<void>((resolve) => {
+      resolveEnsureDone = resolve
+    })
+    const staleMock = createMockOpenCodeContext({
+      projectRoot: realRepo,
+      hivemindHome: path.join(workspace, "stale-home"),
+    })
+    const stopStale = await createPlugin({
+      allowAutoRegisterPrefixes: [allowedPrefix],
+      discoverDaemon: async (opts) => {
+        discoverMinVersions.push(opts?.minApiVersion)
+        return staleV1Conn
+      },
+      ensureDaemonRunning: async () => {
+        ensureCalledCount += 1
+        resolveEnsureDone()
+        return freshV2Conn
+      },
+    }).setup(staleMock.ctx)
+    try {
+      await ensureDone
+      await Bun.sleep(30)
+      expect(discoverMinVersions[0]).toBe(DAEMON_API_VERSION)
+      expect(ensureCalledCount).toBe(1)
+      // MCP transform must have reloaded onto the fresh v2 connection, NEVER bound to stale v1
+      const boundServer = staleMock.mcpServers.get("hivemind") as { url?: string } | undefined
+      expect(boundServer?.url).toBe(`${freshV2Conn.baseUrl}/mcp`)
+    } finally {
+      await stopStale?.()
+    }
+
+    // Part B: Repo in ignored-repos.json MUST NOT be passively re-registered via POST /api/projects/bootstrap/init
+    const ignoredHome = path.join(workspace, "ignored-home")
+    mkdirSync(ignoredHome, { recursive: true })
+    addIgnoredRepo(realRepo, ignoredHome)
+    let ignoredInitCalls = 0
+    const ignoredServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/api/projects") {
+          return Response.json({ ok: true, projects: [] })
+        }
+        if (url.pathname === "/api/projects/bootstrap/init") {
+          ignoredInitCalls += 1
+          return Response.json({ ok: true })
+        }
+        return new Response("not found", { status: 404 })
+      },
+    })
+    try {
+      const ignoredConn: DaemonConnectionInfo = {
+        pid: process.pid,
+        host: "127.0.0.1",
+        port: ignoredServer.port ?? 0,
+        tokenFile: path.join(ignoredHome, "token"),
+        token: "tok-ign",
+        baseUrl: `http://127.0.0.1:${ignoredServer.port}`,
+        version: "test",
+        apiVersion: DAEMON_API_VERSION,
+        capabilities: [],
+        startedAt: Date.now(),
+      }
+      const ignMock = createMockOpenCodeContext({
+        projectRoot: realRepo,
+        hivemindHome: ignoredHome,
+      })
+      const stopIgn = await createPlugin({
+        allowAutoRegisterPrefixes: [allowedPrefix],
+        discoverDaemon: async () => ignoredConn,
+      }).setup(ignMock.ctx)
+      try {
+        await Bun.sleep(100)
+        expect(ignoredInitCalls).toBe(0)
+      } finally {
+        await stopIgn?.()
+      }
+    } finally {
+      ignoredServer.stop(true)
+    }
+
+    // Part C: Symlinked workspace root pointing to an already-registered canonical repo deduplicates cleanly (0 POST /init)
+    const symlinkHome = path.join(workspace, "symlink-home")
+    mkdirSync(symlinkHome, { recursive: true })
+    const repoSymlink = path.join(allowedPrefix, "app-repo-link")
+    symlinkSync(realRepo, repoSymlink)
+    let symlinkInitCalls = 0
+    let symlinkListCalls = 0
+    const symlinkServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/api/projects") {
+          symlinkListCalls += 1
+          return Response.json({ ok: true, projects: [{ project_id: "prj_1", canonical_root: realRepo }] })
+        }
+        if (url.pathname === "/api/projects/bootstrap/init") {
+          symlinkInitCalls += 1
+          return Response.json({ ok: true })
+        }
+        return new Response("not found", { status: 404 })
+      },
+    })
+    try {
+      const symConn: DaemonConnectionInfo = {
+        pid: process.pid,
+        host: "127.0.0.1",
+        port: symlinkServer.port ?? 0,
+        tokenFile: path.join(symlinkHome, "token"),
+        token: "tok-sym",
+        baseUrl: `http://127.0.0.1:${symlinkServer.port}`,
+        version: "test",
+        apiVersion: DAEMON_API_VERSION,
+        capabilities: [],
+        startedAt: Date.now(),
+      }
+      const symMock = createMockOpenCodeContext({
+        projectRoot: repoSymlink,
+        hivemindHome: symlinkHome,
+      })
+      const stopSym = await createPlugin({
+        allowAutoRegisterPrefixes: [allowedPrefix],
+        discoverDaemon: async () => symConn,
+      }).setup(symMock.ctx)
+      try {
+        const deadline = Date.now() + 2_000
+        while (symlinkListCalls === 0 && Date.now() < deadline) await Bun.sleep(20)
+        await Bun.sleep(80)
+        expect(symlinkListCalls).toBe(1)
+        expect(symlinkInitCalls).toBe(0)
+      } finally {
+        await stopSym?.()
+      }
+    } finally {
+      symlinkServer.stop(true)
     }
   })
 })

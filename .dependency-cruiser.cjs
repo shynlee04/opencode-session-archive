@@ -114,8 +114,10 @@ module.exports = {
     {
       name: "daemon-client-no-sqlite-or-server",
       severity: "error",
-      from: { path: `^${R}/daemon/client\\.ts$` },
-      to: { path: `(^bun:sqlite$|^${R}/(store|git-intel|observers)/|^${R}/daemon/index\\.ts$)` },
+      from: { path: `^${R}/daemon/(?:client|lib/client-autostart)\\.ts$` },
+      to: {
+        path: `(^bun:sqlite$|^${R}/(store|git-intel|observers)/|^${R}/daemon/index\\.ts$|^${R}/daemon/lib/(?!client-autostart\\.ts$))`,
+      },
     },
     {
       name: "layer-cli-no-surfaces",
