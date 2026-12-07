@@ -109,11 +109,12 @@ const guiSolidPlugin: import("bun").BunPlugin = {
     build.onResolve({ filter: /\.css(?:\?inline)?$/ }, (args) => {
       const rel = args.path.replace(/\?inline$/, "")
       const resolved = path.resolve(path.dirname(args.importer), rel)
-      return { path: resolved, namespace: "css-inline" }
+      const repoRel = path.relative(root, resolved).split(path.sep).join("/")
+      return { path: repoRel, namespace: "css-inline" }
     })
 
     build.onLoad({ filter: /.*/, namespace: "css-inline" }, (args) => {
-      const css = readFileSync(args.path, "utf8")
+      const css = readFileSync(path.resolve(root, args.path), "utf8")
       return { contents: `export default ${JSON.stringify(css)}`, loader: "js" }
     })
 

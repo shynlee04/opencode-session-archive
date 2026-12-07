@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { builtinModules, isBuiltin } from "node:module"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -1112,11 +1112,7 @@ describe("E33-03 boundaries: live repository structural enforcement", () => {
     const guiCode = readFileSync(guiBundlePath, "utf8")
     expect(guiCode).not.toContain("styles.css?inline")
     expect(guiCode).not.toContain("var __dirname =")
-    const executableGuiCode = guiCode
-      .split("\n")
-      .filter((line) => !line.trimStart().startsWith("//"))
-      .join("\n")
-    expect(executableGuiCode).not.toContain(REPO_ROOT)
+    expect(guiCode).not.toContain(REPO_ROOT)
 
     const guiModuleLists = (await import("../node_modules/@opencode/plugin/dist/gui/modules.js")) as {
       readonly pluginSharedModules: readonly string[]
@@ -1236,7 +1232,10 @@ describe("E33-03 boundaries: live repository structural enforcement", () => {
     expect(typeof evalMod.exports.default?.setup).toBe("function")
     expect(typeof evalMod.exports.default?.main).toBe("function")
 
-    // Verify lazy require("node:*") runs ONLY when def.main(mockMainCtx) executes
+    // Verify lazy require("node:*") runs ONLY when def.main(mockMainCtx) executes,
+    // sandbox require has NO .resolve, DaemonIpc.id === "hivemind-substrate.daemon.v2",
+    // and real Effect 4 Schema.encodeUnknownSync / decodeUnknownSync round-trips succeed
+    expect("resolve" in sandboxRequire).toBe(false)
     const tempHome = mkdtempSync(path.join(tmpdir(), "hm-sandbox-main-"))
     const prevHome = process.env.HIVEMIND_HOME
     const prevNoAutoStart = process.env.HIVEMIND_NO_AUTOSTART
@@ -1245,21 +1244,105 @@ describe("E33-03 boundaries: live repository structural enforcement", () => {
       process.env.HIVEMIND_HOME = tempHome
       process.env.HIVEMIND_NO_AUTOSTART = "1"
       inMain = true
-      const mockMainCtx = {
+      interface SandboxIpcToken {
+        readonly id: string
+        readonly spec: {
+          readonly state?: unknown
+          readonly methods: Readonly<Record<string, { readonly input?: unknown; readonly output?: unknown }>>
+          readonly events: Readonly<Record<string, unknown>>
+        }
+      }
+      interface SandboxBridgeImpl {
+        state(window: number): unknown
+        readonly [method: string]: unknown
+      }
+      const roundTrip = <T,>(schema: unknown, value: unknown): T => {
+        const enc = schema as Parameters<typeof effect.Schema.encodeUnknownSync>[0]
+        const dec = schema as Parameters<typeof effect.Schema.decodeUnknownSync>[0]
+        const encoded = effect.Schema.encodeUnknownSync(enc)(value)
+        return effect.Schema.decodeUnknownSync(dec)(encoded) as T
+      }
+      let capturedToken: SandboxIpcToken | null = null
+      let capturedImpl: SandboxBridgeImpl | null = null
+      const schemaEnforcingMainCtx = {
         id: "hivemind-substrate",
         onCleanup(fn: () => unknown) {
           cleanups.push(fn)
         },
-        provide() {
+        provide(token: SandboxIpcToken, impl: SandboxBridgeImpl) {
+          capturedToken = token
+          capturedImpl = impl
           return {
             changed() {},
-            emit() {},
+            emit(name: string, data: unknown) {
+              const evSchema = token.spec.events[name]
+              if (evSchema) roundTrip(evSchema, data)
+            },
             dispose() {},
           }
         },
       }
-      evalMod.exports.default!.main!(mockMainCtx)
+      evalMod.exports.default!.main!(schemaEnforcingMainCtx)
       expect(lazyNodeRequires.sort()).toEqual(["node:child_process", "node:fs", "node:os", "node:path"])
+      expect(capturedToken).not.toBeNull()
+      expect(capturedImpl).not.toBeNull()
+      expect(capturedToken!.id).toBe("hivemind-substrate.daemon.v2")
+      expect(Object.keys(capturedToken!.spec.methods).sort()).toEqual([
+        "getEcosystemDiagnostics",
+        "getHub",
+        "getRecentHumanSessions",
+        "getSessionTrajectory",
+        "getSetupReadiness",
+        "installSkills",
+        "prefetchModels",
+        "reassignWorkstream",
+        "runImpactedTests",
+        "runStageAInit",
+        "stageHandoffPacket",
+        "startDaemon",
+        "wireHarnesses",
+      ])
+
+      const caller = { window: 1, signal: new AbortController().signal }
+      const decodedState = roundTrip<{ status: string }>(capturedToken!.spec.state, capturedImpl!.state(1))
+      expect(decodedState.status).toBe("stopped")
+
+      const invokeWithSchema = async <T,>(methodName: string, rawInput: unknown): Promise<T> => {
+        const mSpec = capturedToken!.spec.methods[methodName]!
+        const fn = capturedImpl![methodName] as (
+          input: unknown,
+          caller: { window: number; signal: AbortSignal },
+        ) => Promise<unknown>
+        const validIn = mSpec.input ? roundTrip(mSpec.input, rawInput) : undefined
+        const rawOut = await fn(validIn, caller)
+        return (mSpec.output ? roundTrip(mSpec.output, rawOut) : undefined) as T
+      }
+
+      const hubOut = await invokeWithSchema<{ ok: boolean; daemonStatus: string; projects: unknown[] }>("getHub", {
+        directory: tempHome,
+        openDirectories: [tempHome],
+      })
+      expect(hubOut.ok).toBe(false)
+      expect(hubOut.daemonStatus).toBe("stopped")
+      expect(hubOut.projects).toEqual([])
+
+      const recentOut = await invokeWithSchema<{ ok: boolean; daemonStatus: string; sessions: unknown[] }>(
+        "getRecentHumanSessions",
+        { limit: 5 },
+      )
+      expect(recentOut.daemonStatus).toBe("stopped")
+      expect(recentOut.sessions).toEqual([])
+
+      const setupOut = await invokeWithSchema<{
+        ok: boolean
+        daemonStatus: string
+        installed_harnesses: unknown[]
+        uninstalled_harnesses: unknown[]
+      }>("getSetupReadiness", { directory: tempHome })
+      expect(setupOut.ok).toBe(false)
+      expect(setupOut.daemonStatus).toBe("stopped")
+      expect(Array.isArray(setupOut.installed_harnesses)).toBe(true)
+      expect(Array.isArray(setupOut.uninstalled_harnesses)).toBe(true)
     } finally {
       inMain = false
       for (const fn of cleanups.reverse()) await fn()
@@ -1964,6 +2047,8 @@ describe("E33-03 Global Wave 3 E3 structural gates (RED proof + live global chec
     expect(localBuildJson.missing).toBeUndefined()
     expect(localBuildJson.sources).toContain("bin/hivemind.mjs")
     expect(localBuildJson.sources).toContain("bin/install.mjs")
+    expect(localBuildJson.sources).toContain("src/cli/index.ts")
+    expect(localBuildJson.sources).toContain("src/daemon/index.ts")
     expect(localBuildJson.sources).toContain("skills/hivemind-workflow-init/SKILL.md")
     expect(localBuildJson.sources).toContain("skills/hivemind-project-init/SKILL.md")
     expect(localBuildJson.sources).toContain("skills/hivemind-breakdown-and-spec/SKILL.md")
@@ -1994,6 +2079,192 @@ describe("E33-03 Global Wave 3 E3 structural gates (RED proof + live global chec
     const depcruiseSrc = readFileSync(path.join(REPO_ROOT, ".dependency-cruiser.cjs"), "utf8")
     expect(depcruiseSrc).toContain("const ACTIVE_WAVE = 3;")
   })
+
+  test("Gate #10: local-build.mjs completeness & stripped-PATH bun smoke checks", () => {
+    // Gate #10: local-build completeness() rejects missing runtime entrypoints AND built snapshot is runnable via bun under stripped macOS GUI PATH
+    const gate10Dir = mkdtempSync(path.join(tmpdir(), "hm-gate10-"))
+    try {
+      const brokenCheckout = path.join(gate10Dir, "broken-checkout")
+      mkdirSync(path.join(brokenCheckout, "bin"), { recursive: true })
+      mkdirSync(path.join(brokenCheckout, "src", "cli"), { recursive: true })
+      writeFileSync(
+        path.join(brokenCheckout, "package.json"),
+        JSON.stringify({
+          name: "hivemind-substrate",
+          version: "0.2.0-test",
+          bin: { hivemind: "bin/hivemind.mjs" },
+          files: ["bin/hivemind.mjs", "src/cli/index.ts"],
+        }),
+        "utf8",
+      )
+      writeFileSync(path.join(brokenCheckout, "bin", "hivemind.mjs"), "// stub\n", "utf8")
+      writeFileSync(path.join(brokenCheckout, "src", "cli", "index.ts"), "export const ok = true\n", "utf8")
+      const brokenRes = Bun.spawnSync(
+        ["node", path.join(REPO_ROOT, "scripts/local-build.mjs"), "build", "--checkout", brokenCheckout, "--root", path.join(gate10Dir, "broken-builds")],
+        { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" },
+      )
+      expect(brokenRes.exitCode).toBe(2)
+      expect(brokenRes.stderr.toString("utf8")).toContain("src/daemon/index.ts")
+
+      const snapRoot = path.join(gate10Dir, "snapshots")
+      const snapBuildRaw = execFileSync(
+        "node",
+        [path.join(REPO_ROOT, "scripts/local-build.mjs"), "build", "--checkout", REPO_ROOT, "--root", snapRoot],
+        { cwd: REPO_ROOT, encoding: "utf8" },
+      )
+      const snapBuild = JSON.parse(snapBuildRaw) as { path: string }
+      expect(existsSync(path.join(snapBuild.path, "bin/hivemind.mjs"))).toBe(true)
+      expect(existsSync(path.join(snapBuild.path, "src/cli/index.ts"))).toBe(true)
+      expect(existsSync(path.join(snapBuild.path, "src/daemon/index.ts"))).toBe(true)
+
+      const strippedHome = path.join(gate10Dir, "stripped-home")
+      const strippedHmHome = path.join(gate10Dir, "stripped-hm-home")
+      mkdirSync(strippedHome, { recursive: true })
+      const strippedEnv = { HOME: strippedHome, PATH: "/usr/bin:/bin:/usr/sbin:/sbin" }
+
+      const binStatusRaw = execFileSync(
+        process.execPath,
+        ["run", path.join(snapBuild.path, "bin/hivemind.mjs"), "daemon", "status", "--home", strippedHmHome, "--json"],
+        { cwd: gate10Dir, env: strippedEnv, encoding: "utf8" },
+      )
+      const binStatus = JSON.parse(binStatusRaw) as { ok: boolean; running: boolean }
+      expect(binStatus.ok).toBe(true)
+      expect(binStatus.running).toBe(false)
+
+      const cliHelpOut = execFileSync(
+        process.execPath,
+        ["run", path.join(snapBuild.path, "src/cli/index.ts"), "--help"],
+        { cwd: gate10Dir, env: strippedEnv, encoding: "utf8" },
+      )
+      expect(cliHelpOut).toContain("hivemind")
+
+      // Hardened resolveBunBinaryForSmoke(): relative PATH rejection, X_OK check, shim argv[0] preservation, HIVEMIND_BUN_BIN & Bun process.execPath precedence
+      if (process.platform !== "win32") {
+        const smokeCheckout = path.join(gate10Dir, "mini-substrate")
+        mkdirSync(path.join(smokeCheckout, "bin"), { recursive: true })
+        mkdirSync(path.join(smokeCheckout, "src", "cli"), { recursive: true })
+        mkdirSync(path.join(smokeCheckout, "src", "daemon"), { recursive: true })
+        mkdirSync(path.join(smokeCheckout, "node_modules"), { recursive: true })
+        writeFileSync(
+          path.join(smokeCheckout, "package.json"),
+          JSON.stringify({
+            name: "hivemind-substrate",
+            version: "0.2.0-smoke",
+            files: ["bin/hivemind.mjs", "src/cli/index.ts", "src/daemon/index.ts"],
+          }),
+          "utf8",
+        )
+        writeFileSync(path.join(smokeCheckout, "bin", "hivemind.mjs"), "console.log('smoke-ok')\n", "utf8")
+        writeFileSync(path.join(smokeCheckout, "src", "cli", "index.ts"), "export const ok = true\n", "utf8")
+        writeFileSync(path.join(smokeCheckout, "src", "daemon", "index.ts"), "export const ok = true\n", "utf8")
+
+        const realBun = process.execPath
+        const nodeBin = Bun.which("node") ?? "node"
+        const emptyHome = path.join(gate10Dir, "smoke-empty-home")
+        mkdirSync(emptyHome, { recursive: true })
+
+        // (a) Relative PATH "." & BUN_INSTALL "." traps + non-executable 0644 bun skipped; Volta-style shim symlink preserves argv[0] = "bun"
+        const trapCwd = path.join(gate10Dir, "trap-cwd")
+        const nonExecDir = path.join(gate10Dir, "non-exec-bin")
+        const shimStore = path.join(gate10Dir, "volta-tools")
+        const shimBinDir = path.join(gate10Dir, "volta-bin")
+        const relMarker = path.join(gate10Dir, "rel-trap.hit")
+        mkdirSync(path.join(trapCwd, "bin"), { recursive: true })
+        mkdirSync(nonExecDir, { recursive: true })
+        mkdirSync(shimStore, { recursive: true })
+        mkdirSync(shimBinDir, { recursive: true })
+
+        const relTrapBun = path.join(trapCwd, "bun")
+        writeFileSync(relTrapBun, `#!/bin/sh\necho hit > ${JSON.stringify(relMarker)}\nexit 99\n`, "utf8")
+        chmodSync(relTrapBun, 0o755)
+        const relBunInstallTrap = path.join(trapCwd, "bin", "bun")
+        writeFileSync(relBunInstallTrap, `#!/bin/sh\necho hit > ${JSON.stringify(relMarker)}\nexit 99\n`, "utf8")
+        chmodSync(relBunInstallTrap, 0o755)
+
+        const nonExecBun = path.join(nonExecDir, "bun")
+        writeFileSync(nonExecBun, "#!/bin/sh\nexit 98\n", "utf8")
+        chmodSync(nonExecBun, 0o644)
+
+        const shimTarget = path.join(shimStore, "volta-shim")
+        const shimArgv0Log = path.join(gate10Dir, "shim-argv0.txt")
+        writeFileSync(
+          shimTarget,
+          `#!/bin/sh\nprintf '%s' "$(basename "$0")" > ${JSON.stringify(shimArgv0Log)}\n[ "$(basename "$0")" = "bun" ] || exit 42\nexec ${JSON.stringify(realBun)} "$@"\n`,
+          "utf8",
+        )
+        chmodSync(shimTarget, 0o755)
+        symlinkSync(shimTarget, path.join(shimBinDir, "bun"))
+
+        const shimRun = Bun.spawnSync(
+          [nodeBin, path.join(REPO_ROOT, "scripts/local-build.mjs"), "build", "--checkout", smokeCheckout, "--root", path.join(gate10Dir, "builds-shim")],
+          {
+            cwd: trapCwd,
+            env: {
+              HOME: emptyHome,
+              BUN_INSTALL: ".",
+              PATH: `.:${nonExecDir}:${shimBinDir}:/usr/bin:/bin`,
+            },
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        )
+        expect(shimRun.exitCode).toBe(0)
+        expect(existsSync(relMarker)).toBe(false)
+        expect(readFileSync(shimArgv0Log, "utf8")).toBe("bun")
+
+        // (b) HIVEMIND_BUN_BIN takes precedence BEFORE PATH/trusted dirs
+        const customBunDir = path.join(gate10Dir, "custom-bun")
+        mkdirSync(customBunDir, { recursive: true })
+        const customBunPath = path.join(customBunDir, "my-custom-bun")
+        const customMarker = path.join(gate10Dir, "custom-bun.hit")
+        writeFileSync(
+          customBunPath,
+          `#!/bin/sh\necho custom > ${JSON.stringify(customMarker)}\nexec ${JSON.stringify(realBun)} "$@"\n`,
+          "utf8",
+        )
+        chmodSync(customBunPath, 0o755)
+
+        const envBunRun = Bun.spawnSync(
+          [nodeBin, path.join(REPO_ROOT, "scripts/local-build.mjs"), "build", "--checkout", smokeCheckout, "--root", path.join(gate10Dir, "builds-env")],
+          {
+            cwd: trapCwd,
+            env: {
+              HOME: emptyHome,
+              HIVEMIND_BUN_BIN: customBunPath,
+              PATH: `${nonExecDir}:/usr/bin:/bin`,
+            },
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        )
+        expect(envBunRun.exitCode).toBe(0)
+        expect(existsSync(customMarker)).toBe(true)
+
+        // (c) Running local-build.mjs under Bun uses process.execPath BEFORE scanning PATH (avoids trap bun on PATH)
+        const trapPathDir = path.join(gate10Dir, "trap-path-bin")
+        mkdirSync(trapPathDir, { recursive: true })
+        const trapPathBun = path.join(trapPathDir, "bun")
+        writeFileSync(trapPathBun, "#!/bin/sh\nexit 97\n", "utf8")
+        chmodSync(trapPathBun, 0o755)
+
+        const bunSelfRun = Bun.spawnSync(
+          [realBun, path.join(REPO_ROOT, "scripts/local-build.mjs"), "build", "--checkout", smokeCheckout, "--root", path.join(gate10Dir, "builds-self")],
+          {
+            cwd: trapCwd,
+            env: {
+              HOME: emptyHome,
+              PATH: `${trapPathDir}:/usr/bin:/bin`,
+            },
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        )
+        expect(bunSelfRun.exitCode).toBe(0)
+      }
+    } finally {
+      rmSync(gate10Dir, { recursive: true, force: true })
+    }
+  }, 20_000)
 })
 
 export function collectTestSourceFiles(repoRoot: string): SourceFileSnapshot[] {

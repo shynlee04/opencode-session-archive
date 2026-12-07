@@ -6,7 +6,7 @@ import {
 import { Show, batch, createMemo, createSignal, onCleanup } from "solid-js"
 import { sanitizeHumanText } from "../core/index.ts"
 import { createHivemindComposerPill } from "./lib/gui/composer-pill.tsx"
-import { MultiProjectHubDialog } from "./lib/gui/dialog.tsx"
+import { MultiProjectHubDialog, collectOpenDesktopDirectories } from "./lib/gui/dialog.tsx"
 import { DaemonIpc, type HubResponse, type SessionTrajectoryResponse } from "./lib/gui/ipc-contract.ts"
 import { createDaemonMainBridge } from "./lib/gui/main-bridge.ts"
 import { ControlCenterPanelBody } from "./lib/gui/panel-body.tsx"
@@ -69,12 +69,18 @@ export default Plugin.define({
       onCleanup(stopSse)
     }
 
+    const openDesktopDirectories = createMemo(
+      () => collectOpenDesktopDirectories(ctx),
+      undefined,
+      { equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) },
+    )
+
     const sharedHubState = createLatest(
       () => {
         if (!desktopAvailable || !ipc) return undefined
         const target = activeSessionTarget()
         if (!target) return undefined
-        return `${selectedProjectId() ?? ""}\u0000${target.directory}\u0000${refreshTick()}`
+        return `${selectedProjectId() ?? ""}\u0000${target.directory}\u0000${openDesktopDirectories().join("\u0001")}\u0000${refreshTick()}`
       },
       async (_key, signal) => {
         const target = activeSessionTarget()
@@ -82,7 +88,14 @@ export default Plugin.define({
         if (!ipc || !target) return undefined
         const scopeKey = hubScopeKey(target.directory, explicitId)
         const normDir = normalizeDirPath(target.directory)
-        const res = await fetchHubDeduplicated(ipc, explicitId, target.directory, projectDirCache, signal)
+        const res = await fetchHubDeduplicated(
+          ipc,
+          explicitId,
+          target.directory,
+          projectDirCache,
+          signal,
+          openDesktopDirectories(),
+        )
         if (signal.aborted) return res
         setLatestHubKey(scopeKey)
         if (res.ok) {

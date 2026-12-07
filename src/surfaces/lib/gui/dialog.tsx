@@ -1,6 +1,6 @@
 /** @jsxImportSource solid-js */
 import { createLatest, type Context, type DialogHandle, type IpcClient } from "@opencode/plugin/gui"
-import { For, Show, createMemo, createSignal } from "solid-js"
+import { For, Show, batch, createMemo, createSignal, onCleanup } from "solid-js"
 import {
   classifyHumanStatusTone,
   formatFreshnessPillHuman,
@@ -34,10 +34,75 @@ interface DialogProjectRow {
   readonly initStage: string
 }
 
+const MAX_OPEN_DESKTOP_DIRS = 16
+
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
 const readStr = (obj: Record<string, unknown>, key: string): string => (typeof obj[key] === "string" ? obj[key] : "")
 const readNum = (obj: Record<string, unknown>, key: string): number =>
   typeof obj[key] === "number" && Number.isFinite(obj[key]) ? obj[key] : 0
+
+export function collectOpenDesktopDirectories(ctx: Context, maxDirs = MAX_OPEN_DESKTOP_DIRS): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const addDir = (raw: unknown): void => {
+    if (out.length >= maxDirs || typeof raw !== "string") return
+    const trimmed = raw.trim().replace(/[\\/]+$/, "")
+    if (!trimmed || trimmed === "/" || seen.has(trimmed)) return
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+
+  const current = ctx.sessions?.current?.()
+  if (current) {
+    addDir(current.directory)
+    addDir(current.location?.directory)
+    addDir(current.project?.worktree)
+    if (Array.isArray(current.project?.sandboxes)) {
+      for (const sb of current.project.sandboxes) addDir(sb)
+    }
+    addDir(current.listedProject?.worktree)
+  }
+
+  for (const serverId of ctx.servers?.list?.() ?? []) {
+    if (out.length >= maxDirs) break
+    const server = ctx.servers.get(serverId)
+    const projectApi = server?.data?.project
+    if (!projectApi || typeof projectApi.list !== "function") continue
+    let listed: unknown
+    try {
+      listed = projectApi.list()
+    } catch {
+      // intentional: server project store may be unavailable during early startup
+      continue
+    }
+    if (!Array.isArray(listed)) continue
+    for (const entry of listed) {
+      if (out.length >= maxDirs) break
+      if (!isRecord(entry)) continue
+      if ("canonical" in entry && typeof entry.canonical === "string") addDir(entry.canonical)
+      if ("worktree" in entry && typeof entry.worktree === "string") addDir(entry.worktree)
+      if ("sandboxes" in entry && Array.isArray(entry.sandboxes)) {
+        for (const sb of entry.sandboxes) addDir(sb)
+      }
+    }
+  }
+
+  for (const sess of ctx.sessions?.list?.() ?? []) {
+    if (out.length >= maxDirs) break
+    addDir(sess.location?.directory)
+    if (isRecord(sess) && "directory" in sess && typeof sess.directory === "string") addDir(sess.directory)
+  }
+
+  return out
+}
+
+function formatInitActionError(raw: string | null | undefined): string {
+  const text = raw?.trim() ?? ""
+  if (/not_a_git_repo|not a git repositor|not inside a git repositor|NotAGitRepoError/i.test(text)) {
+    return "Selected folder is not inside a Git repository. Choose a Git repository folder or subfolder."
+  }
+  return sanitizeScrubbedError(text || "Atlas init failed.", "Atlas init failed.")
+}
 
 function parseVerdict(raw: string): MultiFactorStalenessVerdict | null {
   if (
@@ -102,24 +167,51 @@ function pickDefaultServerId(ctx: Context): string | null {
 }
 
 export function MultiProjectHubDialog(props: HubDialogProps) {
+  let disposed = false
+  onCleanup(() => {
+    disposed = true
+  })
+
   const [localRefresh, setLocalRefresh] = createSignal(0)
   const [busyKey, setBusyKey] = createSignal<string | null>(null)
   const [notice, setNotice] = createSignal<string | null>(null)
   const [actionError, setActionError] = createSignal<string | null>(null)
 
+  const openDirectories = createMemo(
+    () => collectOpenDesktopDirectories(props.ctx),
+    undefined,
+    { equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) },
+  )
+
   const hubState = createLatest(
     () =>
       props.desktopAvailable && props.ipc
-        ? `${props.selectedProjectId() ?? ""}\u0000${props.refreshTick()}\u0000${localRefresh()}`
+        ? `${props.selectedProjectId() ?? ""}\u0000${props.ctx.sessions?.current?.()?.directory ?? ""}\u0000${openDirectories().join("\u0001")}\u0000${props.refreshTick()}\u0000${localRefresh()}`
         : undefined,
     async (_key, signal) => {
       if (!props.ipc) throw new Error("Desktop IPC unavailable")
-      return await props.ipc.getHub({ projectId: props.selectedProjectId() }, { signal })
+      const selectedId = props.selectedProjectId()
+      const currentDir = props.ctx.sessions?.current?.()?.directory?.trim() || undefined
+      const openDirs = openDirectories()
+      return await props.ipc.getHub(
+        {
+          ...(selectedId ? { projectId: selectedId } : {}),
+          ...(currentDir ? { directory: currentDir } : {}),
+          ...(openDirs.length > 0 ? { openDirectories: openDirs } : {}),
+        },
+        { signal },
+      )
     },
   )
 
   const bridgeState = createMemo(() => props.ipc?.state())
-  const daemonStopped = createMemo(() => bridgeState()?.status === "stopped" || hubState.latest?.daemonStatus === "stopped")
+  const daemonStopped = createMemo(() => {
+    const bStatus = bridgeState()?.status
+    if (bStatus === "stopped") return true
+    if (bStatus === "running" && hubState.loading) return false
+    return hubState.latest?.daemonStatus === "stopped"
+  })
+  const daemonErrored = createMemo(() => bridgeState()?.status === "error" || hubState.latest?.daemonStatus === "error")
 
   const errorText = createMemo(() => {
     if (hubState.error) {
@@ -127,10 +219,22 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
       return sanitizeScrubbedError(msg, "Failed to load multi-project hub.")
     }
     const latest = hubState.latest
-    if (latest && !latest.ok && latest.daemonStatus !== "stopped" && latest.error) {
-      return sanitizeScrubbedError(latest.error, "Failed to load multi-project hub.")
+    if (latest && !latest.ok && latest.daemonStatus !== "stopped") {
+      return sanitizeScrubbedError(latest.error ?? "Failed to load multi-project hub.", "Failed to load multi-project hub.")
+    }
+    if (bridgeState()?.status === "error" && (!latest || !latest.ok)) {
+      return sanitizeScrubbedError(bridgeState()?.lastError ?? "Hivemind daemon reported an error.", "Hivemind daemon reported an error.")
     }
     return null
+  })
+
+  const canShowRepositories = createMemo(() => {
+    if (daemonStopped() || errorText()) return false
+    const latest = hubState.latest
+    if (!latest || !latest.ok || latest.daemonStatus !== "running") return false
+    const bStatus = bridgeState()?.status
+    if (bStatus && bStatus !== "running") return false
+    return true
   })
 
   const projectRows = createMemo<readonly DialogProjectRow[]>(() => {
@@ -166,12 +270,20 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
   const worktrees = createMemo(() => hubState.latest?.worktrees ?? [])
   const anyBusy = createMemo(() => busyKey() !== null)
 
+  const triggerDialogRefresh = () => {
+    batch(() => {
+      setLocalRefresh((n) => n + 1)
+      props.onTriggerRefresh()
+    })
+  }
+
   const runStartDaemon = async () => {
-    if (!props.ipc) return
+    if (!props.ipc || anyBusy()) return
     setBusyKey("daemon")
     setActionError(null)
     try {
       const res = await props.ipc.startDaemon()
+      if (disposed) return
       if (!res.ok) {
         const msg = sanitizeScrubbedError(res.error ?? "Failed to start daemon.", "Failed to start daemon.")
         setActionError(msg)
@@ -179,27 +291,28 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
         return
       }
       props.ctx.toast.show({ title: "Hivemind daemon started", description: `Listening on port ${res.port ?? "local"}.`, variant: "success" })
-      setLocalRefresh((n) => n + 1)
-      props.onTriggerRefresh()
+      triggerDialogRefresh()
     } catch (err) {
+      if (disposed) return
       const msg = sanitizeScrubbedError(err instanceof Error ? err.message : String(err), "Failed to start daemon.")
       setActionError(msg)
       props.ctx.toast.show({ title: "Daemon start failed", description: msg, variant: "error" })
     } finally {
-      setBusyKey(null)
+      if (!disposed) setBusyKey(null)
     }
   }
 
   const runInitForRepo = async (repoPath: string, projectId?: string) => {
-    if (!props.ipc) return
+    if (!props.ipc || anyBusy()) return
     const key = `init:${projectId ?? repoPath}`
     setBusyKey(key)
     setActionError(null)
     setNotice(null)
     try {
       const res = await props.ipc.runStageAInit({ repoPath, ...(projectId ? { projectId } : {}) })
+      if (disposed) return
       if (!res.ok) {
-        const msg = sanitizeScrubbedError(res.error ?? "Atlas init failed.", "Atlas init failed.")
+        const msg = formatInitActionError(res.error)
         setActionError(msg)
         props.ctx.toast.show({ title: "Atlas refresh failed", description: msg, variant: "error" })
         return
@@ -207,21 +320,38 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
       const desc = `Indexed ${res.modules ?? 0} modules, ${res.commits_indexed ?? 0} commits.`
       setNotice(`Initialized ${sanitizeHumanText(res.name ?? repoPath)}. ${desc}`)
       props.ctx.toast.show({ title: `Atlas ready: ${sanitizeHumanText(res.name ?? repoPath)}`, description: desc, variant: "success" })
-      setLocalRefresh((n) => n + 1)
-      props.onTriggerRefresh()
+      triggerDialogRefresh()
     } catch (err) {
-      const msg = sanitizeScrubbedError(err instanceof Error ? err.message : String(err), "Atlas init failed.")
+      if (disposed) return
+      const msg = formatInitActionError(err instanceof Error ? err.message : String(err))
       setActionError(msg)
       props.ctx.toast.show({ title: "Atlas refresh failed", description: msg, variant: "error" })
     } finally {
-      setBusyKey(null)
+      if (!disposed) setBusyKey(null)
     }
   }
 
   const pickAndInitFolder = async () => {
-    if (!props.ctx.desktop) return
-    const [picked] = await props.ctx.desktop.pick({ directory: true, title: "Select Git Repository" })
-    if (picked) await runInitForRepo(picked)
+    if (!props.ctx.desktop || anyBusy()) return
+    setBusyKey("pick")
+    setActionError(null)
+    let picked = ""
+    try {
+      const pickedList = await props.ctx.desktop.pick({ directory: true, title: "Select Git Repository" })
+      const first = Array.isArray(pickedList) ? pickedList[0] : undefined
+      picked = typeof first === "string" ? first.trim() : ""
+    } catch (err) {
+      if (!disposed) {
+        const msg = sanitizeScrubbedError(err instanceof Error ? err.message : String(err), "Failed to open folder picker.")
+        setActionError(msg)
+        props.ctx.toast.show({ title: "Folder picker failed", description: msg, variant: "error" })
+      }
+      return
+    } finally {
+      if (!disposed) setBusyKey(null)
+    }
+    if (disposed || !picked) return
+    await runInitForRepo(picked)
   }
 
   const openDraftForRepo = (row: DialogProjectRow) => {
@@ -248,7 +378,7 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
       size="x-large"
       footer={
         <div class="hm-quick-actions">
-          <Show when={props.desktopAvailable && !daemonStopped()}>
+          <Show when={props.desktopAvailable}>
             <span data-testid="dialog-pick-folder">
               <props.ctx.ui.Button variant="neutral" size="small" disabled={anyBusy()} onClick={() => void pickAndInitFolder()}>
                 Add Repository Folder
@@ -279,115 +409,138 @@ export function MultiProjectHubDialog(props: HubDialogProps) {
             {(msg) => (
               <div class="hm-error-banner" data-testid="dialog-error-banner">
                 <div>{msg()}</div>
-                <span data-testid="dialog-retry-btn">
-                  <props.ctx.ui.Button variant="contrast" size="small" icon="refresh" onClick={() => setLocalRefresh((n) => n + 1)}>
-                    Retry
-                  </props.ctx.ui.Button>
-                </span>
+                <div class="hm-quick-actions">
+                  <span data-testid="dialog-retry-btn">
+                    <props.ctx.ui.Button variant="contrast" size="small" icon="refresh" onClick={() => setLocalRefresh((n) => n + 1)}>
+                      Retry
+                    </props.ctx.ui.Button>
+                  </span>
+                  <Show when={daemonStopped() || daemonErrored() || /daemon|connect|stopped|stale|unavailable/i.test(msg())}>
+                    <span data-testid="dialog-start-daemon-btn">
+                      <props.ctx.ui.Button variant="neutral" size="small" busy={busyKey() === "daemon"} disabled={anyBusy()} onClick={() => void runStartDaemon()}>
+                        Start Daemon
+                      </props.ctx.ui.Button>
+                    </span>
+                  </Show>
+                </div>
               </div>
             )}
           </Show>
 
-          <Show when={daemonStopped()}>
-            <div class="hm-alert-strip" data-testid="dialog-daemon-off">
-              <span>Hivemind daemon is currently stopped.</span>
-              <span data-testid="dialog-start-daemon-btn">
-                <props.ctx.ui.Button variant="contrast" size="small" busy={busyKey() === "daemon"} disabled={anyBusy()} onClick={() => void runStartDaemon()}>
-                  Start Daemon
-                </props.ctx.ui.Button>
-              </span>
+          <Show when={!errorText() && daemonStopped()}>
+            <div class="hm-card" data-testid="dialog-daemon-off">
+              <div class="hm-card-title">Hivemind daemon is currently stopped</div>
+              <div class="hm-muted">
+                Registered repositories are unavailable while the daemon is stopped. Start the daemon or click Add Repository Folder to launch and index automatically.
+              </div>
+              <div class="hm-quick-actions">
+                <span data-testid="dialog-start-daemon-btn">
+                  <props.ctx.ui.Button variant="contrast" size="small" busy={busyKey() === "daemon"} disabled={anyBusy()} onClick={() => void runStartDaemon()}>
+                    Start Daemon
+                  </props.ctx.ui.Button>
+                </span>
+                <span data-testid="dialog-stopped-pick-folder">
+                  <props.ctx.ui.Button variant="neutral" size="small" disabled={anyBusy()} onClick={() => void pickAndInitFolder()}>
+                    Add Repository Folder
+                  </props.ctx.ui.Button>
+                </span>
+              </div>
             </div>
           </Show>
 
-          <Show when={notice()}>{(msg) => <div class="hm-muted">{sanitizeHumanText(msg())}</div>}</Show>
-          <Show when={actionError()}>{(msg) => <div class="hm-error-banner">{msg()}</div>}</Show>
+          <Show when={notice()}>{(msg) => <div class="hm-muted" data-testid="dialog-notice">{sanitizeHumanText(msg())}</div>}</Show>
+          <Show when={actionError() && actionError() !== errorText() ? actionError() : null}>
+            {(msg) => <div class="hm-error-banner" data-testid="dialog-action-error">{msg()}</div>}
+          </Show>
 
-          <Show when={hubState.loading && !hubState.latest}>
+          <Show when={!daemonStopped() && !errorText() && hubState.loading && !canShowRepositories()}>
             <div class="hm-card">
               <props.ctx.ui.Loader size="small" />
               <span class="hm-muted">Loading registered repositories...</span>
             </div>
           </Show>
 
-          <div class="hm-section-title">Registered Repositories ({projectRows().length})</div>
-          <Show
-            when={projectRows().length > 0}
-            fallback={
-              <div class="hm-card">
-                <div class="hm-muted">No repositories registered yet. Use Add Repository Folder or run `hivemind init`.</div>
-              </div>
-            }
-          >
-            <For each={projectRows()}>
-              {(row) => (
-                <div
-                  class="hm-project-row"
-                  data-selected={props.selectedProjectId() === row.projectId ? "true" : "false"}
-                  data-testid={`dialog-project-${row.projectId}`}
-                >
-                  <div>
-                    <div class="hm-card-title">
-                      {row.name} · <span class="hm-mono">{row.branchHead}</span>
-                    </div>
-                    <div class="hm-muted hm-mono">{row.canonicalRoot}</div>
-                    <div class="hm-badges">
-                      <span class="hm-badge" data-tone={classifyHumanStatusTone(row.activeStaleness)}>{row.activeStaleness}</span>
-                      <span class="hm-badge" data-tone={classifyHumanStatusTone(row.receiptBadge)}>{row.receiptBadge}</span>
-                      <span class="hm-badge">{row.activeCount} active</span>
-                      <span class="hm-badge">{row.initStage}</span>
-                    </div>
-                  </div>
-                  <div class="hm-quick-actions">
-                    <span data-testid={`dialog-open-draft-${row.projectId}`}>
-                      <props.ctx.ui.Button variant="contrast" size="small" disabled={anyBusy()} onClick={() => openDraftForRepo(row)}>
-                        Open Draft
-                      </props.ctx.ui.Button>
-                    </span>
-                    <span data-testid={`dialog-init-${row.projectId}`} data-action-kind="audit">
-                      <props.ctx.ui.Button
-                        variant="neutral"
-                        size="small"
-                        busy={busyKey() === `init:${row.projectId}`}
-                        disabled={anyBusy() || daemonStopped()}
-                        onClick={() => void runInitForRepo(row.rawCanonicalRoot, row.projectId)}
-                      >
-                        Refresh Atlas
-                      </props.ctx.ui.Button>
-                    </span>
-                    <span data-testid={`dialog-select-${row.projectId}`}>
-                      <props.ctx.ui.Button
-                        variant="neutral"
-                        size="small"
-                        onClick={() => {
-                          props.onSelectProject(row.projectId)
-                          props.ctx.toast.show({ title: "Focused repository", description: row.name, variant: "success" })
-                          props.dialog.close()
-                        }}
-                      >
-                        Focus
-                      </props.ctx.ui.Button>
-                    </span>
-                  </div>
-                </div>
-              )}
-            </For>
-          </Show>
-
-          <Show when={worktrees().length > 0}>
-            <div class="hm-section-title">Linked Worktrees ({worktrees().length})</div>
-            <For each={worktrees()}>
-              {(wt) => (
+          <Show when={canShowRepositories()}>
+            <div class="hm-section-title">Registered Repositories ({projectRows().length})</div>
+            <Show
+              when={projectRows().length > 0}
+              fallback={
                 <div class="hm-card">
-                  <div class="hm-card-head">
-                    <span class="hm-mono">
-                      {sanitizeHumanText(readStr(wt, "branch"), "HEAD")}@{readStr(wt, "head_sha").slice(0, 7)}
-                    </span>
-                    <span class="hm-muted">{readNum(wt, "material_dirty_count")} material edits</span>
-                  </div>
-                  <div class="hm-muted hm-mono">{sanitizeHumanText(readStr(wt, "path"))}</div>
+                  <div class="hm-muted">No repositories registered yet. Use Add Repository Folder or run `hivemind init`.</div>
                 </div>
-              )}
-            </For>
+              }
+            >
+              <For each={projectRows()}>
+                {(row) => (
+                  <div
+                    class="hm-project-row"
+                    data-selected={props.selectedProjectId() === row.projectId ? "true" : "false"}
+                    data-testid={`dialog-project-${row.projectId}`}
+                  >
+                    <div>
+                      <div class="hm-card-title">
+                        {row.name} · <span class="hm-mono">{row.branchHead}</span>
+                      </div>
+                      <div class="hm-muted hm-mono">{row.canonicalRoot}</div>
+                      <div class="hm-badges">
+                        <span class="hm-badge" data-tone={classifyHumanStatusTone(row.activeStaleness)}>{row.activeStaleness}</span>
+                        <span class="hm-badge" data-tone={classifyHumanStatusTone(row.receiptBadge)}>{row.receiptBadge}</span>
+                        <span class="hm-badge">{row.activeCount} active</span>
+                        <span class="hm-badge">{row.initStage}</span>
+                      </div>
+                    </div>
+                    <div class="hm-quick-actions">
+                      <span data-testid={`dialog-open-draft-${row.projectId}`}>
+                        <props.ctx.ui.Button variant="contrast" size="small" disabled={anyBusy()} onClick={() => openDraftForRepo(row)}>
+                          Open Draft
+                        </props.ctx.ui.Button>
+                      </span>
+                      <span data-testid={`dialog-init-${row.projectId}`} data-action-kind="audit">
+                        <props.ctx.ui.Button
+                          variant="neutral"
+                          size="small"
+                          busy={busyKey() === `init:${row.projectId}`}
+                          disabled={anyBusy() || daemonStopped()}
+                          onClick={() => void runInitForRepo(row.rawCanonicalRoot, row.projectId)}
+                        >
+                          Refresh Atlas
+                        </props.ctx.ui.Button>
+                      </span>
+                      <span data-testid={`dialog-select-${row.projectId}`}>
+                        <props.ctx.ui.Button
+                          variant="neutral"
+                          size="small"
+                          onClick={() => {
+                            props.onSelectProject(row.projectId)
+                            props.ctx.toast.show({ title: "Focused repository", description: row.name, variant: "success" })
+                            props.dialog.close()
+                          }}
+                        >
+                          Focus
+                        </props.ctx.ui.Button>
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </For>
+            </Show>
+
+            <Show when={worktrees().length > 0}>
+              <div class="hm-section-title">Linked Worktrees ({worktrees().length})</div>
+              <For each={worktrees()}>
+                {(wt) => (
+                  <div class="hm-card">
+                    <div class="hm-card-head">
+                      <span class="hm-mono">
+                        {sanitizeHumanText(readStr(wt, "branch"), "HEAD")}@{readStr(wt, "head_sha").slice(0, 7)}
+                      </span>
+                      <span class="hm-muted">{readNum(wt, "material_dirty_count")} material edits</span>
+                    </div>
+                    <div class="hm-muted hm-mono">{sanitizeHumanText(readStr(wt, "path"))}</div>
+                  </div>
+                )}
+              </For>
+            </Show>
           </Show>
         </Show>
       </div>

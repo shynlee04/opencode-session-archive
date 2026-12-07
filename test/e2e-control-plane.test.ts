@@ -6,8 +6,10 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
+import { Schema } from "effect"
 import net from "node:net"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -107,10 +109,10 @@ function createTempGitRepo(prefix = "hm-e2e-repo-"): { readonly repoDir: string;
   return { repoDir, headSha }
 }
 
-async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void> {
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 4000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    if (predicate()) return
+    if (await predicate()) return
     await Bun.sleep(15)
   }
   throw new Error(`Timed out after ${timeoutMs}ms waiting for E2E condition`)
@@ -1088,10 +1090,11 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     const reader = child.stdout.getReader()
     const decoder = new TextDecoder()
     let readyBuf = ""
-    const readyDeadline = Date.now() + 20_000
-    while (Date.now() < readyDeadline && !readyBuf.includes("\n")) {
-      const chunk = await Promise.race([reader.read(), Bun.sleep(100).then(() => null)])
-      if (chunk && !chunk.done && chunk.value) {
+    const readyTimeout = Bun.sleep(20_000).then(() => null)
+    while (!readyBuf.includes("\n")) {
+      const chunk = await Promise.race([reader.read(), readyTimeout])
+      if (!chunk || chunk.done) break
+      if (chunk.value) {
         readyBuf += decoder.decode(chunk.value, { stream: true })
       }
     }
@@ -3145,4 +3148,576 @@ describe("PLAN-E33-STAB-01 Real Unmocked End-to-End Control Plane Integration", 
     expect(blankTraj.recent_sessions.some((s) => s.runId === "run_j5_host")).toBe(true)
     expect(blankTraj.recent_sessions.some((s) => s.runId === "run_j5_noise")).toBe(false)
   }, 25_000)
+
+  test("J6: Cold-Start Desktop Launch — 0 projects + 75-noise opencode.db + 3-arg dist/gui-experimental.cjs + real Effect 4 Schema + sidebar openDirectories + mid-session stop & runStageAInit recovery", async () => {
+    const wsDir = makeTempDir("hm-j6-ws-")
+    const hivemindHome = path.join(wsDir, "hivemind-home")
+    const fakeUserHome = path.join(wsDir, "fake-home")
+    const allowedPrefix = path.join(wsDir, "repos")
+    mkdirSync(hivemindHome, { recursive: true })
+    mkdirSync(path.join(fakeUserHome, ".config", "opencode"), { recursive: true })
+    mkdirSync(path.join(fakeUserHome, ".bun", "bin"), { recursive: true })
+    mkdirSync(allowedPrefix, { recursive: true })
+    symlinkSync(process.execPath, path.join(fakeUserHome, ".bun", "bin", "bun"))
+    writeFileSync(
+      path.join(fakeUserHome, ".config", "opencode", "opencode.jsonc"),
+      `// J6 cold-start config\n{\n  "plugins": [${JSON.stringify(REPO_ROOT)}],\n}\n`,
+      "utf8",
+    )
+
+    const initLocalRepo = (dir: string, label: string): string => {
+      mkdirSync(dir, { recursive: true })
+      runGit(dir, ["init", "-b", "main"])
+      runGit(dir, ["config", "user.name", "Hivemind J6"])
+      runGit(dir, ["config", "user.email", "j6@example.com"])
+      writeFileSync(path.join(dir, "index.ts"), `export const repo = ${JSON.stringify(label)}\n`, "utf8")
+      runGit(dir, ["add", "."])
+      runGit(dir, ["commit", "-m", `feat: seed ${label}`])
+      return realpathSync(dir)
+    }
+
+    const repoActive = initLocalRepo(path.join(allowedPrefix, "active-app"), "active-app")
+    const repoNested = initLocalRepo(path.join(allowedPrefix, "nested-app"), "nested-app")
+    const nestedSubdir = path.join(repoNested, "packages", "sub")
+    mkdirSync(nestedSubdir, { recursive: true })
+    const repoSidebarOnly = initLocalRepo(path.join(allowedPrefix, "sidebar-only"), "sidebar-only")
+    const repoRecovery = initLocalRepo(path.join(allowedPrefix, "manual-recovery"), "manual-recovery")
+    const noiseExtractedRepo = initLocalRepo(path.join(allowedPrefix, ".hivemind-extracted", "backup-noise"), "noise")
+    const plainNonGitDir = path.join(allowedPrefix, "plain-non-git")
+    mkdirSync(plainNonGitDir, { recursive: true })
+
+    // Seed noisy opencode.db with 75 temp/var/worktree rows + 1 segment-excluded repo AHEAD of 2 real repos
+    const { db: ocDb, dbPath: ocDbPath } = makeDbFile(wsDir)
+    try {
+      const baseTs = Date.now()
+      const insProj = ocDb.query(
+        "INSERT INTO project (id, worktree, sandboxes, time_created, time_updated) VALUES (?, ?, '[]', ?, ?)",
+      )
+      for (let i = 0; i < 30; i += 1) {
+        insProj.run(`p_tmp_${i}`, `/private/tmp/hm-j6-noise-${i}`, baseTs + 1000 + i, baseTs + 1000 + i)
+      }
+      for (let i = 0; i < 25; i += 1) {
+        insProj.run(`p_var_${i}`, `/private/var/folders/zz/j6/T/noise-${i}`, baseTs + 1100 + i, baseTs + 1100 + i)
+      }
+      for (let i = 0; i < 20; i += 1) {
+        addSession(ocDb, {
+          id: `ses_j6_wt_${i}`,
+          project_id: "p_tmp_0",
+          directory: `/Users/dev/.local/share/opencode/worktree/j6/wt-${i}`,
+          time_created: baseTs + 1200 + i,
+          time_updated: baseTs + 1200 + i,
+        })
+      }
+      insProj.run("p_extracted_noise", noiseExtractedRepo, baseTs + 2000, baseTs + 2000)
+      insProj.run("p_real_active", repoActive, baseTs + 10, baseTs + 10)
+      insProj.run("p_real_nested", nestedSubdir, baseTs + 15, baseTs + 15)
+      addSession(ocDb, {
+        id: "ses_j6_nested",
+        project_id: "p_real_nested",
+        directory: nestedSubdir,
+        time_created: baseTs + 20,
+        time_updated: baseTs + 20,
+      })
+    } finally {
+      ocDb.close()
+    }
+
+    // 1. Cold-start daemon with 0 registered projects & immediateStartupPoll: true
+    const daemon = await startControlPlaneDaemon({
+      homeDir: hivemindHome,
+      host: "127.0.0.1",
+      port: 0,
+      pollIntervalMs: 60_000,
+      immediateStartupPoll: true,
+      installSignalHandlers: false,
+      opencodeDbPath: ocDbPath,
+      geminiDirs: [],
+      stewardAccountsDir: path.join(wsDir, "no-steward"),
+      t3DbPath: path.join(wsDir, "no-t3.sqlite"),
+      allowAutoRegisterPrefixes: [allowedPrefix],
+    })
+    activeDaemons.push(daemon)
+
+    const health = await fetchDaemonApi<{
+      ok: boolean
+      api_version?: number
+      capabilities?: string[]
+    }>("/health", { homeDir: hivemindHome })
+    expect(health.ok).toBe(true)
+    expect(health.api_version).toBe(2)
+    expect(health.capabilities).toContain("trajectory_v1")
+    expect(health.capabilities).toContain("slim_hub_v2")
+
+    // Immediate startup poll discovers both real repos without waiting 15s and blocks all 75+ noise entries
+    await waitFor(async () => {
+      const res = await fetchDaemonApi<{ projects: Array<{ canonical_root: string }> }>("/api/projects", {
+        homeDir: hivemindHome,
+      })
+      const roots = res.projects.map((p) => p.canonical_root)
+      return roots.includes(repoActive) && roots.includes(repoNested)
+    }, 6000)
+
+    const afterPoll = await fetchDaemonApi<{ projects: Array<{ canonical_root: string }> }>("/api/projects", {
+      homeDir: hivemindHome,
+    })
+    expect(afterPoll.projects.map((p) => p.canonical_root).sort()).toEqual([repoActive, repoNested].sort())
+
+    // 2. Load real dist/gui-experimental.cjs in strict 3-arg sandbox (plain arrow require with NO .resolve, NO __dirname)
+    const distGuiPath = path.join(REPO_ROOT, "dist/gui-experimental.cjs")
+    expect(existsSync(distGuiPath)).toBe(true)
+    const distGuiCode = readFileSync(distGuiPath, "utf8")
+    const sdkCode = await compileGuiSdkBundle()
+    const doc = new MiniDocument()
+    ;(globalThis as unknown as { document: unknown }).document = doc
+    ;(globalThis as unknown as { window: unknown }).window = { document: doc }
+
+    const solid = loadCjsModule<typeof import("solid-js")>(
+      path.join(REPO_ROOT, "node_modules/solid-js/dist/solid.cjs"),
+      () => ({}),
+    )
+    const solidStore = loadCjsModule<typeof import("solid-js/store")>(
+      path.join(REPO_ROOT, "node_modules/solid-js/store/dist/store.cjs"),
+      (id) => {
+        if (id === "solid-js") return solid
+        throw new Error(`Unexpected solid-js/store require: ${id}`)
+      },
+    )
+    const solidWeb = loadCjsModule<typeof import("solid-js/web")>(
+      path.join(REPO_ROOT, "node_modules/solid-js/web/dist/web.cjs"),
+      (id) => {
+        if (id === "solid-js") return solid
+        throw new Error(`Unexpected solid-js/web require: ${id}`)
+      },
+    )
+    const effectMod = await import("effect")
+    const guiSdkMod = { exports: {} as Record<string, unknown> }
+    new Function("require", "module", "exports", sdkCode)(
+      (id: string) => {
+        if (id === "solid-js") return solid
+        if (id === "solid-js/store") return solidStore
+        if (id === "effect") return effectMod
+        throw new Error(`Unexpected gui SDK require: ${id}`)
+      },
+      guiSdkMod,
+      guiSdkMod.exports,
+    )
+
+    const sandboxRequire = (id: string): unknown => {
+      if (id === "solid-js") return solid
+      if (id === "solid-js/web") return solidWeb
+      if (id === "solid-js/store") return solidStore
+      if (id === "@opencode/plugin/gui" || id === "@opencode/plugin/gui/main") return guiSdkMod.exports
+      if (id === "effect") return effectMod
+      throw new Error(`Strict 3-arg sandbox forbids require("${id}")`)
+    }
+    expect("resolve" in sandboxRequire).toBe(false)
+
+    const guiMod = { exports: {} as { default: { main: (ctx: unknown) => void; setup: (ctx: unknown) => void } } }
+    new Function("require", "module", "exports", distGuiCode)(sandboxRequire, guiMod, guiMod.exports)
+
+    // 3. Enforce REAL Effect 4 Schema.encodeUnknownSync / Schema.decodeUnknownSync on every IPC state, method & event
+    const roundTripSchema = <T>(schema: unknown, value: unknown): T => {
+      const codec = schema as NonNullable<IpcSpec["state"]>
+      const encoded = Schema.encodeUnknownSync(codec)(value)
+      return Schema.decodeUnknownSync(codec)(encoded) as T
+    }
+
+    const [bridgeState, setBridgeState] = solid.createSignal<DaemonBridgeState>({
+      status: "stopped",
+      repoCount: 0,
+      runningCount: 0,
+      attentionCount: 0,
+      daemonPort: null,
+      lastError: null,
+      updatedAt: 0,
+    })
+    const hubListeners = new Set<(ev: HubUpdatedEvent) => void>()
+    const mainCleanups: Cleanup[] = []
+    let providedId = ""
+    let validatedImpl: RealBridgeImpl | null = null
+    let schemaRoundTrips = 0
+    let bridgeDisposed = false
+
+    const schemaMainCtx = {
+      id: "hivemind-substrate",
+      onCleanup(fn: Cleanup) {
+        mainCleanups.push(fn)
+      },
+      provide(token: { readonly id: string; readonly spec: IpcSpec }, rawImpl: RealBridgeImpl): IpcProvider<IpcSpec> {
+        providedId = token.id
+        const spec = token.spec
+        const rawMethods = rawImpl as unknown as Record<
+          string,
+          (input: unknown, caller: { window: number; signal: AbortSignal }) => Promise<unknown>
+        >
+        const wrapped: Record<string, unknown> = {
+          state(window: number): DaemonBridgeState {
+            schemaRoundTrips += 1
+            return spec.state ? roundTripSchema<DaemonBridgeState>(spec.state, rawImpl.state(window)) : rawImpl.state(window)
+          },
+        }
+        for (const [name, mSpec] of Object.entries(spec.methods)) {
+          const fn = rawMethods[name]!
+          wrapped[name] = async (input: unknown, caller: { window: number; signal: AbortSignal }) => {
+            schemaRoundTrips += 1
+            const decodedIn = mSpec.input ? roundTripSchema(mSpec.input, input) : undefined
+            const rawOut = await fn(decodedIn, caller)
+            return mSpec.output ? roundTripSchema(mSpec.output, rawOut) : undefined
+          }
+        }
+        validatedImpl = wrapped as unknown as RealBridgeImpl
+        setBridgeState(validatedImpl.state(1))
+        return {
+          changed() {
+            if (!bridgeDisposed && validatedImpl) setBridgeState(validatedImpl.state(1))
+          },
+          emit(name: string, data: unknown) {
+            if (!bridgeDisposed && name === "hubUpdated") {
+              const evSchema = spec.events?.hubUpdated
+              const parsed = evSchema ? roundTripSchema<HubUpdatedEvent>(evSchema, data) : (data as HubUpdatedEvent)
+              schemaRoundTrips += 1
+              for (const fn of hubListeners) fn(parsed)
+            }
+          },
+          dispose() {
+            bridgeDisposed = true
+          },
+        }
+      },
+    } as unknown as MainContext
+
+    const strippedEnv: Record<string, string | undefined> = {
+      HOME: fakeUserHome,
+      XDG_DATA_HOME: path.join(fakeUserHome, ".local", "share"),
+      XDG_CONFIG_HOME: path.join(fakeUserHome, ".config"),
+      HIVEMIND_HOME: hivemindHome,
+      PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+    }
+
+    const bridge = createDaemonMainBridge(schemaMainCtx, {
+      homeDir: hivemindHome,
+      allowAutoRegisterPrefixes: [allowedPrefix],
+      autoStartOnBoot: true,
+      reconnectDelayMs: 40,
+      maxReconnectDelayMs: 120,
+      startTimeoutMs: 10_000,
+      deps: {
+        moduleDir: undefined,
+        env: strippedEnv,
+      },
+    })
+    activeBridges.push(bridge)
+    expect(providedId).toBe("hivemind-substrate.daemon.v2")
+    await waitFor(() => bridge.getState().status === "running", 4000)
+
+    const impl = validatedImpl!
+    const callOpts = (extra?: { signal?: AbortSignal }) => ({
+      window: 1,
+      signal: extra?.signal ?? new AbortController().signal,
+    })
+
+    const liveIpcClient = {
+      state: () => bridgeState(),
+      on(name: string, fn: (ev: HubUpdatedEvent) => void) {
+        if (name === "hubUpdated") hubListeners.add(fn)
+        return () => {
+          hubListeners.delete(fn)
+        }
+      },
+      getHub: (input: unknown, extra?: { signal?: AbortSignal }) => impl.getHub(input, callOpts(extra)),
+      getSessionTrajectory: (input: unknown, extra?: { signal?: AbortSignal }) =>
+        impl.getSessionTrajectory(input, callOpts(extra)),
+      getRecentHumanSessions: (input: unknown, extra?: { signal?: AbortSignal }) =>
+        impl.getRecentHumanSessions(input, callOpts(extra)),
+      prefetchModels: (input: unknown, extra?: { signal?: AbortSignal }) => impl.prefetchModels(input, callOpts(extra)),
+      runStageAInit: (input: unknown, extra?: { signal?: AbortSignal }) => impl.runStageAInit(input, callOpts(extra)),
+      startDaemon: (_input?: unknown, extra?: { signal?: AbortSignal }) => impl.startDaemon(undefined, callOpts(extra)),
+      getSetupReadiness: (input: unknown, extra?: { signal?: AbortSignal }) =>
+        impl.getSetupReadiness(input, callOpts(extra)),
+      runImpactedTests: (input: unknown, extra?: { signal?: AbortSignal }) =>
+        impl.runImpactedTests(input, callOpts(extra)),
+      stageHandoffPacket: (input: unknown, extra?: { signal?: AbortSignal }) =>
+        impl.stageHandoffPacket(input, callOpts(extra)),
+      reassignWorkstream: (input: unknown, extra?: { signal?: AbortSignal }) =>
+        impl.reassignWorkstream(input, callOpts(extra)),
+      installSkills: (input: unknown, extra?: { signal?: AbortSignal }) => impl.installSkills(input, callOpts(extra)),
+      wireHarnesses: (input: unknown, extra?: { signal?: AbortSignal }) => impl.wireHarnesses(input, callOpts(extra)),
+      getEcosystemDiagnostics: (input: unknown, extra?: { signal?: AbortSignal }) =>
+        impl.getEcosystemDiagnostics(input, callOpts(extra)),
+    }
+
+    const registrations: Array<{ registryId: string; value: unknown }> = []
+    const openedDialogs: Array<{ render: (dialog: { close: () => void }) => unknown }> = []
+    let pickTarget = repoRecovery
+
+    const serverRef = {
+      id: "sidecar",
+      name: "Local Server",
+      url: "http://127.0.0.1:4096",
+      local: true,
+      builtin: true,
+      compatible: true,
+      connected: true,
+      client: {
+        session: {
+          async create() {
+            return { id: "ses_j6_created" }
+          },
+          async prompt() {
+            return { ok: true }
+          },
+        },
+      },
+      data: {
+        project: {
+          list: () => [
+            { id: "p_sb_active", canonical: repoActive, sandboxes: [] },
+            { id: "p_sb_only", canonical: repoSidebarOnly, sandboxes: [] },
+          ],
+        },
+        session: {
+          get: (id: string) => ({
+            id,
+            projectID: "p_sb_active",
+            cost: 0,
+            tokens: { input: 100, output: 50, reasoning: 0, cache: { read: 0, write: 0 } },
+            time: { created: 1000, updated: 2000 },
+            location: { directory: repoActive },
+          }),
+          message: { list: () => [] },
+        },
+        location: { model: { list: () => [] } },
+      },
+    }
+
+    const sessionObj = {
+      key: "sidecar\nses_j6_live",
+      id: "ses_j6_live",
+      tab: "tab_j6_1",
+      server: serverRef,
+      pending: false,
+      location: { directory: repoActive },
+      visit: {},
+      project: undefined,
+      listedProject: undefined,
+      directory: repoActive,
+      local: true,
+      background: [],
+    }
+
+    const screenObj = {
+      file: { root: repoActive },
+      comment: { list: () => [] },
+      composer: {
+        text: () => "",
+        setText: () => {},
+        insert: () => {},
+        model: () => ({ providerID: "google", modelID: "gemini-4-neon", variant: "high" }),
+        setModel: () => true,
+        setVariant: () => true,
+        attach: () => {},
+        quotable: () => true,
+        focus: () => {},
+        update: () => {},
+        detach: () => {},
+        delivery: () => "send",
+        send: () => {},
+        focused: () => false,
+      },
+    }
+
+    const uiCtx = {
+      id: "hivemind-substrate",
+      options: {},
+      signal: new AbortController().signal,
+      desktop: { os: "macos", zoom: () => 1, pick: async () => [pickTarget] },
+      app: { name: "opencode", version: "2.4.5", channel: "dev", platform: "desktop", packaged: false },
+      main: () => liveIpcClient,
+      add(registry: { id: string }, item: unknown) {
+        registrations.push({ registryId: registry.id, value: item })
+        return () => {}
+      },
+      list: () => [],
+      t: (k: string) => k,
+      plural: (k: string, n: number) => `${n} ${k}`,
+      servers: { list: () => ["sidecar"], get: () => serverRef },
+      sessions: { list: () => [sessionObj], current: () => sessionObj },
+      screen: { current: () => screenObj },
+      layout: {
+        narrow: () => false,
+        ready: () => true,
+        open: () => {},
+        close: () => {},
+        toggle: () => {},
+        hide: () => {},
+        state: () => "closed",
+        stored: () => [],
+        side: { opened: () => false, toggle: () => {}, menu: () => [], width: () => 480, resize: () => {} },
+        sidebar: { opened: () => false },
+        scroll: { get: () => undefined, set: () => {} },
+        settings: () => {},
+        project: () => {},
+        draft: () => {},
+      },
+      tabs: { list: () => [], open: () => {}, focus: () => {}, move: () => {}, close: () => {} },
+      dialogs: {
+        open(render: (dialog: { close: () => void }) => unknown) {
+          openedDialogs.push({ render })
+          return { close: () => {} }
+        },
+        active: () => openedDialogs.length > 0,
+        confirm: async () => true,
+        alert: async () => {},
+        prompt: async () => undefined,
+        select: async () => undefined,
+      },
+      toast: { show: () => ({ dismiss: () => {} }) },
+      system: { copy: async () => {}, save: async () => true, openExternal: () => {} },
+      keybinds: { keybind: () => [], keys: () => [], matches: () => false },
+      ui: {
+        Icon: () => new MiniElement("span"),
+        Button: (props: { children?: unknown; onClick?: (ev: unknown) => void; disabled?: boolean }) => {
+          const el = new MiniElement("button")
+          if (props.disabled) el.disabled = true
+          if (props.onClick) el.addEventListener("click", (ev) => props.onClick?.(ev))
+          if (typeof props.children === "string") el.appendChild(new MiniText(props.children))
+          else if (props.children instanceof MiniNode) el.appendChild(props.children)
+          return el
+        },
+        IconButton: (props: { onClick?: (ev: unknown) => void }) => {
+          const el = new MiniElement("button")
+          if (props.onClick) el.addEventListener("click", (ev) => props.onClick?.(ev))
+          return el
+        },
+        Dialog: (props: { title: string; children?: unknown; footer?: unknown }) => {
+          const el = new MiniElement("div")
+          const h = new MiniElement("h2")
+          h.textContent = props.title
+          el.appendChild(h)
+          if (props.children instanceof MiniNode) el.appendChild(props.children)
+          if (props.footer instanceof MiniNode) el.appendChild(props.footer)
+          return el
+        },
+        Select: (props: { label: string; options: ReadonlyArray<{ value: string; label: string }> }) => {
+          const el = new MiniElement("select")
+          el.setAttribute("aria-label", props.label)
+          for (const opt of props.options) {
+            const o = new MiniElement("option")
+            o.setAttribute("value", opt.value)
+            o.textContent = opt.label
+            el.appendChild(o)
+          }
+          return el
+        },
+        Loader: () => new MiniElement("span"),
+      },
+    }
+
+    const disposeSetup = solid.createRoot((dispose) => {
+      guiMod.exports.default.setup(uiCtx)
+      return dispose
+    })
+    activeCleanups.push(() => {
+      disposeSetup()
+      for (const fn of [...mainCleanups].reverse()) void fn()
+    })
+
+    try {
+      // 4. Open MultiProjectHubDialog -> verifies active-app, nested-app AND sidebar-only auto-surface with 0 manual hivemind init
+      const titlebarFn = registrations.find((r) => r.registryId === "titlebar-item")?.value as () => { run: () => void }
+      titlebarFn().run()
+      expect(openedDialogs.length).toBe(1)
+
+      const dialogRoot = new MiniElement("div")
+      const disposeDialog = solidWeb.render(
+        () => openedDialogs[0]!.render({ close: () => {} }) as unknown as import("solid-js").JSX.Element,
+        dialogRoot as unknown as Element,
+      )
+      activeCleanups.push(disposeDialog)
+
+      await waitFor(() => {
+        const text = dialogRoot.textContent
+        return text.includes("active-app") && text.includes("nested-app") && text.includes("sidebar-only")
+      }, 6000)
+
+      const hubDialogText = dialogRoot.textContent
+      expect(hubDialogText).toContain("Registered Repositories (3)")
+      expect(hubDialogText).not.toContain("hm-j6-noise")
+      expect(hubDialogText).not.toContain("backup-noise")
+
+      // 5. Render 1:Trajectory panel -> verifies active repo auto-surfaces with 0 schema errors (incl. getRecentHumanSessions without directory)
+      const panelDef = registrations.find((r) => r.registryId === "panel")?.value as {
+        list: (input: { open: string[]; session: typeof sessionObj }) => Array<{ id: string }>
+        render: (input: { tab: { id: string }; session: typeof sessionObj; screen: typeof screenObj }) => unknown
+      }
+      const panelRoot = new MiniElement("div")
+      const tab = panelDef.list({ open: ["control-center"], session: sessionObj })[0]!
+      const disposePanel = solidWeb.render(
+        () => panelDef.render({ tab, session: sessionObj, screen: screenObj }) as unknown as import("solid-js").JSX.Element,
+        panelRoot as unknown as Element,
+      )
+      activeCleanups.push(disposePanel)
+
+      await waitFor(() => Boolean(queryByTestId(panelRoot, "blank-session-pulse")), 4000)
+      expect(queryByTestId(panelRoot, "blank-session-pulse")!.textContent).toContain("active-app")
+
+      const recentNoDir = (await liveIpcClient.getRecentHumanSessions({ limit: 5 })) as { ok: boolean; sessions: unknown[] }
+      expect(recentNoDir.ok).toBe(true)
+      expect(Array.isArray(recentNoDir.sessions)).toBe(true)
+      expect(schemaRoundTrips).toBeGreaterThanOrEqual(6)
+
+      // 6. Mid-session daemon stop -> transitions cleanly to "stopped" (does NOT auto-restart unexpectedly) and hides false 0-repo list
+      await daemon.stop()
+      await waitFor(() => bridge.getState().status === "stopped", 4000)
+      await waitFor(() => Boolean(queryByTestId(dialogRoot, "dialog-daemon-off")), 3000)
+      const stoppedDialogText = dialogRoot.textContent
+      expect(stoppedDialogText).not.toContain("Registered Repositories (0)")
+      expect(stoppedDialogText).not.toContain("No repositories registered yet")
+      expect(queryByTestId(dialogRoot, "dialog-pick-folder")).toBeDefined()
+
+      // 7. Clicking Add Repository Folder while stopped triggers runStageAInit -> auto-starts real daemon under stripped PATH via opencode.jsonc & registers manual-recovery!
+      pickTarget = repoRecovery
+      clickElement(doc, queryByTestId(dialogRoot, "dialog-pick-folder")!)
+      await waitFor(() => {
+        const text = dialogRoot.textContent
+        return (
+          bridge.getState().status === "running" &&
+          text.includes("Registered Repositories (4)") &&
+          text.includes("manual-recovery")
+        )
+      }, 12_000)
+      expect(queryByTestId(dialogRoot, "dialog-daemon-off")).toBeUndefined()
+      expect(dialogRoot.textContent).toContain("Registered Repositories (4)")
+
+      // 8. Selecting a non-Git folder surfaces actionable NotAGitRepoError guidance
+      pickTarget = plainNonGitDir
+      clickElement(doc, queryByTestId(dialogRoot, "dialog-pick-folder")!)
+      await waitFor(() => Boolean(queryByTestId(dialogRoot, "dialog-action-error")), 4000)
+      expect(queryByTestId(dialogRoot, "dialog-action-error")!.textContent).toContain(
+        "Selected folder is not inside a Git repository",
+      )
+    } finally {
+      // Stop any detached daemon auto-started during step 7 so zero orphan PIDs remain
+      const descPath = path.join(hivemindHome, "daemon.json")
+      if (existsSync(descPath)) {
+        try {
+          const parsed = JSON.parse(readFileSync(descPath, "utf8")) as { pid?: number }
+          if (typeof parsed.pid === "number" && parsed.pid > 0 && parsed.pid !== process.pid) {
+            process.kill(parsed.pid, "SIGTERM")
+            const deadline = Date.now() + 3000
+            while (Date.now() < deadline) {
+              try {
+                process.kill(parsed.pid, 0)
+                await Bun.sleep(40)
+              } catch {
+                break
+              }
+            }
+          }
+        } catch {
+          // intentional: best-effort cleanup of detached J6 daemon
+        }
+      }
+    }
+  }, 30_000)
 })

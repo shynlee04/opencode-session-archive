@@ -659,9 +659,16 @@ export async function fetchHubDeduplicated(
   directory: string,
   dirCache: Map<string, string>,
   signal: AbortSignal,
+  openDirectories?: readonly string[],
 ): Promise<HubResponse> {
   const effectiveId = explicitId ?? lookupCachedProjectId(dirCache, directory)
-  const res = await ipc.getHub(effectiveId ? { projectId: effectiveId } : directory ? { directory } : undefined, { signal })
+  const openDirs = openDirectories && openDirectories.length > 0 ? [...openDirectories] : undefined
+  const refInput = effectiveId
+    ? { projectId: effectiveId, ...(openDirs ? { openDirectories: openDirs } : {}) }
+    : directory || openDirs
+      ? { ...(directory ? { directory } : {}), ...(openDirs ? { openDirectories: openDirs } : {}) }
+      : undefined
+  const res = await ipc.getHub(refInput, { signal })
   if (signal.aborted || !res.ok) return res
   cacheProjectDirectories(res, dirCache)
   if (effectiveId) return res

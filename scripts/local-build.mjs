@@ -19,7 +19,9 @@
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
+  accessSync,
   chmodSync,
+  constants as fsConstants,
   copyFileSync,
   existsSync,
   lstatSync,
@@ -237,6 +239,71 @@ const LITERAL_RES = [
   /\bnew\s+URL\s*\(\s*["']([^"']+)["']\s*,\s*import\.meta\.url/g,
 ]
 
+const REQUIRED_SUBSTRATE_RUNTIME_FILES = [
+  "bin/hivemind.mjs",
+  "src/cli/index.ts",
+  "src/daemon/index.ts",
+]
+
+function readPackageName(checkout) {
+  try {
+    const pkg = JSON.parse(readFileSync(path.join(checkout, "package.json"), "utf8"))
+    return typeof pkg?.name === "string" ? pkg.name : null
+  } catch {
+    return null
+  }
+}
+
+const BUN_BASENAME_RE = /^bun(?:\.exe)?$/i
+
+function resolveExecutableBunCandidate(candidate) {
+  const clean = typeof candidate === "string" ? candidate.trim() : ""
+  if (!clean || !path.isAbsolute(clean)) return null
+  try {
+    if (!statSync(clean).isFile()) return null
+    if (process.platform !== "win32") accessSync(clean, fsConstants.X_OK)
+    const resolved = realpathSoft(clean)
+    return resolved && BUN_BASENAME_RE.test(path.basename(resolved)) ? resolved : clean
+  } catch {
+    // intentional: candidate absent or non-executable
+    return null
+  }
+}
+
+function resolveBunBinaryForSmoke() {
+  const envBun = resolveExecutableBunCandidate(process.env.HIVEMIND_BUN_BIN)
+  if (envBun) return envBun
+  if (typeof process.versions?.bun === "string" && process.execPath) {
+    const selfBun = resolveExecutableBunCandidate(process.execPath)
+    if (selfBun) return selfBun
+  }
+  const names = process.platform === "win32" ? ["bun.exe", "bun"] : ["bun"]
+  const userHome = process.env.HOME?.trim() || homedir()
+  const bunInstall = process.env.BUN_INSTALL?.trim() ?? ""
+  const dirs = [
+    ...(process.env.PATH ?? "").split(path.delimiter),
+    ...(bunInstall && path.isAbsolute(bunInstall) ? [path.join(bunInstall, "bin")] : []),
+    path.join(userHome, ".bun", "bin"),
+    path.join(userHome, ".local", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    path.join(userHome, ".mise", "shims"),
+    path.join(userHome, ".asdf", "shims"),
+    path.join(userHome, ".volta", "bin"),
+  ]
+  const seen = new Set()
+  for (const raw of dirs) {
+    const dir = typeof raw === "string" ? raw.trim() : ""
+    if (!dir || !path.isAbsolute(dir) || seen.has(dir)) continue
+    seen.add(dir)
+    for (const name of names) {
+      const candidate = resolveExecutableBunCandidate(path.join(dir, name))
+      if (candidate) return candidate
+    }
+  }
+  return null
+}
+
 // completeness: every relative literal in a shipped code file must resolve to
 // a file inside the manifest. Static literals only (documented limit).
 function completeness(checkout, files, map) {
@@ -262,6 +329,12 @@ function completeness(checkout, files, map) {
   }
   if (unresolved.size) {
     throw new Blocked(`unresolved relative imports:\n  ${[...unresolved].sort().join("\n  ")}`)
+  }
+  if (readPackageName(checkout) === "hivemind-substrate") {
+    const missingRuntime = REQUIRED_SUBSTRATE_RUNTIME_FILES.filter((rel) => !map.has(rel))
+    if (missingRuntime.length > 0) {
+      throw new Blocked(`missing required hivemind-substrate runtime files: ${missingRuntime.join(", ")}`)
+    }
   }
 }
 
@@ -608,6 +681,27 @@ function cmdBuild(checkout, root) {
     }
     if (lockIdentity(checkout) !== bunLock) {
       throw new Blocked("source mutated during capture: bun.lock")
+    }
+    if (readPackageName(checkout) === "hivemind-substrate" && external.kind === "symlink") {
+      const bunBin = resolveBunBinaryForSmoke()
+      if (!bunBin) {
+        throw new Blocked("unable to resolve bun binary for staged snapshot stripped-PATH runtime check")
+      }
+      touch()
+      try {
+        execFileSync(bunBin, ["run", path.join(target, "bin/hivemind.mjs"), "--help"], {
+          cwd: target,
+          env: {
+            HOME: process.env.HOME?.trim() || homedir(),
+            PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+          timeout: 10_000,
+        })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        throw new Blocked(`staged snapshot failed stripped-PATH bun execution: ${msg}`)
+      }
     }
     touch()
     const manifest = {

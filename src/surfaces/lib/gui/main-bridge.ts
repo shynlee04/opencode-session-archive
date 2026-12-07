@@ -419,6 +419,7 @@ export function createDaemonMainBridge(
         continue
       }
 
+      bootAutoStartAttempted = true
       const conn = probe.connection
       lastConnection = conn
       const abort = new AbortController()

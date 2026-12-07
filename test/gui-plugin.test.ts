@@ -652,6 +652,9 @@ interface MockSessionModel {
 
 interface FakeHostOptions {
   readonly desktop?: boolean
+  readonly desktopPickImpl?: (opts: unknown) => Promise<string[]>
+  readonly serverProjects?: ReadonlyArray<Record<string, unknown>>
+  readonly extraSessions?: ReadonlyArray<{ readonly key: string; readonly id: string; readonly location?: { readonly directory: string }; readonly directory?: string }>
   readonly mountedSession?: boolean
   readonly sessionId?: string
   readonly directory?: string
@@ -1013,6 +1016,7 @@ function createFakeHost(solid: typeof import("solid-js"), opts: FakeHostOptions 
       },
     },
     data: {
+      ...(opts.serverProjects !== undefined ? { project: { list: () => opts.serverProjects! } } : {}),
       session: {
         get: (id: string) => ({
           id,
@@ -1260,7 +1264,7 @@ function createFakeHost(solid: typeof import("solid-js"), opts: FakeHostOptions 
     id: "hivemind-substrate",
     options: {},
     signal: abortCtrl.signal,
-    desktop: opts.desktop === false ? undefined : { os: "macos", zoom: () => 1, pick: async () => [] },
+    desktop: opts.desktop === false ? undefined : { os: "macos", zoom: () => 1, pick: opts.desktopPickImpl ?? (async () => []) },
     app: { name: "opencode", version: "2.4.4", channel: "dev", platform: opts.desktop === false ? "web" : "desktop", packaged: false },
     main() {
       mainCalled = true
@@ -1278,7 +1282,7 @@ function createFakeHost(solid: typeof import("solid-js"), opts: FakeHostOptions 
       get: (id: string) => (id === "sidecar" ? serverRef : undefined),
     },
     sessions: {
-      list: () => (mounted ? [sessionObj] : []),
+      list: () => [...(mounted ? [sessionObj] : []), ...(opts.extraSessions ?? [])],
       current: () => (mounted ? sessionObj : undefined),
     },
     screen: { current: () => (mounted ? screenObj : undefined) },
@@ -2995,10 +2999,498 @@ describe("E46-05: 3-Tab Session Trajectory Control Center, Interactive Map, Clic
     await flushMicrotasks(6)
 
     expect(seenHubInputs.length).toBe(1)
-    expect(seenHubInputs[0]).toEqual({ directory: symlinkDir })
+    expect(seenHubInputs[0]).toEqual({ directory: symlinkDir, openDirectories: [symlinkDir] })
     const pill = host.getRegistrations("composer-pill")[0] as {
       show: (input: { session: unknown; screen: unknown }) => { label: string; tone: string } | undefined
     }
     expect(pill.show({ session: host.sessionObj, screen: host.screenObj })).toBeDefined()
+  })
+
+  test("GAP-03: MultiProjectHubDialog stopped/error states hide false 0-repo list, keep Add Repository Folder visible, handle non-Git guidance, and refresh after Start Daemon", async () => {
+    const { plugin, solid, solidWeb, doc } = await loadGuiPluginInSandbox()
+    let daemonRunning = false
+    let startAttempts = 0
+    let hubMode: "stopped" | "error" | "empty_running" | "populated_running" = "stopped"
+    const pickedPaths: string[] = ["/tmp/not-a-git-folder"]
+    const stageACalls: RunStageAInitInput[] = []
+
+    const host = createFakeHost(solid, {
+      desktop: true,
+      mountedSession: false,
+      desktopPickImpl: async () => [pickedPaths[0]!],
+      initialBridgeState: {
+        status: "stopped",
+        repoCount: 0,
+        runningCount: 0,
+        attentionCount: 0,
+        daemonPort: null,
+        lastError: null,
+        updatedAt: 1000,
+      },
+      hubHandler: async () => {
+        if (hubMode === "stopped") {
+          return makeDefaultHub({
+            ok: false,
+            daemonStatus: "stopped",
+            error: "Daemon stopped",
+            projects: [],
+            project: null,
+            worktrees: [],
+          })
+        }
+        if (hubMode === "error") {
+          throw new Error("RPC failed for Authorization: Bearer secret_hub_tok_999 at /Users/alice/private")
+        }
+        if (hubMode === "empty_running") {
+          return makeDefaultHub({
+            ok: true,
+            daemonStatus: "running",
+            projects: [],
+            project: null,
+            worktrees: [],
+          })
+        }
+        return makeDefaultHub({
+          ok: true,
+          daemonStatus: "running",
+        })
+      },
+      startDaemonHandler: async () => {
+        startAttempts += 1
+        if (startAttempts === 1) {
+          return {
+            ok: false,
+            status: "error",
+            port: null,
+            pid: null,
+            error: "Spawn failed with Bearer secret_start_tok_777 in /Users/alice/app",
+          }
+        }
+        daemonRunning = true
+        hubMode = "populated_running"
+        host.setBridgeState({
+          status: "running",
+          repoCount: 1,
+          runningCount: 1,
+          attentionCount: 0,
+          daemonPort: 45123,
+          lastError: null,
+          updatedAt: 2000,
+        })
+        return { ok: true, status: "running", port: 45123, pid: 4321 }
+      },
+      stageAHandler: async (input) => {
+        stageACalls.push(input)
+        return { ok: false, error: "NotAGitRepoError: /tmp/not-a-git-folder is not a git repository" }
+      },
+    })
+
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      plugin.setup!(host.ctx)
+    })
+
+    const titlebar = host.getRegistrations("titlebar-item")[0] as () => { run: () => void }
+    titlebar().run()
+    expect(host.openedDialogs.length).toBe(1)
+
+    const dialogRoot = new MiniElement("div")
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      solidWeb.render(
+        () => host.openedDialogs[0]!.render({ close: () => {} }) as unknown as import("solid-js").JSX.Element,
+        dialogRoot as unknown as Element,
+      )
+    })
+    await flushMicrotasks()
+
+    // 1. Daemon stopped: MUST NOT lie Registered Repositories (0) or "No repositories registered yet", MUST show stopped card + Add Repository Folder
+    const stoppedText = collectText(dialogRoot)
+    expect(queryByTestId(dialogRoot, "dialog-daemon-off")).toBeDefined()
+    expect(queryByTestId(dialogRoot, "dialog-pick-folder")).toBeDefined()
+    expect(stoppedText).not.toContain("Registered Repositories (0)")
+    expect(stoppedText).not.toContain("No repositories registered yet")
+    expect(stoppedText).toContain("stopped")
+
+    // 2. Clicking Add Repository Folder while stopped invokes runStageAInit and renders actionable non-Git guidance
+    clickElement(doc, queryByTestId(dialogRoot, "dialog-pick-folder")!)
+    await flushMicrotasks()
+    expect(stageACalls.length).toBe(1)
+    expect(stageACalls[0]!.repoPath).toBe("/tmp/not-a-git-folder")
+    const nonGitErr = queryByTestId(dialogRoot, "dialog-action-error")
+    expect(nonGitErr).toBeDefined()
+    expect(collectText(nonGitErr!)).toContain("Selected folder is not inside a Git repository")
+
+    // 3. Start Daemon failure surfaces scrubbed error in dialog-action-error
+    clickElement(doc, queryByTestId(dialogRoot, "dialog-start-daemon-btn")!)
+    await flushMicrotasks()
+    const startErr = collectText(queryByTestId(dialogRoot, "dialog-action-error")!)
+    expect(startErr).not.toContain("secret_start_tok_777")
+    expect(startErr).not.toContain("/Users/alice")
+    expect(daemonRunning).toBe(false)
+
+    // 4. Start Daemon success refreshes hub automatically and displays registered repositories
+    clickElement(doc, queryByTestId(dialogRoot, "dialog-start-daemon-btn")!)
+    await flushMicrotasks()
+    expect(daemonRunning).toBe(true)
+    expect(queryByTestId(dialogRoot, "dialog-daemon-off")).toBeUndefined()
+    expect(queryByTestId(dialogRoot, "dialog-project-prj_alpha_12345678")).toBeDefined()
+    expect(collectText(dialogRoot)).toContain("Registered Repositories (1)")
+
+    // 5. RPC error state hides Registered Repositories (0) and renders scrubbed error + Retry
+    hubMode = "error"
+    host.emitHubUpdated("refresh")
+    await flushMicrotasks()
+    const errText = collectText(dialogRoot)
+    const errBanner = queryByTestId(dialogRoot, "dialog-error-banner")
+    expect(errBanner).toBeDefined()
+    expect(collectText(errBanner!)).not.toContain("secret_hub_tok_999")
+    expect(collectText(errBanner!)).not.toContain("/Users/alice")
+    expect(errText).not.toContain("Registered Repositories (0)")
+    expect(errText).not.toContain("No repositories registered yet")
+    expect(queryByTestId(dialogRoot, "dialog-pick-folder")).toBeDefined()
+
+    // 6. Retry into running + 0 repos shows honest Registered Repositories (0)
+    hubMode = "empty_running"
+    clickElement(doc, queryByTestId(dialogRoot, "dialog-retry-btn")!)
+    await flushMicrotasks()
+    const emptyText = collectText(dialogRoot)
+    expect(queryByTestId(dialogRoot, "dialog-error-banner")).toBeUndefined()
+    expect(emptyText).toContain("Registered Repositories (0)")
+    expect(emptyText).toContain("No repositories registered yet")
+  })
+
+  test("GAP-03: gui.tsx and MultiProjectHubDialog collect .canonical, .sandboxes, and .worktree from server.data.project.list() plus sessions into openDirectories (deduped, <= 16)", async () => {
+    const { plugin, solid, solidWeb } = await loadGuiPluginInSandbox()
+    const hubInputs: ProjectRefInput[] = []
+    const manyProjects: Array<Record<string, unknown>> = [
+      { id: "p_1", canonical: "/workspace/sidebar-canonical/", sandboxes: ["/workspace/sidebar-sandbox-1", "/", ""] },
+      { id: "p_2", worktree: "/workspace/sidebar-worktree", sandboxes: ["/workspace/sidebar-canonical"] },
+    ]
+    for (let i = 0; i < 20; i += 1) {
+      manyProjects.push({ id: `p_extra_${i}`, canonical: `/workspace/extra-proj-${i}`, sandboxes: [] })
+    }
+
+    const host = createFakeHost(solid, {
+      desktop: true,
+      sessionId: "ses_sidebar_1",
+      directory: "/workspace/alpha-repo",
+      serverProjects: manyProjects,
+      extraSessions: [
+        { key: "sidecar\nses_bg_2", id: "ses_bg_2", location: { directory: "/workspace/bg-session-repo" } },
+      ],
+      hubHandler: async (input) => {
+        hubInputs.push(input)
+        return makeDefaultHub()
+      },
+    })
+
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      plugin.setup!(host.ctx)
+    })
+    await flushMicrotasks(6)
+
+    // 1. gui.tsx sharedHubState forwarded directory + openDirectories (deduped, non-root, capped <= 16)
+    expect(hubInputs.length).toBeGreaterThanOrEqual(1)
+    const firstGuiInput = hubInputs[0] as { directory?: string; openDirectories?: string[] }
+    expect(firstGuiInput.directory).toBe("/workspace/alpha-repo")
+    expect(Array.isArray(firstGuiInput.openDirectories)).toBe(true)
+    expect(firstGuiInput.openDirectories!.length).toBe(16)
+    expect(firstGuiInput.openDirectories).toContain("/workspace/alpha-repo")
+    expect(firstGuiInput.openDirectories).toContain("/workspace/sidebar-canonical")
+    expect(firstGuiInput.openDirectories).toContain("/workspace/sidebar-sandbox-1")
+    expect(firstGuiInput.openDirectories).toContain("/workspace/sidebar-worktree")
+    expect(firstGuiInput.openDirectories).not.toContain("/")
+    expect(firstGuiInput.openDirectories).not.toContain("")
+    expect(new Set(firstGuiInput.openDirectories!).size).toBe(firstGuiInput.openDirectories!.length)
+
+    // 2. MultiProjectHubDialog also forwards active directory + openDirectories on open
+    const beforeDialog = hubInputs.length
+    const titlebar = host.getRegistrations("titlebar-item")[0] as () => { run: () => void }
+    titlebar().run()
+    const dialogRoot = new MiniElement("div")
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      solidWeb.render(
+        () => host.openedDialogs[0]!.render({ close: () => {} }) as unknown as import("solid-js").JSX.Element,
+        dialogRoot as unknown as Element,
+      )
+    })
+    await flushMicrotasks(6)
+    expect(hubInputs.length).toBeGreaterThan(beforeDialog)
+    const dialogInput = hubInputs[beforeDialog] as { directory?: string; openDirectories?: string[] }
+    expect(dialogInput.directory).toBe("/workspace/alpha-repo")
+    expect(dialogInput.openDirectories).toContain("/workspace/sidebar-canonical")
+    expect(dialogInput.openDirectories).toContain("/workspace/sidebar-sandbox-1")
+    expect(dialogInput.openDirectories).toContain("/workspace/sidebar-worktree")
+    expect(dialogInput.openDirectories!.length).toBeLessThanOrEqual(16)
+  })
+
+  test("GAP-03: SetupTab renders safely without throwing when installed_harnesses, uninstalled_harnesses, harnesses, acp_registry, or skills.skills are undefined", async () => {
+    const { plugin, solid, solidWeb, doc } = await loadGuiPluginInSandbox()
+    const host = createFakeHost(solid, {
+      setupHandler: async () =>
+        ({
+          ok: true,
+          daemonStatus: "running",
+          daemon: null,
+          projects_count: 0,
+          project: null,
+          embedder: null,
+          skills: { scope: "global", installed: false, up_to_date: false, skills_count: 0 },
+        }) as unknown as SetupReadinessResponse,
+    })
+
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      plugin.setup!(host.ctx)
+    })
+
+    const panelDef = host.getRegistrations("panel")[0] as { render: (p: { session: unknown; screen: unknown }) => MiniNode }
+    const panelRoot = new MiniElement("div")
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      solidWeb.render(
+        () => panelDef.render({ session: host.sessionObj, screen: host.screenObj }) as unknown as import("solid-js").JSX.Element,
+        panelRoot as unknown as Element,
+      )
+    })
+    await flushMicrotasks()
+
+    clickElement(doc, queryByTestId(panelRoot, "tab-btn-setup")!)
+    await flushMicrotasks()
+
+    const setupText = collectText(queryByTestId(panelRoot, "setup-tab-body")!)
+    expect(setupText).toContain("Installed Harnesses (0)")
+    expect(setupText).toContain("ACP Agent Catalog (0)")
+    expect(setupText).toContain("Not installed")
+  })
+
+  test("GAP-03 remediation: pickAndInitFolder scrubs rejection without unhandledRejection, suppresses double-click while pending, clears busy on cancel/whitespace, and guards unmount", async () => {
+    const { plugin, solid, solidWeb, doc } = await loadGuiPluginInSandbox()
+    const stageACalls: RunStageAInitInput[] = []
+    let pickCalls = 0
+    let activePickImpl: () => Promise<string[]> = async () => []
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on("unhandledRejection", onUnhandled)
+
+    try {
+      const host = createFakeHost(solid, {
+        desktop: true,
+        mountedSession: false,
+        desktopPickImpl: async () => {
+          pickCalls += 1
+          return await activePickImpl()
+        },
+        stageAHandler: async (input) => {
+          stageACalls.push(input)
+          return {
+            ok: true,
+            project_id: "prj_picked_1",
+            canonical_root: input.repoPath,
+            name: "picked-repo",
+            head_sha: "abc1234deadbeef",
+            init_stage: "A_deterministic",
+            worktrees: 1,
+            commits_indexed: 3,
+            modules: 2,
+          }
+        },
+      })
+
+      solid.createRoot((d) => {
+        cleanups.push(d)
+        plugin.setup!(host.ctx)
+      })
+
+      const titlebar = host.getRegistrations("titlebar-item")[0] as () => { run: () => void }
+      titlebar().run()
+
+      const dialogRoot = new MiniElement("div")
+      const disposeDialog = solidWeb.render(
+        () => host.openedDialogs[0]!.render({ close: () => {} }) as unknown as import("solid-js").JSX.Element,
+        dialogRoot as unknown as Element,
+      )
+      cleanups.push(disposeDialog)
+      await flushMicrotasks()
+
+      // (a) desktop.pick() rejection scrubbed into dialog-action-error + error toast without unhandled rejection
+      activePickImpl = async () => {
+        throw new Error("Picker failed for Authorization: Bearer secret_pick_tok_999 at /Users/alice/secret")
+      }
+      clickElement(doc, queryByTestId(dialogRoot, "dialog-pick-folder")!)
+      await flushMicrotasks()
+      expect(unhandled).toEqual([])
+      expect(stageACalls.length).toBe(0)
+      const pickErrBanner = queryByTestId(dialogRoot, "dialog-action-error")
+      expect(pickErrBanner).toBeDefined()
+      const pickErrText = collectText(pickErrBanner!)
+      expect(pickErrText).not.toContain("secret_pick_tok_999")
+      expect(pickErrText).not.toContain("/Users/alice")
+      const errToast = host.toastsShown.find((t) => t.variant === "error")
+      expect(errToast).toBeDefined()
+      expect(errToast!.description ?? "").not.toContain("secret_pick_tok_999")
+      expect(errToast!.description ?? "").not.toContain("/Users/alice")
+
+      // (b) Double-click suppression while desktop.pick() is pending
+      let resolvePendingPick!: (val: string[]) => void
+      activePickImpl = () =>
+        new Promise<string[]>((resolve) => {
+          resolvePendingPick = resolve
+        })
+      const beforeDoubleClick = pickCalls
+      clickElement(doc, queryByTestId(dialogRoot, "dialog-pick-folder")!)
+      clickElement(doc, queryByTestId(dialogRoot, "dialog-pick-folder")!)
+      expect(pickCalls).toBe(beforeDoubleClick + 1)
+
+      // (c) Cancel [] cleanly clears busy state without calling runStageAInit
+      resolvePendingPick([])
+      await flushMicrotasks()
+      expect(stageACalls.length).toBe(0)
+
+      // Whitespace-only pick ["   "] also clears busy state without calling runStageAInit
+      activePickImpl = async () => ["   "]
+      clickElement(doc, queryByTestId(dialogRoot, "dialog-pick-folder")!)
+      await flushMicrotasks()
+      expect(pickCalls).toBe(beforeDoubleClick + 2)
+      expect(stageACalls.length).toBe(0)
+
+      // Subsequent valid pick succeeds (proving busyKey was not left stuck)
+      activePickImpl = async () => ["/tmp/valid-picked-repo"]
+      clickElement(doc, queryByTestId(dialogRoot, "dialog-pick-folder")!)
+      await flushMicrotasks()
+      expect(stageACalls.length).toBe(1)
+      expect(stageACalls[0]!.repoPath).toBe("/tmp/valid-picked-repo")
+
+      // (d) Dialog unmount while desktop.pick() is pending prevents post-close runStageAInit & toasts
+      let resolveAfterClose!: (val: string[]) => void
+      activePickImpl = () =>
+        new Promise<string[]>((resolve) => {
+          resolveAfterClose = resolve
+        })
+      const toastCountBeforeUnmount = host.toastsShown.length
+      clickElement(doc, queryByTestId(dialogRoot, "dialog-pick-folder")!)
+      disposeDialog()
+      resolveAfterClose(["/tmp/picked-after-unmount"])
+      await flushMicrotasks()
+      expect(stageACalls.length).toBe(1)
+      expect(host.toastsShown.length).toBe(toastCountBeforeUnmount)
+      expect(unhandled).toEqual([])
+    } finally {
+      process.off("unhandledRejection", onUnhandled)
+    }
+  })
+
+  test("GAP-03 remediation: dialog batches post-start refresh (1 getHub call), displays post-start loader before repos resolve, and deduplicates matching actionError", async () => {
+    const { plugin, solid, solidWeb, doc } = await loadGuiPluginInSandbox()
+    let hubMode: "stopped" | "pending_after_start" = "stopped"
+    let hubCallsAfterStart = 0
+    let abortedAfterStart = 0
+    let resolvePostStartHub!: (res: HubResponse) => void
+    let startAttempts = 0
+
+    const host = createFakeHost(solid, {
+      desktop: true,
+      mountedSession: false,
+      initialBridgeState: {
+        status: "stopped",
+        repoCount: 0,
+        runningCount: 0,
+        attentionCount: 0,
+        daemonPort: null,
+        lastError: null,
+        updatedAt: 1000,
+      },
+      hubHandler: async (_input, callOpts) => {
+        if (hubMode === "stopped") {
+          return makeDefaultHub({
+            ok: false,
+            daemonStatus: "stopped",
+            error: "Daemon stopped",
+            projects: [],
+            project: null,
+            worktrees: [],
+          })
+        }
+        hubCallsAfterStart += 1
+        callOpts?.signal?.addEventListener("abort", () => {
+          abortedAfterStart += 1
+        })
+        return await new Promise<HubResponse>((resolve) => {
+          resolvePostStartHub = resolve
+        })
+      },
+      startDaemonHandler: async () => {
+        startAttempts += 1
+        if (startAttempts === 1) {
+          const errMsg = "Daemon binary unavailable on host"
+          host.setBridgeState({
+            status: "error",
+            repoCount: 0,
+            runningCount: 0,
+            attentionCount: 0,
+            daemonPort: null,
+            lastError: errMsg,
+            updatedAt: 1500,
+          })
+          return { ok: false, status: "error", port: null, pid: null, error: errMsg }
+        }
+        hubMode = "pending_after_start"
+        host.setBridgeState({
+          status: "running",
+          repoCount: 1,
+          runningCount: 1,
+          attentionCount: 0,
+          daemonPort: 45123,
+          lastError: null,
+          updatedAt: 2000,
+        })
+        return { ok: true, status: "running", port: 45123, pid: 4321 }
+      },
+    })
+
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      plugin.setup!(host.ctx)
+    })
+
+    const titlebar = host.getRegistrations("titlebar-item")[0] as () => { run: () => void }
+    titlebar().run()
+
+    const dialogRoot = new MiniElement("div")
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      solidWeb.render(
+        () => host.openedDialogs[0]!.render({ close: () => {} }) as unknown as import("solid-js").JSX.Element,
+        dialogRoot as unknown as Element,
+      )
+    })
+    await flushMicrotasks()
+
+    // 1. Failed Start Daemon matching bridgeState.lastError renders error ONCE (deduplicated)
+    clickElement(doc, queryByTestId(dialogRoot, "dialog-start-daemon-btn")!)
+    await flushMicrotasks()
+    expect(queryByTestId(dialogRoot, "dialog-error-banner")).toBeDefined()
+    expect(queryByTestId(dialogRoot, "dialog-action-error")).toBeUndefined()
+
+    // 2. Successful Start Daemon fires 1 batched getHub call (0 redundant aborted calls) and shows Loader while pending
+    clickElement(doc, queryByTestId(dialogRoot, "dialog-start-daemon-btn")!)
+    await flushMicrotasks()
+    expect(hubCallsAfterStart).toBe(1)
+    expect(abortedAfterStart).toBe(0)
+    const loaders = queryAll(dialogRoot, (el) => el.getAttribute("data-loader") === "true")
+    expect(loaders.length).toBe(1)
+    expect(collectText(dialogRoot)).toContain("Loading registered repositories...")
+
+    // 3. Resolving getHub swaps loader for registered repositories
+    resolvePostStartHub(makeDefaultHub({ ok: true, daemonStatus: "running" }))
+    await flushMicrotasks()
+    expect(queryAll(dialogRoot, (el) => el.getAttribute("data-loader") === "true").length).toBe(0)
+    expect(queryByTestId(dialogRoot, "dialog-project-prj_alpha_12345678")).toBeDefined()
   })
 })

@@ -135,23 +135,26 @@ export function SetupTab(props: SetupTabProps) {
   const installedHarnesses = createMemo<readonly HarnessCheck[]>(() => {
     const setup = props.setup
     if (!setup) return []
-    if (setup.installed_harnesses.length > 0 || setup.uninstalled_harnesses.length > 0) {
-      return setup.installed_harnesses
-    }
-    return setup.harnesses.filter((h) => h.installed)
+    const installed = Array.isArray(setup.installed_harnesses) ? setup.installed_harnesses : []
+    const uninstalled = Array.isArray(setup.uninstalled_harnesses) ? setup.uninstalled_harnesses : []
+    if (installed.length > 0 || uninstalled.length > 0) return installed
+    const all = Array.isArray(setup.harnesses) ? setup.harnesses : []
+    return all.filter((h) => h.installed)
   })
 
   const uninstalledHarnesses = createMemo<readonly HarnessCheck[]>(() => {
     const setup = props.setup
     if (!setup) return []
-    if (setup.installed_harnesses.length > 0 || setup.uninstalled_harnesses.length > 0) {
-      return setup.uninstalled_harnesses
-    }
-    return setup.harnesses.filter((h) => !h.installed)
+    const installed = Array.isArray(setup.installed_harnesses) ? setup.installed_harnesses : []
+    const uninstalled = Array.isArray(setup.uninstalled_harnesses) ? setup.uninstalled_harnesses : []
+    if (installed.length > 0 || uninstalled.length > 0) return uninstalled
+    const all = Array.isArray(setup.harnesses) ? setup.harnesses : []
+    return all.filter((h) => !h.installed)
   })
 
   const registryEntries = createMemo<readonly NormalizedRegistryEntry[]>(() => {
-    const entries = props.setup?.acp_registry.entries ?? []
+    const rawEntries = props.setup?.acp_registry?.entries
+    const entries = Array.isArray(rawEntries) ? rawEntries.filter(isRecord) : []
     return entries.map((entry): NormalizedRegistryEntry => {
       const rawId = readStr(entry, "id") || readStr(entry, "harness_id") || "unknown"
       const rawName = readStr(entry, "name") || rawId
@@ -178,6 +181,14 @@ export function SetupTab(props: SetupTabProps) {
 
   const embedder = createMemo(() => props.setup?.embedder ?? null)
   const skillsPack = createMemo(() => props.setup?.skills ?? null)
+  const skillItems = createMemo(() => {
+    const list = skillsPack()?.skills
+    return Array.isArray(list) ? list : []
+  })
+  const quarantinedCount = createMemo(() => {
+    const count = props.setup?.acp_registry?.quarantined_count
+    return typeof count === "number" && Number.isFinite(count) ? count : 0
+  })
   const anyBusy = createMemo(() => busyAction() !== null)
   const activeScope = createMemo<"global" | "project">(() => (projectScopeOptIn() && targetDirectory().trim() ? "project" : "global"))
 
@@ -493,9 +504,9 @@ export function SetupTab(props: SetupTabProps) {
             {skillsPack()?.installed ? `Installed (${skillsPack()?.scope ?? "global"})` : "Not installed"}
           </span>
         </div>
-        <Show when={(skillsPack()?.skills.length ?? 0) > 0}>
+        <Show when={skillItems().length > 0}>
           <div class="hm-chip-row">
-            <For each={skillsPack()?.skills ?? []}>
+            <For each={skillItems()}>
               {(skill) => <span class="hm-chip" data-tone={skill.installed ? "ok" : "neutral"}>{sanitizeHumanText(skill.name)}</span>}
             </For>
           </div>
@@ -506,8 +517,8 @@ export function SetupTab(props: SetupTabProps) {
         <button type="button" class="hm-disclosure-btn hm-drawer-head" data-testid="setup-acp-toggle" aria-expanded={showAcpCatalog()} onClick={() => setShowAcpCatalog((v) => !v)}>
           <span class="hm-caret">{showAcpCatalog() ? "▾" : "▸"}</span>
           <span class="hm-card-title">ACP Agent Catalog ({registryEntries().length})</span>
-          <Show when={(props.setup?.acp_registry.quarantined_count ?? 0) > 0}>
-            <span class="hm-badge" data-tone="error">{props.setup?.acp_registry.quarantined_count} Quarantined</span>
+          <Show when={quarantinedCount() > 0}>
+            <span class="hm-badge" data-tone="error">{quarantinedCount()} Quarantined</span>
           </Show>
         </button>
         <Show when={showAcpCatalog()}>
