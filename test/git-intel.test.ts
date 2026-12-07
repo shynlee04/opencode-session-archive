@@ -2208,4 +2208,43 @@ describe("E46-01 Git-Intel Fixes & ACP Spellings (REQ-E4-12, REQ-E4-14)", () => 
     expect(tsvNote2.retro_id).toBe(tsvNote1.retro_id)
     expect(tsvNote2.summary).toContain("Refined summary wording")
   })
+
+  test("M4: lexical blob extractor excludes ubiquitous OS env vars while preserving domain env tokens", () => {
+    const extractor = createLexicalBlobExtractor()
+    const out = extractor.extract({
+      relPath: "src/config.ts",
+      content: [
+        "const a = process.env.HOME",
+        "const b = process.env.PATH",
+        "const c = process.env.TMPDIR",
+        "const d = process.env.USER",
+        "const e = process.env.PWD",
+        "const f = process.env.NODE_ENV",
+        "const g = process.env.CI",
+        "const h = process.env.SHELL",
+        "const i = process.env.LANG",
+        "const j = process.env.TERM",
+        "const k = process.env.XDG_CONFIG_HOME",
+        "const real = process.env.HIVEMIND_HOME",
+        "const custom = process.env.BILLING_API_KEY",
+      ].join("\n"),
+    })
+    for (const noisy of [
+      "env:HOME",
+      "env:PATH",
+      "env:TMPDIR",
+      "env:USER",
+      "env:PWD",
+      "env:NODE_ENV",
+      "env:CI",
+      "env:SHELL",
+      "env:LANG",
+      "env:TERM",
+      "env:XDG_CONFIG_HOME",
+    ]) {
+      expect(out.contractTokens).not.toContain(noisy)
+    }
+    expect(out.contractTokens).toContain("env:HIVEMIND_HOME")
+    expect(out.contractTokens).toContain("env:BILLING_API_KEY")
+  })
 })

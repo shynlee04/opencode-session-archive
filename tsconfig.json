@@ -15,6 +15,7 @@
   },
   "include": [
     "index.ts",
+    "packages/**/*.ts",
     "src",
     "test",
     "scripts"

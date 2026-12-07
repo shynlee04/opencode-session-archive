@@ -49,8 +49,15 @@ import {
   refreshEngineBProjectViews,
   type DaemonPoller,
 } from "./poller.ts"
+import {
+  isRelativeRepoPath,
+  resolveRelativeRepoInput,
+  type RepoResolutionOptions,
+} from "./repo-resolution.ts"
 import type { SseBroker } from "./sse.ts"
 import type { LocalEmbedder } from "./embedder.ts"
+
+export { isRelativeRepoPath, resolveRelativeRepoInput, type RepoResolutionOptions }
 
 export const RECORD_TOKEN_CEILING = 300
 const UNBORN_SHA = "0".repeat(40)
@@ -79,6 +86,8 @@ export interface ExecuteRecordOperationDeps {
   readonly checkpointDriver?: "hivemind-daemon" | "hivemind-cli"
   readonly checkpointHarness?: "mcp" | "cli"
   readonly maxTokens?: number
+  readonly clientRepoHeader?: string | null
+  readonly disallowImplicitCwd?: boolean
 }
 
 export interface ExecuteRecordOperationResult extends Record<string, unknown> {
@@ -313,15 +322,14 @@ function slugifyRecordRepoMatch(raw: string): string {
   return raw.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")
 }
 
-function resolveRecordRepoIdentity(db: Database, rawRepo: string): RepositoryGitIdentity {
-  const trimmed = rawRepo.trim()
+function resolveRecordRepoIdentity(
+  db: Database,
+  rawRepo: string,
+  options?: RepoResolutionOptions,
+): RepositoryGitIdentity {
+  const trimmed = resolveRelativeRepoInput(rawRepo, options, "repo")
   if (!trimmed) throw new ValidationError("Repository path or project name is required", "repo")
-  const looksExplicitPath =
-    trimmed === "." ||
-    trimmed === ".." ||
-    trimmed.startsWith("./") ||
-    trimmed.startsWith("../") ||
-    path.isAbsolute(trimmed)
+  const looksExplicitPath = isRelativeRepoPath(trimmed) || path.isAbsolute(trimmed)
   const lookupRegisteredProject = (): RepositoryGitIdentity | null => {
     const rows = db
       .query("SELECT project_id, name, canonical_root FROM project")
@@ -341,6 +349,16 @@ function resolveRecordRepoIdentity(db: Database, rawRepo: string): RepositoryGit
     const registered = lookupRegisteredProject()
     if (registered) return registered
   }
+  if (!path.isAbsolute(trimmed) && options?.disallowImplicitCwd) {
+    const header = options.clientRepoHeader?.trim() || ""
+    if (header && path.isAbsolute(header)) {
+      return inspectRepositoryGitIdentity(path.resolve(header, trimmed))
+    }
+    throw new ValidationError(
+      "Relative repo path requires X-Hivemind-Repo header over HTTP MCP; pass an absolute repo path or registered project name.",
+      "repo",
+    )
+  }
   if (!existsSync(trimmed)) {
     const registered = lookupRegisteredProject()
     if (registered) return registered
@@ -353,7 +371,10 @@ export async function executeRecordOperation(
   rawInput: RawRecordRequestInput,
 ): Promise<ExecuteRecordOperationResult> {
   const normalized = normalizeRecordRequest(rawInput)
-  const identity = resolveRecordRepoIdentity(deps.db, normalized.repo)
+  const identity = resolveRecordRepoIdentity(deps.db, normalized.repo, {
+    clientRepoHeader: deps.clientRepoHeader,
+    disallowImplicitCwd: deps.disallowImplicitCwd,
+  })
   const trackedSet = listTrackedSet(identity.canonicalRoot)
   const liveHead = identity.headSha ?? UNBORN_SHA
   const now = Date.now()
@@ -861,6 +882,7 @@ export async function executeRecordOperation(
 export async function executeRecordTool(
   ctx: McpToolContext,
   args: Record<string, unknown>,
+  repoOptions?: RepoResolutionOptions,
 ): Promise<Record<string, unknown>> {
   const ack = await executeRecordOperation(
     {
@@ -873,6 +895,8 @@ export async function executeRecordTool(
       computeAsyncPatchIds: true,
       checkpointDriver: "hivemind-daemon",
       checkpointHarness: "mcp",
+      clientRepoHeader: repoOptions?.clientRepoHeader,
+      disallowImplicitCwd: repoOptions?.disallowImplicitCwd,
     },
     args as RawRecordRequestInput,
   )

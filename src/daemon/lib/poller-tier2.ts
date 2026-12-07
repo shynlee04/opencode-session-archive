@@ -86,7 +86,7 @@ export function createPollerWorkerManager(dbFilePath: string): PollerWorkerManag
       `      const wdb = new Database(ev.data.dbPath);`,
       `      wdb.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");`,
       `      try {`,
-      `        const r = indexCommitHistory({ ...ev.data.opts, db: wdb, workstreamSlugToId: new Map(ev.data.opts.workstreamSlugToIdEntries) });`,
+      `        const r = indexCommitHistory({ ...ev.data.opts, computeAsyncPatchIds: false, db: wdb, workstreamSlugToId: new Map(ev.data.opts.workstreamSlugToIdEntries) });`,
       `        self.postMessage({ id, ok: true, res: { batches: r.batches } });`,
       `      } finally { wdb.close(); }`,
       `      return;`,

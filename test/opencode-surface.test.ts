@@ -21,6 +21,7 @@ import {
   subscribeDaemonEvents,
   type DaemonConnectionInfo,
 } from "../src/daemon/client.ts"
+import { startControlPlaneDaemon } from "../src/daemon/index.ts"
 import { queryHubSnapshot } from "../src/store/readonly.ts"
 import * as opencodeSurface from "../src/surfaces/opencode.ts"
 import plugin, {
@@ -95,6 +96,7 @@ function createMockOpenCodeContext(options: {
 }) {
   const sessionHooks = new Map<string, (event: any) => Promise<void> | void>()
   const instructionPuts: Array<{ sessionID: string; key: string; value: string }> = []
+  const instructionRemoves: Array<{ sessionID: string; key: string }> = []
   const syntheticCalls: Array<{
     sessionID: string
     text: string
@@ -238,6 +240,9 @@ function createMockOpenCodeContext(options: {
                 put: async (entry: { sessionID: string; key: string; value: string }) => {
                   instructionPuts.push(entry)
                 },
+                remove: async (entry: { sessionID: string; key: string }) => {
+                  instructionRemoves.push(entry)
+                },
               },
             },
           }
@@ -277,6 +282,7 @@ function createMockOpenCodeContext(options: {
     ctx: ctx as unknown as Plugin.Context,
     sessionHooks,
     instructionPuts,
+    instructionRemoves,
     syntheticCalls,
     emitEvent,
     sessionGetCalls,
@@ -586,6 +592,7 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       expect(mcpEntry!.type).toBe("remote")
       expect(mcpEntry!.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
       expect(mcpEntry!.headers.Authorization).toMatch(/^Bearer .+/)
+      expect(mcpEntry!.headers["X-Hivemind-Repo"]).toBe(repoDir)
       expect(mcpEntry!.oauth).toBe(false)
       expect(mcpEntry!.codemode).toBe(false)
 
@@ -974,14 +981,14 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
     )
 
     // --check makes 0 writes and 0 .bak files
-    const checkRes = await runCli(["setup", "--global", "--check", "--json"], { homeDir: fakeHome })
+    const checkRes = await runCli(["setup", "--global", "--all", "--check", "--json"], { homeDir: fakeHome })
     expect(checkRes.exitCode).toBe(0)
     const checkJson = JSON.parse(checkRes.stdout) as { targets: Array<{ up_to_date: boolean; path: string }> }
     expect(checkJson.targets.every((t) => t.up_to_date === false)).toBe(true)
     expect(existsSync(path.join(fakeHome, ".codex", "config.toml.bak"))).toBe(false)
 
-    // First setup --global writes merged configs + .bak backups
-    const firstSetup = await runCli(["setup", "--global", "--json"], { homeDir: fakeHome })
+    // First setup --global --all writes merged configs + .bak backups
+    const firstSetup = await runCli(["setup", "--global", "--all", "--json"], { homeDir: fakeHome })
     expect(firstSetup.exitCode).toBe(0)
     const firstJson = JSON.parse(firstSetup.stdout) as {
       opencode_untouched: boolean
@@ -1064,7 +1071,7 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
     expect(codexToml).not.toContain('type = "stdio"')
 
     // Second run is strictly idempotent and marks all targets up_to_date
-    const secondSetup = await runCli(["setup", "--global", "--json"], { homeDir: fakeHome })
+    const secondSetup = await runCli(["setup", "--global", "--all", "--json"], { homeDir: fakeHome })
     expect(secondSetup.exitCode).toBe(0)
     const secondJson = JSON.parse(secondSetup.stdout) as {
       opencode_untouched: boolean
@@ -1211,7 +1218,7 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       expect(asyncMock.mcpServers.get("hivemind")).toEqual({
         type: "remote",
         url: "http://127.0.0.1:41001/mcp",
-        headers: { Authorization: "Bearer tok_v1" },
+        headers: { Authorization: "Bearer tok_v1", "X-Hivemind-Repo": repoDir },
         oauth: false,
         codemode: false,
       })
@@ -1233,7 +1240,7 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
       expect(asyncMock.mcpServers.get("hivemind")).toEqual({
         type: "remote",
         url: "http://127.0.0.1:42002/mcp",
-        headers: { Authorization: "Bearer tok_v2" },
+        headers: { Authorization: "Bearer tok_v2", "X-Hivemind-Repo": repoDir },
         oauth: false,
         codemode: false,
       })
@@ -1757,5 +1764,268 @@ describe("E32-03: Cache-safe src/surfaces/opencode.ts + Wave 2 CLI & live-daemon
     await expect(compMock.sessionHooks.get("compaction")!(compEvt)).resolves.toBeUndefined()
     expect(compEvt.system.length).toBe(2)
     await expect(Promise.resolve(stopComp?.())).resolves.toBeUndefined()
+  })
+
+  test("B3: session.created defers unknown provider, mid-session Steward switch calls entry.remove, and compaction receives real orient pitfalls", async () => {
+    const hivemindHome = makeTempDir("hm-lane-a-b3-home-")
+    trackedDaemonHomes.push(hivemindHome)
+    const { repoDir, headSha } = createTempGitRepo("hm-lane-a-b3-repo-")
+
+    // 1. session.created with undefined providerID MUST NOT publish substrate.onboarding;
+    //    switching an active session from anthropic -> antigravity MUST re-check session.get, call entry.remove, and skip publishing!
+    const liveProviders: Record<string, string | undefined> = {
+      ses_unresolved: undefined,
+      ses_switch: "anthropic",
+    }
+    const switchMock = createMockOpenCodeContext({
+      projectRoot: repoDir,
+      hivemindHome,
+      autoStart: false,
+      enableInstructions: true,
+      customSessionGet: async (input) => {
+        const sid = (input as { sessionID: string }).sessionID
+        const pid = liveProviders[sid]
+        return pid ? { id: sid, model: { providerID: pid } } : { id: sid }
+      },
+    })
+    const stopSwitch = await createPlugin({
+      autoStart: false,
+      discoverDaemon: async () => null,
+    }).setup(switchMock.ctx)
+    try {
+      await switchMock.emitEvent({
+        type: "session.created",
+        data: { sessionID: "ses_unresolved" },
+      })
+      expect(switchMock.instructionPuts.length).toBe(0)
+
+      // Known non-Steward session publishes on Turn 1
+      await switchMock.sessionHooks.get("prompt")!({
+        sessionID: "ses_switch",
+        prompt: "Inspect src/calc.ts",
+      })
+      expect(switchMock.instructionPuts.length).toBe(1)
+
+      // Session switches mid-flight to Steward-owned "antigravity" and fires prompt/idle without providerID on event
+      liveProviders.ses_switch = "antigravity"
+      await switchMock.sessionHooks.get("prompt")!({
+        sessionID: "ses_switch",
+        prompt: "Follow-up after provider switch",
+      })
+      expect(switchMock.instructionPuts.length).toBe(1)
+      expect(switchMock.instructionRemoves).toContainEqual({
+        sessionID: "ses_switch",
+        key: SUBSTRATE_ONBOARDING_ENTRY_KEY,
+      })
+
+      await switchMock.emitEvent({
+        type: "session.idle",
+        properties: { sessionID: "ses_switch" },
+      })
+      expect(switchMock.instructionPuts.length).toBe(1)
+    } finally {
+      await stopSwitch?.()
+    }
+
+    // 2. Real live daemon: recorded learned_pattern surfaces in main orient AND reaches OpenCode compaction handoff!
+    const daemon = await startControlPlaneDaemon({
+      homeDir: hivemindHome,
+      host: "127.0.0.1",
+      port: 0,
+      installSignalHandlers: false,
+      pollIntervalMs: 60_000,
+    })
+    try {
+      const recRes = await fetch(`${daemon.baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${daemon.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "hivemind_record",
+            arguments: {
+              repo: repoDir,
+              kind: "pattern",
+              payload: {
+                category: "pitfall",
+                symptom: "WAL sidecar created on external DB",
+                root_cause: "Opened external SQLite without immutable URI",
+                fix_rule: "Always open external SQLite via openExternalSqliteReadOnly immutable fallback",
+                trigger_glob: "src/**",
+                repair_commit_sha: headSha,
+              },
+            },
+          },
+        }),
+      })
+      expect(recRes.status).toBe(200)
+      const recJson = (await recRes.json()) as { error?: unknown; result?: { structuredContent?: { ok?: boolean } } }
+      expect(recJson.error).toBeUndefined()
+      expect(recJson.result?.structuredContent?.ok).toBe(true)
+
+      const compMock = createMockOpenCodeContext({
+        projectRoot: repoDir,
+        hivemindHome,
+        autoStart: false,
+        enableInstructions: true,
+        sessionProviders: { ses_comp_pitfall: "openai" },
+      })
+      const stopComp = await createPlugin({ autoStart: false }).setup(compMock.ctx)
+      try {
+        const compEvt = {
+          sessionID: "ses_comp_pitfall",
+          providerID: "openai",
+          system: ["SYS_BASE"] as Array<string | { type: "text"; text: string }>,
+        }
+        await compMock.sessionHooks.get("compaction")!(compEvt)
+        expect(compEvt.system.length).toBe(2)
+        const injected = compEvt.system[1] as { type: string; text: string }
+        expect(injected.text).toContain("openExternalSqliteReadOnly")
+      } finally {
+        await stopComp?.()
+      }
+    } finally {
+      await daemon.stop()
+    }
+  })
+
+  test("Final Polish #3: switching openai -> antigravity -> openai restores substrate.onboarding AND in-flight warmup aborts when session switches to Steward provider", async () => {
+    const { repoDir } = createTempGitRepo("hm-polish-3-switch-")
+    const hivemindHome = makeTempDir("hm-polish-3-home-")
+
+    // Part A: openai -> antigravity -> openai restores substrate.onboarding even with identical Hop-0 payload
+    const liveProviders: Record<string, string | undefined> = { ses_toggle: "openai" }
+    const toggleMock = createMockOpenCodeContext({
+      projectRoot: repoDir,
+      hivemindHome,
+      autoStart: false,
+      enableInstructions: true,
+      customSessionGet: async (input) => {
+        const sid = (input as { sessionID?: string })?.sessionID ?? ""
+        return liveProviders[sid] ? { model: { providerID: liveProviders[sid] } } : {}
+      },
+    })
+    const stopToggle = await createPlugin({
+      autoStart: false,
+      discoverDaemon: async () => null,
+    }).setup(toggleMock.ctx)
+    try {
+      await toggleMock.sessionHooks.get("prompt")!({
+        sessionID: "ses_toggle",
+        prompt: "Inspect src/calc.ts",
+      })
+      expect(toggleMock.instructionPuts.length).toBe(1)
+
+      liveProviders.ses_toggle = "antigravity"
+      await toggleMock.sessionHooks.get("context")!({
+        sessionID: "ses_toggle",
+        providerID: "antigravity",
+      })
+      await Bun.sleep(10)
+      expect(toggleMock.instructionRemoves).toContainEqual({
+        sessionID: "ses_toggle",
+        key: SUBSTRATE_ONBOARDING_ENTRY_KEY,
+      })
+
+      // Switch back to openai with the exact same prompt/payload -> MUST re-publish substrate.onboarding!
+      liveProviders.ses_toggle = "openai"
+      await toggleMock.sessionHooks.get("prompt")!({
+        sessionID: "ses_toggle",
+        prompt: "Inspect src/calc.ts",
+      })
+      expect(toggleMock.instructionPuts.length).toBe(2)
+    } finally {
+      await stopToggle?.()
+    }
+
+    // Part B: In-flight publishWarmupForSession aborts if context switches session to antigravity while orient is awaiting
+    let releaseOrient!: () => void
+    const orientGate = new Promise<void>((resolve) => {
+      releaseOrient = resolve
+    })
+    let orientReached!: () => void
+    const orientStarted = new Promise<void>((resolve) => {
+      orientReached = resolve
+    })
+    const slowRaceServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/health") {
+          return Response.json({ ok: true, pid: process.pid, version: "test" })
+        }
+        if (url.pathname === "/mcp") {
+          orientReached()
+          await orientGate
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              structuredContent: {
+                ok: true,
+                repo: "race-steward",
+                branch: "main",
+                head_sha: "abcdef123456",
+                summary_markdown: "## Session Warm-Up\n- Should never publish after Steward switch",
+              },
+            },
+          })
+        }
+        return new Response("not found", { status: 404 })
+      },
+    })
+    const raceHome = makeTempDir("hm-polish-3-race-")
+    const racePort = slowRaceServer.port ?? 0
+    writeFileSync(
+      path.join(raceHome, "daemon.json"),
+      JSON.stringify({ host: "127.0.0.1", port: racePort, pid: process.pid, version: "test" }),
+    )
+    writeFileSync(path.join(raceHome, "token"), "race-steward-tok")
+    const raceConn: DaemonConnectionInfo = {
+      host: "127.0.0.1",
+      port: racePort,
+      baseUrl: `http://127.0.0.1:${racePort}`,
+      token: "race-steward-tok",
+      tokenFile: path.join(raceHome, "token"),
+      pid: process.pid,
+      version: "test",
+      startedAt: Date.now(),
+    }
+    const raceMock = createMockOpenCodeContext({
+      projectRoot: repoDir,
+      hivemindHome: raceHome,
+      autoStart: false,
+      enableInstructions: true,
+      sessionProviders: { ses_inflight_steward: "openai" },
+    })
+    const stopRace = await createPlugin({
+      autoStart: false,
+      discoverDaemon: async () => raceConn,
+    }).setup(raceMock.ctx)
+    try {
+      const promptPromise = raceMock.sessionHooks.get("prompt")!({
+        sessionID: "ses_inflight_steward",
+        providerID: "openai",
+        prompt: "Work on src/calc.ts",
+      })
+      await orientStarted
+      // While orient is in flight, context hook observes Steward-owned antigravity
+      await raceMock.sessionHooks.get("context")!({
+        sessionID: "ses_inflight_steward",
+        providerID: "antigravity",
+      })
+      releaseOrient()
+      await promptPromise
+      expect(raceMock.instructionPuts.length).toBe(0)
+    } finally {
+      await stopRace?.()
+      slowRaceServer.stop(true)
+    }
   })
 })

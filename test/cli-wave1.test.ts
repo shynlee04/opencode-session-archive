@@ -1818,4 +1818,194 @@ describe("E31-05 Wave 1 CLI & bundled skill", () => {
       closeReadOnlyControlPlane(roDb)
     }
   })
+
+  test("Lane A Item 8 (M2, M3, Minor #1): setup --global skips uninstalled harnesses, Codex TOML merges quoted headers + env subtables, and search online/offline parity", async () => {
+    const fakeHome = makeTempDir("hm-lane-a-setup-home-")
+    // Seed ONLY Antigravity real state (.gemini/antigravity) + Codex quoted header & env subtable (.codex/auth.json + config.toml)
+    mkdirSync(path.join(fakeHome, ".gemini", "antigravity"), { recursive: true })
+    mkdirSync(path.join(fakeHome, ".codex"), { recursive: true })
+    writeFileSync(path.join(fakeHome, ".codex", "auth.json"), '{"logged_in":true}\n', "utf8")
+    writeFileSync(
+      path.join(fakeHome, ".codex", "config.toml"),
+      [
+        'model = "gpt-5.4"',
+        "",
+        '[mcp_servers."hivemind"]',
+        'command = "old-hivemind"',
+        'args = ["old"]',
+        "startup_timeout_sec = 45",
+        "",
+        '[mcp_servers."hivemind".env]',
+        'CUSTOM_FLAG = "keep-me"',
+        'PATH = "/old/path"',
+        "",
+      ].join("\n"),
+      "utf8",
+    )
+
+    const prevPath = process.env.PATH
+    process.env.PATH = path.join(fakeHome, "empty-path-bin")
+    try {
+      // M2: setup --global WITHOUT --all or --harnesses wires ONLY installed harnesses (gemini + codex), NEVER cursor/claude/devin!
+      const res = await runCli(["setup", "--global", "--json"], { homeDir: fakeHome })
+      expect(res.exitCode).toBe(0)
+      const parsed = JSON.parse(res.stdout) as {
+        targets: Array<{ harness: string; path: string }>
+      }
+      const wiredHarnesses = new Set(parsed.targets.map((t) => t.harness))
+      expect(wiredHarnesses.has("gemini")).toBe(true)
+      expect(wiredHarnesses.has("codex")).toBe(true)
+      expect(wiredHarnesses.has("cursor")).toBe(false)
+      expect(wiredHarnesses.has("claude")).toBe(false)
+      expect(wiredHarnesses.has("devin")).toBe(false)
+      expect(existsSync(path.join(fakeHome, ".cursor", "mcp.json"))).toBe(false)
+      expect(existsSync(path.join(fakeHome, ".claude.json"))).toBe(false)
+      expect(existsSync(path.join(fakeHome, ".config", "devin", "mcp_config.json"))).toBe(false)
+
+      // M3: Merged Codex TOML parses cleanly via Bun.TOML.parse, preserves CUSTOM_FLAG & startup_timeout_sec, has zero duplicate env subtable
+      const mergedToml = readFileSync(path.join(fakeHome, ".codex", "config.toml"), "utf8")
+      const parsedToml = Bun.TOML.parse(mergedToml) as {
+        model?: string
+        mcp_servers?: {
+          hivemind?: {
+            command?: string
+            args?: string[]
+            startup_timeout_sec?: number
+            env?: Record<string, string>
+          }
+        }
+      }
+      expect(parsedToml.model).toBe("gpt-5.4")
+      expect(parsedToml.mcp_servers?.hivemind?.startup_timeout_sec).toBe(45)
+      expect(parsedToml.mcp_servers?.hivemind?.env?.CUSTOM_FLAG).toBe("keep-me")
+      expect(parsedToml.mcp_servers?.hivemind?.env?.PATH).toBeTruthy()
+      expect(mergedToml).not.toContain('[mcp_servers."hivemind".env]')
+      expect(mergedToml).not.toContain("[mcp_servers.hivemind.env]")
+    } finally {
+      process.env.PATH = prevPath
+    }
+
+    // Minor #1: hivemind search without --repo aligns online (live daemon) vs offline cross-wing behavior
+    const searchHome = makeTempDir("hm-lane-a-search-home-")
+    const repoA = initGitRepo(makeTempDir("hm-lane-a-search-a-"))
+    const repoB = initGitRepo(makeTempDir("hm-lane-a-search-b-"))
+    commitFile(repoA, "src/alpha.ts", "export const alpha = 1\n", "feat: alpha")
+    commitFile(repoB, "src/beta.ts", "export const beta = 2\n", "feat: beta")
+
+    expect((await runCli(["init", "--repo", repoA, "--json"], { hivemindHome: searchHome })).exitCode).toBe(0)
+    expect((await runCli(["init", "--repo", repoB, "--json"], { hivemindHome: searchHome })).exitCode).toBe(0)
+    expect(
+      (
+        await runCli(
+          [
+            "record",
+            "--repo",
+            repoB,
+            "--kind",
+            "decision",
+            "--summary",
+            "Use zephyr_crosswing_token_7788 for repoB billing",
+            "--json",
+          ],
+          { hivemindHome: searchHome },
+        )
+      ).exitCode,
+    ).toBe(0)
+
+    const origCwd = process.cwd()
+    const { startControlPlaneDaemon } = await import("../src/daemon/index.ts")
+    try {
+      process.chdir(repoA)
+      // Offline search without --repo finds repoB hit across wings
+      const offlineRes = await runCli(["search", "zephyr_crosswing_token_7788", "--json"], {
+        hivemindHome: searchHome,
+      })
+      expect(offlineRes.exitCode).toBe(0)
+      const offlineJson = JSON.parse(offlineRes.stdout) as { total_hits: number; hits: Array<{ id: string }> }
+      expect(offlineJson.total_hits).toBeGreaterThan(0)
+
+      // Online (live daemon) search without --repo MUST ALSO find repoB hit (parity with offline!)
+      const daemon = await startControlPlaneDaemon({
+        homeDir: searchHome,
+        host: "127.0.0.1",
+        port: 0,
+        installSignalHandlers: false,
+        pollIntervalMs: 60_000,
+        opencodeDbPath: path.join(searchHome, "no-oc.db"),
+        geminiDirs: [],
+        stewardAccountsDir: path.join(searchHome, "no-steward"),
+        t3DbPath: path.join(searchHome, "no-t3.db"),
+      })
+      try {
+        const onlineRes = await runCli(["search", "zephyr_crosswing_token_7788", "--json"], {
+          hivemindHome: searchHome,
+        })
+        expect(onlineRes.exitCode).toBe(0)
+        const onlineJson = JSON.parse(onlineRes.stdout) as { total_hits: number; hits: Array<{ id: string }> }
+        expect(onlineJson.total_hits).toBeGreaterThan(0)
+      } finally {
+        await daemon.stop()
+      }
+    } finally {
+      process.chdir(origCwd)
+    }
+  })
+
+  test("Final Polish #7, #8 & #12: Codex TOML allows nested mcp_servers keys and escaped quotes/backslashes in headers, and setup detects claude-agent-acp / codex-acp", async () => {
+    const fakeHome = makeTempDir("hm-polish-cli-home-")
+    const hivemindHome = makeTempDir("hm-polish-cli-hm-")
+    const binDir = makeTempDir("hm-polish-cli-bin-")
+
+    // #7 & #8: Valid Codex TOML with nested [profiles.dev] mcp_servers key AND escaped backslash in quoted section header
+    mkdirSync(path.join(fakeHome, ".codex"), { recursive: true })
+    const tomlPath = path.join(fakeHome, ".codex", "config.toml")
+    writeFileSync(
+      tomlPath,
+      [
+        "[profiles.dev]",
+        'mcp_servers = ["other"]',
+        "",
+        '[mcp_servers."my\\\\"]',
+        'command = "echo"',
+        'args = ["hello"]',
+        "",
+      ].join("\n"),
+      "utf8",
+    )
+
+    // #12: Only claude-agent-acp and codex-acp binaries on PATH (no claude / codex binaries)
+    for (const binName of ["claude-agent-acp", "codex-acp"]) {
+      const binPath = path.join(binDir, binName)
+      writeFileSync(binPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+    }
+
+    const prevPath = process.env.PATH
+    process.env.PATH = binDir
+    try {
+      const res = await runCli(["setup", "--json"], { homeDir: fakeHome, hivemindHome })
+      expect(res.exitCode).toBe(0)
+      const out = JSON.parse(res.stdout) as {
+        ok: boolean
+        skipped_uninstalled_harnesses: string[]
+        targets: Array<{ harness: string; kind: string }>
+      }
+      expect(out.ok).toBe(true)
+      const wiredHarnesses = new Set(out.targets.map((t) => t.harness))
+      expect(wiredHarnesses.has("claude")).toBe(true)
+      expect(wiredHarnesses.has("codex")).toBe(true)
+      expect(out.skipped_uninstalled_harnesses).not.toContain("claude")
+      expect(out.skipped_uninstalled_harnesses).not.toContain("codex")
+
+      const mergedToml = readFileSync(tomlPath, "utf8")
+      const parsed = Bun.TOML.parse(mergedToml) as {
+        profiles?: { dev?: { mcp_servers?: string[] } }
+        mcp_servers?: Record<string, { command?: string }>
+      }
+      expect(parsed.profiles?.dev?.mcp_servers).toEqual(["other"])
+      expect(parsed.mcp_servers?.["my\\"]?.command).toBe("echo")
+      expect(parsed.mcp_servers?.hivemind?.command).toBeTruthy()
+    } finally {
+      process.env.PATH = prevPath
+    }
+  })
 })

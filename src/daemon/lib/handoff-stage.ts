@@ -6,7 +6,9 @@ import {
   ValidationError,
   mintEcosystemEdgeId,
   mintHandoffBundleId,
+  mintRunId,
   mintWorkstreamId,
+  scrubPortableText,
   type DevelopmentStage,
   type ExecutionRunRecord,
   type HandoffAttachmentRef,
@@ -28,6 +30,7 @@ import {
   runImmediate,
   storeContentAddressedAttachment,
   upsertEcosystemEdgesBatch,
+  upsertExecutionRun,
   upsertHandoffBundle,
   upsertWorkstreamsBatch,
   writeHandoffManifestView,
@@ -82,6 +85,10 @@ export interface StageHandoffParams {
   readonly dirtyTreeDigest?: string | null
   readonly attachments?: readonly ObservedAttachmentRef[]
   readonly draftText?: string | null
+  readonly createSuccessorRun?: boolean
+  readonly targetHarnessId?: string | null
+  readonly goal?: string | null
+  readonly modelRef?: string | null
 }
 
 export interface StageHandoffResult {
@@ -90,6 +97,8 @@ export interface StageHandoffResult {
   readonly relPath: string
   readonly tokens: number
   readonly attachments: readonly HandoffAttachmentRef[]
+  readonly successorRunId: string | null
+  readonly supersedesRunId: string | null
 }
 
 const VALID_STAGES = new Set<DevelopmentStage>([
@@ -198,15 +207,51 @@ function isSensitiveHivemindPath(candidate: string, realHomeDir: string, realDef
   return norm.split("/").some((seg) => seg.toLowerCase() === ".hivemind")
 }
 
+const ANTIGRAVITY_ALLOWED_ARTIFACT_SUBDIRS = [
+  "brain",
+  "annotations",
+  "user_uploads",
+  "conversations",
+] as const
+
+function findSensitiveAttachmentFilenameReason(candidate: string): string | null {
+  const norm = candidate.replaceAll("\\", "/")
+  const lowerNorm = norm.toLowerCase()
+  const base = path.posix.basename(lowerNorm)
+  const displayBase = path.posix.basename(norm)
+  if (base === ".env" || base.startsWith(".env.")) {
+    return `Attachment path targets sensitive environment file: "${displayBase}"`
+  }
+  if (lowerNorm === ".git/config" || lowerNorm.endsWith("/.git/config")) {
+    return `Attachment path targets sensitive Git config: "${displayBase}"`
+  }
+  if (base === "mcp_config.json") {
+    return `Attachment path targets sensitive MCP config: "${displayBase}"`
+  }
+  if (
+    base.endsWith(".pem") ||
+    base.endsWith(".key") ||
+    base.startsWith("id_rsa") ||
+    base.startsWith("id_ed25519")
+  ) {
+    return `Attachment path targets sensitive key material: "${displayBase}"`
+  }
+  return null
+}
+
 function buildAllowedAttachmentRoots(homeDir: string, project: ProjectRecord): readonly string[] {
   const projectDir = path.join(homeDir, "projects", resolveProjectViewDirName(project))
   const userHome = homedir()
+  const antigravityArtifactRoots: string[] = []
+  for (const agyDir of ["antigravity", "antigravity-cli", "antigravity-acp"] as const) {
+    for (const sub of ANTIGRAVITY_ALLOWED_ARTIFACT_SUBDIRS) {
+      antigravityArtifactRoots.push(path.join(userHome, ".gemini", agyDir, sub))
+    }
+  }
   const rawRoots = [
     project.canonical_root,
     path.join(projectDir, "attachments"),
-    path.join(userHome, ".gemini", "antigravity"),
-    path.join(userHome, ".gemini", "antigravity-cli"),
-    path.join(userHome, ".gemini", "antigravity-acp"),
+    ...antigravityArtifactRoots,
   ]
   return rawRoots.map((r) => safeRealpath(r))
 }
@@ -242,6 +287,8 @@ function validateAttachmentSourcePath(
   const checkDeny = (p: string): string | null => {
     const forbidden = findForbiddenExternalPathReason(p)
     if (forbidden) return `Attachment path is forbidden: ${forbidden}`
+    const sensitiveFile = findSensitiveAttachmentFilenameReason(p)
+    if (sensitiveFile) return sensitiveFile
     if (isSensitiveHivemindPath(p, realHomeDir, realDefaultHmHome)) {
       return `Attachment path targets protected Hivemind control-plane state: "${path.basename(p)}"`
     }
@@ -555,7 +602,8 @@ export function stageHandoffBundleInTx(db: Database, homeDir: string, params: St
   )
   const relPath = path.join("handoffs", handoffId, "MANIFEST.md")
 
-  const manifestInput = buildHandoffManifestInput({
+  const cleanGoal = params.goal?.trim() ? scrubPortableText(params.goal.trim(), { allowSecretOnly: true }) : null
+  const manifestInputBase = buildHandoffManifestInput({
     homeDir,
     project,
     workstream: ws,
@@ -572,24 +620,72 @@ export function stageHandoffBundleInTx(db: Database, homeDir: string, params: St
     triggerSignal,
     draftText: params.draftText,
   })
+  const manifestInput: HandoffBundleInput = cleanGoal
+    ? {
+        ...manifestInputBase,
+        intentPivots: [`[goal] ${cleanGoal}`, ...(manifestInputBase.intentPivots ?? [])].slice(0, 5),
+      }
+    : manifestInputBase
+
+  const explicitTargetRunId = params.targetRunId?.trim() || null
+  const supersedesRunId = sourceRun?.run_id ?? null
+  let successorRun: ExecutionRunRecord | null = null
+  let successorRunId: string | null = null
+  if (params.createSuccessorRun && !explicitTargetRunId) {
+    const targetHarnessId = params.targetHarnessId?.trim() || sourceRun?.harness || "opencode"
+    successorRunId = mintRunId(
+      "ho",
+      sha256Hex(`${project.project_id}:${supersedesRunId ?? ws.workstream_id}:${targetHarnessId}:${now}`).slice(0, 12),
+    )
+    successorRun = {
+      run_id: successorRunId,
+      project_id: project.project_id,
+      work_unit_id: ws.workstream_id,
+      root_run_id: sourceRun?.root_run_id ?? successorRunId,
+      parent_run_id: null,
+      supersedes_run_id: supersedesRunId,
+      depth: sourceRun?.depth ?? 0,
+      harness: targetHarnessId,
+      driver: "hivemind-handoff",
+      mode: "interactive",
+      role: sourceRun?.role ?? "primary",
+      model_ref: params.modelRef?.trim() || null,
+      worktree_id: sourceRun?.worktree_id ?? null,
+      title: cleanGoal
+        ? `Handoff -> ${targetHarnessId}: ${cleanGoal.slice(0, 80)}`
+        : `Handoff -> ${targetHarnessId}`,
+      status: "running",
+      native_uri: `handoff://${project.project_id}/${successorRunId}`,
+      start_head_sha: headSha,
+      last_head_sha: headSha,
+      step_count: 0,
+      tok_in: 0,
+      tok_cache_read: 0,
+      tok_out: 0,
+      started_at: now,
+      last_active_at: now,
+    }
+  }
+  const effectiveTargetRunId = explicitTargetRunId ?? successorRunId ?? null
+
   const bundleRecord: HandoffBundleRecord = {
     handoff_id: handoffId,
     project_id: project.project_id,
     workstream_id: ws.workstream_id,
     source_run_id: sourceRun?.run_id ?? null,
-    target_run_id: params.targetRunId ?? null,
+    target_run_id: effectiveTargetRunId,
     source_loop_id: sourceLoop?.workflow_loop_id ?? null,
     target_loop_id: null,
     trigger_signal: triggerSignal,
     stage_from: stageFrom,
     stage_to: stageTo,
-    delivery_status: params.targetRunId ? "bound" : "prepared",
+    delivery_status: effectiveTargetRunId ? "bound" : "prepared",
     manifest_path: relPath,
     attachments_json: JSON.stringify(attachments),
     git_head_sha: headSha,
     dirty_tree_digest: params.dirtyTreeDigest ?? "",
     created_at: now,
-    bound_at: params.targetRunId ? now : null,
+    bound_at: effectiveTargetRunId ? now : null,
     duration_ms: 0,
   }
 
@@ -597,6 +693,9 @@ export function stageHandoffBundleInTx(db: Database, homeDir: string, params: St
   runImmediate(db, () => {
     if (synthesizedWs) {
       upsertWorkstreamsBatch(db, [synthesizedWs])
+    }
+    if (successorRun) {
+      upsertExecutionRun(db, successorRun)
     }
     upsertHandoffBundle(db, bundleRecord)
     if (sourceLoop) {
@@ -627,7 +726,15 @@ export function stageHandoffBundleInTx(db: Database, homeDir: string, params: St
     written = { manifestPath: res.manifestPath, relPath: res.relPath, tokens: res.tokens }
   })
 
-  return { handoffBundle: bundleRecord, manifestPath: written.manifestPath, relPath: written.relPath, tokens: written.tokens, attachments }
+  return {
+    handoffBundle: bundleRecord,
+    manifestPath: written.manifestPath,
+    relPath: written.relPath,
+    tokens: written.tokens,
+    attachments,
+    successorRunId,
+    supersedesRunId: successorRunId ? supersedesRunId : null,
+  }
 }
 
 export function reassignWorkstreamInTx(

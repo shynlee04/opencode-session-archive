@@ -16,7 +16,6 @@ import {
   queryImpactData,
   queryLivingArtifacts,
   queryWorkflowLoopTree,
-  searchFts5,
 } from "../../store/readonly.ts"
 import { collectEngineAImpactDetailsFromDb } from "./impact-helper.ts"
 import {
@@ -247,39 +246,10 @@ export async function executeTraverseWithIdentity(
     depth: depthRaw,
     kinds: effectiveKinds,
     limit: 25,
+    includeTableCounts: false,
   })
 
   const rawNodes = [...result.nodes]
-
-  if (rawNodes.length === 0 && query) {
-    const orHits = searchFts5(ctx.db, {
-      query,
-      projectId: identity.projectId,
-      matchMode: "or",
-      limit: 15,
-    })
-    const kindSet = effectiveKinds ? new Set(effectiveKinds) : null
-    const filteredHits = kindSet ? orHits.filter((h) => kindSet.has(h.entityKind)) : orHits
-    const hydrated = lookupGraphNodesLiteFromDb(
-      ctx.db,
-      filteredHits.map((h) => ({ entityId: h.entityId, entityKind: h.entityKind })),
-    )
-    const seenIds = new Set<string>()
-    for (const hit of filteredHits) {
-      if (seenIds.has(hit.entityId)) continue
-      seenIds.add(hit.entityId)
-      const node = hydrated.get(hit.entityId)
-      rawNodes.push({
-        id: hit.entityId,
-        kind: node?.kind ?? hit.entityKind,
-        projectId: node?.projectId ?? hit.projectId,
-        title: node?.title ?? hit.title,
-        summary: node?.summary ?? hit.snippet,
-        paths: node?.paths ?? (hit.paths ? hit.paths.split(/\s+/).filter(Boolean) : []),
-        status: node?.status,
-      })
-    }
-  }
 
   if (mode === "artifacts" && rawNodes.length === 0) {
     const arts = queryLivingArtifacts(ctx.db, { projectId: identity.projectId, limit: 15 })

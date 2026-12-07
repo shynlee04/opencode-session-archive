@@ -82,6 +82,7 @@ import {
   requeueMismatchedEmbedModel,
   resolveControlPlaneDbPath,
   resolveHivemindHome,
+  resolveProjectViewDirName,
   resolveVectorDbPath,
   runEcosystemConnectivityCheck,
   runImmediate,
@@ -4727,13 +4728,12 @@ describe("E46-02 src/store/: Session Trajectory/Canvas, idx_commit_batch_project
     const dir = makeTempDir("hm-e46-trajectory-")
     const cpPath = path.join(dir, "control-plane.sqlite")
     const repoRoot = path.join(dir, "repo-traj")
-    const cardDir = path.join(repoRoot, ".planning", "cards")
-    mkdirSync(cardDir, { recursive: true })
-    const delivCardPath = path.join(cardDir, "reviewer-card.md")
-    writeFileSync(delivCardPath, "# Reviewer Deliverable\nVerified zero SQLite locks and clean DAG.\n", "utf8")
-
     const db = openControlPlaneStore(cpPath)
     const data = buildSampleDataset(repoRoot)
+    const cardDir = path.join(dir, "projects", resolveProjectViewDirName(data.project), "deliverables")
+    mkdirSync(cardDir, { recursive: true })
+    writeFileSync(path.join(cardDir, "reviewer-card.md"), "# Reviewer Deliverable\nVerified zero SQLite locks and clean DAG.\n", "utf8")
+    const delivCardPath = "deliverables/reviewer-card.md"
     const now = 1_760_400_000_000
     const headSha = "f".repeat(40)
 
@@ -5120,6 +5120,22 @@ describe("E46-02 src/store/: Session Trajectory/Canvas, idx_commit_batch_project
             ended_at: now - 50_000,
             duration_ms: 40_000,
           },
+          {
+            turn_id: mintTurnAnchorId("404040404040"),
+            run_id: relatedArtRunId,
+            project_id: pid,
+            workflow_loop_id: null,
+            turn_seq: 1,
+            pivot_kind: "initial",
+            intent_class: "spec_slicing",
+            intent_summary: "Draft Epic E4 Rev 2 Spec updates",
+            rejected_claims_json: "[]",
+            attachment_refs_json: "[]",
+            assistant_outcome_summary: "Updated Epic E4 spec artifact",
+            started_at: now - 215_000,
+            ended_at: now - 185_000,
+            duration_ms: 30_000,
+          },
         ])
 
         // Task dispatches under foreignAgRunId
@@ -5333,6 +5349,7 @@ describe("E46-02 src/store/: Session Trajectory/Canvas, idx_commit_batch_project
         expect(ids).toContain(hostRunId)
         expect(ids).toContain(relatedFileRunId)
         expect(ids).toContain(relatedArtRunId)
+        expect(ids).not.toContain(emptyZeroTurnRunId)
         expect(ids).not.toContain(foreignAgRunId)
         expect(ids).not.toContain(childExecRunId)
         expect(ids).not.toContain(noiseRunId)
@@ -5647,7 +5664,17 @@ describe("E46-02 src/store/: Session Trajectory/Canvas, idx_commit_batch_project
     const symParentDir = path.join(repoRoot, ".planning", "evil-parent")
     symlinkSync(homeDir, symParentDir)
 
-    const validCardInProjects = path.join(projectsDir, "demo-proj", "deliverables", "valid-card.md")
+    const cpPath = path.join(homeDir, "control-plane.sqlite")
+    const vecPath = path.join(homeDir, "vectors.sqlite")
+    const db = openControlPlaneStore(cpPath)
+    const vecDb = openVectorPalaceStore(vecPath)
+    const data = buildSampleDataset(repoRoot)
+    const validCardInProjects = path.join(
+      projectsDir,
+      resolveProjectViewDirName(data.project),
+      "deliverables",
+      "valid-card.md",
+    )
     mkdirSync(path.dirname(validCardInProjects), { recursive: true })
     writeFileSync(
       validCardInProjects,
@@ -5665,12 +5692,6 @@ describe("E46-02 src/store/: Session Trajectory/Canvas, idx_commit_batch_project
     symlinkSync(path.join(outsideDir, "escape.md"), path.join(repoRoot, symArtifactRel))
     const binArtifactRel = ".planning/bin-artifact.bin"
     writeFileSync(path.join(repoRoot, binArtifactRel), Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x41, 0x42]))
-
-    const cpPath = path.join(homeDir, "control-plane.sqlite")
-    const vecPath = path.join(homeDir, "vectors.sqlite")
-    const db = openControlPlaneStore(cpPath)
-    const vecDb = openVectorPalaceStore(vecPath)
-    const data = buildSampleDataset(repoRoot)
     const now = 1_760_700_000_000
 
     try {
@@ -5835,7 +5856,7 @@ describe("E46-02 src/store/: Session Trajectory/Canvas, idx_commit_batch_project
             reported_outcome: "completed",
             verified_outcome: "verified",
             commit_shas_json: "[]",
-            deliverable_card_path: "demo-proj/deliverables/valid-card.md",
+            deliverable_card_path: "deliverables/valid-card.md",
             started_at: now - 5_500,
             ended_at: now - 5_000,
             duration_ms: 500,
@@ -5964,8 +5985,8 @@ describe("E46-02 src/store/: Session Trajectory/Canvas, idx_commit_batch_project
         const byId = new Map(t1.subagents.map((s) => [s.dispatchId, s]))
         for (let i = 1; i <= 5; i += 1) {
           const sub = byId.get(mintTaskDispatchId(`5ec00000000${i}`))!
-          expect(sub.outputSummary).toBe("")
           expect(sub.outputSummary).not.toContain(secretToken)
+          expect(sub.outputSummary).not.toContain("# bin")
         }
         const validSub = byId.get(mintTaskDispatchId("5ec000000006"))!
         expect(validSub.outputSummary).toContain("Verified clean build")
@@ -7479,6 +7500,684 @@ describe("E46-02 src/store/: Session Trajectory/Canvas, idx_commit_batch_project
       ])
       expect(protoSafe.size).toBe(1)
       expect(protoSafe.get(wsId)?.kind).toBe("workstream")
+    } finally {
+      checkpointAndClose(db)
+    }
+  })
+})
+
+describe("Lane A Remediation — store queries, traversal, views & safety", () => {
+  test("B2: queryGraphInspectFromDb falls back to FTS OR before seed expansion and honors includeTableCounts: false", () => {
+    const dir = makeTempDir("hm-lane-a-b2-")
+    const cpPath = path.join(dir, "control-plane.sqlite")
+    const repoRoot = path.join(dir, "repo-b2")
+    const data = buildSampleDataset(repoRoot)
+    const now = 1_760_500_000_000
+    const db = openControlPlaneStore(cpPath)
+    try {
+      upsertProject(db, data.project)
+      upsertWorktree(db, data.worktree)
+      upsertModuleNode(db, data.moduleNode)
+      const artId = mintArtifactId(sha256Hex("b2-auth-spec").slice(0, 12))
+      upsertLivingArtifact(db, {
+        artifact_id: artId,
+        project_id: data.project.project_id,
+        parent_artifact_id: null,
+        owning_module_id: data.moduleNode.module_id,
+        workstream_id: null,
+        last_mutating_loop_id: null,
+        rel_path: "docs/AUTH.md",
+        artifact_family: "product_breakdown",
+        artifact_subtype: "spec",
+        title: "Loopback Auth Verification Spec",
+        lifecycle_status: "active",
+        fact_verdict: "GROUNDED",
+        staleness_verdict: "VALID",
+        conflict_state: "NONE",
+        covered_digest: null,
+        github_issue_num: null,
+        semantic_hash: sha256Hex("b2-auth-spec"),
+        content_sha256: sha256Hex("b2-auth-spec"),
+        checked_at_head_sha: data.project.last_head_sha,
+        created_at: now,
+        ended_at: null,
+        lifecycle_duration_ms: 0,
+        last_verified_at: now,
+        updated_at: now,
+      })
+      upsertEcosystemEdge(db, {
+        edge_id: mintEcosystemEdgeId(sha256Hex("b2-edge-auth").slice(0, 12)),
+        src_id: artId,
+        dst_id: data.moduleNode.module_id,
+        src_kind: "living_artifact",
+        dst_kind: "module_node",
+        edge_kind: "governs",
+        src_project_id: data.project.project_id,
+        dst_project_id: data.project.project_id,
+        is_tunnel: 0,
+        weight: 1.0,
+        confidence: 1.0,
+        evidence_ref: "docs/AUTH.md",
+        superseded_by_id: null,
+        created_at: now,
+        updated_at: now,
+        valid_from: now,
+        valid_to: null,
+        duration_ms: 0,
+      })
+
+      // Pure-NL query with words not all present (AND yields 0 hits, OR matches "auth" & "verification")
+      const inspected = queryGraphInspect(db, {
+        projectId: data.project.project_id,
+        query: "How does authentication verification quantum flux work?",
+        depth: 1,
+        limit: 25,
+        includeTableCounts: false,
+      })
+      expect(inspected.ftsHits.length).toBeGreaterThan(0)
+      expect(inspected.nodes.some((n) => n.id === artId)).toBe(true)
+      expect(inspected.edges.length).toBeGreaterThan(0)
+      expect(inspected.edges.some((e) => e.src_id === artId && e.dst_id === data.moduleNode.module_id)).toBe(true)
+      expect(inspected.tableCounts.totalRows).toBe(0)
+
+      // Default includeTableCounts (true) still populates real counts
+      const withCounts = queryGraphInspect(db, {
+        projectId: data.project.project_id,
+        query: "How does authentication verification quantum flux work?",
+        depth: 1,
+      })
+      expect(withCounts.tableCounts.totalRows).toBeGreaterThan(0)
+    } finally {
+      checkpointAndClose(db)
+    }
+  })
+
+  test("B4/B5: storeContentAddressedAttachment scrubs spoofed/UTF-8 text attachments & writeHandoffManifestView scrubs secrets", () => {
+    const dir = makeTempDir("hm-lane-a-b4b5-")
+    const homeDir = path.join(dir, ".hivemind")
+    const repoRoot = path.join(dir, "repo-b4b5")
+    mkdirSync(repoRoot, { recursive: true })
+    const data = buildSampleDataset(repoRoot)
+    const secret = "sk-proj-zyxwvutsrqponmlkjihgfedcba654321"
+
+    // 1. Spoofed .bin extension with octet-stream mime but clean UTF-8 text (no NUL) MUST be scrubbed
+    const spoofed = storeContentAddressedAttachment(homeDir, data.project, {
+      originalName: "spoofed.bin",
+      mimeType: "application/octet-stream",
+      content: Buffer.from(`Note: OPENAI_API_KEY=${secret}\n`, "utf8"),
+    })
+    expect(spoofed.scrubbed).toBe(true)
+    const spoofedText = readFileSync(spoofed.durablePath, "utf8")
+    expect(spoofedText).toContain("Note:")
+    expect(spoofedText).not.toContain(secret)
+
+    // 2. sourcePath with text extension even when originalName has .bin MUST be scrubbed
+    const srcNotes = path.join(repoRoot, "notes.txt")
+    writeFileSync(srcNotes, `Config line\nAuthorization: Bearer topsecretbearer999888\n`, "utf8")
+    const fromSource = storeContentAddressedAttachment(homeDir, data.project, {
+      originalName: "opaque.bin",
+      mimeType: "application/octet-stream",
+      sourcePath: srcNotes,
+    })
+    expect(fromSource.scrubbed).toBe(true)
+    expect(readFileSync(fromSource.durablePath, "utf8")).not.toContain("topsecretbearer999888")
+
+    // 3. Binary file with NUL bytes is NOT corrupted by text scrubber
+    const binBytes = new Uint8Array([0x00, 0x01, 0x02, 0x89, 0x50, 0x4e, 0x47, 0x00])
+    const binAtt = storeContentAddressedAttachment(homeDir, data.project, {
+      originalName: "raw.bin",
+      mimeType: "application/octet-stream",
+      content: binBytes,
+    })
+    expect(binAtt.scrubbed).toBe(false)
+    expect(new Uint8Array(readFileSync(binAtt.durablePath))).toEqual(binBytes)
+
+    // 4. writeHandoffManifestView scrubs secrets while preserving Markdown
+    const manifest = writeHandoffManifestView(homeDir, data.project, "ho_b5_scrub_test", {
+      repoName: data.project.name,
+      branch: "main",
+      headSha: data.project.last_head_sha,
+      stageFrom: "implement",
+      stageTo: "verify",
+      triggerSignal: "STAGE_TRANSITION",
+      blockers: [`Rotate ${secret} before release`],
+    })
+    const diskMd = readFileSync(manifest.manifestPath, "utf8")
+    expect(diskMd).toContain("# Handoff Manifest")
+    expect(diskMd).not.toContain(secret)
+  })
+
+  test("H2/M3/M4: recent sessions exclude 0-turn empty runs, deliverable cards stay strictly inside own project deliverables dir, and missing card falls back to FTS", () => {
+    const dir = makeTempDir("hm-lane-a-h2-")
+    const homeDir = path.join(dir, ".hivemind")
+    const repoRoot = path.join(dir, "repo-h2")
+    mkdirSync(repoRoot, { recursive: true })
+    writeFileSync(path.join(repoRoot, ".env"), "SECRET_ENV_LEAK=should_never_load\n", "utf8")
+
+    const cpPath = path.join(homeDir, "control-plane.sqlite")
+    const db = openControlPlaneStore(cpPath)
+    const data = buildSampleDataset(repoRoot)
+    const pid = data.project.project_id
+    const now = 1_760_800_000_000
+
+    const ownViewDir = resolveProjectViewDirName(data.project)
+    const ownDelivDir = path.join(homeDir, "projects", ownViewDir, "deliverables")
+    const otherDelivDir = path.join(homeDir, "projects", "other-project-00000000", "deliverables")
+    mkdirSync(ownDelivDir, { recursive: true })
+    mkdirSync(otherDelivDir, { recursive: true })
+    writeFileSync(path.join(ownDelivDir, "real-card.md"), "# Real Card\nLoaded cleanly from own deliverables.\n", "utf8")
+    writeFileSync(path.join(otherDelivDir, "stolen.md"), "# Stolen Card\nCROSS_PROJECT_SECRET_999\n", "utf8")
+
+    try {
+      const activeRunId = mintRunId("opencode", "f10000000001")
+      const zeroTurnRunId = mintRunId("opencode", "f10000000002")
+      const dispOwn = mintTaskDispatchId("f10000000001")
+      const dispEnv = mintTaskDispatchId("f10000000002")
+      const dispCross = mintTaskDispatchId("f10000000003")
+      const dispMissingWithFts = mintTaskDispatchId("f10000000004")
+
+      runImmediate(db, () => {
+        upsertProject(db, data.project)
+        upsertWorktree(db, data.worktree)
+        upsertExecutionRun(db, {
+          ...data.runs[0]!,
+          run_id: activeRunId,
+          project_id: pid,
+          work_unit_id: null,
+          workstream_id: null,
+          workflow_loop_id: null,
+          root_run_id: activeRunId,
+          parent_run_id: null,
+          depth: 0,
+          harness: "opencode",
+          title: "Real human work session",
+          native_uri: "opencode://session/ses_h2_active",
+          created_at: now - 20_000,
+          active_started_at: now - 20_000,
+          last_event_at: now - 5_000,
+        })
+        upsertExecutionRun(db, {
+          ...data.runs[0]!,
+          run_id: zeroTurnRunId,
+          project_id: pid,
+          work_unit_id: null,
+          workstream_id: null,
+          workflow_loop_id: null,
+          root_run_id: zeroTurnRunId,
+          parent_run_id: null,
+          depth: 0,
+          harness: "opencode",
+          title: "Empty zero turn session with plausible title",
+          native_uri: "opencode://session/ses_h2_empty",
+          created_at: now - 10_000,
+          active_started_at: now - 10_000,
+          last_event_at: now - 2_000,
+        })
+        upsertTurnAnchorsBatch(db, [
+          {
+            turn_id: mintTurnAnchorId("f10000000001"),
+            run_id: activeRunId,
+            project_id: pid,
+            workflow_loop_id: null,
+            turn_seq: 1,
+            pivot_kind: "initial",
+            intent_class: "slice_implementation",
+            intent_summary: "Fix deliverable card containment",
+            rejected_claims_json: "[]",
+            attachment_refs_json: "[]",
+            assistant_outcome_summary: "Patched safeReadDeliverableCardSummary",
+            started_at: now - 18_000,
+            ended_at: now - 6_000,
+            duration_ms: 12_000,
+          },
+        ])
+        upsertTaskDispatchesBatch(db, [
+          {
+            dispatch_id: dispOwn,
+            project_id: pid,
+            parent_run_id: activeRunId,
+            turn_seq: 1,
+            child_run_id: null,
+            workflow_loop_id: null,
+            role: "reviewer",
+            model_ref: null,
+            task_title: "Own deliverable card",
+            task_prompt_anchor: "Read own deliverable",
+            scope_paths_json: "[]",
+            reported_outcome: "completed",
+            verified_outcome: "verified",
+            commit_shas_json: "[]",
+            deliverable_card_path: "deliverables/real-card.md",
+            started_at: now - 16_000,
+            ended_at: now - 15_000,
+            duration_ms: 1_000,
+          },
+          {
+            dispatch_id: dispEnv,
+            project_id: pid,
+            parent_run_id: activeRunId,
+            turn_seq: 1,
+            child_run_id: null,
+            workflow_loop_id: null,
+            role: "reviewer",
+            model_ref: null,
+            task_title: "Try .env in repo root",
+            task_prompt_anchor: "Read env",
+            scope_paths_json: "[]",
+            reported_outcome: "completed",
+            verified_outcome: "unverified",
+            commit_shas_json: "[]",
+            deliverable_card_path: ".env",
+            started_at: now - 15_000,
+            ended_at: now - 14_000,
+            duration_ms: 1_000,
+          },
+          {
+            dispatch_id: dispCross,
+            project_id: pid,
+            parent_run_id: activeRunId,
+            turn_seq: 1,
+            child_run_id: null,
+            workflow_loop_id: null,
+            role: "reviewer",
+            model_ref: null,
+            task_title: "Try cross-project deliverable",
+            task_prompt_anchor: "Read cross project",
+            scope_paths_json: "[]",
+            reported_outcome: "completed",
+            verified_outcome: "unverified",
+            commit_shas_json: "[]",
+            deliverable_card_path: "other-project-00000000/deliverables/stolen.md",
+            started_at: now - 14_000,
+            ended_at: now - 13_000,
+            duration_ms: 1_000,
+          },
+          {
+            dispatch_id: dispMissingWithFts,
+            project_id: pid,
+            parent_run_id: activeRunId,
+            turn_seq: 1,
+            child_run_id: null,
+            workflow_loop_id: null,
+            role: "executor",
+            model_ref: null,
+            task_title: "Missing card falls back to FTS",
+            task_prompt_anchor: "Verify FTS fallback",
+            scope_paths_json: "[]",
+            reported_outcome: "completed",
+            verified_outcome: "verified",
+            commit_shas_json: "[]",
+            deliverable_card_path: "deliverables/does-not-exist.md",
+            started_at: now - 13_000,
+            ended_at: now - 12_000,
+            duration_ms: 1_000,
+          },
+        ])
+        upsertFtsEntry(db, {
+          entityId: dispMissingWithFts,
+          entityKind: "task_dispatch",
+          projectId: pid,
+          title: "Missing card falls back to FTS",
+          body: "FTS_FALLBACK_SUMMARY_VISIBLE_ON_MISSING_CARD",
+          paths: "src/store/lib/queries-trajectory.ts",
+        })
+      })
+
+      // 1. 0-turn empty session MUST NOT appear in recent sessions
+      const recent = queryRecentHumanSessions(db, { projectId: pid, nowMs: now })
+      expect(recent.map((s) => s.runId)).toEqual([activeRunId])
+
+      // 2. Own deliverable card loads, .env & cross-project cards are blocked, missing card falls back to FTS!
+      const trajRes = querySessionTrajectory(db, {
+        projectId: pid,
+        sessionId: "ses_h2_active",
+        homeDir,
+        nowMs: now,
+      })
+      expect(trajRes.state).toBe("active")
+      if (trajRes.state === "active") {
+        const byId = new Map(trajRes.trajectory.turns[0]!.subagents.map((s) => [s.dispatchId, s]))
+        expect(byId.get(dispOwn)!.outputSummary).toContain("Loaded cleanly from own deliverables")
+        expect(byId.get(dispEnv)!.outputSummary).not.toContain("SECRET_ENV_LEAK")
+        expect(byId.get(dispCross)!.outputSummary).not.toContain("CROSS_PROJECT_SECRET_999")
+        expect(byId.get(dispMissingWithFts)!.outputSummary).toContain("FTS_FALLBACK_SUMMARY_VISIBLE_ON_MISSING_CARD")
+      }
+    } finally {
+      checkpointAndClose(db)
+    }
+  })
+
+  test("M1 & M2: fetchPendingMemoryChunks prioritizes newest updated_at DESC & queryOrientData filters depth=0 runs", () => {
+    const dir = makeTempDir("hm-lane-a-m1m2-")
+    const cpPath = path.join(dir, "control-plane.sqlite")
+    const vecPath = path.join(dir, "vectors.sqlite")
+    const repoRoot = path.join(dir, "repo-m1m2")
+    const data = buildSampleDataset(repoRoot)
+    const db = openControlPlaneStore(cpPath)
+    const vecDb = openVectorPalaceStore(vecPath)
+    const now = 1_760_900_000_000
+    try {
+      const pid = data.project.project_id
+      enqueueMemoryChunks(vecDb, [
+        {
+          wingProjectId: pid,
+          roomId: "r1",
+          hall: "decisions_patterns",
+          entityKind: "retrospective_note",
+          entityId: "dec_older_0001",
+          chunkSeq: 0,
+          drawerText: "Older decision",
+        },
+        {
+          wingProjectId: pid,
+          roomId: "r1",
+          hall: "decisions_patterns",
+          entityKind: "retrospective_note",
+          entityId: "dec_newer_0002",
+          chunkSeq: 0,
+          drawerText: "Newest decision",
+        },
+      ])
+      vecDb.query("UPDATE memory_chunk SET updated_at = ? WHERE entity_id = ?").run(now - 50_000, "dec_older_0001")
+      vecDb.query("UPDATE memory_chunk SET updated_at = ? WHERE entity_id = ?").run(now, "dec_newer_0002")
+      const pending = fetchPendingMemoryChunks(vecDb, { limit: 1 })
+      expect(pending).toHaveLength(1)
+      expect(pending[0]!.entityId).toBe("dec_newer_0002")
+
+      const rootRunId = mintRunId("opencode", "a10000000001")
+      const childRunId = mintRunId("opencode", "a10000000002")
+      runImmediate(db, () => {
+        upsertProject(db, data.project)
+        upsertWorktree(db, data.worktree)
+        upsertExecutionRun(db, {
+          ...data.runs[0]!,
+          run_id: rootRunId,
+          project_id: pid,
+          work_unit_id: null,
+          workstream_id: null,
+          workflow_loop_id: null,
+          root_run_id: rootRunId,
+          parent_run_id: null,
+          depth: 0,
+          title: "Top-level root run",
+          last_event_at: now - 10_000,
+        })
+        upsertExecutionRun(db, {
+          ...data.runs[0]!,
+          run_id: childRunId,
+          project_id: pid,
+          work_unit_id: null,
+          workstream_id: null,
+          workflow_loop_id: null,
+          root_run_id: rootRunId,
+          parent_run_id: rootRunId,
+          depth: 1,
+          title: "Subagent child run",
+          last_event_at: now,
+        })
+      })
+
+      const orientDefault = queryOrientData(db, { projectId: pid })
+      expect(orientDefault.recentRuns.map((r) => r.run_id)).toEqual([rootRunId])
+      const orientExplicit = queryOrientData(db, { projectId: pid, runId: childRunId })
+      expect(orientExplicit.recentRuns.map((r) => r.run_id)).toContain(childRunId)
+      expect(orientExplicit.recentRuns.map((r) => r.run_id)).toContain(rootRunId)
+    } finally {
+      checkpointAndClose(db)
+      checkpointAndClose(vecDb)
+    }
+  })
+
+  test("Unified session activity contract: zero-turn runs with deltas, epochs, receipts, commits, or dispatches appear in recent sessions AND open as active trajectories while blank drafts stay excluded/blank with 0 SCAN/TEMP B-TREE", () => {
+    const dir = makeTempDir("hm-unified-activity-")
+    const cpPath = path.join(dir, "control-plane.sqlite")
+    const repoRoot = path.join(dir, "repo-unified-activity")
+    mkdirSync(repoRoot, { recursive: true })
+    const data = buildSampleDataset(repoRoot)
+    const db = openControlPlaneStore(cpPath)
+    const pid = data.project.project_id
+    const now = 1_760_950_000_000
+
+    try {
+      const deltaRunId = mintRunId("claude_code", "aa0000000001")
+      const epochRunId = mintRunId("t3code", "aa0000000002")
+      const receiptRunId = mintRunId("codex", "aa0000000003")
+      const commitSubRunId = mintRunId("cursor", "aa0000000004")
+      const blankDraftId = mintRunId("opencode", "aa0000000005")
+      const commitSha = "9".repeat(40)
+
+      runImmediate(db, () => {
+        upsertProject(db, data.project)
+        upsertWorktree(db, data.worktree)
+
+        upsertExecutionRun(db, {
+          ...data.runs[0]!,
+          run_id: deltaRunId,
+          project_id: pid,
+          work_unit_id: null,
+          workstream_id: null,
+          workflow_loop_id: null,
+          root_run_id: deltaRunId,
+          parent_run_id: null,
+          depth: 0,
+          harness: "claude_code",
+          title: "claude_code:ses_zero_turn_delta",
+          native_uri: "hm://trajectory/claude_code/ses_zero_turn_delta",
+          created_at: now - 50_000,
+          active_started_at: now - 50_000,
+          last_event_at: now - 40_000,
+        })
+        upsertWorkingTreeDelta(db, {
+          ...data.delta,
+          worktree_id: data.worktree.worktree_id,
+          rel_path: "src/auth/session.ts",
+          module_id: null,
+          materiality: "material",
+          attributing_run_id: deltaRunId,
+          updated_at: now - 40_000,
+        })
+
+        upsertExecutionRun(db, {
+          ...data.runs[0]!,
+          run_id: epochRunId,
+          project_id: pid,
+          work_unit_id: null,
+          workstream_id: null,
+          workflow_loop_id: null,
+          root_run_id: epochRunId,
+          parent_run_id: null,
+          depth: 0,
+          harness: "t3code",
+          title: "Billing webhook audit",
+          native_uri: "t3code://thread/t3_zero_turn_epoch",
+          created_at: now - 45_000,
+          active_started_at: now - 45_000,
+          last_event_at: now - 35_000,
+        })
+        upsertCompactionEpoch(db, {
+          ...data.epoch,
+          epoch_id: mintEpochId(epochRunId, 1),
+          run_id: epochRunId,
+          project_id: pid,
+          seq: 1,
+          touched_paths_json: JSON.stringify(["src/billing/webhook.ts"]),
+          created_at: now - 35_000,
+        })
+
+        upsertExecutionRun(db, {
+          ...data.runs[0]!,
+          run_id: receiptRunId,
+          project_id: pid,
+          work_unit_id: null,
+          workstream_id: null,
+          workflow_loop_id: null,
+          root_run_id: receiptRunId,
+          parent_run_id: null,
+          depth: 0,
+          harness: "codex",
+          title: "codex:thr_zero_turn_receipt",
+          native_uri: "hm://trajectory/codex/thr_zero_turn_receipt",
+          created_at: now - 40_000,
+          active_started_at: now - 40_000,
+          last_event_at: now - 30_000,
+        })
+        upsertVerificationReceipt(db, {
+          ...data.receipts[1]!,
+          receipt_id: mintReceiptId("aa0000000003"),
+          project_id: pid,
+          work_unit_id: null,
+          run_id: receiptRunId,
+          module_id: null,
+          command: "bun test test/router.test.ts",
+          outcome: "pass",
+          exit_code: 0,
+          executed_at: now - 30_000,
+          completed_at: now - 30_000,
+          is_stale: 0,
+        })
+
+        upsertExecutionRun(db, {
+          ...data.runs[0]!,
+          run_id: commitSubRunId,
+          project_id: pid,
+          work_unit_id: null,
+          workstream_id: null,
+          workflow_loop_id: null,
+          root_run_id: commitSubRunId,
+          parent_run_id: null,
+          depth: 0,
+          harness: "cursor",
+          title: "cursor:conv_zero_turn_commit_sub",
+          native_uri: "hm://trajectory/cursor/conv_zero_turn_commit_sub",
+          created_at: now - 35_000,
+          active_started_at: now - 35_000,
+          last_event_at: now - 25_000,
+        })
+        upsertCommitBatch(db, {
+          ...data.commitBatch,
+          batch_id: mintCommitBatchId("aa0000000004"),
+          project_id: pid,
+          work_unit_id: null,
+          workstream_id: null,
+          module_id: null,
+          primary_module_id: null,
+          commit_sha: commitSha,
+          seq_order: 2,
+          attributed_run_id: commitSubRunId,
+          file_count: 1,
+          paths_json: JSON.stringify(["src/payments/invoice.ts"]),
+          summary: "fix(payments): include tax cents",
+          committed_at: now - 26_000,
+        })
+        upsertTaskDispatch(db, {
+          dispatch_id: mintTaskDispatchId("aa0000000004"),
+          project_id: pid,
+          parent_run_id: commitSubRunId,
+          turn_seq: 1,
+          child_run_id: null,
+          workflow_loop_id: null,
+          role: "reviewer",
+          model_ref: null,
+          task_title: "Review invoice diff",
+          task_prompt_anchor: "Review invoice diff",
+          scope_paths_json: JSON.stringify(["src/payments/invoice.ts"]),
+          reported_outcome: "completed",
+          verified_outcome: "verified",
+          commit_shas_json: JSON.stringify([commitSha]),
+          deliverable_card_path: null,
+          started_at: now - 27_000,
+          ended_at: now - 26_500,
+          duration_ms: 500,
+        })
+
+        // Genuinely empty blank draft (0 turns, 0 commits, 0 subagents, 0 touchedFiles, 0 receipts)
+        upsertExecutionRun(db, {
+          ...data.runs[0]!,
+          run_id: blankDraftId,
+          project_id: pid,
+          work_unit_id: null,
+          workstream_id: null,
+          workflow_loop_id: null,
+          root_run_id: blankDraftId,
+          parent_run_id: null,
+          depth: 0,
+          harness: "opencode",
+          title: "nimble-orchid",
+          native_uri: "opencode://session/ses_nimble_orchid",
+          created_at: now - 5_000,
+          active_started_at: now - 5_000,
+          last_event_at: now - 5_000,
+        })
+      })
+
+      const executedSql: string[] = []
+      const spyDb = new Proxy(db, {
+        get(target, prop, receiver) {
+          if (prop === "prepare" || prop === "query") {
+            return (sql: string) => {
+              executedSql.push(sql)
+              return (target[prop] as (s: string) => unknown).call(target, sql)
+            }
+          }
+          const v = Reflect.get(target, prop, receiver)
+          return typeof v === "function" ? v.bind(target) : v
+        },
+      }) as Database
+
+      // 1. Recent sessions include all 4 active zero-turn runs and EXCLUDE the blank draft
+      const recent = queryRecentHumanSessions(spyDb, { projectId: pid, nowMs: now })
+      const recentIds = new Set(recent.map((s) => s.runId))
+      expect(recentIds.has(deltaRunId)).toBe(true)
+      expect(recentIds.has(epochRunId)).toBe(true)
+      expect(recentIds.has(receiptRunId)).toBe(true)
+      expect(recentIds.has(commitSubRunId)).toBe(true)
+      expect(recentIds.has(blankDraftId)).toBe(false)
+
+      // 2. Every session listed in recent opens as state: "active" cleanly (zero dead-click loop!)
+      for (const s of recent) {
+        const res = querySessionTrajectory(spyDb, { projectId: pid, sessionId: s.sessionId, nowMs: now })
+        expect(res.ok).toBe(true)
+        expect(res.state).toBe("active")
+        if (res.state === "active") {
+          expect(res.trajectory.runId).toBe(s.runId)
+          expect(res.canvas.anchorId).toBe(`session:${s.runId}`)
+          expect(res.canvas.nodes.length).toBeGreaterThanOrEqual(1)
+        }
+      }
+
+      const deltaTraj = querySessionTrajectory(db, { projectId: pid, sessionId: "ses_zero_turn_delta", nowMs: now })
+      expect(deltaTraj.state).toBe("active")
+      if (deltaTraj.state === "active") {
+        expect(deltaTraj.trajectory.touchedFiles).toContain("src/auth/session.ts")
+      }
+
+      const commitSubTraj = querySessionTrajectory(db, { projectId: pid, sessionId: "conv_zero_turn_commit_sub", nowMs: now })
+      expect(commitSubTraj.state).toBe("active")
+      if (commitSubTraj.state === "active") {
+        expect(commitSubTraj.trajectory.commits.map((c) => c.commitSha)).toContain(commitSha)
+        expect(commitSubTraj.trajectory.totalSubagents).toBe(1)
+        expect(commitSubTraj.trajectory.touchedFiles).toContain("src/payments/invoice.ts")
+      }
+
+      // 3. Genuinely empty blank draft returns state: "blank" (HTTP 200)
+      const blankTraj = querySessionTrajectory(spyDb, { projectId: pid, sessionId: "ses_nimble_orchid", nowMs: now })
+      expect(blankTraj.ok).toBe(true)
+      expect(blankTraj.state).toBe("blank")
+      expect(blankTraj.trajectory).toBeNull()
+
+      // 4. All SQL queries remain fully indexed (0 SCAN, 0 TEMP B-TREE)
+      for (const sql of [...new Set(executedSql)].filter((q) => !q.includes("hivemind_fts"))) {
+        const expStmt = db.prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        let planRows: Array<{ detail?: string }>
+        try {
+          planRows = expStmt.all() as Array<{ detail?: string }>
+        } finally {
+          expStmt.finalize()
+        }
+        const planText = planRows.map((r) => String(r.detail ?? "")).join(" | ")
+        expect(planText, `Unindexed SCAN in query: ${sql}\nPlan: ${planText}`).not.toMatch(/\bSCAN\b/i)
+        expect(planText, `TEMP B-TREE in query: ${sql}\nPlan: ${planText}`).not.toMatch(/TEMP B-TREE/i)
+      }
     } finally {
       checkpointAndClose(db)
     }

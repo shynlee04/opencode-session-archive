@@ -94,6 +94,7 @@ export interface DaemonOrientSummary {
     readonly suggestedNextAction?: string
   }>
   readonly rejected_claims?: readonly string[]
+  readonly pitfalls?: readonly string[]
   readonly active_work_units?: ReadonlyArray<{ readonly id: string; readonly title: string; readonly status: string }>
   readonly active_patterns?: ReadonlyArray<{ readonly id: string; readonly category: string; readonly fix_rule: string }>
   readonly active_decisions?: ReadonlyArray<{ readonly id: string; readonly summary: string }>
@@ -447,8 +448,15 @@ export function buildHop0OrientationMarkdown(params: {
         lines.push(`- Commit ${c.sha.slice(0, 8)} [${c.sector}]: ${sanitizeHumanText(c.summary).slice(0, 72)}`)
       }
     }
-    for (const p of (params.orient.active_patterns ?? []).slice(0, 2)) {
-      lines.push(`- Pitfall (${p.category}): ${sanitizeHumanText(p.fix_rule).slice(0, 80)}`)
+    const patternPitfalls = (params.orient.active_patterns ?? []).map(
+      (p) => `(${p.category}): ${sanitizeHumanText(p.fix_rule).slice(0, 80)}`,
+    )
+    const fallbackPitfalls =
+      patternPitfalls.length > 0
+        ? patternPitfalls
+        : (params.orient.pitfalls ?? []).map((p) => sanitizeHumanText(p).slice(0, 96))
+    for (const p of fallbackPitfalls.slice(0, 2)) {
+      lines.push(`- Pitfall ${p}`)
     }
     for (const d of (params.orient.active_decisions ?? []).slice(0, 1)) {
       lines.push(`- Decision: ${sanitizeHumanText(d.summary).slice(0, 80)}`)

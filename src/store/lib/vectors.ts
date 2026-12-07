@@ -558,7 +558,7 @@ export function fetchPendingMemoryChunks(
     .query(
       `SELECT chunk_id, wing_project_id, room_id, hall, entity_kind, entity_id,
               chunk_seq, text_body, content_fingerprint, updated_at
-       FROM memory_chunk WHERE embed_status = 'pending' ORDER BY updated_at ASC LIMIT ?`,
+       FROM memory_chunk WHERE embed_status = 'pending' ORDER BY updated_at DESC LIMIT ?`,
     )
     .all(rawLimit) as Array<{
     chunk_id: string; wing_project_id: string; room_id: string; hall: PalaceHall

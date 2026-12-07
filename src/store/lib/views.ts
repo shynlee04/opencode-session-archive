@@ -47,7 +47,7 @@ import type {
   WorkflowLoopRecord,
   WorkstreamRecord,
 } from "./queries-artifacts.ts"
-import { isRealDirInsideRoot, isRealFileInsideRoot } from "./safe-read.ts"
+import { isRealDirInsideRoot, isRealFileInsideRoot, resolveProjectViewDirName } from "./safe-read.ts"
 import { resolveHivemindHome } from "./wal.ts"
 
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
@@ -216,11 +216,7 @@ function extractRun8(runId: string): string {
   return match ? match[1]!.slice(0, 8) : sha256Hex(runId).slice(0, 8)
 }
 
-export function resolveProjectViewDirName(project: ProjectRecord): string {
-  const match = /^prj_([a-z0-9-]+)_([0-9a-f]{8})$/.exec(project.project_id)
-  if (match) return `${match[1]}-${match[2]}`
-  return `${slugifyFileSegment(project.name, "project")}-${sha256Hex(project.canonical_root).slice(0, 8)}`
-}
+export { resolveProjectViewDirName }
 
 export function resolveProjectAttachmentsDir(homeDirInput: string | undefined, project: ProjectRecord): string {
   return path.join(resolveHivemindHome(homeDirInput), "projects", resolveProjectViewDirName(project), "attachments")
@@ -264,7 +260,17 @@ function sanitizeAttachmentExt(originalName: string): string {
   return cleaned.length >= 2 && cleaned.length <= 12 && cleaned.startsWith(".") ? cleaned : ".bin"
 }
 
-function isTextAttachment(originalName: string, mimeType?: string): boolean {
+function isCleanUtf8WithoutNul(bytes: Uint8Array): boolean {
+  if (bytes.byteLength === 0 || bytes.includes(0)) return false
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function isTextAttachment(originalName: string, mimeType?: string | null): boolean {
   const mime = (mimeType ?? "").trim().toLowerCase()
   if (
     mime.startsWith("text/") ||
@@ -315,9 +321,13 @@ export function storeContentAddressedAttachment(
 
   let finalBytes = rawBytes
   let scrubbed = false
-  if (isTextAttachment(input.originalName, input.mimeType)) {
+  const explicitText = isTextAttachment(input.originalName, input.mimeType)
+  const sourceText = Boolean(input.sourcePath && isTextAttachment(path.basename(input.sourcePath), null))
+  if (explicitText || sourceText || isCleanUtf8WithoutNul(rawBytes)) {
     const decoded = new TextDecoder("utf-8", { fatal: false }).decode(rawBytes)
-    const cleanText = scrubPortableText(decoded)
+    const cleanText = explicitText
+      ? scrubPortableText(decoded)
+      : scrubPortableText(decoded, { allowSecretOnly: true })
     scrubbed = cleanText !== decoded
     finalBytes = new TextEncoder().encode(cleanText)
     if (finalBytes.byteLength > MAX_ATTACHMENT_BYTES) {
@@ -716,8 +726,9 @@ export function writeHandoffManifestView(
 
   const maxTokens = Math.max(64, Math.min(800, Math.trunc(options.maxTokensPerView ?? 800)))
   const result = buildEvidenceFirstHandoffManifest({ ...input, maxEvidenceTokenBudget: maxTokens })
-  // Raw Markdown invariant: NEVER run sanitizeHumanText() on agent-bound MANIFEST.md
-  const rawContent = result.manifestMarkdown.endsWith("\n") ? result.manifestMarkdown : `${result.manifestMarkdown}\n`
+  // Raw Markdown invariant: NEVER run sanitizeHumanText() on agent-bound MANIFEST.md; scrub secrets/PII preserving Markdown
+  const scrubbedManifest = scrubPortableText(result.manifestMarkdown, { allowSecretOnly: true })
+  const rawContent = scrubbedManifest.endsWith("\n") ? scrubbedManifest : `${scrubbedManifest}\n`
   writeFileAtomic(manifestPath, rawContent)
   return { manifestPath, relPath, tokens: estimateTokens(rawContent), result }
 }

@@ -35,6 +35,7 @@ export interface ParsedCliArgs {
   readonly local: boolean
   readonly projectDir?: string
   readonly check: boolean
+  readonly all: boolean
   readonly onlyRepo: boolean
   readonly harnesses: readonly string[]
   readonly includeOpencode: boolean
@@ -154,6 +155,7 @@ const BOOLEAN_FLAGS = new Set<string>([
   "--global",
   "--local",
   "--check",
+  "--all",
   "--only-repo",
   "--include-opencode",
   "--foreground",
@@ -194,6 +196,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       global: false,
       local: false,
       check: false,
+      all: false,
       onlyRepo: false,
       harnesses: [],
       includeOpencode: false,
@@ -301,6 +304,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       global: false,
       local: false,
       check: false,
+      all: false,
       onlyRepo: false,
       harnesses: [],
       includeOpencode: false,
@@ -420,6 +424,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     local: bools.has("--local"),
     projectDir: getLast("--project"),
     check: bools.has("--check"),
+    all: bools.has("--all"),
     onlyRepo: bools.has("--only-repo"),
     harnesses: getAllCsv("--harnesses"),
     includeOpencode: bools.has("--include-opencode"),
@@ -561,7 +566,7 @@ const SUBCOMMAND_HELP: Readonly<Record<string, string>> = {
     "claude/cursor emit {} by default or diagnostic JSON with --json).",
   ].join("\n"),
   setup: [
-    "Usage: hivemind setup [--global | --local | --project <dir>] [--harnesses <gemini,cursor,claude,codex,devin,opencode>] [--include-opencode] [--check] [--json]",
+    "Usage: hivemind setup [--global | --local | --project <dir>] [--harnesses <gemini,cursor,claude,codex,devin,opencode>] [--all] [--include-opencode] [--check] [--json]",
     "",
     "Wire launchd-safe MCP stdio servers and hooks into standalone harness configs with .bak backups.",
     "Defaults strictly to --global so repositories are never polluted unless --local or --project <dir> is requested.",

@@ -37,8 +37,10 @@ import { readFileHeadShaFast, refreshEngineBProjectViews } from "./poller.ts"
 import {
   clampBudget,
   executeRecordTool,
+  resolveRelativeRepoInput,
   serializeBoundedPayload,
   type McpToolContext,
+  type RepoResolutionOptions,
 } from "./record-ops.ts"
 import { runHybridPalaceSearch } from "./tunnels.ts"
 import { craftSessionWarmup, craftSessionWarmupAsync } from "./warmup.ts"
@@ -102,8 +104,9 @@ function slugifyRepoMatch(raw: string): string {
 async function resolveProjectOrIdentity(
   db: Database,
   rawRepo: string,
+  repoOptions?: RepoResolutionOptions,
 ): Promise<RepositoryGitIdentity> {
-  const trimmed = rawRepo.trim()
+  const trimmed = resolveRelativeRepoInput(rawRepo, repoOptions, "repo")
   if (!trimmed) throw new ValidationError("Repository path or project name is required", "repo")
   const rows = db
     .query("SELECT project_id, name, canonical_root, default_branch, last_head_sha FROM project")
@@ -142,6 +145,16 @@ async function resolveProjectOrIdentity(
       defaultBranch: matched.default_branch,
       headSha: matched.last_head_sha,
     }
+  }
+  if (!path.isAbsolute(trimmed) && repoOptions?.disallowImplicitCwd) {
+    const header = repoOptions.clientRepoHeader?.trim() || ""
+    if (header && path.isAbsolute(header)) {
+      return await resolveGitIdentityFast(path.resolve(header, trimmed))
+    }
+    throw new ValidationError(
+      "Relative repo path requires X-Hivemind-Repo header over HTTP MCP; pass an absolute repo path or registered project name.",
+      "repo",
+    )
   }
   return await resolveGitIdentityFast(trimmed)
 }
@@ -193,6 +206,7 @@ function safeParseArray(raw: string): string[] {
 export async function executeOrientTool(
   ctx: McpToolContext,
   args: Record<string, unknown>,
+  repoOptions?: RepoResolutionOptions,
 ): Promise<Record<string, unknown>> {
   const repo = typeof args.repo === "string" ? args.repo.trim() : ""
   if (!repo) throw new ValidationError("hivemind_orient requires non-empty repo path", "repo")
@@ -218,7 +232,7 @@ export async function executeOrientTool(
       ? warmupCeiling
       : clampBudget(args.max_tokens, ceiling)
 
-  const identity = await resolveProjectOrIdentity(ctx.db, repo)
+  const identity = await resolveProjectOrIdentity(ctx.db, repo, repoOptions)
   const vecDb = getDaemonVectorDb(ctx)
 
   const existingRow = ctx.db
@@ -360,6 +374,15 @@ export async function executeOrientTool(
   const contracts = [...warmup.contracts]
   const matchedArtifacts = [...warmup.matchedArtifacts]
   const pitfalls = [...warmup.pitfalls]
+  const activePatterns = data.activePatterns.slice(0, 3).map((p) => ({
+    id: p.pattern_id,
+    category: p.category,
+    fix_rule: sanitizeHumanText(p.fix_rule).slice(0, 90),
+  }))
+  const activeDecisions = data.activeDecisions.slice(0, 2).map((d) => ({
+    id: d.retro_id,
+    summary: sanitizeHumanText(d.summary).slice(0, 90),
+  }))
   const overlappingDeliverables = [...warmup.overlappingDeliverables]
   const tunnels = [...warmup.tunnels]
   const recentRuns = topRuns.map((r) => {
@@ -396,7 +419,13 @@ export async function executeOrientTool(
     recent_commits: recentCommits,
     relevant_sessions: relevantSessions,
     rejected_claims: rejectedClaims,
-    ...(mode === "subagent" ? { contracts, matched_artifacts: matchedArtifacts, pitfalls, overlapping_deliverables: overlappingDeliverables } : {}),
+    ...(mode === "subagent"
+      ? { contracts, matched_artifacts: matchedArtifacts, pitfalls, overlapping_deliverables: overlappingDeliverables }
+      : {
+          ...(pitfalls.length > 0 ? { pitfalls } : {}),
+          ...(activePatterns.length > 0 ? { active_patterns: activePatterns } : {}),
+          ...(activeDecisions.length > 0 ? { active_decisions: activeDecisions } : {}),
+        }),
     ...(tunnels.length > 0 ? { tunnels } : {}),
     active_work_units: activeWorkUnits,
     recent_runs: recentRuns,
@@ -522,6 +551,8 @@ export async function executeOrientTool(
   const bounded = serializeBoundedPayload(payload, maxTokens, [
     () => (recentRuns.length > 1 ? (recentRuns.pop(), true) : false),
     () => (activeWorkUnits.length > 1 ? (activeWorkUnits.pop(), true) : false),
+    () => (mode === "main" && activeDecisions.length > 1 ? (activeDecisions.pop(), true) : false),
+    () => (mode === "main" && activePatterns.length > 2 ? (activePatterns.pop(), true) : false),
     () => (tunnels.length > 1 ? (tunnels.pop(), true) : false),
     () => slimRelevantSessions(),
     () => (relevantSessions.length > 1 ? (relevantSessions.pop(), true) : false),
@@ -530,9 +561,19 @@ export async function executeOrientTool(
     () => (mode === "subagent" && overlappingDeliverables.length > 1 ? (overlappingDeliverables.pop(), true) : false),
     () => (mode === "subagent" && matchedArtifacts.length > 1 ? (matchedArtifacts.pop(), true) : false),
     () => (mode === "subagent" && pitfalls.length > 1 ? (pitfalls.pop(), true) : false),
+    () => (mode === "main" && pitfalls.length > 2 ? (pitfalls.pop(), true) : false),
     () => (mode === "subagent" && contracts.length > 1 ? (contracts.pop(), true) : false),
     () => (recentRuns.length > 0 ? (recentRuns.pop(), true) : false),
     () => (activeWorkUnits.length > 0 ? (activeWorkUnits.pop(), true) : false),
+    () => {
+      if (mode === "main" && activeDecisions.length > 0) {
+        activeDecisions.pop()
+        if (activeDecisions.length === 0) delete payload.active_decisions
+        return true
+      }
+      return false
+    },
+    () => (mode === "main" && activePatterns.length > 1 ? (activePatterns.pop(), true) : false),
     () => {
       if (tunnels.length > 0) {
         tunnels.pop()
@@ -560,6 +601,22 @@ export async function executeOrientTool(
     () => (mode === "subagent" && contracts.length > 0 ? (contracts.pop(), true) : false),
     () => trimSummaryProportional(64),
     () => (mode === "subagent" && pitfalls.length > 0 ? (pitfalls.pop(), true) : false),
+    () => {
+      if (mode === "main" && activePatterns.length > 0) {
+        activePatterns.pop()
+        if (activePatterns.length === 0) delete payload.active_patterns
+        return true
+      }
+      return false
+    },
+    () => {
+      if (mode === "main" && pitfalls.length > 0) {
+        pitfalls.pop()
+        if (pitfalls.length === 0) delete payload.pitfalls
+        return true
+      }
+      return false
+    },
     () => (mode === "subagent" && matchedArtifacts.length > 0 ? (matchedArtifacts.pop(), true) : false),
     () => (rejectedClaims.length > 0 ? (rejectedClaims.pop(), true) : false),
     () => (relevantSessions.length > 0 ? (relevantSessions.pop(), true) : false),
@@ -581,6 +638,7 @@ export async function executeOrientTool(
 export async function executeSearchTool(
   ctx: McpToolContext,
   args: Record<string, unknown>,
+  repoOptions?: RepoResolutionOptions,
 ): Promise<Record<string, unknown>> {
   const query = typeof args.query === "string" ? args.query.trim() : ""
   if (!query) throw new ValidationError("hivemind_search requires non-empty query", "query")
@@ -591,9 +649,16 @@ export async function executeSearchTool(
       : typeof args.repo_path === "string" && args.repo_path.trim()
         ? args.repo_path.trim()
         : undefined
+  const resolvedRawRepo = rawRepo
+    ? resolveRelativeRepoInput(rawRepo, repoOptions, args.repo !== undefined ? "repo" : "repo_path")
+    : undefined
   const explicitWing =
     typeof args.wing_project_id === "string" && args.wing_project_id.trim()
       ? args.wing_project_id.trim()
+      : undefined
+  const activeWingHint =
+    typeof args.active_wing_project_id === "string" && args.active_wing_project_id.trim()
+      ? args.active_wing_project_id.trim()
       : undefined
   const roomId = typeof args.room_id === "string" && args.room_id.trim() ? args.room_id.trim() : undefined
   const hallRaw = typeof args.hall === "string" && args.hall.trim() ? args.hall.trim() : undefined
@@ -608,12 +673,14 @@ export async function executeSearchTool(
       : 10
   const maxTokens = clampBudget(args.max_tokens, SEARCH_TOKEN_CEILING)
 
-  let activeWingProjectId = explicitWing
-  if (!activeWingProjectId && rawRepo) {
-    const identity = await resolveProjectOrIdentity(ctx.db, rawRepo)
-    activeWingProjectId = identity.projectId
+  let activeWingProjectId = explicitWing ?? activeWingHint
+  let repoWingProjectId: string | undefined
+  if (resolvedRawRepo) {
+    const identity = await resolveProjectOrIdentity(ctx.db, resolvedRawRepo, repoOptions)
+    repoWingProjectId = identity.projectId
+    if (!activeWingProjectId) activeWingProjectId = identity.projectId
   }
-  const effectiveExplicitWing = explicitWing ?? (rawRepo ? activeWingProjectId : undefined)
+  const effectiveExplicitWing = explicitWing ?? repoWingProjectId
 
   const vecDb = getDaemonVectorDb(ctx)
   const embedder = await getDaemonEmbedder(ctx)
@@ -646,10 +713,11 @@ export async function executeSearchTool(
 export async function executeTraverseTool(
   ctx: McpToolContext,
   args: Record<string, unknown>,
+  repoOptions?: RepoResolutionOptions,
 ): Promise<Record<string, unknown>> {
   const repo = typeof args.repo === "string" ? args.repo.trim() : ""
   if (!repo) throw new ValidationError("hivemind_traverse requires non-empty repo path", "repo")
-  const identity = await resolveProjectOrIdentity(ctx.db, repo)
+  const identity = await resolveProjectOrIdentity(ctx.db, repo, repoOptions)
   return await executeTraverseWithIdentity(ctx, args, identity)
 }
 
@@ -664,6 +732,7 @@ function rpcError(id: string | number | null, code: number, message: string, dat
 export async function handleMcpHttpRequest(
   rawBodyText: string,
   ctx: McpToolContext,
+  options?: { readonly clientRepoHeader?: string | null },
 ): Promise<Response> {
   let reqObj: Record<string, unknown>
   try {
@@ -718,20 +787,25 @@ export async function handleMcpHttpRequest(
   }
   const toolArgs = toolArgsRaw as Record<string, unknown>
 
+  const repoOptions: RepoResolutionOptions = {
+    clientRepoHeader: options?.clientRepoHeader ?? null,
+    disallowImplicitCwd: true,
+  }
+
   try {
     let payload: Record<string, unknown>
     switch (toolName) {
       case "hivemind_orient":
-        payload = await executeOrientTool(ctx, toolArgs)
+        payload = await executeOrientTool(ctx, toolArgs, repoOptions)
         break
       case "hivemind_search":
-        payload = await executeSearchTool(ctx, toolArgs)
+        payload = await executeSearchTool(ctx, toolArgs, repoOptions)
         break
       case "hivemind_traverse":
-        payload = await executeTraverseTool(ctx, toolArgs)
+        payload = await executeTraverseTool(ctx, toolArgs, repoOptions)
         break
       case "hivemind_record": {
-        payload = await executeRecordTool(ctx, toolArgs)
+        payload = await executeRecordTool(ctx, toolArgs, repoOptions)
         const pid = typeof payload.project_id === "string" ? payload.project_id : ""
         const vecDb = getDaemonVectorDb(ctx)
         if (pid && vecDb) {

@@ -37,7 +37,7 @@
     "test:prototypes": "bun test prototype/human-cockpit/ prototype/agent-intel-daemon/verify.test.ts",
     "test:all": "bun test test/ prototype/human-cockpit/ prototype/agent-intel-daemon/verify.test.ts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.gui.json --noEmit",
-    "lint:boundaries": "node ./node_modules/.bin/depcruise --config .dependency-cruiser.cjs src packages index.ts test",
+    "lint:boundaries": "node ./node_modules/.bin/depcruise --config .dependency-cruiser.cjs src packages index.ts scripts bin test",
     "build": "bun scripts/build.ts",
     "prepublishOnly": "bun run typecheck && bun run lint:boundaries && bun run build && bun run test"
   },

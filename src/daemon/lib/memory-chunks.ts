@@ -16,12 +16,12 @@ import {
   queryLivingArtifacts,
   queryModuleHierarchy,
   queryTaskDispatchesIndexed,
-  queryTurnAnchorsIndexed,
   queryWorkflowLoopTree,
   queryWorkstreamsByProject,
   upsertE4FtsEntriesBatch,
   type E4FtsEntityKind,
   type MemoryChunkEnqueueInput,
+  type TurnAnchorRecord,
 } from "../../store/index.ts"
 
 function safeJoinArray(rawJson: string): string {
@@ -61,7 +61,11 @@ function readBoundedArtifactExcerpt(canonicalRoot: string | null, relPath: strin
   }
 }
 
-export function collectProjectMemoryChunks(db: Database, projectId: string): MemoryChunkEnqueueInput[] {
+export function collectProjectMemoryChunks(
+  db: Database,
+  projectId: string,
+  vecDb?: Database | null,
+): MemoryChunkEnqueueInput[] {
   const chunks: MemoryChunkEnqueueInput[] = []
   const ftsEntries: Array<{
     readonly entityId: string
@@ -96,9 +100,56 @@ export function collectProjectMemoryChunks(db: Database, projectId: string): Mem
     })
   }
 
+  const existingArtifactMeta = new Map<
+    string,
+    {
+      readonly content_fingerprint: string
+      readonly staleness_verdict: string
+      readonly conflict_state: string
+      readonly valid_to: number | null
+    }
+  >()
+  if (vecDb) {
+    try {
+      const fpRows = vecDb
+        .query(
+          "SELECT entity_id, content_fingerprint, staleness_verdict, conflict_state, valid_to FROM memory_chunk WHERE wing_project_id = ? AND entity_kind = 'living_artifact' AND chunk_seq = 0",
+        )
+        .all(projectId) as Array<{
+          entity_id: string
+          content_fingerprint: string
+          staleness_verdict: string
+          conflict_state: string
+          valid_to: number | null
+        }>
+      for (const r of fpRows) {
+        existingArtifactMeta.set(r.entity_id, {
+          content_fingerprint: r.content_fingerprint,
+          staleness_verdict: r.staleness_verdict,
+          conflict_state: r.conflict_state,
+          valid_to: r.valid_to,
+        })
+      }
+    } catch {
+      // intentional: missing or uninitialized vector table falls back to full read
+    }
+  }
+
   const artifacts = queryLivingArtifacts(db, { projectId, limit: 250 }) as LivingArtifactRecord[]
   for (const art of artifacts) {
     const hall: PalaceHall = art.artifact_family === "domain_vocabulary" ? "glossary_terms" : "living_artifacts"
+    const contentFingerprint = sha256Hex(`${art.content_sha256}\0${art.title}\0${art.fact_verdict}`)
+    const expectedValidTo = art.lifecycle_status === "superseded" || art.lifecycle_status === "archived" ? art.updated_at : null
+    const existing = existingArtifactMeta.get(art.artifact_id)
+    if (
+      existing &&
+      existing.content_fingerprint === contentFingerprint &&
+      existing.staleness_verdict === art.staleness_verdict &&
+      existing.conflict_state === art.conflict_state &&
+      (existing.valid_to !== null) === (expectedValidTo !== null)
+    ) {
+      continue
+    }
     const excerpt = readBoundedArtifactExcerpt(canonicalRoot, art.rel_path)
     const text = `${art.title} [${art.artifact_family}/${art.artifact_subtype}] ${art.rel_path} (${art.fact_verdict})${excerpt ? ` ${excerpt}` : ""}`.trim()
     chunks.push({
@@ -109,11 +160,11 @@ export function collectProjectMemoryChunks(db: Database, projectId: string): Mem
       entityId: art.artifact_id,
       chunkSeq: 0,
       drawerText: text,
-      contentFingerprint: sha256Hex(`${art.content_sha256}\0${art.title}\0${art.fact_verdict}\0${excerpt.slice(0, 120)}`),
+      contentFingerprint,
       stalenessVerdict: art.staleness_verdict,
       conflictState: art.conflict_state,
       validFrom: art.created_at,
-      validTo: art.lifecycle_status === "superseded" || art.lifecycle_status === "archived" ? art.updated_at : null,
+      validTo: expectedValidTo,
     })
     if (excerpt) {
       ftsEntries.push({
@@ -165,7 +216,16 @@ export function collectProjectMemoryChunks(db: Database, projectId: string): Mem
     })
   }
 
-  const turns = queryTurnAnchorsIndexed(db, { projectId, limit: 200 })
+  const turns = db
+    .query(
+      `SELECT ta.*
+       FROM turn_anchor ta
+       JOIN execution_run er ON er.run_id = ta.run_id
+       WHERE ta.project_id = ? AND er.depth = 0
+       ORDER BY ta.started_at DESC, ta.turn_seq DESC
+       LIMIT 200`,
+    )
+    .all(projectId) as TurnAnchorRecord[]
   for (const turn of turns) {
     const rejected = safeJoinArray(turn.rejected_claims_json)
     const text = `Turn ${turn.turn_seq} (${turn.pivot_kind}/${turn.intent_class}): ${turn.intent_summary} ${rejected} ${turn.assistant_outcome_summary}`.trim()
@@ -321,7 +381,7 @@ export function collectProjectMemoryChunks(db: Database, projectId: string): Mem
 }
 
 export function enqueueProjectMemoryChunks(db: Database, vecDb: Database, projectId: string): number {
-  const chunks = collectProjectMemoryChunks(db, projectId)
+  const chunks = collectProjectMemoryChunks(db, projectId, vecDb)
   if (chunks.length === 0) return 0
   const res = enqueueMemoryChunks(vecDb, chunks)
   return res.enqueued + res.updatedMetadata

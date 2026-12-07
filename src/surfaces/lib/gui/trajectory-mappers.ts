@@ -38,7 +38,7 @@ import type {
   TrajectoryTurnDto,
 } from "./ipc-contract.ts"
 import type { PathLike } from "./launcher.ts"
-import { bool, isRecord, nnum, nstr, num, recs, str, strs } from "./response-mappers.ts"
+import { bool, isRecord, makeEmptyHub, nnum, nstr, num, recs, str, strs } from "./response-mappers.ts"
 
 const TONE_MAP: Readonly<Record<string, TrajectoryStatusTone>> = {
   ok: "ok",
@@ -174,14 +174,19 @@ export function normalizeDirPath(raw: string | null | undefined): string {
 export function matchProjectByDirectory(projects: readonly Record<string, unknown>[], directory: string): string | null {
   const normDir = normalizeDirPath(directory)
   if (!normDir) return null
+  let bestId: string | null = null
+  let bestLen = -1
   for (const p of projects) {
     const root = normalizeDirPath(str(p, "canonical_root"))
-    if (root && (normDir === root || normDir.startsWith(`${root}/`))) {
+    if (root && (normDir === root || normDir.startsWith(`${root}/`)) && root.length > bestLen) {
       const id = str(p, "project_id")
-      if (id) return id
+      if (id) {
+        bestId = id
+        bestLen = root.length
+      }
     }
   }
-  return null
+  return bestId
 }
 
 export function repoNameFromDir(directory: string, pathMod: PathLike): string {
@@ -596,19 +601,27 @@ export function toCoreRecentSessions(dtos: readonly RecentHumanSessionDto[]): Re
 export function findProjectIdForDirectory(hub: HubResponse, directory: string): string | null {
   const normDir = normalizeDirPath(directory)
   if (!normDir) return null
-  const byProject = hub.projects.find((p) => {
-    const root = normalizeDirPath(str(p, "canonical_root"))
-    return root !== "" && (normDir === root || normDir.startsWith(`${root}/`))
-  })
-  if (byProject) {
-    const id = str(byProject, "project_id")
-    if (id) return id
+  let bestId: string | null = null
+  let bestLen = -1
+  const consider = (rawRoot: string | undefined, rawId: string | undefined): void => {
+    const root = normalizeDirPath(rawRoot)
+    const id = rawId?.trim() ?? ""
+    if (root && id && (normDir === root || normDir.startsWith(`${root}/`)) && root.length > bestLen) {
+      bestId = id
+      bestLen = root.length
+    }
   }
-  const byWorktree = hub.worktrees.find((w) => {
-    const wtPath = normalizeDirPath(str(w, "path"))
-    return wtPath !== "" && (normDir === wtPath || normDir.startsWith(`${wtPath}/`))
-  })
-  return byWorktree ? str(byWorktree, "project_id") || null : null
+  for (const p of hub.projects) {
+    consider(str(p, "canonical_root"), str(p, "project_id"))
+  }
+  if (hub.project && isRecord(hub.project)) {
+    consider(str(hub.project, "canonical_root"), str(hub.project, "project_id"))
+    consider(str(hub.project, "resolved_directory"), str(hub.project, "project_id"))
+  }
+  for (const w of hub.worktrees) {
+    consider(str(w, "path"), str(w, "project_id"))
+  }
+  return bestId
 }
 
 export function cacheProjectDirectories(hub: HubResponse, cache: Map<string, string>): void {
@@ -629,10 +642,15 @@ export function lookupCachedProjectId(cache: ReadonlyMap<string, string>, direct
   if (!normDir) return null
   const exact = cache.get(normDir)
   if (exact) return exact
+  let bestId: string | null = null
+  let bestLen = -1
   for (const [root, id] of cache.entries()) {
-    if (normDir.startsWith(`${root}/`)) return id
+    if (root && normDir.startsWith(`${root}/`) && root.length > bestLen) {
+      bestId = id
+      bestLen = root.length
+    }
   }
-  return null
+  return bestId
 }
 
 export async function fetchHubDeduplicated(
@@ -643,7 +661,7 @@ export async function fetchHubDeduplicated(
   signal: AbortSignal,
 ): Promise<HubResponse> {
   const effectiveId = explicitId ?? lookupCachedProjectId(dirCache, directory)
-  const res = await ipc.getHub(effectiveId ? { projectId: effectiveId } : undefined, { signal })
+  const res = await ipc.getHub(effectiveId ? { projectId: effectiveId } : directory ? { directory } : undefined, { signal })
   if (signal.aborted || !res.ok) return res
   cacheProjectDirectories(res, dirCache)
   if (effectiveId) return res
@@ -656,6 +674,15 @@ export async function fetchHubDeduplicated(
       const nextRes = await ipc.getHub({ projectId: matchedId }, { signal })
       if (!signal.aborted && nextRes.ok) cacheProjectDirectories(nextRes, dirCache)
       return nextRes
+    }
+    return res
+  }
+  if (normalizeDirPath(directory)) {
+    return {
+      ...makeEmptyHub(res.daemonStatus, null),
+      ok: res.ok,
+      projects: res.projects,
+      setup: res.setup,
     }
   }
   return res

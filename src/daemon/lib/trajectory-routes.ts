@@ -33,6 +33,7 @@ export async function handleGetSessionTrajectory(
   const result = querySessionTrajectoryFromDb(ctx.db, {
     projectId,
     sessionId: normalizedSessionId,
+    homeDir: ctx.homeDir,
   })
   if (result.state === "project_not_found") {
     return jsonResponse(404, {

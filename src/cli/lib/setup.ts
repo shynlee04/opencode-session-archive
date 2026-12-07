@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { applyEdits, modify, parse as parseJsonc, type ParseError } from "jsonc-parser"
 import { ValidationError } from "../../core/index.ts"
+import { validateAndMergeCodexToml } from "./codex-toml.ts"
 import {
   buildMcpStdioServerConfig,
   resolveLaunchdLauncher,
@@ -374,177 +375,111 @@ function mergeOpenCodeConfigJsonc(raw: string | null, filePath: string): string 
   return merged.endsWith("\n") ? merged : `${merged}\n`
 }
 
-function countTomlLineBracketDelta(
-  line: string,
-  state: { inMultilineDouble: boolean; inMultilineSingle: boolean; bracketDepth: number },
-  filePath: string,
-  lineNum: number,
-): { readonly stripped: string } {
-  let stripped = ""
-  let inDouble = false
-  let inSingle = false
-
-  for (let j = 0; j < line.length; j += 1) {
-    const ch = line[j]!
-    if (state.inMultilineDouble) {
-      if (line.slice(j, j + 3) === '"""') {
-        state.inMultilineDouble = false
-        j += 2
-      }
-      continue
-    }
-    if (state.inMultilineSingle) {
-      if (line.slice(j, j + 3) === "'''") {
-        state.inMultilineSingle = false
-        j += 2
-      }
-      continue
-    }
-    if (!inDouble && !inSingle) {
-      if (line.slice(j, j + 3) === '"""') {
-        state.inMultilineDouble = true
-        j += 2
-        continue
-      }
-      if (line.slice(j, j + 3) === "'''") {
-        state.inMultilineSingle = true
-        j += 2
-        continue
-      }
-      if (ch === "#") break
-      if (ch === '"') inDouble = true
-      else if (ch === "'") inSingle = true
-      else if (ch === "[") state.bracketDepth += 1
-      else if (ch === "]") {
-        if (state.bracketDepth === 0) {
-          throw new ValidationError(`Unexpected ']' in ${filePath}:${lineNum}`, filePath)
-        }
-        state.bracketDepth -= 1
-      }
-      stripped += ch
-    } else if (inDouble) {
-      if (ch === "\\" && j + 1 < line.length) {
-        j += 1
-      } else if (ch === '"') {
-        inDouble = false
-      }
-      stripped += ch
-    } else if (inSingle) {
-      if (ch === "'") inSingle = false
-      stripped += ch
-    }
-  }
-
-  if (inDouble || inSingle) {
-    throw new ValidationError(`Malformed TOML string literal in ${filePath}:${lineNum}`, filePath)
-  }
-  return { stripped }
+function hasBinaryOnPath(names: readonly string[]): boolean {
+  if (typeof Bun.which !== "function") return false
+  const envPath = process.env.PATH ?? ""
+  return names.some((name) => Boolean(Bun.which(name, { PATH: envPath })))
 }
 
-function validateAndMergeCodexToml(raw: string | null, filePath: string, launcher: LaunchdLauncherInfo): string {
-  const desiredLines = [
-    "[mcp_servers.hivemind]",
-    `command = ${JSON.stringify(launcher.bunBin)}`,
-    `args = ["run", ${JSON.stringify(launcher.cliEntry)}, "mcp-stdio"]`,
-    `env = { PATH = ${JSON.stringify(launcher.pathEnv)} }`,
-  ]
-  const desiredSection = desiredLines.join("\n")
-  if (raw === null || raw.trim().length === 0) {
-    return `${desiredSection}\n`
+function hasMacAppBundle(userHome: string, appNames: readonly string[]): boolean {
+  if (process.platform !== "darwin") return false
+  const checkSystemApps = path.resolve(userHome) === path.resolve(os.homedir())
+  for (const appName of appNames) {
+    if (existsSync(path.join(userHome, "Applications", appName))) return true
+    if (checkSystemApps && existsSync(path.join("/Applications", appName))) return true
   }
-
-  const lines = raw.split(/\r?\n/)
-  const state = { inMultilineDouble: false, inMultilineSingle: false, bracketDepth: 0 }
-  let sectionStart = -1
-  let sectionEnd = lines.length
-  let hivemindHeaderCount = 0
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!
-    const lineStartBracketDepth = state.bracketDepth
-    const { stripped } = countTomlLineBracketDelta(line, state, filePath, i + 1)
-
-    if (state.inMultilineDouble || state.inMultilineSingle) continue
-
-    const trimmed = stripped.trim()
-    if (!trimmed) continue
-
-    if (lineStartBracketDepth === 0 && trimmed.startsWith("[")) {
-      if (!trimmed.endsWith("]") || state.bracketDepth > 0) {
-        throw new ValidationError(`Malformed TOML section header in ${filePath}:${i + 1}`, filePath)
-      }
-      const headerName = trimmed.replace(/^\[+|\]+$/g, "").trim()
-      if (!headerName) {
-        throw new ValidationError(`Empty TOML section header in ${filePath}:${i + 1}`, filePath)
-      }
-      if (sectionStart >= 0 && sectionEnd === lines.length) {
-        sectionEnd = i
-      }
-      if (headerName === "mcp_servers.hivemind") {
-        hivemindHeaderCount += 1
-        if (hivemindHeaderCount > 1) {
-          throw new ValidationError(`Duplicate [mcp_servers.hivemind] section in ${filePath}`, filePath)
-        }
-        sectionStart = i
-        sectionEnd = lines.length
-      }
-    } else if (lineStartBracketDepth === 0) {
-      if (/^mcp_servers(?:\.hivemind)?\s*=/.test(trimmed)) {
-        throw new ValidationError(`Conflicting non-table mcp_servers assignment in ${filePath}:${i + 1}`, filePath)
-      }
-      if (!trimmed.includes("=")) {
-        throw new ValidationError(`Invalid TOML statement in ${filePath}:${i + 1}`, filePath)
-      }
-    }
-  }
-
-  if (state.inMultilineDouble || state.inMultilineSingle || state.bracketDepth > 0) {
-    throw new ValidationError(`Unterminated TOML multiline string or array in ${filePath}`, filePath)
-  }
-
-  if (sectionStart === -1) {
-    const base = raw.endsWith("\n") ? raw : `${raw}\n`
-    return `${base}\n${desiredSection}\n`
-  }
-
-  const existingBody = lines.slice(sectionStart + 1, sectionEnd)
-  const keptExtraLines: string[] = []
-  const bodyState = { inMultilineDouble: false, inMultilineSingle: false, bracketDepth: 0 }
-  let skippingMultiline = false
-
-  for (let idx = 0; idx < existingBody.length; idx += 1) {
-    const l = existingBody[idx]!
-    const startDepth = bodyState.bracketDepth
-    const { stripped } = countTomlLineBracketDelta(l, bodyState, filePath, sectionStart + idx + 2)
-    if (skippingMultiline) {
-      if (bodyState.bracketDepth === 0 && !bodyState.inMultilineDouble && !bodyState.inMultilineSingle) {
-        skippingMultiline = false
-      }
-      continue
-    }
-    const t = stripped.trim()
-    if (startDepth === 0 && /^(?:command|args|type|env)\s*=/.test(t)) {
-      if (bodyState.bracketDepth > 0 || bodyState.inMultilineDouble || bodyState.inMultilineSingle) {
-        skippingMultiline = true
-      }
-      continue
-    }
-    keptExtraLines.push(l)
-  }
-
-  const replacement = [...desiredLines, ...keptExtraLines]
-  const merged = [...lines.slice(0, sectionStart), ...replacement, ...lines.slice(sectionEnd)].join("\n")
-  return merged.endsWith("\n") ? merged : `${merged}\n`
+  return false
 }
 
-function normalizeSelectedHarnesses(args: ParsedCliArgs): {
+function hasDirEntriesOtherThan(dirPath: string, ignoredNames: ReadonlySet<string>): boolean {
+  if (!existsSync(dirPath)) return false
+  try {
+    for (const entry of readdirSync(dirPath)) {
+      if (entry.startsWith(".")) continue
+      if (!ignoredNames.has(entry.toLowerCase())) return true
+    }
+    return false
+  } catch {
+    // intentional: unreadable directory does not prove harness installation
+    return false
+  }
+}
+
+function isStandaloneHarnessInstalled(harness: StandaloneHarness, userHome: string): boolean {
+  switch (harness) {
+    case "gemini":
+      return (
+        hasBinaryOnPath(["agy", "antigravity", "gemini"]) ||
+        hasMacAppBundle(userHome, ["Antigravity.app"]) ||
+        existsSync(path.join(userHome, ".gemini", "antigravity")) ||
+        existsSync(path.join(userHome, ".gemini", "antigravity-cli")) ||
+        existsSync(path.join(userHome, ".gemini", "antigravity-acp")) ||
+        hasDirEntriesOtherThan(path.join(userHome, ".gemini"), new Set(["config"])) ||
+        hasDirEntriesOtherThan(
+          path.join(userHome, ".gemini", "config"),
+          new Set(["mcp_config.json", "mcp_config.json.bak", "hooks.json", "hooks.json.bak"]),
+        )
+      )
+    case "claude":
+      return (
+        hasBinaryOnPath(["claude", "claude-code", "claude-agent-acp"]) ||
+        hasMacAppBundle(userHome, ["Claude.app"]) ||
+        hasDirEntriesOtherThan(path.join(userHome, ".claude"), new Set(["settings.json", "settings.json.bak"]))
+      )
+    case "cursor":
+      return (
+        hasBinaryOnPath(["cursor", "cursor-agent"]) ||
+        hasMacAppBundle(userHome, ["Cursor.app"]) ||
+        hasDirEntriesOtherThan(
+          path.join(userHome, ".cursor"),
+          new Set(["mcp.json", "mcp.json.bak", "hooks.json", "hooks.json.bak"]),
+        )
+      )
+    case "codex":
+      return (
+        hasBinaryOnPath(["codex", "codex-acp"]) ||
+        hasMacAppBundle(userHome, ["Codex.app"]) ||
+        hasDirEntriesOtherThan(path.join(userHome, ".codex"), new Set(["config.toml", "config.toml.bak"]))
+      )
+    case "devin":
+      return (
+        hasBinaryOnPath(["devin"]) ||
+        hasMacAppBundle(userHome, ["Devin.app"]) ||
+        hasDirEntriesOtherThan(
+          path.join(userHome, ".config", "devin"),
+          new Set(["mcp_config.json", "mcp_config.json.bak"]),
+        ) ||
+        hasDirEntriesOtherThan(path.join(userHome, ".devin"), new Set(["mcp_config.json", "mcp_config.json.bak"]))
+      )
+  }
+}
+
+function normalizeSelectedHarnesses(
+  args: ParsedCliArgs,
+  userHome: string,
+  isGlobalScope: boolean,
+): {
   readonly harnesses: SetupHarness[]
+  readonly skippedUninstalled: StandaloneHarness[]
   readonly explicitDevin: boolean
 } {
   if (args.harnesses.length === 0) {
+    if (isGlobalScope && !args.all) {
+      const detected: SetupHarness[] = []
+      const skippedUninstalled: StandaloneHarness[] = []
+      for (const h of STANDALONE_HARNESSES) {
+        if (isStandaloneHarnessInstalled(h, userHome)) {
+          detected.push(h)
+        } else {
+          skippedUninstalled.push(h)
+        }
+      }
+      if (args.includeOpencode) detected.push("opencode")
+      return { harnesses: detected, skippedUninstalled, explicitDevin: false }
+    }
     const list: SetupHarness[] = [...STANDALONE_HARNESSES]
     if (args.includeOpencode) list.push("opencode")
-    return { harnesses: list, explicitDevin: false }
+    return { harnesses: list, skippedUninstalled: [], explicitDevin: false }
   }
   const selected: SetupHarness[] = []
   const seen = new Set<SetupHarness>()
@@ -586,7 +521,7 @@ function normalizeSelectedHarnesses(args: ParsedCliArgs): {
   if (args.includeOpencode && !seen.has("opencode")) {
     selected.push("opencode")
   }
-  return { harnesses: selected, explicitDevin }
+  return { harnesses: selected, skippedUninstalled: [], explicitDevin }
 }
 
 interface PlannedSetupWrite {
@@ -615,7 +550,7 @@ export function runSetupCommand(args: ParsedCliArgs, homeDirOverride?: string): 
   const scope = isGlobalScope ? "global" : "project"
   const projectRoot = path.resolve(args.projectDir ?? ".")
   const launcher = resolveLaunchdLauncher(homeDir)
-  const { harnesses, explicitDevin } = normalizeSelectedHarnesses(args)
+  const { harnesses, skippedUninstalled, explicitDevin } = normalizeSelectedHarnesses(args, homeDir, isGlobalScope)
 
   const targetSpecs: Array<{
     readonly harness: SetupHarness
@@ -766,6 +701,7 @@ export function runSetupCommand(args: ParsedCliArgs, homeDirOverride?: string): 
     scope,
     check: args.check,
     opencode_untouched: !args.includeOpencode,
+    skipped_uninstalled_harnesses: skippedUninstalled,
     targets: results,
   }
   if (args.json) {

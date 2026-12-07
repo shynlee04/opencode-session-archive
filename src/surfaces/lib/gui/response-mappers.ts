@@ -70,6 +70,11 @@ export function extractProjectId(input: ProjectRefInput): string | undefined {
   return undefined
 }
 
+export function extractProjectDirectory(input: ProjectRefInput): string | undefined {
+  if (isRecord(input) && typeof input.directory === "string") return input.directory.trim() || undefined
+  return undefined
+}
+
 const VERDICT_MAP: Readonly<Record<string, MultiFactorStalenessVerdict>> = {
   VALID: "VALID",
   BEHIND_CLEAN: "BEHIND_CLEAN",
@@ -284,16 +289,58 @@ function mapSkillsReadinessRecord(raw: unknown): SkillsReadiness | null {
   }
 }
 
-function mapHarnessCheck(h: Record<string, unknown>): HarnessCheck {
+export function inspectProjectHarnessOverrides(opts: {
+  readonly projectRoot: string | null
+  readonly fsMod: FsLike
+  readonly pathMod: PathLike
+}): ReadonlyMap<string, string> {
+  const wired = new Map<string, string>()
+  const root = opts.projectRoot?.trim() ?? ""
+  if (!root) return wired
+  const candidates: ReadonlyArray<readonly [string, readonly string[]]> = [
+    ["opencode", [opts.pathMod.join(root, "opencode.jsonc"), opts.pathMod.join(root, "opencode.json")]],
+    ["antigravity", [opts.pathMod.join(root, ".agents", "mcp_config.json")]],
+    ["claude", [opts.pathMod.join(root, ".mcp.json")]],
+    ["cursor", [opts.pathMod.join(root, ".cursor", "mcp.json")]],
+    ["codex", [opts.pathMod.join(root, ".codex", "config.toml")]],
+    ["devin", [opts.pathMod.join(root, ".devin", "mcp_config.json")]],
+  ]
+  for (const [harness, paths] of candidates) {
+    for (const cfgPath of paths) {
+      if (!opts.fsMod.existsSync(cfgPath)) continue
+      try {
+        const raw = opts.fsMod.readFileSync(cfgPath, "utf8")
+        if (raw.toLowerCase().includes("hivemind")) {
+          wired.set(harness, cfgPath)
+          break
+        }
+      } catch {
+        // intentional: unreadable project harness config counts as not wired
+      }
+    }
+  }
+  return wired
+}
+
+function mapHarnessCheck(h: Record<string, unknown>, projectOverrides?: ReadonlyMap<string, string> | null): HarnessCheck {
+  const harness = str(h, "harness") ?? ""
   const exists = bool(h, "exists") ?? false
   const wired = bool(h, "wired") ?? false
+  const rawScope = str(h, "scope")
+  const explicitScope: "global" | "project" | undefined =
+    rawScope === "project" ? "project" : rawScope === "global" ? "global" : undefined
+  const projectCfg = !wired && projectOverrides ? projectOverrides.get(harness) : undefined
+  if (projectCfg) {
+    return { harness, config_path: projectCfg, exists: true, installed: true, wired: true, scope: "project" }
+  }
   const installed = bool(h, "installed") ?? (exists || wired)
   return {
-    harness: str(h, "harness") ?? "",
+    harness,
     config_path: str(h, "config_path") ?? "",
     exists,
     installed,
     wired,
+    ...(explicitScope ? { scope: explicitScope } : {}),
   }
 }
 
@@ -311,19 +358,19 @@ export function mapSetupReadinessResponse(
   d: Record<string, unknown>,
   selectedProject: Record<string, unknown> | null,
   localSkills: SkillsReadiness | null = null,
+  projectHarnessOverrides: ReadonlyMap<string, string> | null = null,
 ): SetupReadinessResponse {
   const acpRaw = isRecord(d.acp_registry) ? d.acp_registry : {}
   const skills = mapSkillsReadinessRecord(d.skills) ?? localSkills
   const diagnostics = isRecord(d.diagnostics) ? d.diagnostics : null
-  const harnesses = recs(d, "harnesses").map(mapHarnessCheck)
-  const installedExplicit = recs(d, "installed_harnesses").map(mapHarnessCheck)
-  const uninstalledExplicit = recs(d, "uninstalled_harnesses").map(mapHarnessCheck)
-  const installedHarnesses = installedExplicit.length > 0 || uninstalledExplicit.length > 0
-    ? installedExplicit
-    : harnesses.filter((h) => h.installed)
-  const uninstalledHarnesses = installedExplicit.length > 0 || uninstalledExplicit.length > 0
-    ? uninstalledExplicit
-    : harnesses.filter((h) => !h.installed)
+  const harnesses = recs(d, "harnesses").map((h) => mapHarnessCheck(h, projectHarnessOverrides))
+  const installedExplicit = recs(d, "installed_harnesses").map((h) => mapHarnessCheck(h, projectHarnessOverrides))
+  const uninstalledExplicit = recs(d, "uninstalled_harnesses").map((h) => mapHarnessCheck(h, projectHarnessOverrides))
+  const promoted = uninstalledExplicit.filter((h) => h.wired)
+  const remainingUninstalled = uninstalledExplicit.filter((h) => !h.wired)
+  const useExplicitSplit = installedExplicit.length > 0 || uninstalledExplicit.length > 0
+  const installedHarnesses = useExplicitSplit ? [...installedExplicit, ...promoted] : harnesses.filter((h) => h.installed)
+  const uninstalledHarnesses = useExplicitSplit ? remainingUninstalled : harnesses.filter((h) => !h.installed)
   return {
     ok: true,
     daemonStatus: "running",

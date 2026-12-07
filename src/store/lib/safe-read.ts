@@ -1,5 +1,24 @@
 import { closeSync, lstatSync, openSync, readSync, realpathSync } from "node:fs"
 import path from "node:path"
+import { sha256Hex } from "../../core/crypto.ts"
+import type { ProjectRecord } from "../../core/index.ts"
+
+export function slugifyProjectViewSegment(raw: string, fallback = "item"): string {
+  const slug = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48)
+  return slug || fallback
+}
+
+export function resolveProjectViewDirName(project: ProjectRecord): string {
+  const match = /^prj_([a-z0-9-]+)_([0-9a-f]{8})$/.exec(project.project_id)
+  if (match) return `${match[1]}-${match[2]}`
+  return `${slugifyProjectViewSegment(project.name, "project")}-${sha256Hex(project.canonical_root).slice(0, 8)}`
+}
 
 export function isStrictlyContainedPath(realRoot: string, realTarget: string): boolean {
   const rel = path.relative(realRoot, realTarget)

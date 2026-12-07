@@ -258,6 +258,9 @@ function extractSqlAndTokens(content: string, language: string, exportsSet: Set<
   }
 }
 
+const UBIQUITOUS_OS_ENV_VARS = new Set(["HOME", "PATH", "TMPDIR", "USER", "PWD", "NODE_ENV", "CI", "SHELL", "LANG", "TERM"])
+const toContractEnvToken = (k: string): string => (UBIQUITOUS_OS_ENV_VARS.has(k) || k.startsWith("XDG_") ? "" : `env:${k}`)
+
 function extractInfraAndCrossCuttingTokens(relPath: string, content: string, language: string, contracts: Set<string>, exportsSet: Set<string>): void {
   // HTTP routes across TS/JS/Python/Go/Rust/Java
   collectMatches(/\b(?:app|router|fastify|hono)\.(?:get|post|put|patch|delete|all|route)\s*\(\s*["'`](\/[A-Za-z0-9_/:{}.-]*)["'`]/g, content, contracts, 1, (p) => `http_route:${p}`)
@@ -270,9 +273,9 @@ function extractInfraAndCrossCuttingTokens(relPath: string, content: string, lan
   collectMatches(/CHANNEL\s*=\s*["']([A-Za-z0-9_.:-]+\.[A-Za-z0-9_.:-]+)["']/g, content, contracts, 1, (c) => `ipc_channel:${c}`)
 
   // Environment variable keys
-  collectMatches(/\b(?:process|Bun|import\.meta)\.env\.([A-Z][A-Z0-9_]{1,64})\b/g, content, contracts, 1, (k) => `env:${k}`)
-  collectMatches(/\b(?:os\.environ(?:\.get)?|os\.Getenv|env::var|System\.getenv)\s*[[(]\s*["']([A-Z][A-Z0-9_]{1,64})["']/g, content, contracts, 1, (k) => `env:${k}`)
-  collectMatches(/\$\{\{\s*secrets\.([A-Z][A-Z0-9_]{1,64})\s*\}\}/g, content, contracts, 1, (k) => `env:${k}`)
+  collectMatches(/\b(?:process|Bun|import\.meta)\.env\.([A-Z][A-Z0-9_]{1,64})\b/g, content, contracts, 1, toContractEnvToken)
+  collectMatches(/\b(?:os\.environ(?:\.get)?|os\.Getenv|env::var|System\.getenv)\s*[[(]\s*["']([A-Z][A-Z0-9_]{1,64})["']/g, content, contracts, 1, toContractEnvToken)
+  collectMatches(/\$\{\{\s*secrets\.([A-Z][A-Z0-9_]{1,64})\s*\}\}/g, content, contracts, 1, toContractEnvToken)
 
   // SQL table refs embedded strictly in SQL or supported source code languages (never markdown prose)
   if (
@@ -289,7 +292,7 @@ function extractInfraAndCrossCuttingTokens(relPath: string, content: string, lan
   if (language === "docker") {
     collectMatches(/^\s*FROM\s+([^\s]+)/gim, content, contracts, 1, (img) => `docker_from:${img}`)
     collectMatches(/^\s*EXPOSE\s+(\d+)/gim, content, contracts, 1, (port) => `docker_expose:${port}`)
-    collectMatches(/^\s*ENV\s+([A-Z][A-Z0-9_]*)/gim, content, contracts, 1, (k) => `env:${k}`)
+    collectMatches(/^\s*ENV\s+([A-Z][A-Z0-9_]*)/gim, content, contracts, 1, toContractEnvToken)
   }
 
   // Terraform

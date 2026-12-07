@@ -830,23 +830,28 @@ export function evaluateEcosystemAuditReport(
       }
       const hasProducer = stats.producerObserved ?? stats.rowCount > 0
       const hasConsumer = stats.consumerObserved ?? stats.rowCount > 0
+      const isCleanEmptyLearnedPattern = name === "learned_pattern" && stats.rowCount === 0
       if (!hasProducer) {
-        runtimeViolations.push({
+        const finding: EcosystemAuditFinding = {
           law: "EQL-1",
-          severity: "error",
+          severity: isCleanEmptyLearnedPattern ? "warning" : "error",
           objectName: name,
           code: "INACTIVE_PRODUCER",
           message: `Active ${stage}-stage object "${name}" has no observed producer or rows`,
-        })
+        }
+        if (isCleanEmptyLearnedPattern) warnings.push(finding)
+        else runtimeViolations.push(finding)
       }
       if (!hasConsumer) {
-        runtimeViolations.push({
+        const finding: EcosystemAuditFinding = {
           law: "EQL-1",
-          severity: "error",
+          severity: isCleanEmptyLearnedPattern ? "warning" : "error",
           objectName: name,
           code: "INACTIVE_CONSUMER",
           message: `Active ${stage}-stage object "${name}" has no observed consumer or rows`,
-        })
+        }
+        if (isCleanEmptyLearnedPattern) warnings.push(finding)
+        else runtimeViolations.push(finding)
       }
     }
   }

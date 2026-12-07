@@ -386,6 +386,17 @@
   gap: 8px;
 }
 
+.hm-traj-header {
+  gap: 8px;
+  border-color: var(--border-strong-base, var(--border-weak-base));
+}
+
+.hm-traj-meta {
+  align-items: center;
+  gap: 6px;
+  color: var(--text-weak);
+}
+
 .hm-traj-reassign {
   display: flex;
   align-items: center;
@@ -467,6 +478,15 @@
   inset: 0;
   pointer-events: none;
   overflow: visible;
+}
+
+.hm-canvas-edge {
+  pointer-events: none;
+}
+
+.hm-canvas-edge[data-edge-kind="foreign_bridge"],
+.hm-canvas-edge[data-edge-kind="edited_same_files"] {
+  color: var(--text-interactive-base, var(--text-weak));
 }
 
 .hm-canvas-edge-path {

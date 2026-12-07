@@ -79,12 +79,12 @@ function resolveActiveProjectStaleness(
   activeCount: number,
   hubActiveStaleness?: ActiveStaleness,
 ): string {
+  if (activeCount <= 0) return "Up to date"
   if (hubActiveStaleness && hubActiveStaleness.freshness_pill.trim()) {
     return sanitizeHumanText(hubActiveStaleness.freshness_pill)
   }
   const explicit = readStr(proj, "active_staleness").trim()
   if (explicit) return sanitizeHumanText(explicit)
-  if (activeCount <= 0) return "Up to date"
   const rawVerdict =
     parseVerdict(readStr(proj, "worst_staleness_verdict")) ??
     parseVerdict(readStr(proj, "staleness_verdict"))

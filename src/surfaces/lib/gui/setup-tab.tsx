@@ -13,6 +13,7 @@ import type {
   WireHarnessesResponse,
 } from "./ipc-contract.ts"
 import { sanitizeScrubbedError } from "./response-mappers.ts"
+import { normalizeDirPath } from "./trajectory-mappers.ts"
 
 export interface SetupTabProps {
   readonly ctx: Context
@@ -56,6 +57,18 @@ function buildSemanticBootstrapPrompt(directory: string): string {
   ].join("\n")
 }
 
+function resolveHarnessWiredLabel(h: HarnessCheck, projectDir: string): string {
+  if (!h.wired) return "Not wired"
+  if (h.scope === "project") return "Wired (Project)"
+  if (h.scope === "global") return "Wired (Global)"
+  const normRoot = normalizeDirPath(projectDir)
+  const normCfg = normalizeDirPath(h.config_path)
+  if (normRoot && normCfg && (normCfg === normRoot || normCfg.startsWith(`${normRoot}/`))) {
+    return "Wired (Project)"
+  }
+  return "Wired (Global)"
+}
+
 export function SetupTab(props: SetupTabProps) {
   const [busyAction, setBusyAction] = createSignal<
     "daemon" | "stageA" | "stageB" | "skills" | "harnesses" | "prefetch" | "diagnostics" | null
@@ -82,34 +95,38 @@ export function SetupTab(props: SetupTabProps) {
   const daemonStatus = createMemo(() => props.bridgeState?.status ?? props.setup?.daemonStatus ?? "stopped")
   const daemonStopped = createMemo(() => daemonStatus() === "stopped" || daemonStatus() === "error")
 
+  const resolvedProject = createMemo<Record<string, unknown> | null>(() => {
+    if (props.project && isRecord(props.project)) return props.project
+    const setupProj = props.setup?.project && isRecord(props.setup.project) ? props.setup.project : null
+    if (!setupProj) return null
+    const sessDir = normalizeDirPath(props.sessionDirectory)
+    if (!sessDir) return setupProj
+    const setupRoot = normalizeDirPath(readStr(setupProj, "canonical_root"))
+    if (setupRoot && (sessDir === setupRoot || sessDir.startsWith(`${setupRoot}/`))) return setupProj
+    return null
+  })
+
   const targetDirectory = createMemo(() => {
-    if (props.project && isRecord(props.project)) {
-      const root = readStr(props.project, "canonical_root").trim()
-      if (root) return root
-    }
-    if (props.setup?.project && isRecord(props.setup.project)) {
-      const root = readStr(props.setup.project, "canonical_root").trim()
+    const proj = resolvedProject()
+    if (proj) {
+      const root = readStr(proj, "canonical_root").trim()
       if (root) return root
     }
     return props.sessionDirectory
   })
 
   const targetProjectId = createMemo(() => {
-    if (props.project && isRecord(props.project)) {
-      const id = readStr(props.project, "project_id").trim()
-      if (id) return id
-    }
-    if (props.setup?.project && isRecord(props.setup.project)) {
-      const id = readStr(props.setup.project, "project_id").trim()
+    const proj = resolvedProject()
+    if (proj) {
+      const id = readStr(proj, "project_id").trim()
       if (id) return id
     }
     return undefined
   })
 
   const initStageLabel = createMemo(() => {
-    const raw =
-      (props.project && isRecord(props.project) ? readStr(props.project, "init_stage") : "") ||
-      (props.setup?.project && isRecord(props.setup.project) ? readStr(props.setup.project, "init_stage") : "")
+    const proj = resolvedProject()
+    const raw = proj ? readStr(proj, "init_stage") : ""
     if (raw === "B_enriched") return "Stage B enriched"
     if (raw === "A_deterministic") return "Stage A deterministic"
     return "Not initialized"
@@ -283,7 +300,7 @@ export function SetupTab(props: SetupTabProps) {
               <For each={report.checks}>
                 {(chk) => (
                   <div class="hm-card">
-                    <div class="hm-card-title">{sanitizeHumanText(readStr(chk, "name") || readStr(chk, "object") || readStr(chk, "code") || "Check")}</div>
+                    <div class="hm-card-title">{sanitizeHumanText(readStr(chk, "name") || readStr(chk, "objectName") || readStr(chk, "object") || readStr(chk, "code") || "Check")}</div>
                     <div class="hm-muted">{sanitizeHumanText(readStr(chk, "detail") || readStr(chk, "message") || readStr(chk, "reason") || "Checked")}</div>
                   </div>
                 )}
@@ -415,7 +432,7 @@ export function SetupTab(props: SetupTabProps) {
                 <div class="hm-sub-row" data-testid={`setup-harness-${h.harness}`}>
                   <span class="hm-card-title">{sanitizeHumanText(h.harness)}</span>
                   <span class="hm-badge" data-tone={h.wired ? "ok" : "warn"}>
-                    {h.wired ? "Wired (Global)" : "Not wired"}
+                    {resolveHarnessWiredLabel(h, targetDirectory())}
                   </span>
                 </div>
               )}

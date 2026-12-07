@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { builtinModules } from "node:module"
+import { builtinModules, isBuiltin } from "node:module"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import ts from "typescript"
@@ -227,7 +227,7 @@ export function collectActiveSourceFiles(repoRoot: string): SourceFileSnapshot[]
 }
 
 function isGuiFile(relPath: string): boolean {
-  return relPath === "src/surfaces/gui.tsx" || relPath.startsWith("src/surfaces/lib/gui/")
+  return /^src\/surfaces\/(?:gui[^/]*\.tsx?|lib\/gui\/)/.test(relPath)
 }
 
 function isReadonlyQueryFile(relPath: string): boolean {
@@ -257,7 +257,7 @@ function forbiddenOpenCodeSurfaceReason(ref: ModuleReference): string | null {
   if (/^src\/(?:store|git-intel|observers|cli)(?:\/|$)/.test(resolved)) return resolved
   if (/^src\/daemon\/index(?:\.[cm]?[jt]s)?$/.test(resolved)) return resolved
   if (/^src\/core\/crypto(?:\.[cm]?[jt]s)?$/.test(resolved)) return resolved
-  if (/^src\/surfaces\/(?:gui(?:\.tsx)?|lib\/gui(?:\/|$))/.test(resolved)) return resolved
+  if (/^src\/surfaces\/(?:gui[^/]*(?:\.[cm]?[jt]sx?)?|lib\/gui(?:\/|$))/.test(resolved)) return resolved
   return null
 }
 
@@ -271,8 +271,8 @@ function forbiddenGuiImportReason(relPath: string, ref: ModuleReference): string
   if (ref.specifier === "hivemind-substrate" || ref.specifier === "hivemind-substrate/server") {
     return `root package self-import (${ref.specifier})`
   }
-  if (ref.specifier.startsWith("node:")) {
-    if (relPath !== "src/surfaces/lib/gui/main-bridge.ts" || ref.kind !== "require") {
+  if (ref.specifier.startsWith("node:") || isBuiltin(ref.specifier)) {
+    if (relPath !== "src/surfaces/lib/gui/main-bridge.ts" || ref.kind !== "require" || !ref.specifier.startsWith("node:")) {
       return `non-lazy node builtin (${ref.specifier})`
     }
   }
@@ -999,15 +999,24 @@ describe("E33-03 boundaries: live repository structural enforcement", () => {
 
   test("CTL2-01: packages/acp-contract/** has 0 external or escaping deps and stays < 600 LOC", () => {
     const contractDir = path.join(path.dirname(import.meta.dir), "packages/acp-contract")
-    const contractFiles = readdirSync(contractDir)
-      .filter((name) => /\.(?:[cm]?ts|tsx)$/.test(name))
-      .sort()
+    const contractFiles: string[] = []
+    const walkContract = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const abs = path.join(dir, entry.name)
+        if (entry.isDirectory()) {
+          walkContract(abs)
+        } else if (entry.isFile() && /\.(?:[cm]?ts|tsx)$/.test(entry.name)) {
+          contractFiles.push(normalizePosix(path.relative(REPO_ROOT, abs)))
+        }
+      }
+    }
+    walkContract(contractDir)
+    contractFiles.sort()
     expect(contractFiles.length).toBeGreaterThanOrEqual(5)
-    for (const name of contractFiles) {
-      const abs = path.join(contractDir, name)
+    for (const relPath of contractFiles) {
+      const abs = path.join(REPO_ROOT, relPath)
       const content = readFileSync(abs, "utf8")
       expect(countLoc(content)).toBeLessThan(600)
-      const relPath = `packages/acp-contract/${name}`
       const refs = extractModuleReferences(relPath, content)
       expect(
         refs.filter((r) => r.resolvedPath === null || !r.resolvedPath.startsWith("packages/acp-contract/")),
@@ -1044,13 +1053,16 @@ describe("E33-03 boundaries: live repository structural enforcement", () => {
       expect(existsSync(path.join(REPO_ROOT, rel))).toBe(false)
     }
     const guiEntry = readFileSync(path.join(REPO_ROOT, "src/surfaces/gui.tsx"), "utf8")
-    expect(guiEntry).toContain("1:Trajectory")
-    expect(guiEntry).toContain("2:Map")
-    expect(guiEntry).toContain("3:Setup")
-    expect(guiEntry).not.toContain("1:Workstreams")
-    expect(guiEntry).not.toContain("2:Setup & Harnesses")
-    expect(guiEntry).not.toContain("2:Graph & DB")
-    expect(guiEntry).not.toContain("hub-tab")
+    const panelBody = readFileSync(path.join(REPO_ROOT, "src/surfaces/lib/gui/panel-body.tsx"), "utf8")
+    expect(panelBody).toContain("1:Trajectory")
+    expect(panelBody).toContain("2:Map")
+    expect(panelBody).toContain("3:Setup")
+    for (const srcText of [guiEntry, panelBody]) {
+      expect(srcText).not.toContain("1:Workstreams")
+      expect(srcText).not.toContain("2:Setup & Harnesses")
+      expect(srcText).not.toContain("2:Graph & DB")
+      expect(srcText).not.toContain("hub-tab")
+    }
 
     const { DaemonIpc } = await import("../src/surfaces/gui-bridge.ts")
     expect(Object.keys(DaemonIpc.spec.methods).sort()).toEqual([
@@ -1999,10 +2011,17 @@ export function collectTestSourceFiles(repoRoot: string): SourceFileSnapshot[] {
   return results.sort((a, b) => a.relPath.localeCompare(b.relPath))
 }
 
+export const SRC_DYNAMIC_IMPORT_ALLOWLIST: Readonly<Record<string, number>> = {
+  // Justified optional native/WASM runtime loader (@huggingface/tokenizers, onnxruntime-node/web) from ~/.hivemind/runtime
+  "src/daemon/lib/embedder.ts": 1,
+}
+
 export function checkTestDynamicImportBoundaries(
   files: readonly SourceFileSnapshot[],
+  exemptMaxCounts: Readonly<Record<string, number>> = {},
 ): readonly BoundaryViolation[] {
   const violations: BoundaryViolation[] = []
+  const observedCounts = new Map<string, number>()
 
   for (const file of files) {
     const relPath = normalizePosix(file.relPath)
@@ -2014,18 +2033,34 @@ export function checkTestDynamicImportBoundaries(
       if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
         const arg = node.arguments[0]
         if (!arg || (!ts.isStringLiteral(arg) && !ts.isNoSubstitutionTemplateLiteral(arg))) {
-          violations.push({
-            rule: "test-non-literal-dynamic-import",
-            file: relPath,
-            line: lineOf(node),
-            detail: `Non-literal dynamic import(${arg ? arg.getText(sf) : ""}) is forbidden in test/ because it bypasses .dependency-cruiser.cjs`,
-          })
+          const count = (observedCounts.get(relPath) ?? 0) + 1
+          observedCounts.set(relPath, count)
+          const allowed = exemptMaxCounts[relPath] ?? 0
+          if (count > allowed) {
+            violations.push({
+              rule: "test-non-literal-dynamic-import",
+              file: relPath,
+              line: lineOf(node),
+              detail: `Non-literal dynamic import(${arg ? arg.getText(sf) : ""}) is forbidden because it bypasses .dependency-cruiser.cjs`,
+            })
+          }
         }
       }
       ts.forEachChild(node, visit)
     }
 
     visit(sf)
+  }
+
+  for (const [exemptFile, expectedMax] of Object.entries(exemptMaxCounts)) {
+    const seen = observedCounts.get(exemptFile) ?? 0
+    if (seen === 0 && expectedMax > 0) {
+      violations.push({
+        rule: "test-non-literal-dynamic-import",
+        file: exemptFile,
+        detail: `Stale dynamic-import allowlist entry for ${exemptFile} (0 occurrences observed)`,
+      })
+    }
   }
 
   return violations
@@ -2057,10 +2092,54 @@ describe("PLAN-E33-STAB-01 boundary hardening: ban non-literal dynamic import() 
     expect(violations.every((v) => v.rule === "test-non-literal-dynamic-import")).toBe(true)
   })
 
-  test("live test/**/*.ts suite has zero non-literal dynamic import(...) calls", () => {
+  test("live test/**/*.ts and src/** suites have zero unexempt non-literal dynamic import(...) calls", () => {
     const testFiles = collectTestSourceFiles(REPO_ROOT)
     expect(testFiles.length).toBeGreaterThan(0)
     expect(checkTestDynamicImportBoundaries(testFiles)).toEqual([])
+
+    const srcFiles = collectActiveSourceFiles(REPO_ROOT)
+    expect(srcFiles.length).toBeGreaterThan(0)
+    expect(checkTestDynamicImportBoundaries(srcFiles, SRC_DYNAMIC_IMPORT_ALLOWLIST)).toEqual([])
+  })
+
+  test("Lens 2 M6 (RED -> GREEN): catches bun:sqlite in src/surfaces/gui-bridge.ts, bare Node builtins in GUI renderer, and non-literal import(x) in src/**", () => {
+    const syntheticGui: SourceFileSnapshot[] = [
+      {
+        relPath: "src/surfaces/gui-bridge.ts",
+        content: 'import { Database } from "bun:sqlite"\nexport const db = Database\n',
+      },
+      {
+        relPath: "src/surfaces/lib/gui/trajectory-tab.tsx",
+        content: 'import fs from "fs"\nimport cp from "child_process"\nexport const x = [fs, cp]\n',
+      },
+      {
+        relPath: "src/surfaces/gui.tsx",
+        content: 'import path from "path"\nexport const p = path\n',
+      },
+    ]
+    const guiViolations = checkBoundaries(syntheticGui, { monolithAllowlist: {}, readonlyAllowlist: {} }).filter(
+      (v) => v.rule === "gui-forbidden-import",
+    )
+    expect(guiViolations.some((v) => v.file === "src/surfaces/gui-bridge.ts" && v.detail.includes("bun:sqlite"))).toBe(true)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/trajectory-tab.tsx" && v.detail.includes('"fs"'))).toBe(true)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/lib/gui/trajectory-tab.tsx" && v.detail.includes('"child_process"'))).toBe(true)
+    expect(guiViolations.some((v) => v.file === "src/surfaces/gui.tsx" && v.detail.includes('"path"'))).toBe(true)
+
+    const syntheticSrcDyn: SourceFileSnapshot[] = [
+      {
+        relPath: "src/core/lib/bad-dyn.ts",
+        content: 'export async function load(x: string) { return await import(x) }\n',
+      },
+      {
+        relPath: "src/surfaces/lib/gui/bad-dyn.tsx",
+        content: 'export async function load(mod: string) { return await import(`./${mod}.ts`) }\n',
+      },
+    ]
+    const dynViolations = checkTestDynamicImportBoundaries(syntheticSrcDyn)
+    expect(dynViolations.map((v) => `${v.file}:${v.line}`)).toEqual([
+      "src/core/lib/bad-dyn.ts:1",
+      "src/surfaces/lib/gui/bad-dyn.tsx:1",
+    ])
   })
 })
 

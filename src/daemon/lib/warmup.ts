@@ -182,6 +182,20 @@ function collectRelevanceBoosts(
     if (score > prev) boosts.set(entityId, score)
   }
 
+  const turnBoosts = new Map<string, number>()
+  const dispatchBoosts = new Map<string, number>()
+  const loopBoosts = new Map<string, number>()
+  const recordEntityHit = (entityKind: string, entityId: string, score: number) => {
+    bump(entityId, score)
+    if (entityKind === "turn_anchor") {
+      turnBoosts.set(entityId, Math.max(turnBoosts.get(entityId) ?? 0, score))
+    } else if (entityKind === "task_dispatch") {
+      dispatchBoosts.set(entityId, Math.max(dispatchBoosts.get(entityId) ?? 0, score))
+    } else if (entityKind === "workflow_loop") {
+      loopBoosts.set(entityId, Math.max(loopBoosts.get(entityId) ?? 0, score))
+    }
+  }
+
   if (queryVec && vecDb) {
     const floor = resolveVectorRelevanceFloor(embedModel)
     const vecHits = searchVectorPalaceExact(vecDb, queryVec, {
@@ -190,7 +204,7 @@ function collectRelevanceBoosts(
       limit: 20,
     })
     for (const hit of vecHits) {
-      if (hit.score >= floor) bump(hit.entityId, hit.score * 2.0)
+      if (hit.score >= floor) recordEntityHit(hit.entityKind, hit.entityId, hit.score * 2.0)
     }
   }
 
@@ -202,8 +216,70 @@ function collectRelevanceBoosts(
       limit: 20,
     })
     ftsHits.forEach((h, idx) => {
-      bump(h.entityId, 1.0 / (idx + 1))
+      recordEntityHit(h.entityKind, h.entityId, 1.0 / (idx + 1))
     })
+  }
+
+  // Roll up turn_anchor, task_dispatch, and workflow_loop hits to their owning run_id / workstream_id
+  if (turnBoosts.size > 0) {
+    const ids = [...turnBoosts.keys()].slice(0, 50)
+    const ph = ids.map(() => "?").join(", ")
+    const rows = db
+      .query(
+        `SELECT ta.turn_id, ta.run_id, er.workstream_id
+         FROM turn_anchor ta
+         LEFT JOIN execution_run er ON er.run_id = ta.run_id
+         WHERE ta.project_id = ? AND ta.turn_id IN (${ph})`,
+      )
+      .all(projectId, ...ids) as Array<{ turn_id: string; run_id: string; workstream_id: string | null }>
+    for (const r of rows) {
+      const s = turnBoosts.get(r.turn_id) ?? 0
+      if (s > 0) {
+        bump(r.run_id, s)
+        if (r.workstream_id) bump(r.workstream_id, s * 0.9)
+      }
+    }
+  }
+  if (dispatchBoosts.size > 0) {
+    const ids = [...dispatchBoosts.keys()].slice(0, 50)
+    const ph = ids.map(() => "?").join(", ")
+    const rows = db
+      .query(
+        `SELECT td.dispatch_id, td.parent_run_id, er.workstream_id
+         FROM task_dispatch td
+         LEFT JOIN execution_run er ON er.run_id = td.parent_run_id
+         WHERE td.project_id = ? AND td.dispatch_id IN (${ph})`,
+      )
+      .all(projectId, ...ids) as Array<{ dispatch_id: string; parent_run_id: string; workstream_id: string | null }>
+    for (const r of rows) {
+      const s = dispatchBoosts.get(r.dispatch_id) ?? 0
+      if (s > 0) {
+        bump(r.parent_run_id, s)
+        if (r.workstream_id) bump(r.workstream_id, s * 0.9)
+      }
+    }
+  }
+  if (loopBoosts.size > 0) {
+    const ids = [...loopBoosts.keys()].slice(0, 50)
+    const ph = ids.map(() => "?").join(", ")
+    const rows = db
+      .query(
+        `SELECT workflow_loop_id, primary_run_id, workstream_id
+         FROM workflow_loop
+         WHERE project_id = ? AND workflow_loop_id IN (${ph})`,
+      )
+      .all(projectId, ...ids) as Array<{
+      workflow_loop_id: string
+      primary_run_id: string | null
+      workstream_id: string | null
+    }>
+    for (const r of rows) {
+      const s = loopBoosts.get(r.workflow_loop_id) ?? 0
+      if (s > 0) {
+        if (r.primary_run_id) bump(r.primary_run_id, s)
+        if (r.workstream_id) bump(r.workstream_id, s * 0.9)
+      }
+    }
   }
   return boosts
 }
@@ -212,6 +288,7 @@ function suggestNextAction(
   ws: WorkstreamRecord | undefined,
   activeLoop: WorkflowLoopRecord | undefined,
   tunnels: readonly EcosystemEdgeRecord[],
+  runId?: string,
 ): string {
   if (ws?.conflict_state && ws.conflict_state !== "NONE") {
     return `resolve conflict (${ws.conflict_state})`
@@ -225,8 +302,14 @@ function suggestNextAction(
   if (activeLoop?.next_recommended_loop_kind) {
     return `continue loop -> ${activeLoop.next_recommended_loop_kind}`
   }
-  if (tunnels.length > 0) {
-    return `check tunnel (${tunnels[0]!.evidence_ref ?? tunnels[0]!.edge_kind})`
+  const matchingTunnel = tunnels.find(
+    (t) =>
+      (runId && (t.src_id === runId || t.dst_id === runId)) ||
+      (ws && (t.src_id === ws.workstream_id || t.dst_id === ws.workstream_id)) ||
+      (activeLoop && (t.src_id === activeLoop.workflow_loop_id || t.dst_id === activeLoop.workflow_loop_id)),
+  )
+  if (matchingTunnel) {
+    return `check tunnel (${matchingTunnel.evidence_ref ?? matchingTunnel.edge_kind})`
   }
   if (ws?.current_stage === "verify" || ws?.current_stage === "commit") {
     return "verify closeout gate"
@@ -474,10 +557,13 @@ export function craftSessionWarmup(
       const ws = run.work_unit_id ? wsById.get(run.work_unit_id) : undefined
       const isRunning = run.status === "running" || run.status === "waiting_human" || run.status === "compacting"
       const recencyScore = isRunning ? 3 : 1
+      const titleSim = promptHint && run.title ? charTrigramSimilarity(promptHint, run.title) * 2.0 : 0
+      const wsSim = promptHint && ws ? charTrigramSimilarity(promptHint, `${ws.title} ${ws.slug}`) * 1.5 : 0
       const relBoost =
-        (boosts.get(run.run_id) ?? 0) +
-        (ws ? boosts.get(ws.workstream_id) ?? 0 : 0) +
-        (promptHint && ws ? charTrigramSimilarity(promptHint, `${ws.title} ${ws.slug}`) : 0)
+        (boosts.get(run.run_id) ?? 0) * 2.0 +
+        (ws ? (boosts.get(ws.workstream_id) ?? 0) * 1.5 : 0) +
+        titleSim +
+        wsSim
       return { run, ws, score: recencyScore + relBoost }
     })
     .sort((a, b) => b.score - a.score || b.run.last_active_at - a.run.last_active_at)
@@ -499,7 +585,7 @@ export function craftSessionWarmup(
       stalenessVerdict: ws?.staleness_verdict ?? wsLoop?.staleness_verdict ?? "VALID",
       conflictState: ws?.conflict_state ?? wsLoop?.conflict_state ?? "NONE",
       jumpPath: wsSlug ? `workstreams/${wsSlug}.md` : null,
-      suggestedNextAction: suggestNextAction(ws, wsLoop, tunnelsRaw),
+      suggestedNextAction: suggestNextAction(ws, wsLoop, tunnelsRaw, run.run_id),
     }
   })
 

@@ -28,7 +28,7 @@ import {
 } from "../../core/index.ts"
 import { hydrateCommitBatchCompat, hydrateReceiptCompat, hydrateRunCompat, queryModuleHierarchy } from "./queries-atlas.ts"
 import type { TurnAnchorRecord, WorkflowLoopRecord, WorkstreamRecord } from "./queries-artifacts.ts"
-import { readSafeContainedTextFile, tryRealpath } from "./safe-read.ts"
+import { readSafeContainedTextFile, resolveProjectViewDirName, tryRealpath } from "./safe-read.ts"
 import { resolveHivemindHome } from "./wal.ts"
 
 export interface RecentHumanSessionsQueryOptions {
@@ -154,17 +154,31 @@ export function resolveProjectForTrajectory(
   return (db.query("SELECT * FROM project ORDER BY updated_at DESC LIMIT 1").get() as ProjectRecord | null) ?? null
 }
 
-export function safeReadDeliverableCardSummary(cardPath: string | null, canonicalRoot: string): string {
+export function safeReadDeliverableCardSummary(
+  cardPath: string | null,
+  project: ProjectRecord,
+  homeDir?: string,
+): string {
   const trimmed = cardPath?.trim() ?? ""
   if (!trimmed) return ""
-  const cleanRoot = canonicalRoot.trim()
-  const homeProjectsDir = path.join(resolveHivemindHome(), "projects")
-  const roots = cleanRoot ? [cleanRoot, homeProjectsDir] : [homeProjectsDir]
-  const candidates = path.isAbsolute(trimmed)
-    ? [trimmed]
-    : cleanRoot
-      ? [path.resolve(cleanRoot, trimmed), path.resolve(homeProjectsDir, trimmed)]
-      : [path.resolve(homeProjectsDir, trimmed)]
+  const resolvedHome = resolveHivemindHome(homeDir)
+  const viewDirName = resolveProjectViewDirName(project)
+  const projectViewDir = path.join(resolvedHome, "projects", viewDirName)
+  const deliverablesDir = path.join(projectViewDir, "deliverables")
+  const roots = [deliverablesDir]
+  const candidates: string[] = []
+  if (path.isAbsolute(trimmed)) {
+    candidates.push(trimmed)
+  } else {
+    const norm = trimmed.replaceAll("\\", "/").replace(/^\.\//, "")
+    if (norm.startsWith("deliverables/")) {
+      candidates.push(path.resolve(projectViewDir, norm))
+    } else {
+      candidates.push(path.resolve(deliverablesDir, norm))
+      candidates.push(path.resolve(path.join(resolvedHome, "projects"), norm))
+      candidates.push(path.resolve(resolvedHome, norm))
+    }
+  }
   const raw = readSafeContainedTextFile(candidates, roots, MAX_CARD_READ_BYTES)
   if (!raw) return ""
   return trimPreview(raw, 600)
@@ -357,6 +371,24 @@ export function collectRunFileMap(
   return { filesByRun, commitsByRun }
 }
 
+export interface SessionActivitySignals {
+  readonly turnCount: number
+  readonly commitCount: number
+  readonly subagentCount: number
+  readonly touchedFileCount: number
+  readonly hasRunReceipt: boolean
+}
+
+export function hasObservedSessionActivity(signals: SessionActivitySignals): boolean {
+  return (
+    signals.turnCount > 0 ||
+    signals.commitCount > 0 ||
+    signals.subagentCount > 0 ||
+    signals.touchedFileCount > 0 ||
+    signals.hasRunReceipt
+  )
+}
+
 export function queryRecentHumanSessionsFromDb(
   db: Database | null,
   options: RecentHumanSessionsQueryOptions = {},
@@ -488,14 +520,29 @@ export function queryRecentHumanSessionsFromDb(
     const touchedSet = new Set<string>()
     const commits: CommitBatchRecord[] = []
     let subagentCount = 0
+    let hasRunReceipt = false
     for (const rid of partnerIds) {
       subagentCount += subCountByParent.get(rid) ?? 0
+      if (latestReceiptByRun.has(rid)) hasRunReceipt = true
       for (const f of filesByRun.get(rid) ?? []) touchedSet.add(f)
       commits.push(...(commitsByRun.get(rid) ?? []))
       for (const childId of childrenByParent.get(rid) ?? []) {
+        if (latestReceiptByRun.has(childId)) hasRunReceipt = true
         for (const f of filesByRun.get(childId) ?? []) touchedSet.add(f)
         commits.push(...(commitsByRun.get(childId) ?? []))
       }
+    }
+
+    if (
+      !hasObservedSessionActivity({
+        turnCount: effectiveTurns.length,
+        commitCount: commits.length,
+        subagentCount,
+        touchedFileCount: touchedSet.size,
+        hasRunReceipt,
+      })
+    ) {
+      continue
     }
 
     const touchedFiles = [...touchedSet].slice(0, 24)

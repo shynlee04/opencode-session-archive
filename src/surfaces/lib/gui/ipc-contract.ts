@@ -27,6 +27,7 @@ export type HubUpdatedEvent = typeof HubUpdatedEventSchema.Type
 export const ProjectRefInputSchema = Schema.Union([
   Schema.Struct({
     projectId: Schema.optional(Schema.NullOr(Schema.String)),
+    directory: Schema.optional(Schema.NullOr(Schema.String)),
   }),
   Schema.NullOr(Schema.String),
   Schema.Undefined,
@@ -441,6 +442,7 @@ export const HarnessCheckSchema = Schema.Struct({
   exists: Schema.Boolean,
   installed: Schema.Boolean,
   wired: Schema.Boolean,
+  scope: Schema.optional(Schema.Literals(["global", "project"])),
 })
 export type HarnessCheck = typeof HarnessCheckSchema.Type
 

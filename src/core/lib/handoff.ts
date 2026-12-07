@@ -1,5 +1,6 @@
 import { ValidationError, budgetPromptSection, estimateTokens, normalizeRepoPath } from "./errors.ts"
 import { sanitizeHumanText } from "./sanitize.ts"
+import { scrubPortableText } from "./scrubber.ts"
 import type { DevelopmentStage, E4AutoSplitSignalKind } from "./types.ts"
 
 export const MAX_CONTINUITY_PACKET_TOKENS = 600
@@ -282,20 +283,21 @@ export function buildGitContinuityPacket(input: GitContinuityPacketInput): GitCo
 
   const stripIds = input.stripSessionIds ?? []
   const { verified, unverified } = partitionVerifiedAndUnverified(input.verifiedFiles, input.unverifiedFiles)
+  const scrubField = (raw: string): string => scrubPortableText(raw, { allowSecretOnly: true })
   const state = {
     repoName: sanitizeHumanText(input.repoName ?? "repository", "repository"),
     branch: input.branch ? sanitizeHumanText(input.branch) : null,
     headSha: input.headSha?.trim() || null,
-    goal: stripForeignSessionIds(input.goal, stripIds) || "Continue active work",
+    goal: scrubField(stripForeignSessionIds(input.goal, stripIds)) || "Continue active work",
     verifiedFiles: verified,
     unverifiedFiles: unverified,
-    blockers: (input.blockers ?? []).map((b) => stripForeignSessionIds(b, stripIds)).filter(Boolean),
-    pitfalls: (input.pitfalls ?? []).map((p) => stripForeignSessionIds(p, stripIds)).filter(Boolean),
-    recentCommits: (input.recentCommits ?? []).map((c) => stripForeignSessionIds(c, stripIds)).filter(Boolean),
+    blockers: (input.blockers ?? []).map((b) => scrubField(stripForeignSessionIds(b, stripIds))).filter(Boolean),
+    pitfalls: (input.pitfalls ?? []).map((p) => scrubField(stripForeignSessionIds(p, stripIds))).filter(Boolean),
+    recentCommits: (input.recentCommits ?? []).map((c) => scrubField(stripForeignSessionIds(c, stripIds))).filter(Boolean),
     focusSpans: (input.focusSpans ?? [])
       .map((s) => formatFocusSpan(s))
       .filter((s): s is string => Boolean(s))
-      .map((s) => stripForeignSessionIds(s, stripIds)),
+      .map((s) => scrubField(stripForeignSessionIds(s, stripIds))),
   }
 
   const build = (est: number): GitContinuityPacket => {
@@ -306,7 +308,7 @@ export function buildGitContinuityPacket(input: GitContinuityPacketInput): GitCo
       transplantedForeignSessionId: false,
       freshNativeTrajectory: true,
     }
-    return { ...base, markdown: renderContinuityMarkdown(base) }
+    return { ...base, markdown: scrubPortableText(renderContinuityMarkdown(base), { allowSecretOnly: true }) }
   }
 
   let candidate = build(maxTokenBudget)
@@ -383,26 +385,27 @@ export function buildHandoffPacket(input: HandoffPacketInput): HandoffPacket {
 
   const stripIds = input.stripSessionIds ?? []
   const { verified, unverified } = partitionVerifiedAndUnverified(input.verifiedFiles, input.unverifiedFiles)
+  const scrubField = (raw: string): string => scrubPortableText(raw, { allowSecretOnly: true })
   const state = {
     targetHarnessId,
     targetHarnessLabel:
-      stripForeignSessionIds(input.targetHarnessLabel ?? targetHarnessId, stripIds) || targetHarnessId,
+      scrubField(stripForeignSessionIds(input.targetHarnessLabel ?? targetHarnessId, stripIds)) || targetHarnessId,
     ...(input.sourceHarnessId ? { sourceHarnessId: input.sourceHarnessId.trim() } : {}),
     repoName: sanitizeHumanText(input.repoName ?? "repository", "repository"),
     branch: input.branch ? sanitizeHumanText(input.branch) : null,
     headSha: input.headSha?.trim() || null,
-    goal: stripForeignSessionIds(input.goal, stripIds) || "Continue active work",
+    goal: scrubField(stripForeignSessionIds(input.goal, stripIds)) || "Continue active work",
     verifiedFiles: verified,
     unverifiedFiles: unverified,
-    blockers: (input.blockers ?? []).map((b) => stripForeignSessionIds(b, stripIds)).filter(Boolean),
-    pitfalls: (input.pitfalls ?? []).map((p) => stripForeignSessionIds(p, stripIds)).filter(Boolean),
-    recentCommits: (input.recentCommits ?? []).map((c) => stripForeignSessionIds(c, stripIds)).filter(Boolean),
+    blockers: (input.blockers ?? []).map((b) => scrubField(stripForeignSessionIds(b, stripIds))).filter(Boolean),
+    pitfalls: (input.pitfalls ?? []).map((p) => scrubField(stripForeignSessionIds(p, stripIds))).filter(Boolean),
+    recentCommits: (input.recentCommits ?? []).map((c) => scrubField(stripForeignSessionIds(c, stripIds))).filter(Boolean),
     focusSpans: (input.focusSpans ?? [])
       .map((s) => formatFocusSpan(s))
       .filter((s): s is string => Boolean(s))
-      .map((s) => stripForeignSessionIds(s, stripIds)),
+      .map((s) => scrubField(stripForeignSessionIds(s, stripIds))),
     intentPivotSummary: (input.intentPivots ?? [])
-      .map((p) => stripForeignSessionIds(p, stripIds))
+      .map((p) => scrubField(stripForeignSessionIds(p, stripIds)))
       .filter(Boolean),
   }
 
@@ -414,7 +417,7 @@ export function buildHandoffPacket(input: HandoffPacketInput): HandoffPacket {
       transplantedForeignSessionId: false,
       freshNativeTrajectory: true,
     }
-    return { ...base, markdown: renderHandoffMarkdown(base) }
+    return { ...base, markdown: scrubPortableText(renderHandoffMarkdown(base), { allowSecretOnly: true }) }
   }
 
   let candidate = build(maxTokenBudget)
@@ -756,6 +759,7 @@ export function buildEvidenceFirstHandoffManifest(input: HandoffBundleInput): Ha
   }
 
   const { verified, unverified } = partitionVerifiedAndUnverified(input.verifiedFiles, input.unverifiedFiles)
+  const scrubLine = (raw: string): string => scrubPortableText(raw.trim(), { allowSecretOnly: true })
   const state = {
     repoName: (input.repoName ?? "repository").trim() || "repository",
     branch: input.branch?.trim() || null,
@@ -764,19 +768,19 @@ export function buildEvidenceFirstHandoffManifest(input: HandoffBundleInput): Ha
     stageFrom: String(input.stageFrom ?? "implement").trim() || "implement",
     stageTo: String(input.stageTo ?? "implement").trim() || "implement",
     triggerSignal: String(input.triggerSignal ?? "STAGE_TRANSITION").trim() || "STAGE_TRANSITION",
-    intentPivots: (input.intentPivots ?? []).map((p) => p.trim()).filter(Boolean),
-    rejectedClaims: (input.rejectedClaims ?? []).map((r) => r.trim()).filter(Boolean),
+    intentPivots: (input.intentPivots ?? []).map(scrubLine).filter(Boolean),
+    rejectedClaims: (input.rejectedClaims ?? []).map(scrubLine).filter(Boolean),
     deliverables: (input.deliverables ?? []).map((d) => ({
       ...d,
       cardPath: normalizeRepoPath(d.cardPath) || d.cardPath.trim(),
-      taskTitle: d.taskTitle.trim(),
-      promptAnchor: d.promptAnchor.trim(),
+      taskTitle: scrubLine(d.taskTitle),
+      promptAnchor: scrubLine(d.promptAnchor),
     })),
-    recentCommits: (input.recentCommits ?? []).map((c) => c.trim()).filter(Boolean),
+    recentCommits: (input.recentCommits ?? []).map(scrubLine).filter(Boolean),
     verifiedFiles: verified,
     unverifiedFiles: unverified,
-    blockers: (input.blockers ?? []).map((b) => b.trim()).filter(Boolean),
-    pitfalls: (input.pitfalls ?? []).map((p) => p.trim()).filter(Boolean),
+    blockers: (input.blockers ?? []).map(scrubLine).filter(Boolean),
+    pitfalls: (input.pitfalls ?? []).map(scrubLine).filter(Boolean),
     attachments: (input.attachments ?? []).map((a) => ({
       ...a,
       durablePath: a.durablePath.trim(),
@@ -785,11 +789,14 @@ export function buildEvidenceFirstHandoffManifest(input: HandoffBundleInput): Ha
   }
 
   const render = (est: number): string =>
-    renderEvidenceManifestMarkdown({
-      ...state,
-      evidenceTokenEstimate: est,
-      maxEvidenceTokenBudget,
-    })
+    scrubPortableText(
+      renderEvidenceManifestMarkdown({
+        ...state,
+        evidenceTokenEstimate: est,
+        maxEvidenceTokenBudget,
+      }),
+      { allowSecretOnly: true },
+    )
 
   let manifestMarkdown = render(maxEvidenceTokenBudget)
   while (estimateTokens(manifestMarkdown) > maxEvidenceTokenBudget) {
@@ -808,11 +815,11 @@ export function buildEvidenceFirstHandoffManifest(input: HandoffBundleInput): Ha
 
   if (evidenceTokenEstimate > maxEvidenceTokenBudget) {
     const budgeted = budgetPromptSection(manifestMarkdown, maxEvidenceTokenBudget)
-    manifestMarkdown = budgeted.text
-    evidenceTokenEstimate = budgeted.tokens
+    manifestMarkdown = scrubPortableText(budgeted.text, { allowSecretOnly: true })
+    evidenceTokenEstimate = estimateTokens(manifestMarkdown)
   }
 
-  const draftText = input.draftText ?? ""
+  const draftText = scrubPortableText(input.draftText ?? "", { allowSecretOnly: true })
   const fullPromptMarkdown =
     draftText.trim().length > 0
       ? `${manifestMarkdown}\n\n---\n\n## Next Turn Draft\n\n${draftText}`

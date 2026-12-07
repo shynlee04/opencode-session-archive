@@ -163,8 +163,26 @@ function buildWorkstreamCandidates(db: Database, projectId: string, workstreams:
   }))
 }
 
-function hydrateStoredTurnsAsDistilled(db: Database, projectId: string): DistilledTurnAnchor[] {
-  return (db.query("SELECT * FROM turn_anchor WHERE project_id = ? ORDER BY started_at ASC, turn_seq ASC").all(projectId) as TurnAnchorRecord[]).map((r) => ({
+function hydrateStoredTurnsAsDistilled(db: Database, projectId: string, scopedRunIds?: readonly string[]): DistilledTurnAnchor[] {
+  const rows: TurnAnchorRecord[] = []
+  if (scopedRunIds !== undefined) {
+    if (scopedRunIds.length === 0) return []
+    for (let i = 0; i < scopedRunIds.length; i += 200) {
+      const slice = scopedRunIds.slice(i, i + 200)
+      const ph = slice.map(() => "?").join(", ")
+      rows.push(
+        ...(db
+          .query(`SELECT * FROM turn_anchor WHERE project_id = ? AND run_id IN (${ph}) ORDER BY started_at ASC, turn_seq ASC`)
+          .all(projectId, ...slice) as TurnAnchorRecord[]),
+      )
+    }
+    rows.sort((a, b) => a.started_at - b.started_at || a.turn_seq - b.turn_seq)
+  } else {
+    rows.push(
+      ...(db.query("SELECT * FROM turn_anchor WHERE project_id = ? ORDER BY started_at ASC, turn_seq ASC").all(projectId) as TurnAnchorRecord[]),
+    )
+  }
+  return rows.map((r) => ({
     turnId: r.turn_id, projectId: r.project_id, sessionId: r.run_id, runId: r.run_id, messageId: r.turn_id,
     turnSeq: r.turn_seq, displayText: r.intent_summary, attachments: safeParseJsonArray<ObservedAttachmentRef>(r.attachment_refs_json),
     comments: [], agentNames: [], skillNames: [], assistantOutcomeSummary: r.assistant_outcome_summary,
@@ -173,8 +191,26 @@ function hydrateStoredTurnsAsDistilled(db: Database, projectId: string): Distill
   }))
 }
 
-function hydrateStoredDispatchesAsObserved(db: Database, projectId: string): ObservedTaskDispatch[] {
-  return (db.query("SELECT * FROM task_dispatch WHERE project_id = ? ORDER BY started_at ASC, turn_seq ASC").all(projectId) as TaskDispatchRecord[]).map((d) => ({
+function hydrateStoredDispatchesAsObserved(db: Database, projectId: string, scopedRunIds?: readonly string[]): ObservedTaskDispatch[] {
+  const rows: TaskDispatchRecord[] = []
+  if (scopedRunIds !== undefined) {
+    if (scopedRunIds.length === 0) return []
+    for (let i = 0; i < scopedRunIds.length; i += 200) {
+      const slice = scopedRunIds.slice(i, i + 200)
+      const ph = slice.map(() => "?").join(", ")
+      rows.push(
+        ...(db
+          .query(`SELECT * FROM task_dispatch WHERE project_id = ? AND parent_run_id IN (${ph}) ORDER BY started_at ASC, turn_seq ASC`)
+          .all(projectId, ...slice) as TaskDispatchRecord[]),
+      )
+    }
+    rows.sort((a, b) => a.started_at - b.started_at || a.turn_seq - b.turn_seq)
+  } else {
+    rows.push(
+      ...(db.query("SELECT * FROM task_dispatch WHERE project_id = ? ORDER BY started_at ASC, turn_seq ASC").all(projectId) as TaskDispatchRecord[]),
+    )
+  }
+  return rows.map((d) => ({
     dispatchId: d.dispatch_id, projectId: d.project_id, parentRunId: d.parent_run_id, parentSessionId: d.parent_run_id,
     turnSeq: d.turn_seq, childRunId: d.child_run_id, childSessionId: null, workflowLoopId: d.workflow_loop_id,
     role: d.role, modelRef: d.model_ref, taskTitle: d.task_title, taskPromptAnchor: d.task_prompt_anchor,
@@ -284,7 +320,8 @@ function prepareProjectEngineB(
     }
   }
 
-  const storedTurns = hydrateStoredTurnsAsDistilled(db, project.project_id).filter((t) => !incrementalHandledOnly || runById.has(t.runId))
+  const scopedRunIds = incrementalHandledOnly ? [...runById.keys()] : undefined
+  const storedTurns = hydrateStoredTurnsAsDistilled(db, project.project_id, scopedRunIds)
   const storedTurnIds = new Set(storedTurns.map((t) => t.turnId))
   const mergedTurnsById = new Map(storedTurns.map((t) => [t.turnId, t]))
   const incomingTurnIds = new Set<string>()
@@ -298,7 +335,7 @@ function prepareProjectEngineB(
     }
     incomingTurnIds.add(t.turnId)
   }
-  const storedDispatches = hydrateStoredDispatchesAsObserved(db, project.project_id).filter((d) => !incrementalHandledOnly || runById.has(d.parentRunId))
+  const storedDispatches = hydrateStoredDispatchesAsObserved(db, project.project_id, scopedRunIds)
   const storedDispatchIds = new Set(storedDispatches.map((d) => d.dispatchId))
   const mergedDispatchesById = new Map(storedDispatches.map((d) => [d.dispatchId, d]))
   const incomingDispatchIds = new Set<string>()

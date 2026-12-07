@@ -12,8 +12,9 @@ import {
   type FsLike, type OsLike, type PathLike, type SpawnedProcessLike,
 } from "./launcher.ts"
 import {
-  buildStageHandoffBody, execCliSubprocessJson, extractProjectId, inspectLocalSkillsReadiness, isAttentionReceiptBadge, isRecord,
-  makeEmptyHub, makeOfflineSetup, mapEcosystemDiagnosticsResponse, mapHandoffFromDaemon, mapHubResponse, mapInstallSkillsResponse,
+  buildStageHandoffBody, execCliSubprocessJson, extractProjectDirectory, extractProjectId, inspectLocalSkillsReadiness,
+  inspectProjectHarnessOverrides, isAttentionReceiptBadge, isRecord, makeEmptyHub, makeOfflineSetup,
+  mapEcosystemDiagnosticsResponse, mapHandoffFromDaemon, mapHubResponse, mapInstallSkillsResponse,
   mapPrefetchModelsResponse, mapReassignWorkstreamResponse, mapRunTestsResponse, mapSetupReadinessResponse, mapStageAResponse,
   mapWireHarnessesResponse, num, parseSseEventBlock, recs, sanitizeScrubbedError, str, type ExecFileChildProcessLike,
 } from "./response-mappers.ts"
@@ -33,11 +34,6 @@ interface MainProcessLike {
   kill(pid: number, signal?: number): boolean
 }
 
-interface MainModuleLike {
-  readonly filename?: string
-  readonly path?: string
-}
-
 interface MainRequireLike {
   (id: "node:fs"): FsLike
   (id: "node:os"): OsLike
@@ -47,7 +43,6 @@ interface MainRequireLike {
 }
 
 declare const process: MainProcessLike
-declare const module: MainModuleLike | undefined
 declare const require: MainRequireLike
 
 export interface DaemonMainBridgeHandle {
@@ -357,8 +352,19 @@ export function createDaemonMainBridge(
     }
     const projects = recs(listRes.data, "projects")
     if (cleanExplicit) return { projectId: cleanExplicit, projects, error: null, daemonStatus: "running" }
-    const byDir = directory ? matchProjectByDirectory(projects, directory) : null
-    if (byDir) return { projectId: byDir, projects, error: null, daemonStatus: "running" }
+    const cleanDir = directory?.trim() || undefined
+    if (cleanDir) {
+      let byDir = matchProjectByDirectory(projects, cleanDir)
+      if (!byDir && typeof fsMod.realpathSync === "function") {
+        try {
+          const realDir = fsMod.realpathSync(cleanDir)
+          if (realDir && realDir !== cleanDir) byDir = matchProjectByDirectory(projects, realDir)
+        } catch {
+          // intentional: non-existent or unreadable session directory stays unmatched
+        }
+      }
+      return { projectId: byDir, projects, error: null, daemonStatus: "running" }
+    }
     const firstId = projects[0] ? (str(projects[0], "project_id") ?? null) : null
     return { projectId: firstId, projects, error: null, daemonStatus: "running" }
   }
@@ -486,7 +492,8 @@ export function createDaemonMainBridge(
     state: () => currentState,
 
     async getHub(input, caller): Promise<HubResponse> {
-      const resolved = await resolveProjectIdForRequest(extractProjectId(input), undefined, caller.signal)
+      const reqDir = extractProjectDirectory(input)
+      const resolved = await resolveProjectIdForRequest(extractProjectId(input), reqDir, caller.signal)
       if (resolved.error) return makeEmptyHub(resolved.daemonStatus, resolved.error)
       if (!resolved.projectId) {
         const setupRes = await requestDaemonJson("/api/setup", { signal: caller.signal })
@@ -494,7 +501,8 @@ export function createDaemonMainBridge(
       }
       const hubRes = await requestDaemonJson(`/api/projects/${encodeURIComponent(resolved.projectId)}/hub`, { signal: caller.signal })
       if (!hubRes.ok || !hubRes.data) return makeEmptyHub(hubRes.daemonStatus, hubRes.error)
-      return mapHubResponse(hubRes.data, resolved.projects)
+      const mapped = mapHubResponse(hubRes.data, resolved.projects)
+      return reqDir && mapped.project ? { ...mapped, project: { ...mapped.project, resolved_directory: reqDir } } : mapped
     },
 
     async getSessionTrajectory(input: GetSessionTrajectoryInput, caller): Promise<SessionTrajectoryResponse> {
@@ -621,14 +629,15 @@ export function createDaemonMainBridge(
           selectedProject = recs(projRes.data, "projects").find((p) => str(p, "project_id") === requestedId) ?? null
         }
       }
-      const projectRoot = selectedProject ? (str(selectedProject, "canonical_root") ?? null) : null
+      const projectRoot = (selectedProject ? (str(selectedProject, "canonical_root") ?? null) : null) ?? extractProjectDirectory(input) ?? null
       const localSkills = inspectLocalSkillsReadiness({
-        userHome: osMod.homedir(),
+        userHome: resolveUserHome(),
         projectRoot,
         fsMod,
         pathMod,
       })
-      return mapSetupReadinessResponse(setupRes.data, selectedProject, localSkills)
+      const projectHarnesses = inspectProjectHarnessOverrides({ projectRoot, fsMod, pathMod })
+      return mapSetupReadinessResponse(setupRes.data, selectedProject, localSkills, projectHarnesses)
     },
 
     async runImpactedTests(input: RunImpactedTestsInput, caller): Promise<RunImpactedTestsResponse> {

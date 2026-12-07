@@ -54,10 +54,11 @@ export async function runSearchCommand(args: ParsedCliArgs, homeDirInput?: strin
   const maxTokens = clampTokenBudget(args.maxTokens, SEARCH_TOKEN_CEILING)
   const explicitWing = args.wing?.trim() || undefined
 
+  const explicitRepoRequested = args.repoSpecified || args.repo !== "."
   let repoRoot: string | undefined
   let activeWingId = explicitWing
   if (!explicitWing) {
-    if (args.repoSpecified || args.repo !== ".") {
+    if (explicitRepoRequested) {
       const id = inspectRepositoryGitIdentity(args.repo)
       repoRoot = id.canonicalRoot
       activeWingId = id.projectId
@@ -99,8 +100,11 @@ export async function runSearchCommand(args: ParsedCliArgs, homeDirInput?: strin
       "hivemind_search",
       {
         query,
-        ...(repoRoot ? { repo: repoRoot } : {}),
+        ...(explicitRepoRequested && repoRoot ? { repo: repoRoot } : {}),
         ...(explicitWing ? { wing_project_id: explicitWing } : {}),
+        ...(!explicitWing && !explicitRepoRequested && activeWingId
+          ? { active_wing_project_id: activeWingId }
+          : {}),
         ...(args.room ? { room_id: args.room } : {}),
         ...(hall ? { hall } : {}),
         ...(args.includeHistory ? { include_history: true } : {}),

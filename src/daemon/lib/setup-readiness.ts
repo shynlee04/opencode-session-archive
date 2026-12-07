@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import path from "node:path"
 import { parse as parseJsonc } from "jsonc-parser"
@@ -73,8 +73,27 @@ function hasMcpEagerFlag(obj: Record<string, unknown> | null): boolean {
   return false
 }
 
+function readParsedCodexHivemindServer(filePath: string): Record<string, unknown> | null {
+  if (!existsSync(filePath)) return null
+  try {
+    const raw = readFileSync(filePath, "utf8")
+    const parsed = Bun.TOML.parse(raw) as unknown
+    if (!isPlainObject(parsed) || !isPlainObject(parsed.mcp_servers)) return null
+    const srv = parsed.mcp_servers.hivemind
+    return isPlainObject(srv) ? srv : null
+  } catch {
+    // intentional: malformed TOML falls back to line scanner below
+    return null
+  }
+}
+
 function hasCodexEagerFlag(filePath: string): boolean {
   if (!existsSync(filePath)) return false
+  const parsedSrv = readParsedCodexHivemindServer(filePath)
+  if (parsedSrv) {
+    if (parsedSrv.eager === true || parsedSrv.alwaysLoad === true) return true
+    return false
+  }
   let raw = ""
   try {
     raw = readFileSync(filePath, "utf8")
@@ -87,7 +106,7 @@ function hasCodexEagerFlag(filePath: string): boolean {
     const trimmed = stripTomlComment(line).trim()
     if (!trimmed) continue
     if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-      const header = trimmed.replace(/^\[+|\]+$/g, "").trim()
+      const header = trimmed.replace(/^\[+|\]+$/g, "").replace(/["']/g, "").trim()
       inHivemindSection = header === "mcp_servers.hivemind"
       continue
     }
@@ -185,6 +204,10 @@ function stripTomlComment(line: string): string {
 
 function hasCodexHivemindSection(filePath: string): boolean {
   if (!existsSync(filePath)) return false
+  const parsedSrv = readParsedCodexHivemindServer(filePath)
+  if (parsedSrv) {
+    return typeof parsedSrv.command === "string" && parsedSrv.command.trim().length > 0
+  }
   let raw = ""
   try {
     raw = readFileSync(filePath, "utf8")
@@ -197,7 +220,7 @@ function hasCodexHivemindSection(filePath: string): boolean {
     const trimmed = stripTomlComment(line).trim()
     if (!trimmed) continue
     if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-      const header = trimmed.replace(/^\[+|\]+$/g, "").trim()
+      const header = trimmed.replace(/^\[+|\]+$/g, "").replace(/["']/g, "").trim()
       inHivemindSection = header === "mcp_servers.hivemind"
       continue
     }
@@ -206,6 +229,36 @@ function hasCodexHivemindSection(filePath: string): boolean {
     }
   }
   return false
+}
+
+function hasBinaryOnPath(names: readonly string[]): boolean {
+  if (typeof Bun.which !== "function") return false
+  const envPath = process.env.PATH ?? ""
+  return names.some((name) => Boolean(Bun.which(name, { PATH: envPath })))
+}
+
+function hasMacAppBundle(userHome: string, appNames: readonly string[]): boolean {
+  if (process.platform !== "darwin") return false
+  const checkSystemApps = path.resolve(userHome) === path.resolve(homedir())
+  for (const appName of appNames) {
+    if (existsSync(path.join(userHome, "Applications", appName))) return true
+    if (checkSystemApps && existsSync(path.join("/Applications", appName))) return true
+  }
+  return false
+}
+
+function hasDirEntriesOtherThan(dirPath: string, ignoredNames: ReadonlySet<string>): boolean {
+  if (!existsSync(dirPath)) return false
+  try {
+    for (const entry of readdirSync(dirPath)) {
+      if (entry.startsWith(".")) continue
+      if (!ignoredNames.has(entry.toLowerCase())) return true
+    }
+    return false
+  } catch {
+    // intentional: unreadable directory does not prove harness installation
+    return false
+  }
 }
 
 function collectOpenCodeCandidatePaths(db: Database, userHome: string): string[] {
@@ -329,36 +382,38 @@ export function inspectSetupReadiness(db: Database, ctx: SetupReadinessDaemonCon
     countMcpToolEagerFlags() +
     [agyEager, claudeEager, cursorEager, codexEager, devinEager].filter(Boolean).length
 
+  // Do NOT treat an orphan MCP/hooks config file alone as proof of harness installation:
+  // require a real binary on PATH, app bundle, or non-config harness home state.
   const ocInstalled =
-    ocExists ||
-    existsSync(path.join(userHome, ".config", "opencode")) ||
+    hasBinaryOnPath(["opencode"]) ||
+    hasMacAppBundle(userHome, ["OpenCode.app"]) ||
     existsSync(path.join(userHome, ".local", "share", "opencode")) ||
-    installedRegistryIds.has("opencode")
+    hasDirEntriesOtherThan(path.join(userHome, ".config", "opencode"), new Set(["opencode.json", "opencode.jsonc", "opencode.json.bak", "opencode.jsonc.bak"]))
   const agyInstalled =
-    existsSync(agyMcpPath) ||
-    existsSync(agyHooksPath) ||
-    existsSync(path.join(userHome, ".gemini")) ||
-    installedRegistryIds.has("antigravity")
+    hasBinaryOnPath(["agy", "antigravity", "gemini"]) ||
+    hasMacAppBundle(userHome, ["Antigravity.app"]) ||
+    existsSync(path.join(userHome, ".gemini", "antigravity")) ||
+    existsSync(path.join(userHome, ".gemini", "antigravity-cli")) ||
+    existsSync(path.join(userHome, ".gemini", "antigravity-acp")) ||
+    hasDirEntriesOtherThan(path.join(userHome, ".gemini"), new Set(["config"])) ||
+    hasDirEntriesOtherThan(path.join(userHome, ".gemini", "config"), new Set(["mcp_config.json", "mcp_config.json.bak", "hooks.json", "hooks.json.bak"]))
   const claudeInstalled =
-    existsSync(claudeMcpPath) ||
-    existsSync(claudeHooksPath) ||
-    existsSync(path.join(userHome, ".claude")) ||
-    installedRegistryIds.has("claude-acp") ||
-    installedRegistryIds.has("claude")
+    hasBinaryOnPath(["claude", "claude-code", "claude-agent-acp"]) ||
+    hasMacAppBundle(userHome, ["Claude.app"]) ||
+    hasDirEntriesOtherThan(path.join(userHome, ".claude"), new Set(["settings.json", "settings.json.bak"]))
   const cursorInstalled =
-    existsSync(cursorMcpPath) ||
-    existsSync(cursorHooksPath) ||
-    existsSync(path.join(userHome, ".cursor")) ||
-    installedRegistryIds.has("cursor")
+    hasBinaryOnPath(["cursor", "cursor-agent"]) ||
+    hasMacAppBundle(userHome, ["Cursor.app"]) ||
+    hasDirEntriesOtherThan(path.join(userHome, ".cursor"), new Set(["mcp.json", "mcp.json.bak", "hooks.json", "hooks.json.bak"]))
   const codexInstalled =
-    codexExists ||
-    existsSync(path.join(userHome, ".codex")) ||
-    installedRegistryIds.has("codex-acp") ||
-    installedRegistryIds.has("codex")
+    hasBinaryOnPath(["codex", "codex-acp"]) ||
+    hasMacAppBundle(userHome, ["Codex.app"]) ||
+    hasDirEntriesOtherThan(path.join(userHome, ".codex"), new Set(["config.toml", "config.toml.bak"]))
   const devinInstalled =
-    devinExists ||
-    existsSync(path.join(userHome, ".config", "devin")) ||
-    installedRegistryIds.has("devin")
+    hasBinaryOnPath(["devin"]) ||
+    hasMacAppBundle(userHome, ["Devin.app"]) ||
+    hasDirEntriesOtherThan(path.join(userHome, ".config", "devin"), new Set(["mcp_config.json", "mcp_config.json.bak"])) ||
+    hasDirEntriesOtherThan(path.join(userHome, ".devin"), new Set(["mcp_config.json", "mcp_config.json.bak"]))
 
   const configChecks = [
     {

@@ -277,7 +277,7 @@ function isSafeChildEntry(entry: string, allowLeadingDot: boolean): boolean {
 
 function hasAllowedPackageIdentity(realPkgRoot: string, fsMod: FsLike, pathMod: PathLike): boolean {
   const pkgJsonPath = pathMod.join(realPkgRoot, "package.json")
-  if (!fsMod.existsSync(pkgJsonPath)) return true
+  if (!fsMod.existsSync(pkgJsonPath)) return false
   if (!isRegularFile(pkgJsonPath, fsMod) || !isWithinRealRoot(realPkgRoot, pkgJsonPath, fsMod, pathMod)) return false
   try {
     const parsed: unknown = JSON.parse(fsMod.readFileSync(pkgJsonPath, "utf8"))
@@ -499,7 +499,7 @@ export function resolveDaemonSpawnSpec(params: ResolveDaemonSpawnParams): Daemon
 
   // 2. Explicit HIVEMIND_BIN
   const envBin = typeof env.HIVEMIND_BIN === "string" ? env.HIVEMIND_BIN.trim() : ""
-  if (envBin && isRegularFile(envBin, fsMod)) {
+  if (envBin && isAbsoluteDir(envBin) && isRegularFile(envBin, fsMod)) {
     const realEnvBin = resolveRealPathSafe(envBin, fsMod)
     if (bunAbs && SCRIPT_EXT_RE.test(realEnvBin)) {
       return { cmd: bunAbs, args: ["run", realEnvBin, "daemon", "start", "--home", homeDir], env: spawnEnv }

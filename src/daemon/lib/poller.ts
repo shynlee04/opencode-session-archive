@@ -139,9 +139,12 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
     setBoundedMapEntry(liveSessionHeartbeats, clean, Date.now(), MAX_LIVE_SESSION_HEARTBEATS)
   }
   let pollCount = 0
+  let embedderRequeueCheckedForModel: string | null = null
+  let hadEmbeddingBacklog = false
   const maintenanceEveryPolls = Math.max(1, Math.trunc(options.maintenanceEveryPolls ?? DEFAULT_MAINTENANCE_EVERY_POLLS))
   let cachedEmbedderPromise: Promise<LocalEmbedder> | null = options.embedder ? Promise.resolve(options.embedder) : null
   const unregisterEmbedderReset = registerEmbedderCacheReset(() => {
+    embedderRequeueCheckedForModel = null
     if (!options.embedder) cachedEmbedderPromise = null
   })
 
@@ -567,11 +570,39 @@ export function createDaemonPoller(options: DaemonPollerOptions): DaemonPoller {
       if (updated) options.sse.publish("hubUpdated", { kind: "observer_poll", runsPersisted, receiptsPersisted, orphansReconciled, distilledCount, handoffsStaged, affectedProjectIds })
       const vecDb = resolveVecDb()
       if (vecDb && !isClosed()) {
-        const embedRes = await processPendingEmbeddingsBatch(options.db, vecDb, await getEmbedder(), {
-          batchSize: 8,
-          runSerialWrite: options.runSerialWrite,
-        })
-        if (!isClosed() && embedRes.embedded > 0) await options.runSerialWrite(() => { if (!isClosed()) mineDualMemoryTunnels(options.db, vecDb) })
+        const embedder = await getEmbedder()
+        const isFallbackFast = embedder.id === "fallback:local-dense-384"
+        const maxDrainChunks = isFallbackFast ? 128 : 8
+        const timeBudgetMs = 150
+        const drainStart = performance.now()
+        let totalEmbedded = 0
+        let totalProcessed = 0
+        let drainedToZero = false
+        while (!isClosed() && totalProcessed < maxDrainChunks) {
+          const skipRequeue = embedderRequeueCheckedForModel === embedder.id
+          const sliceSize = Math.min(16, maxDrainChunks - totalProcessed)
+          const embedRes = await processPendingEmbeddingsBatch(options.db, vecDb, embedder, {
+            batchSize: sliceSize,
+            skipRequeue,
+            runSerialWrite: options.runSerialWrite,
+          })
+          embedderRequeueCheckedForModel = embedder.id
+          totalEmbedded += embedRes.embedded
+          totalProcessed += embedRes.processed
+          if (embedRes.processed > 0) hadEmbeddingBacklog = true
+          if (embedRes.processed === 0 || embedRes.processed < sliceSize) {
+            drainedToZero = true
+            break
+          }
+          if (!isFallbackFast || performance.now() - drainStart >= timeBudgetMs) break
+          await yieldEventLoop()
+        }
+        if (!isClosed() && ((hadEmbeddingBacklog && drainedToZero) || (shouldRunMaintenance && totalEmbedded > 0))) {
+          hadEmbeddingBacklog = false
+          await options.runSerialWrite(() => {
+            if (!isClosed()) mineDualMemoryTunnels(options.db, vecDb)
+          })
+        }
       }
       return { updated, runsPersisted }
     } finally { observerInFlight = false }

@@ -130,6 +130,17 @@ function resolveHostEntryPut(ctx: Plugin.Context): InstructionsEntryPutFn | unde
   return typeof entryPut === "function" ? (input) => entryPut(input) : undefined
 }
 
+type InstructionsEntryRemoveFn = (input: { readonly sessionID: string; readonly key: string }) => Promise<void>
+
+function resolveHostEntryRemove(ctx: Plugin.Context): InstructionsEntryRemoveFn | undefined {
+  const entryRemove = (
+    ctx.session as unknown as {
+      instructions?: { entry?: { remove?: InstructionsEntryRemoveFn } }
+    }
+  )?.instructions?.entry?.remove
+  return typeof entryRemove === "function" ? (input) => entryRemove(input) : undefined
+}
+
 function resolveHostSynthetic(ctx: Plugin.Context): SessionSyntheticFn | undefined {
   const synthetic = (
     ctx.session as unknown as {
@@ -156,15 +167,17 @@ async function resolveSessionContext(
   readonly stewardOwned: boolean
 }> {
   const cached = cache.get(sessionID)
-  let providerID = (event ? extractEventProviderID(event) : undefined) ?? cached?.providerID
+  const eventProviderID = event ? extractEventProviderID(event) : undefined
+  let providerID = eventProviderID ?? cached?.providerID
   let parentID = nonEmptyString(event?.parentID) ?? cached?.parentID
   let agent = nonEmptyString(event?.agent) ?? cached?.agent
   let sessionLookedUp = cached?.sessionLookedUp ?? false
 
-  if (isStewardOwnedProvider(providerID, event?.options) || (event && isStewardEvent(event))) {
-    setBoundedMap(cache, sessionID, { providerID, parentID, agent, sessionLookedUp: Boolean(providerID) })
+  if (isStewardOwnedProvider(eventProviderID, event?.options) || (event && isStewardEvent(event))) {
+    const resolvedPid = eventProviderID ?? providerID
+    setBoundedMap(cache, sessionID, { providerID: resolvedPid, parentID, agent, sessionLookedUp: Boolean(resolvedPid) })
     return {
-      providerID,
+      providerID: resolvedPid,
       parentID,
       agent,
       mode: parentID ? "subagent" : "main",
@@ -172,8 +185,9 @@ async function resolveSessionContext(
     }
   }
 
-  // Only freeze sessionLookedUp once providerID is actually resolved so late-binding Steward providers are never missed.
-  if ((!sessionLookedUp || !providerID) && typeof ctx.session?.get === "function") {
+  // Always re-check ctx.session.get whenever the event payload lacks providerID (e.g., prompt/idle)
+  // so mid-session switches to Steward-owned providers are detected immediately instead of frozen.
+  if ((!eventProviderID || !sessionLookedUp) && typeof ctx.session?.get === "function") {
     try {
       const info = (await ctx.session.get({
         sessionID: sessionID as Parameters<Plugin.Context["session"]["get"]>[0]["sessionID"],
@@ -186,14 +200,15 @@ async function resolveSessionContext(
           }
         | null
         | undefined
-      providerID = nonEmptyString(info?.model?.providerID) ?? nonEmptyString(info?.providerID) ?? providerID
-      parentID = nonEmptyString(info?.parentID) ?? parentID
-      agent = nonEmptyString(info?.agent) ?? agent
-      if (providerID) {
+      const liveProviderID = nonEmptyString(info?.model?.providerID) ?? nonEmptyString(info?.providerID)
+      if (liveProviderID) {
+        providerID = liveProviderID
         sessionLookedUp = true
       }
+      parentID = nonEmptyString(info?.parentID) ?? parentID
+      agent = nonEmptyString(info?.agent) ?? agent
     } catch {
-      // intentional: missing or unsupported session.get degrades to main-session non-Steward default
+      // intentional: missing or unsupported session.get degrades to last-known session metadata
     }
   }
 
@@ -225,25 +240,44 @@ export async function registerOpenCodeLifecycleHooks(
   options: OpenCodeHooksOptions,
 ): Promise<() => void> {
   const entryPut = resolveHostEntryPut(ctx)
+  const entryRemove = resolveHostEntryRemove(ctx)
   const syntheticFn = resolveHostSynthetic(ctx)
   const publisher = entryPut || syntheticFn ? createWarmupPublisher({ entryPut, synthetic: syntheticFn }) : null
   const sessionMeta = new Map<string, SessionMetaEntry>()
   const sessionHints = new Map<string, SessionHintsEntry>()
   const sessionWarmupGen = new Map<string, number>()
 
+  const removeOnboardingEntry = async (sessionID: string): Promise<void> => {
+    if (!sessionID) return
+    setBoundedMap(sessionWarmupGen, sessionID, (sessionWarmupGen.get(sessionID) ?? 0) + 1)
+    publisher?.clearSession(sessionID)
+    if (!entryRemove) return
+    try {
+      await entryRemove({ sessionID, key: SUBSTRATE_ONBOARDING_ENTRY_KEY })
+    } catch {
+      // intentional: best-effort onboarding removal when session enters Steward ownership
+    }
+  }
+
   const publishWarmupForSession = async (
     sessionID: string,
     event?: ProviderScopedEventLike,
     hintsOverride?: SessionHintsEntry,
     stageOverride?: string,
+    publishOpts?: { readonly requireResolvedProvider?: boolean },
   ): Promise<void> => {
     if (!publisher || !sessionID) return
     const gen = (sessionWarmupGen.get(sessionID) ?? 0) + 1
     setBoundedMap(sessionWarmupGen, sessionID, gen)
 
     const meta = await resolveSessionContext(ctx, sessionID, sessionMeta, event)
-    if (meta.stewardOwned) return
+    if (meta.stewardOwned) {
+      await removeOnboardingEntry(sessionID)
+      return
+    }
+    if (publishOpts?.requireResolvedProvider && !meta.providerID) return
     if (sessionWarmupGen.get(sessionID) !== gen) return
+    if (isStewardOwnedProvider(sessionMeta.get(sessionID)?.providerID)) return
 
     const hints = hintsOverride ?? sessionHints.get(sessionID)
     const promptTaskHints: PromptTaskHints | undefined = hints ? { focusPaths: hints.focusPaths } : undefined
@@ -261,6 +295,7 @@ export async function registerOpenCodeLifecycleHooks(
       onConnection: options.onDaemonConnection,
     })
     if (sessionWarmupGen.get(sessionID) !== gen) return
+    if (isStewardOwnedProvider(sessionMeta.get(sessionID)?.providerID)) return
 
     const hop0 = buildHop0OrientationMarkdown({
       projectRoot: options.projectRoot,
@@ -301,6 +336,9 @@ export async function registerOpenCodeLifecycleHooks(
           sessionLookedUp: prev?.sessionLookedUp ?? false,
         })
       }
+      if (isStewardOwnedProvider(pid, hookEvent.options) || isStewardEvent(hookEvent)) {
+        void removeOnboardingEntry(sessionID)
+      }
     })
 
     // 2. Async L0/L1 warm-up on session start/stage/hint changes via instructions.entry.put or synthetic fallback
@@ -333,7 +371,10 @@ export async function registerOpenCodeLifecycleHooks(
       const sessionID = typeof compEvent.sessionID === "string" ? compEvent.sessionID : ""
       if (sessionID) {
         const meta = await resolveSessionContext(ctx, sessionID, sessionMeta, compEvent)
-        if (meta.stewardOwned) return
+        if (meta.stewardOwned) {
+          await removeOnboardingEntry(sessionID)
+          return
+        }
       }
 
       const orient = await fetchDaemonOrientSafe({
@@ -344,6 +385,10 @@ export async function registerOpenCodeLifecycleHooks(
         waitForDaemonStart: options.waitForDaemonStart,
         onConnection: options.onDaemonConnection,
       })
+      const compactionPitfalls =
+        orient?.active_patterns && orient.active_patterns.length > 0
+          ? orient.active_patterns.map((p) => p.fix_rule)
+          : (orient?.pitfalls ?? [])
       const packet = buildHandoffPacket({
         targetHarnessId: "opencode",
         targetHarnessLabel: "OpenCode Compaction Continuity",
@@ -356,7 +401,7 @@ export async function registerOpenCodeLifecycleHooks(
         recentCommits: (orient?.recent_commits ?? []).map((c) =>
           typeof c === "string" ? c : `${c.sha} ${c.summary}`,
         ),
-        pitfalls: (orient?.active_patterns ?? []).map((p) => p.fix_rule),
+        pitfalls: compactionPitfalls,
         maxTokenBudget: 1200,
       })
 
@@ -436,6 +481,9 @@ export async function registerOpenCodeLifecycleHooks(
                 await publishWarmupForSession(
                   sid,
                   pid || parentID || agent ? { providerID: pid, parentID, agent } : undefined,
+                  undefined,
+                  undefined,
+                  { requireResolvedProvider: true },
                 )
                 continue
               }

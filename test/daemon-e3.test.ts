@@ -18,6 +18,7 @@ import { runCli } from "../src/cli/index.ts"
 import { sha256Hex } from "../src/core/crypto.ts"
 import {
   estimateTokens,
+  mintEcosystemEdgeId,
   mintRunId,
   verifyCloseoutReceipts,
 } from "../src/core/index.ts"
@@ -66,6 +67,7 @@ import {
   resolveProjectViewDirName,
   runImmediate,
   upsertE4FtsEntry,
+  upsertEcosystemEdge,
   upsertExecutionRun,
   upsertLearnedPattern,
   upsertLivingArtifact,
@@ -4922,6 +4924,982 @@ describe("Daemon scale & /health responsiveness under 10-project / 3,000+ run ba
       expect(tunnelRes.edges.some((e) => (e.evidence_ref ?? "").includes(".agents"))).toBe(false)
     } finally {
       checkpointAndClose(hygieneDb)
+    }
+  })
+})
+
+describe("Lane A Remediation — HTTP MCP relative repo isolation & pure-NL traverse", () => {
+  test("B1 & B2: HTTP /mcp fails closed on relative repo without X-Hivemind-Repo, resolves against X-Hivemind-Repo, and expands edges on pure-NL traverse", async () => {
+    const homeDir = makeTempDir("hm-lane-a-b1b2-")
+    const { repoDir: repoA } = createTempGitRepo()
+    const { repoDir: repoB, headSha: headB } = createTempGitRepo()
+
+    const daemon = await startControlPlaneDaemon({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      installSignalHandlers: false,
+      pollIntervalMs: 60_000,
+    })
+    activeDaemons.push(daemon)
+
+    // Pre-register repoA and repoB using absolute paths
+    const orientA = await callMcpTool<{ project_id: string }>("hivemind_orient", { repo: repoA }, { homeDir })
+    const orientB = await callMcpTool<{ project_id: string }>("hivemind_orient", { repo: repoB }, { homeDir })
+    expect(orientA.project_id).not.toBe(orientB.project_id)
+
+    const rawMcpCall = async (
+      name: string,
+      args: Record<string, unknown>,
+      extraHeaders: Record<string, string> = {},
+    ) => {
+      const res = await fetch(`${daemon.baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${daemon.token}`,
+          "content-type": "application/json",
+          ...extraHeaders,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      })
+      return (await res.json()) as {
+        result?: { structuredContent?: Record<string, unknown> }
+        error?: { code: number; message: string; data?: { code?: string; field?: string } }
+      }
+    }
+
+    // Without X-Hivemind-Repo, ALL tools reject relative repo paths (".", "./.", "..") loudly
+    for (const [tool, args] of [
+      ["hivemind_orient", { repo: "." }],
+      ["hivemind_traverse", { repo: "./.", query: "app" }],
+      ["hivemind_search", { repo: ".", query: "app" }],
+      ["hivemind_search", { repo_path: "../sibling", query: "app" }],
+      [
+        "hivemind_record",
+        {
+          repo: ".",
+          kind: "decision",
+          payload: { summary: "Cross-repo probe", target_ref: "src/app.ts", evidence_ref: headB },
+        },
+      ],
+    ] as const) {
+      const rpc = await rawMcpCall(tool, args as Record<string, unknown>)
+      expect(rpc.error?.code).toBe(-32602)
+      expect(rpc.error?.message).toContain("X-Hivemind-Repo")
+    }
+
+    // With X-Hivemind-Repo: repoB, relative repo "." resolves strictly to repoB (never daemon CWD or repoA)
+    const orientWithHeader = await rawMcpCall("hivemind_orient", { repo: "." }, { "X-Hivemind-Repo": repoB })
+    expect(orientWithHeader.error).toBeUndefined()
+    expect(orientWithHeader.result?.structuredContent?.project_id).toBe(orientB.project_id)
+
+    const recordWithHeader = await rawMcpCall(
+      "hivemind_record",
+      {
+        repo: ".",
+        kind: "decision",
+        payload: {
+          summary: "Header-scoped decision for loopback auth verification",
+          target_ref: "src/app.ts",
+          evidence_ref: headB,
+        },
+      },
+      { "X-Hivemind-Repo": repoB },
+    )
+    expect(recordWithHeader.error).toBeUndefined()
+    expect(recordWithHeader.result?.structuredContent?.project_id).toBe(orientB.project_id)
+
+    // B2: Pure-NL traverse over HTTP MCP returns hydrated edges & fts_hits (not 0 edges!)
+    const db = openControlPlaneStore({ homeDir })
+    try {
+      const mod = db
+        .query("SELECT module_id FROM module_node WHERE project_id = ? LIMIT 1")
+        .get(orientB.project_id) as { module_id: string } | null
+      const decId = String(recordWithHeader.result?.structuredContent?.id ?? "")
+      expect(mod?.module_id).toBeTruthy()
+      expect(decId).toBeTruthy()
+      runImmediate(db, () => {
+        upsertEcosystemEdge(db, {
+          edge_id: mintEcosystemEdgeId(sha256Hex("b2-http-edge").slice(0, 12)),
+          src_id: decId,
+          dst_id: mod!.module_id,
+          src_kind: "retrospective_note",
+          dst_kind: "module_node",
+          edge_kind: "governs",
+          src_project_id: orientB.project_id,
+          dst_project_id: orientB.project_id,
+          is_tunnel: 0,
+          weight: 1.0,
+          confidence: 1.0,
+          evidence_ref: "src/app.ts",
+          superseded_by_id: null,
+          created_at: Date.now(),
+          updated_at: Date.now(),
+          valid_from: Date.now(),
+          valid_to: null,
+          duration_ms: 0,
+        })
+      })
+    } finally {
+      checkpointAndClose(db)
+    }
+
+    const traverseRes = await rawMcpCall(
+      "hivemind_traverse",
+      {
+        repo: ".",
+        query: "How does loopback auth quantum verification behave?",
+        depth: 1,
+      },
+      { "X-Hivemind-Repo": repoB },
+    )
+    expect(traverseRes.error).toBeUndefined()
+    const payload = traverseRes.result?.structuredContent as {
+      nodes: unknown[]
+      edges: unknown[]
+      fts_hits: unknown[]
+    }
+    expect(payload.nodes.length).toBeGreaterThan(0)
+    expect(payload.edges.length).toBeGreaterThan(0)
+    expect(payload.fts_hits.length).toBeGreaterThan(0)
+  })
+
+  test("B4/B5 & H3: handoffs/stage denies sensitive files + antigravity root configs, scrubs MANIFEST.md, and honors create_successor_run", async () => {
+    const homeDir = makeTempDir("hm-lane-a-b4h3-")
+    const { repoDir, headSha } = createTempGitRepo()
+    writeFileSync(path.join(repoDir, ".env"), "SECRET_KEY=sk-proj-envsecret1234567890123456\n", "utf8")
+    writeFileSync(path.join(repoDir, ".env.local"), "TOKEN=topsecret123456789\n", "utf8")
+    writeFileSync(path.join(repoDir, "mcp_config.json"), '{"token":"secret"}\n', "utf8")
+    writeFileSync(path.join(repoDir, "server.pem"), "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n", "utf8")
+    writeFileSync(path.join(repoDir, "priv.key"), "keydata\n", "utf8")
+    writeFileSync(path.join(repoDir, "id_ed25519"), "openssh-key\n", "utf8")
+    writeFileSync(path.join(repoDir, "id_rsa.pub"), "rsa-key\n", "utf8")
+
+    const daemon = await startControlPlaneDaemon({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      installSignalHandlers: false,
+      pollIntervalMs: 60_000,
+    })
+    activeDaemons.push(daemon)
+
+    const orient = await callMcpTool<{ project_id: string }>("hivemind_orient", { repo: repoDir }, { homeDir })
+    const pid = orient.project_id
+
+    // Seed a source execution_run + blocker with a secret to test scrubbing + successor run creation
+    const sourceRunId = mintRunId("oc", sha256Hex("h3-src-run").slice(0, 12))
+    const now = Date.now()
+    const db = openControlPlaneStore({ homeDir })
+    try {
+      runImmediate(db, () => {
+        upsertExecutionRun(db, {
+          run_id: sourceRunId,
+          project_id: pid,
+          work_unit_id: null,
+          root_run_id: sourceRunId,
+          parent_run_id: null,
+          supersedes_run_id: null,
+          depth: 0,
+          harness: "opencode",
+          driver: "opencode-v2",
+          mode: "interactive",
+          role: "primary",
+          model_ref: "anthropic/claude-sonnet-4",
+          worktree_id: null,
+          title: "Source run before handoff",
+          status: "running",
+          native_uri: "opencode://ses_h3_src",
+          start_head_sha: headSha,
+          last_head_sha: headSha,
+          step_count: 2,
+          tok_in: 100,
+          tok_cache_read: 0,
+          tok_out: 50,
+          started_at: now - 5_000,
+          last_active_at: now,
+        })
+      })
+    } finally {
+      checkpointAndClose(db)
+    }
+
+    const stageUrl = `${daemon.baseUrl}/api/projects/${encodeURIComponent(pid)}/handoffs/stage`
+    const deniedPaths = [
+      path.join(repoDir, ".env"),
+      path.join(repoDir, ".env.local"),
+      path.join(repoDir, ".git", "config"),
+      path.join(repoDir, "mcp_config.json"),
+      path.join(repoDir, "server.pem"),
+      path.join(repoDir, "priv.key"),
+      path.join(repoDir, "id_ed25519"),
+      path.join(repoDir, "id_rsa.pub"),
+      path.join(process.env.HOME || "", ".gemini", "antigravity", "mcp_config.json"),
+      path.join(process.env.HOME || "", ".gemini", "antigravity", "settings.json"),
+    ]
+    for (const p of deniedPaths) {
+      const res = await fetch(stageUrl, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${daemon.token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          source_run_id: sourceRunId,
+          attachments: [{ name: path.basename(p), path: p }],
+        }),
+      })
+      expect(res.status).toBe(400)
+    }
+
+    // H3: create_successor_run synthesizes linked successor run with supersedes_run_id and binds target_run_id
+    const stageOk = await fetch(stageUrl, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${daemon.token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        source_run_id: sourceRunId,
+        create_successor_run: true,
+        target_harness_id: "codex",
+        goal: "Complete Lane A remediation cleanly",
+        model_ref: "openai/gpt-5.4",
+        draft_text: "Never leak sk-proj-draftsecret1234567890123456 in manifest",
+      }),
+    })
+    expect(stageOk.status).toBe(200)
+    const stagedJson = (await stageOk.json()) as {
+      ok: boolean
+      successor_run_id: string | null
+      supersedes_run_id: string | null
+      handoff_bundle: { target_run_id: string | null; delivery_status: string }
+      manifest_path: string
+    }
+    expect(stagedJson.ok).toBe(true)
+    expect(stagedJson.successor_run_id).toBeTruthy()
+    expect(stagedJson.supersedes_run_id).toBe(sourceRunId)
+    expect(stagedJson.handoff_bundle.target_run_id).toBe(stagedJson.successor_run_id)
+    expect(stagedJson.handoff_bundle.delivery_status).toBe("bound")
+
+    const verifyDb = openControlPlaneStore({ homeDir })
+    try {
+      const succRow = verifyDb
+        .query("SELECT run_id, harness, model_ref, supersedes_run_id, title FROM execution_run WHERE run_id = ?")
+        .get(stagedJson.successor_run_id!) as {
+        run_id: string
+        harness: string
+        model_ref: string | null
+        supersedes_run_id: string | null
+        title: string
+      } | null
+      expect(succRow).not.toBeNull()
+      expect(succRow!.harness).toBe("codex")
+      expect(succRow!.model_ref).toBe("openai/gpt-5.4")
+      expect(succRow!.supersedes_run_id).toBe(sourceRunId)
+      expect(succRow!.title).toContain("Complete Lane A remediation cleanly")
+    } finally {
+      checkpointAndClose(verifyDb)
+    }
+
+    const diskManifest = readFileSync(stagedJson.manifest_path, "utf8")
+    expect(diskManifest).not.toContain("sk-proj-draftsecret1234567890123456")
+  })
+
+  test("M1, M2, M4, M5: fallback drain >8/poll, truthful empty-vector fallback, orient turn/title relevance + scoped tunnels, tunnel expiry/noise, and depth=0 chunking", async () => {
+    const homeDir = makeTempDir("hm-lane-a-m1m5-")
+    const { repoDir, headSha } = createTempGitRepo()
+    const daemon = await startControlPlaneDaemon({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      installSignalHandlers: false,
+      pollIntervalMs: 60_000,
+    })
+    activeDaemons.push(daemon)
+
+    const orientInit = await callMcpTool<{ project_id: string }>("hivemind_orient", { repo: repoDir }, { homeDir })
+    const pid = orientInit.project_id
+
+    // M1 part A: Empty vector store MUST report mode="tier2_offline_fallback" (not "hybrid_vector")
+    const searchEmptyVec = await callMcpTool<{ mode: string; total_hits: number }>(
+      "hivemind_search",
+      { repo: repoDir, query: "calculator module app" },
+      { homeDir },
+    )
+    expect(searchEmptyVec.mode).toBe("tier2_offline_fallback")
+
+    // Seed data for M2 (orient relevance & tunnel scoping), M4 (tunnel expiry & noise), M5 (subagent turn exclusion & artifact fp skip)
+    const now = Date.now()
+    const runRelevant = mintRunId("opencode", sha256Hex("m2-rel-run").slice(0, 12))
+    const runNewerUnrelated = mintRunId("opencode", sha256Hex("m2-newer-run").slice(0, 12))
+    const runSubagent = mintRunId("opencode", sha256Hex("m5-sub-run").slice(0, 12))
+    const staleTunnelId = mintEcosystemEdgeId(sha256Hex("m4-stale-tunnel").slice(0, 12))
+
+    const db = openControlPlaneStore({ homeDir })
+    const vecDb = openVectorPalaceStore(path.join(homeDir, "vectors.sqlite"))
+    try {
+      runImmediate(db, () => {
+        upsertExecutionRun(db, {
+          run_id: runRelevant,
+          project_id: pid,
+          work_unit_id: null,
+          root_run_id: runRelevant,
+          parent_run_id: null,
+          supersedes_run_id: null,
+          depth: 0,
+          harness: "opencode",
+          driver: "opencode-v2",
+          mode: "interactive",
+          role: "primary",
+          model_ref: null,
+          worktree_id: null,
+          title: "Investigate quantum billing webhook retry backoff",
+          status: "completed",
+          native_uri: "opencode://session/ses_m2_relevant",
+          start_head_sha: headSha,
+          last_head_sha: headSha,
+          step_count: 2,
+          tok_in: 100,
+          tok_cache_read: 0,
+          tok_out: 50,
+          started_at: now - 60_000,
+          last_active_at: now - 50_000,
+        })
+        upsertExecutionRun(db, {
+          run_id: runNewerUnrelated,
+          project_id: pid,
+          work_unit_id: null,
+          root_run_id: runNewerUnrelated,
+          parent_run_id: null,
+          supersedes_run_id: null,
+          depth: 0,
+          harness: "opencode",
+          driver: "opencode-v2",
+          mode: "interactive",
+          role: "primary",
+          model_ref: null,
+          worktree_id: null,
+          title: "Routine README typo fix",
+          status: "completed",
+          native_uri: "opencode://session/ses_m2_unrelated",
+          start_head_sha: headSha,
+          last_head_sha: headSha,
+          step_count: 1,
+          tok_in: 20,
+          tok_cache_read: 0,
+          tok_out: 10,
+          started_at: now - 5_000,
+          last_active_at: now - 1_000,
+        })
+        upsertExecutionRun(db, {
+          run_id: runSubagent,
+          project_id: pid,
+          work_unit_id: null,
+          root_run_id: runRelevant,
+          parent_run_id: runRelevant,
+          supersedes_run_id: null,
+          depth: 1,
+          harness: "opencode",
+          driver: "opencode-v2",
+          mode: "subagent",
+          role: "executor",
+          model_ref: null,
+          worktree_id: null,
+          title: "Subagent boilerplate worker",
+          status: "completed",
+          native_uri: "opencode://session/ses_m5_sub",
+          start_head_sha: headSha,
+          last_head_sha: headSha,
+          step_count: 1,
+          tok_in: 10,
+          tok_cache_read: 0,
+          tok_out: 10,
+          started_at: now - 40_000,
+          last_active_at: now - 35_000,
+        })
+        upsertTurnAnchor(db, {
+          turn_id: "ta_m2_rel_000001",
+          run_id: runRelevant,
+          project_id: pid,
+          workflow_loop_id: null,
+          turn_seq: 1,
+          pivot_kind: "initial",
+          intent_class: "bug_fix",
+          intent_summary: "Fix quantum billing webhook retry backoff",
+          rejected_claims_json: "[]",
+          attachment_refs_json: "[]",
+          assistant_outcome_summary: "Patched retry backoff timer",
+          started_at: now - 58_000,
+          ended_at: now - 52_000,
+          duration_ms: 6_000,
+        })
+        upsertTurnAnchor(db, {
+          turn_id: "ta_m5_sub_000001",
+          run_id: runSubagent,
+          project_id: pid,
+          workflow_loop_id: null,
+          turn_seq: 1,
+          pivot_kind: "initial",
+          intent_class: "slice_implementation",
+          intent_summary: "SUBAGENT_BOILERPLATE_SHOULD_NOT_INDEX",
+          rejected_claims_json: "[]",
+          attachment_refs_json: "[]",
+          assistant_outcome_summary: "",
+          started_at: now - 39_000,
+          ended_at: now - 36_000,
+          duration_ms: 3_000,
+        })
+        upsertE4FtsEntry(db, {
+          entityId: "ta_m2_rel_000001",
+          entityKind: "turn_anchor",
+          projectId: pid,
+          title: "Turn 1: Fix quantum billing webhook retry backoff",
+          body: "Fix quantum billing webhook retry backoff Patched retry backoff timer",
+          paths: "",
+        })
+        // Insert an unrelated active tunnel edge so M2 verifies unrelated runs do NOT get "check tunnel"
+        upsertEcosystemEdge(db, {
+          edge_id: staleTunnelId,
+          src_id: "mod_unrelated_a",
+          dst_id: "mod_unrelated_b",
+          src_kind: "module_node",
+          dst_kind: "module_node",
+          edge_kind: "tunnel_structural",
+          src_project_id: pid,
+          dst_project_id: pid,
+          is_tunnel: 1,
+          weight: 0.9,
+          confidence: 0.9,
+          evidence_ref: "contract:legacy_token",
+          superseded_by_id: null,
+          created_at: now - 10_000,
+          updated_at: now - 10_000,
+          valid_from: now - 10_000,
+          valid_to: null,
+          duration_ms: 0,
+        })
+      })
+
+      // M5: collectProjectMemoryChunks excludes depth > 0 subagent turns!
+      const chunks = collectProjectMemoryChunks(db, pid, vecDb)
+      expect(chunks.some((c) => c.entityId === "ta_m2_rel_000001")).toBe(true)
+      expect(chunks.some((c) => c.entityId === "ta_m5_sub_000001")).toBe(false)
+    } finally {
+      checkpointAndClose(db)
+      checkpointAndClose(vecDb)
+    }
+
+    // M2: orient with prompt_hint matching turn_anchor & run.title ranks runRelevant #1 AND does NOT emit unrelated "check tunnel"
+    const orientMatched = await callMcpTool<{
+      relevant_sessions: Array<{ runId: string; suggestedNextAction?: string }>
+    }>(
+      "hivemind_orient",
+      { repo: repoDir, prompt_hint: "quantum billing webhook retry backoff" },
+      { homeDir },
+    )
+    expect(orientMatched.relevant_sessions.length).toBeGreaterThan(0)
+    expect(orientMatched.relevant_sessions[0]!.runId).toBe(runRelevant)
+    expect(orientMatched.relevant_sessions[0]!.suggestedNextAction ?? "").not.toContain("check tunnel")
+
+    // M4: mineDualMemoryTunnels expires stale tunnel edge that is absent from freshly computed set
+    const dbM4 = openControlPlaneStore({ homeDir })
+    try {
+      mineDualMemoryTunnels(dbM4, null, { projectId: pid, nowMs: now + 5_000 })
+      const expired = dbM4
+        .query("SELECT valid_to FROM ecosystem_edge WHERE edge_id = ?")
+        .get(staleTunnelId) as { valid_to: number | null } | null
+      expect(expired?.valid_to).toBe(now + 5_000)
+    } finally {
+      checkpointAndClose(dbM4)
+    }
+
+    // M1 part B: fallback:local-dense-384 drains > 8 pending chunks (e.g. 32 chunks) in a SINGLE pollObserversNow() call!
+    const drainHome = makeTempDir("hm-lane-a-drain-")
+    const drainDb = openControlPlaneStore({ homeDir: drainHome })
+    const drainVecDb = openVectorPalaceStore(path.join(drainHome, "vectors.sqlite"))
+    const drainSse = new SseBroker()
+    const drainPoller = createDaemonPoller({
+      db: drainDb,
+      vecDb: drainVecDb,
+      homeDir: drainHome,
+      sse: drainSse,
+      runSerialWrite: async (fn) => await fn(),
+      pollIntervalMs: 60_000,
+      opencodeDbPath: path.join(drainHome, "no-opencode.db"),
+      geminiDirs: [],
+      stewardAccountsDir: path.join(drainHome, "no-steward"),
+      t3DbPath: path.join(drainHome, "no-t3.db"),
+      embedder: await createLocalEmbedder({ homeDir: drainHome }),
+    })
+    try {
+      runImmediate(drainDb, () => {
+        upsertProject(drainDb, {
+          project_id: pid,
+          canonical_root: repoDir,
+          name: path.basename(repoDir),
+          git_remote_fp: null,
+          default_branch: "main",
+          init_stage: "A_deterministic",
+          last_head_sha: headSha,
+          updated_at: now,
+        })
+      })
+      const fakeChunks = Array.from({ length: 32 }, (_, idx) => ({
+        wingProjectId: pid,
+        roomId: "room_drain",
+        hall: "decisions_patterns" as const,
+        entityKind: "retrospective_note",
+        entityId: `dec_drain_${String(idx).padStart(4, "0")}`,
+        chunkSeq: 0,
+        drawerText: `Decision chunk ${idx} about daemon poll drain throughput`,
+      }))
+      runImmediate(drainVecDb, () => {
+        for (const c of fakeChunks) {
+          drainVecDb
+            .query(
+              `INSERT INTO memory_chunk (chunk_id, wing_project_id, room_id, hall, entity_kind, entity_id, chunk_seq, text_body, content_fingerprint, embed_status, valid_from, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+            )
+            .run(`chk_drain_${c.entityId}`, c.wingProjectId, c.roomId, c.hall, c.entityKind, c.entityId, 0, c.drawerText, sha256Hex(c.drawerText), now, now, now)
+        }
+      })
+      await drainPoller.pollObserversNow()
+      const readyCount = Number(
+        (drainVecDb.query("SELECT COUNT(*) AS c FROM memory_chunk WHERE embed_status = 'ready'").get() as { c: number }).c,
+      )
+      expect(readyCount).toBe(32)
+    } finally {
+      drainPoller.stop()
+      drainSse.closeAll()
+      checkpointAndClose(drainDb)
+      checkpointAndClose(drainVecDb)
+    }
+  })
+
+  test("Lens 2 M2 & M5: /api/setup does not treat orphan MCP config files as installed, and /hub returns VALID at 0 active runs", async () => {
+    const homeDir = makeTempDir("hm-lane-a-m2m5-")
+    const fakeUserHome = makeTempDir("hm-lane-a-userhome-")
+    const { repoDir, headSha: oldHeadSha } = createTempGitRepo()
+
+    // Create an orphan Devin MCP config file in fakeUserHome with NO devin binary/app/other home state
+    mkdirSync(path.join(fakeUserHome, ".config", "devin"), { recursive: true })
+    writeFileSync(
+      path.join(fakeUserHome, ".config", "devin", "mcp_config.json"),
+      JSON.stringify({ mcpServers: { hivemind: { command: "bun", args: ["run", "/cli", "mcp-stdio"] } } }),
+      "utf8",
+    )
+
+    const prevHome = process.env.HOME
+    const prevPath = process.env.PATH
+    process.env.HOME = fakeUserHome
+    process.env.PATH = path.join(fakeUserHome, "empty-bin-dir")
+    try {
+      const daemon = await startControlPlaneDaemon({
+        homeDir,
+        host: "127.0.0.1",
+        port: 0,
+        installSignalHandlers: false,
+        pollIntervalMs: 60_000,
+        opencodeDbPath: path.join(homeDir, "no-oc.db"),
+        geminiDirs: [],
+        stewardAccountsDir: path.join(homeDir, "no-steward"),
+        t3DbPath: path.join(homeDir, "no-t3.db"),
+      })
+      activeDaemons.push(daemon)
+
+      // M2: Orphan MCP config file alone MUST NOT mark devin as installed
+      const setup = await fetchDaemonApi<{
+        installed_harnesses: Array<{ harness: string }>
+        uninstalled_harnesses: Array<{ harness: string }>
+      }>("/api/setup", { homeDir })
+      expect(setup.installed_harnesses.some((h) => h.harness === "devin")).toBe(false)
+      expect(setup.uninstalled_harnesses.some((h) => h.harness === "devin")).toBe(true)
+
+      // M5: Completed run behind current HEAD with 0 active runs MUST report VALID / "Up to date" on /hub
+      const orient = await callMcpTool<{ project_id: string }>("hivemind_orient", { repo: repoDir }, { homeDir })
+      const pid = orient.project_id
+      const completedRunId = mintRunId("opencode", sha256Hex("m5-completed").slice(0, 12))
+      const now = Date.now()
+      const db = openControlPlaneStore({ homeDir })
+      try {
+        runImmediate(db, () => {
+          upsertExecutionRun(db, {
+            run_id: completedRunId,
+            project_id: pid,
+            work_unit_id: null,
+            root_run_id: completedRunId,
+            parent_run_id: null,
+            supersedes_run_id: null,
+            depth: 0,
+            harness: "opencode",
+            driver: "opencode-v2",
+            mode: "interactive",
+            role: "primary",
+            model_ref: null,
+            worktree_id: null,
+            title: "Completed historical session",
+            status: "completed",
+            native_uri: "opencode://session/ses_m5_completed",
+            start_head_sha: oldHeadSha,
+            last_head_sha: oldHeadSha,
+            step_count: 3,
+            tok_in: 100,
+            tok_cache_read: 0,
+            tok_out: 50,
+            started_at: now - 30_000,
+            last_active_at: now - 10_000,
+          })
+        })
+      } finally {
+        checkpointAndClose(db)
+      }
+
+      // Advance HEAD with a new commit so completedRunId is behind HEAD
+      writeFileSync(path.join(repoDir, "src", "app.ts"), "export const VERSION = 99\nexport function add(a: number, b: number) { return a + b }\n")
+      runGit(repoDir, ["add", "src/app.ts"])
+      runGit(repoDir, ["commit", "-m", "feat: advance head after completed run"])
+      await fetchDaemonApi("/api/projects/by-path/init", {
+        homeDir,
+        method: "POST",
+        body: { repo_path: repoDir },
+      })
+
+      const hub = await fetchDaemonApi<{
+        active_count: number
+        active_staleness: { verdict: string; freshness_pill: string; affected_run_ids: string[] }
+      }>(`/api/projects/${encodeURIComponent(pid)}/hub`, { homeDir })
+      expect(hub.active_count).toBe(0)
+      expect(hub.active_staleness.verdict).toBe("VALID")
+      expect(hub.active_staleness.freshness_pill).toBe("Up to date")
+      expect(hub.active_staleness.affected_run_ids).toEqual([])
+    } finally {
+      process.env.HOME = prevHome
+      process.env.PATH = prevPath
+    }
+  })
+
+  test("Final Polish #1 & #9: /api/handoffs/stage scrubs secret goal from execution_run.title and skips orphan successor when target_run_id is provided", async () => {
+    const homeDir = makeTempDir("hm-polish-handoff-")
+    const { repoDir, headSha } = createTempGitRepo()
+    const daemon = await startControlPlaneDaemon({
+      homeDir,
+      host: "127.0.0.1",
+      port: 0,
+      installSignalHandlers: false,
+      pollIntervalMs: 60_000,
+      opencodeDbPath: path.join(homeDir, "no-oc.db"),
+      geminiDirs: [],
+      stewardAccountsDir: path.join(homeDir, "no-steward"),
+      t3DbPath: path.join(homeDir, "no-t3.db"),
+    })
+    activeDaemons.push(daemon)
+
+    const orient = await callMcpTool<{ project_id: string }>("hivemind_orient", { repo: repoDir }, { homeDir })
+    const pid = orient.project_id
+    const leakedSecret = "sk-live-handoffSecret9876543210"
+    const leakedHome = "/Users/bob/private-app"
+
+    // #1: Secret in goal MUST be scrubbed before writing successor execution_run.title
+    const stagedSecret = await fetchDaemonApi<{
+      ok: boolean
+      successor_run_id: string | null
+      handoff_bundle: { target_run_id: string | null }
+    }>(`/api/projects/${encodeURIComponent(pid)}/handoffs/stage`, {
+      homeDir,
+      method: "POST",
+      body: {
+        create_successor_run: true,
+        target_harness_id: "opencode",
+        goal: `Continue with ${leakedSecret} inside ${leakedHome}`,
+        draft_text: `Draft referencing ${leakedSecret}`,
+      },
+    })
+    expect(stagedSecret.ok).toBe(true)
+    expect(stagedSecret.successor_run_id).toBeTruthy()
+
+    const dbCheck = openControlPlaneStore({ homeDir })
+    try {
+      const createdRun = dbCheck
+        .query("SELECT title FROM execution_run WHERE run_id = ?")
+        .get(stagedSecret.successor_run_id!) as { title: string } | null
+      expect(createdRun).not.toBeNull()
+      expect(createdRun!.title).not.toContain(leakedSecret)
+      expect(createdRun!.title).not.toContain("/Users/bob")
+
+      // #9: Passing BOTH create_successor_run=true AND target_run_id MUST NOT insert an orphaned execution_run
+      const existingTargetRunId = mintRunId("opencode", sha256Hex("existing-target").slice(0, 12))
+      const now = Date.now()
+      runImmediate(dbCheck, () => {
+        upsertExecutionRun(dbCheck, {
+          run_id: existingTargetRunId,
+          project_id: pid,
+          work_unit_id: null,
+          root_run_id: existingTargetRunId,
+          parent_run_id: null,
+          supersedes_run_id: null,
+          depth: 0,
+          harness: "opencode",
+          driver: "opencode-v2",
+          mode: "interactive",
+          role: "primary",
+          model_ref: null,
+          worktree_id: null,
+          title: "Pre-existing target run",
+          status: "running",
+          native_uri: "opencode://session/ses_existing_target",
+          start_head_sha: headSha,
+          last_head_sha: headSha,
+          step_count: 1,
+          tok_in: 10,
+          tok_cache_read: 0,
+          tok_out: 10,
+          started_at: now,
+          last_active_at: now,
+        })
+      })
+      const runsBefore = Number(
+        (dbCheck.query("SELECT COUNT(*) AS c FROM execution_run WHERE project_id = ?").get(pid) as { c: number }).c,
+      )
+
+      const stagedWithTarget = await fetchDaemonApi<{
+        ok: boolean
+        successor_run_id: string | null
+        handoff_bundle: { target_run_id: string | null }
+      }>(`/api/projects/${encodeURIComponent(pid)}/handoffs/stage`, {
+        homeDir,
+        method: "POST",
+        body: {
+          create_successor_run: true,
+          target_run_id: existingTargetRunId,
+          target_harness_id: "opencode",
+          goal: "Bind directly to existing target run",
+        },
+      })
+      expect(stagedWithTarget.ok).toBe(true)
+      expect(stagedWithTarget.successor_run_id).toBeNull()
+      expect(stagedWithTarget.handoff_bundle.target_run_id).toBe(existingTargetRunId)
+
+      const runsAfter = Number(
+        (dbCheck.query("SELECT COUNT(*) AS c FROM execution_run WHERE project_id = ?").get(pid) as { c: number }).c,
+      )
+      expect(runsAfter).toBe(runsBefore)
+    } finally {
+      checkpointAndClose(dbCheck)
+    }
+  })
+
+  test("Final Polish #5, #6 & #10: living_artifact staleness/valid_to propagates, /api/search & /api/warmup require X-Hivemind-Repo for relative repo, and poller drain bounds by totalProcessed", async () => {
+    const homeDir = makeTempDir("hm-polish-5610-")
+    const { repoDir, headSha } = createTempGitRepo()
+
+    // #5: living_artifact metadata changes (superseded/archived valid_to, staleness_verdict, conflict_state) propagate to memory_chunk even with identical content_fingerprint
+    const db5 = openControlPlaneStore({ homeDir })
+    const vec5 = openVectorPalaceStore(path.join(homeDir, "vectors.sqlite"))
+    try {
+      const pid = "prj_polish_5"
+      const now = Date.now()
+      runImmediate(db5, () => {
+        upsertProject(db5, {
+          project_id: pid,
+          canonical_root: repoDir,
+          name: path.basename(repoDir),
+          git_remote_fp: null,
+          default_branch: "main",
+          init_stage: "A_deterministic",
+          last_head_sha: headSha,
+          updated_at: now,
+        })
+        upsertLivingArtifact(db5, {
+          artifact_id: "art_polish_0005",
+          project_id: pid,
+          parent_artifact_id: null,
+          owning_module_id: null,
+          workstream_id: null,
+          last_mutating_loop_id: null,
+          rel_path: "docs/SPEC-POLISH.md",
+          artifact_family: "product_breakdown",
+          artifact_subtype: "spec",
+          lifecycle_status: "active",
+          title: "Polish Spec",
+          content_sha256: "a".repeat(64),
+          semantic_hash: "a".repeat(64),
+          fact_verdict: "GROUNDED",
+          staleness_verdict: "VALID",
+          conflict_state: "NONE",
+          covered_digest: null,
+          github_issue_num: null,
+          checked_at_head_sha: headSha,
+          created_at: now,
+          updated_at: now,
+          ended_at: null,
+          lifecycle_duration_ms: 0,
+          last_verified_at: now,
+        })
+      })
+      enqueueProjectMemoryChunks(db5, vec5, pid)
+      const initialChunk = vec5
+        .query("SELECT staleness_verdict, conflict_state, valid_to FROM memory_chunk WHERE entity_id = ?")
+        .get("art_polish_0005") as { staleness_verdict: string; conflict_state: string; valid_to: number | null } | null
+      expect(initialChunk?.staleness_verdict).toBe("VALID")
+      expect(initialChunk?.conflict_state).toBe("NONE")
+      expect(initialChunk?.valid_to).toBeNull()
+
+      // Mutate lifecycle_status -> superseded, staleness_verdict -> SUPERSEDED, conflict_state -> CONFLICT with SAME content_sha256/title/fact_verdict
+      runImmediate(db5, () => {
+        upsertLivingArtifact(db5, {
+          artifact_id: "art_polish_0005",
+          project_id: pid,
+          parent_artifact_id: null,
+          owning_module_id: null,
+          workstream_id: null,
+          last_mutating_loop_id: null,
+          rel_path: "docs/SPEC-POLISH.md",
+          artifact_family: "product_breakdown",
+          artifact_subtype: "spec",
+          lifecycle_status: "superseded",
+          title: "Polish Spec",
+          content_sha256: "a".repeat(64),
+          semantic_hash: "a".repeat(64),
+          fact_verdict: "GROUNDED",
+          staleness_verdict: "SUPERSEDED",
+          conflict_state: "ARTIFACT_CODE_CONTRADICTION",
+          covered_digest: null,
+          github_issue_num: null,
+          checked_at_head_sha: headSha,
+          created_at: now,
+          updated_at: now + 5_000,
+          ended_at: now + 5_000,
+          lifecycle_duration_ms: 5_000,
+          last_verified_at: now + 5_000,
+        })
+      })
+      enqueueProjectMemoryChunks(db5, vec5, pid)
+      const updatedChunk = vec5
+        .query("SELECT staleness_verdict, conflict_state, valid_to FROM memory_chunk WHERE entity_id = ?")
+        .get("art_polish_0005") as { staleness_verdict: string; conflict_state: string; valid_to: number | null } | null
+      expect(updatedChunk?.staleness_verdict).toBe("SUPERSEDED")
+      expect(updatedChunk?.conflict_state).toBe("ARTIFACT_CODE_CONTRADICTION")
+      expect(updatedChunk?.valid_to).toBe(now + 5_000)
+    } finally {
+      checkpointAndClose(db5)
+      checkpointAndClose(vec5)
+    }
+
+    // #6: HTTP /api/search & /api/warmup reject implicit relative repo: "." without X-Hivemind-Repo, and honor X-Hivemind-Repo header
+    const daemonHome = makeTempDir("hm-polish-6-")
+    const daemon = await startControlPlaneDaemon({
+      homeDir: daemonHome,
+      host: "127.0.0.1",
+      port: 0,
+      installSignalHandlers: false,
+      pollIntervalMs: 60_000,
+      opencodeDbPath: path.join(daemonHome, "no-oc.db"),
+      geminiDirs: [],
+      stewardAccountsDir: path.join(daemonHome, "no-steward"),
+      t3DbPath: path.join(daemonHome, "no-t3.db"),
+    })
+    activeDaemons.push(daemon)
+
+    const authHeaders = {
+      Host: `${daemon.host}:${daemon.port}`,
+      Authorization: `Bearer ${daemon.token}`,
+      "content-type": "application/json",
+    }
+    const searchNoHeader = await fetch(`${daemon.baseUrl}/api/search`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ repo: ".", query: "app" }),
+    })
+    expect(searchNoHeader.status).toBe(400)
+
+    const warmupNoHeader = await fetch(`${daemon.baseUrl}/api/warmup`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ repo: "." }),
+    })
+    expect(warmupNoHeader.status).toBe(400)
+
+    const warmupWithHeader = await fetch(`${daemon.baseUrl}/api/warmup`, {
+      method: "POST",
+      headers: { ...authHeaders, "X-Hivemind-Repo": repoDir },
+      body: JSON.stringify({ repo: "." }),
+    })
+    expect(warmupWithHeader.status).toBe(200)
+    const warmupBody = (await warmupWithHeader.json()) as { ok?: boolean; repo?: string }
+    expect(warmupBody.ok).toBe(true)
+    expect(warmupBody.repo).toBe(path.basename(repoDir))
+
+    const searchWithHeader = await fetch(`${daemon.baseUrl}/api/search`, {
+      method: "POST",
+      headers: { ...authHeaders, "X-Hivemind-Repo": repoDir },
+      body: JSON.stringify({ repo: ".", query: "app" }),
+    })
+    expect(searchWithHeader.status).toBe(200)
+    const searchBody = (await searchWithHeader.json()) as { ok?: boolean }
+    expect(searchBody.ok).toBe(true)
+
+    // #10: Poller drain loop tracks totalProcessed (not totalEmbedded) so failing batches stop at maxDrainChunks (128)
+    const drainHome = makeTempDir("hm-polish-10-")
+    const drainDb = openControlPlaneStore({ homeDir: drainHome })
+    const drainVecDb = openVectorPalaceStore(path.join(drainHome, "vectors.sqlite"))
+    const drainSse = new SseBroker()
+    const failingFallbackEmbedder: LocalEmbedder = {
+      id: "fallback:local-dense-384",
+      dim: 384,
+      available: true,
+      async embedBatch() {
+        return []
+      },
+    }
+    const drainPoller = createDaemonPoller({
+      db: drainDb,
+      vecDb: drainVecDb,
+      homeDir: drainHome,
+      sse: drainSse,
+      runSerialWrite: async (fn) => await fn(),
+      pollIntervalMs: 60_000,
+      opencodeDbPath: path.join(drainHome, "no-oc.db"),
+      geminiDirs: [],
+      stewardAccountsDir: path.join(drainHome, "no-steward"),
+      t3DbPath: path.join(drainHome, "no-t3.db"),
+      embedder: failingFallbackEmbedder,
+    })
+    try {
+      const now = Date.now()
+      runImmediate(drainDb, () => {
+        upsertProject(drainDb, {
+          project_id: "prj_polish_10",
+          canonical_root: repoDir,
+          name: path.basename(repoDir),
+          git_remote_fp: null,
+          default_branch: "main",
+          init_stage: "A_deterministic",
+          last_head_sha: headSha,
+          updated_at: now,
+        })
+      })
+      runImmediate(drainVecDb, () => {
+        for (let idx = 0; idx < 160; idx += 1) {
+          const text = `Failing chunk ${idx}`
+          drainVecDb
+            .query(
+              `INSERT INTO memory_chunk (chunk_id, wing_project_id, room_id, hall, entity_kind, entity_id, chunk_seq, text_body, content_fingerprint, embed_status, valid_from, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+            )
+            .run(`chk_fail_${idx}`, "prj_polish_10", "room_10", "decisions_patterns", "retrospective_note", `dec_fail_${idx}`, 0, text, sha256Hex(text), now, now, now)
+        }
+      })
+      await drainPoller.pollObserversNow()
+      const failedCount = Number(
+        (drainVecDb.query("SELECT COUNT(*) AS c FROM memory_chunk WHERE embed_status = 'failed'").get() as { c: number }).c,
+      )
+      expect(failedCount).toBeLessThanOrEqual(128)
+      expect(failedCount).toBe(128)
+    } finally {
+      drainPoller.stop()
+      drainSse.closeAll()
+      checkpointAndClose(drainDb)
+      checkpointAndClose(drainVecDb)
     }
   })
 })

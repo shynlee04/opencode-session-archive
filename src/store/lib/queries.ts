@@ -95,6 +95,7 @@ export interface GraphInspectOptions {
   readonly depth?: 1 | 2
   readonly kinds?: readonly string[]
   readonly limit?: number
+  readonly includeTableCounts?: boolean
 }
 
 export type GraphInspectNode = HydratedGraphNode
@@ -361,19 +362,39 @@ export function queryHubSnapshotFromDb(db: Database | null, options: HubQueryOpt
 
 export function queryGraphInspectFromDb(db: Database | null, options: GraphInspectOptions = {}): GraphInspectResult {
   const scopedProjectId = options.projectId?.trim() || undefined
-  const tableCounts = listTableRowCountsFromDb(db, scopedProjectId)
+  const includeTableCounts = options.includeTableCounts !== false
+  const tableCounts: TableRowCountsResult = includeTableCounts
+    ? listTableRowCountsFromDb(db, scopedProjectId)
+    : {
+        exists: db !== null,
+        totalRows: 0,
+        tables: Object.fromEntries(
+          CANONICAL_SCHEMA_OBJECTS.map((obj) => [obj, 0]),
+        ) as Record<CanonicalSchemaObject, number>,
+      }
   if (!db) return { exists: false, nodes: [], edges: [], ftsHits: [], tableCounts }
 
   const depth: 1 | 2 = options.depth === 2 ? 2 : 1
   const limit = Math.max(1, Math.min(200, Math.trunc(options.limit ?? 50)))
-  const ftsHits = options.query
+  const trimmedQuery = options.query?.trim() ?? ""
+  let ftsHits: FtsSearchHit[] = trimmedQuery
     ? queryFts5(db, {
-        query: options.query,
+        query: trimmedQuery,
         projectId: scopedProjectId,
         kinds: options.kinds as readonly FtsKindFilter[] | undefined,
+        matchMode: "and",
         limit,
       })
     : []
+  if (trimmedQuery && ftsHits.length === 0) {
+    ftsHits = queryFts5(db, {
+      query: trimmedQuery,
+      projectId: scopedProjectId,
+      kinds: options.kinds as readonly FtsKindFilter[] | undefined,
+      matchMode: "or",
+      limit,
+    })
+  }
 
   const nodeCache = new Map<string, GraphInspectNode | null>()
   const getNodeInScope = (id: string): GraphInspectNode | null => {
@@ -549,9 +570,15 @@ export function queryOrientDataFromDb(db: Database | null, options: OrientQueryO
   const rawBatches = db
     .query("SELECT * FROM commit_batch WHERE project_id = ? AND is_reachable = 1 ORDER BY committed_at DESC LIMIT 20")
     .all(pid) as Record<string, unknown>[]
-  const rawRuns = db
-    .query("SELECT * FROM execution_run WHERE project_id = ? ORDER BY last_event_at DESC LIMIT 20")
-    .all(pid) as Record<string, unknown>[]
+  const rawRuns = options.runId
+    ? (db
+        .query(
+          "SELECT * FROM execution_run WHERE project_id = ? AND (depth = 0 OR run_id = ?) ORDER BY CASE WHEN run_id = ? THEN 0 ELSE 1 END, last_event_at DESC LIMIT 20",
+        )
+        .all(pid, options.runId, options.runId) as Record<string, unknown>[])
+    : (db
+        .query("SELECT * FROM execution_run WHERE project_id = ? AND depth = 0 ORDER BY last_event_at DESC LIMIT 20")
+        .all(pid) as Record<string, unknown>[])
   const rawLinks = db
     .query("SELECT * FROM foreign_run_link WHERE project_id = ? ORDER BY last_verified_at DESC")
     .all(pid) as Record<string, unknown>[]

@@ -11,6 +11,7 @@ import {
   type PalaceRankCandidate,
 } from "../../core/index.ts"
 import { sha256Hex } from "../../core/crypto.ts"
+import { DEFAULT_BLOB_EXTRACTOR_VERSION } from "../../git-intel/index.ts"
 import {
   upsertEcosystemEdgesBatch,
   type EcosystemEdgeRecord,
@@ -23,6 +24,7 @@ import {
   searchVectorPalaceWithDrawers,
 } from "../../store/readonly.ts"
 import type { LocalEmbedder } from "./embedder.ts"
+import { GENERIC_TUNNEL_SLUGS, isNoisyTunnelToken } from "./tunnels-noise.ts"
 
 export const DEFAULT_TUNNEL_COSINE_THRESHOLD = 0.78
 
@@ -57,26 +59,7 @@ interface CandidateTunnel {
   readonly evidenceRef: string
 }
 
-const GENERIC_SLUGS = new Set([
-  "root",
-  "main",
-  "master",
-  "default",
-  "core",
-  "src",
-  "app",
-  "lib",
-  "test",
-  "tests",
-  "docs",
-  "shared",
-  "common",
-  "utils",
-  "workstream",
-  "project",
-  "repo",
-  "index",
-])
+const GENERIC_SLUGS = GENERIC_TUNNEL_SLUGS
 
 function safeParseStrings(rawJson: string): string[] {
   try {
@@ -117,12 +100,6 @@ function computeInt8Cosine(bytesA: Uint8Array, bytesB: Uint8Array): number {
   return denom > 0 ? dot / denom : 0
 }
 
-const TUNNEL_NOISE_RE = /(?:^|[/\s])\.agents(?:\/|$)|expect\(received\)|^\s*(?:expected|received):/i
-
-function isNoisyTunnelToken(raw: string): boolean {
-  return TUNNEL_NOISE_RE.test(raw)
-}
-
 function addToBucket(map: Map<string, TunnelEndpoint[]>, key: string, ep: TunnelEndpoint): void {
   const cleanKey = key.trim().toLowerCase()
   if (!cleanKey || isNoisyTunnelToken(cleanKey)) return
@@ -148,15 +125,15 @@ function collectStructuralCandidates(
   const slugBuckets = new Map<string, TunnelEndpoint[]>()
   const docRefBuckets = new Map<string, TunnelEndpoint[]>()
 
-  // 1. Contract tokens per module across projects
+  // 1. Contract tokens per module across projects (strictly current extractor_version)
   const contractRows = db
     .query(
       `SELECT DISTINCT wfe.project_id, wfe.module_id, b.contract_tokens_json
        FROM worktree_file_entry wfe
        JOIN blob_parse_cache b ON b.blob_sha = wfe.blob_sha AND b.extractor_version = wfe.extractor_version
-       WHERE wfe.valid_to IS NULL AND wfe.module_id IS NOT NULL AND b.contract_tokens_json != '[]'`,
+       WHERE wfe.valid_to IS NULL AND wfe.module_id IS NOT NULL AND b.extractor_version = ? AND b.contract_tokens_json != '[]'`,
     )
-    .all() as Array<{ project_id: string; module_id: string; contract_tokens_json: string }>
+    .all(DEFAULT_BLOB_EXTRACTOR_VERSION) as Array<{ project_id: string; module_id: string; contract_tokens_json: string }>
 
   for (const row of contractRows) {
     const ep: TunnelEndpoint = {
@@ -429,21 +406,58 @@ export function mineDualMemoryTunnels(
   const semantic = collectSemanticCandidates(vecDb, options.projectId, similarityThreshold, maxSemantic)
   const combined = [...structural, ...semantic]
 
-  if (combined.length === 0) {
-    return { structuralEdges: 0, semanticEdges: 0, totalTunnels: 0, edges: [] }
-  }
+  const existingActive = options.projectId
+    ? (db
+        .query(
+          "SELECT edge_id, src_id, dst_id, edge_kind, valid_from, created_at FROM ecosystem_edge WHERE is_tunnel = 1 AND valid_to IS NULL AND (src_project_id = ? OR dst_project_id = ?)",
+        )
+        .all(options.projectId, options.projectId) as Array<{
+        edge_id: string
+        src_id: string
+        dst_id: string
+        edge_kind: string
+        valid_from: number
+        created_at: number
+      }>)
+    : (db
+        .query(
+          "SELECT edge_id, src_id, dst_id, edge_kind, valid_from, created_at FROM ecosystem_edge WHERE is_tunnel = 1 AND valid_to IS NULL",
+        )
+        .all() as Array<{
+        edge_id: string
+        src_id: string
+        dst_id: string
+        edge_kind: string
+        valid_from: number
+        created_at: number
+      }>)
 
-  const existingActive = db
-    .query(
-      "SELECT src_id, dst_id, edge_kind, valid_from, created_at FROM ecosystem_edge WHERE is_tunnel = 1 AND valid_to IS NULL",
-    )
-    .all() as Array<{ src_id: string; dst_id: string; edge_kind: string; valid_from: number; created_at: number }>
-  const existingMap = new Map<string, { valid_from: number; created_at: number }>()
+  const existingMap = new Map<string, { edge_id: string; valid_from: number; created_at: number }>()
   for (const row of existingActive) {
     existingMap.set(`${row.src_id}\0${row.dst_id}\0${row.edge_kind}`, {
+      edge_id: row.edge_id,
       valid_from: row.valid_from,
       created_at: row.created_at,
     })
+  }
+
+  const nextKeys = new Set(combined.map((c) => `${c.src.entityId}\0${c.dst.entityId}\0${c.edgeKind}`))
+  const staleEdgeIds = existingActive
+    .filter((row) => !nextKeys.has(`${row.src_id}\0${row.dst_id}\0${row.edge_kind}`))
+    .map((row) => row.edge_id)
+  if (staleEdgeIds.length > 0) {
+    const expireStmt = db.prepare("UPDATE ecosystem_edge SET valid_to = ?, updated_at = ? WHERE edge_id = ?")
+    try {
+      for (const edgeId of staleEdgeIds) {
+        expireStmt.run(now, now, edgeId)
+      }
+    } finally {
+      expireStmt.finalize()
+    }
+  }
+
+  if (combined.length === 0) {
+    return { structuralEdges: 0, semanticEdges: 0, totalTunnels: 0, edges: [] }
   }
 
   const records: EcosystemEdgeRecord[] = combined.map((c) => {
@@ -705,7 +719,6 @@ export async function runHybridPalaceSearch(
       const vecs = await embedder.embedBatch([query])
       const queryVec = vecs[0]
       if (queryVec && queryVec.length === embedder.dim) {
-        usedVectorSearch = true
         const vecHits = searchVectorPalaceWithDrawers(vecDb, db, queryVec, {
           wingProjectId: explicitWingProjectId,
           roomId,
@@ -714,6 +727,7 @@ export async function runHybridPalaceSearch(
           includeHistory,
           limit: 40,
         })
+        usedVectorSearch = vecHits.length > 0
         for (const vh of vecHits) {
           if (explicitWingProjectId && vh.wingProjectId !== explicitWingProjectId) continue
           if (roomId && vh.roomId !== roomId) continue

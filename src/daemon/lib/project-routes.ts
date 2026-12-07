@@ -336,9 +336,9 @@ export async function handleGetHub(ctx: DaemonRouterContext, projectId: string):
     (r) => r.status === "running" || r.status === "waiting_human" || r.status === "compacting",
   )
   const activeCount = activeRuns.length
-  const stalenessPool = activeRuns.length > 0 ? activeRuns : visibleRuns.slice(0, 10)
+  const stalenessPool = activeRuns
   let worstVerdict: StalenessVerdict = "VALID"
-  let worstReason = "Current"
+  let worstReason = "Up to date"
   let maxNewerCommits = 0
   const affectedRunIds: string[] = []
   for (const r of stalenessPool) {
@@ -810,6 +810,10 @@ export async function handlePostStageHandoff(
       dirtyTreeDigest: typeof body.dirty_tree_digest === "string" ? body.dirty_tree_digest.trim() : null,
       attachments,
       draftText: typeof body.draft_text === "string" ? body.draft_text : typeof body.draftText === "string" ? body.draftText : null,
+      createSuccessorRun: Boolean(body.create_successor_run),
+      targetHarnessId: typeof body.target_harness_id === "string" ? body.target_harness_id.trim() : null,
+      goal: typeof body.goal === "string" ? body.goal.trim() : null,
+      modelRef: typeof body.model_ref === "string" ? body.model_ref.trim() : null,
     })
     refreshEngineBProjectViews(ctx.db, ctx.homeDir, project.project_id, project.canonical_root, false)
     return res
@@ -830,6 +834,8 @@ export async function handlePostStageHandoff(
     rel_path: staged.relPath,
     tokens: staged.tokens,
     attachments: staged.attachments,
+    successor_run_id: staged.successorRunId,
+    supersedes_run_id: staged.supersedesRunId,
   })
 }
 

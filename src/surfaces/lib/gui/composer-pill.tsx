@@ -327,6 +327,7 @@ function evaluateSessionSplit(
     hasPassingGateReceipt,
     hasClosureSignal,
     draftTargetsNewSlice,
+    ...(sessionPaths.length === 0 ? { draftHasExplicitTargets: false } : {}),
     hasMidBurstTddRed,
     majorLoopExitPassed: passedLoop,
     completedDeliverableCount: completedSubagents.length,
@@ -390,12 +391,13 @@ function ComposerPillMenuBody(props: {
     const screen = props.menuProps.screen
     const session = props.menuProps.session
     const draftText = screen.composer.text()
+    const scrubbedDraft = scrubPortableText(draftText, { allowSecretOnly: true })
     const compModel = screen.composer.model()
     const sCtx = readSessionContext(props.menuProps)
     setBusy(true)
     setActionError(null)
     try {
-      let rawManifest = snap.evaluation.handoffManifest.manifestMarkdown
+      let rawManifest = scrubPortableText(snap.evaluation.handoffManifest.manifestMarkdown, { allowSecretOnly: true })
       let fileAttachments: PromptFileAttachment[] = []
       let successorRunId: string | null = null
       if (props.ipc && snap.projectId) {
@@ -406,8 +408,8 @@ function ComposerPillMenuBody(props: {
             createSuccessorRun: true,
             ...(snap.matched.runId ? { sourceRunId: snap.matched.runId } : {}),
             ...(snap.matched.harness ? { targetHarness: snap.matched.harness } : {}),
-            goal: draftText.trim() || `Continue active work on ${snap.repoName}`,
-            ...(draftText ? { draftText } : {}),
+            goal: scrubbedDraft.trim() || `Continue active work on ${snap.repoName}`,
+            ...(scrubbedDraft ? { draftText: scrubbedDraft } : {}),
             ...(compModel ? { modelRef: `${compModel.providerID}/${compModel.modelID}` } : {}),
           })
           if (handoff.ok) {
@@ -437,9 +439,10 @@ function ComposerPillMenuBody(props: {
         metadata,
       })
       props.ctx.tabs.open({ server: session.server.id, id: created.id }, { focus: true })
+      const scrubbedManifest = scrubPortableText(rawManifest, { allowSecretOnly: true })
       await session.server.client.session.prompt({
         sessionID: created.id,
-        text: buildRawHandoffPromptText(rawManifest, draftText),
+        text: scrubPortableText(buildRawHandoffPromptText(scrubbedManifest, scrubbedDraft), { allowSecretOnly: true }),
         ...(fileAttachments.length > 0 ? { files: fileAttachments } : {}),
       })
       screen.composer.setText("")
@@ -461,10 +464,12 @@ function ComposerPillMenuBody(props: {
 
   const handleOpenFreshDraft = () => {
     const snap = snapshot()
+    const scrubbedManifest = scrubPortableText(snap.evaluation.handoffManifest.manifestMarkdown, { allowSecretOnly: true })
+    const scrubbedDraft = scrubPortableText(props.menuProps.screen.composer.text(), { allowSecretOnly: true })
     props.ctx.layout.draft({
       server: props.menuProps.session.server.id,
       directory: props.menuProps.session.directory,
-      prompt: buildRawHandoffPromptText(snap.evaluation.handoffManifest.manifestMarkdown, props.menuProps.screen.composer.text()),
+      prompt: scrubPortableText(buildRawHandoffPromptText(scrubbedManifest, scrubbedDraft), { allowSecretOnly: true }),
     })
     props.ctx.toast.show({ title: "Opened fresh draft", description: "Raw handoff manifest staged for review.", variant: "success" })
     props.menuProps.close()

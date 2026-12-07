@@ -1448,6 +1448,7 @@ describe("E46-05: 3-Tab Session Trajectory Control Center, Interactive Map, Clic
 
     const guiRelPaths = [
       "src/surfaces/gui.tsx",
+      "src/surfaces/lib/gui/panel-body.tsx",
       "src/surfaces/lib/gui/dialog.tsx",
       "src/surfaces/lib/gui/trajectory-tab.tsx",
       "src/surfaces/lib/gui/blank-session-view.tsx",
@@ -1465,13 +1466,16 @@ describe("E46-05: 3-Tab Session Trajectory Control Center, Interactive Map, Clic
     expect(checkE3EmptyCatchBlocks(snapshots)).toEqual([])
 
     const guiEntrySrc = snapshots[0]!.content
+    const panelBodySrc = snapshots[1]!.content
     expect(guiEntrySrc).toContain('import stylesCss from "./lib/gui/styles.css"')
     expect(guiEntrySrc).not.toContain(".css?inline")
-    expect(guiEntrySrc).toContain("1:Trajectory")
-    expect(guiEntrySrc).toContain("2:Map")
-    expect(guiEntrySrc).toContain("3:Setup")
+    expect(panelBodySrc).toContain("1:Trajectory")
+    expect(panelBodySrc).toContain("2:Map")
+    expect(panelBodySrc).toContain("3:Setup")
     expect(guiEntrySrc).not.toContain("hub-tab")
     expect(guiEntrySrc).not.toContain("steward-")
+    expect(panelBodySrc).not.toContain("hub-tab")
+    expect(panelBodySrc).not.toContain("steward-")
 
     const compiled = await compileGuiBundle()
     expect(compiled).not.toContain("styles.css?inline")
@@ -2682,5 +2686,319 @@ describe("E46-05: 3-Tab Session Trajectory Control Center, Interactive Map, Clic
     const subj = String(host.attachedParts[0]!.subject)
     expect(subj).not.toContain("secret_leak_token_8888888")
     expect(subj).not.toContain("/Users/alice")
+  })
+
+  test("Lane B (H1/M4/B2/M2/M5/L4): unregistered dir Refresh Atlas + non-bleed, idle hub dialog Up to date, ComposerPill draft/fallback scrubbing, SetupTab objectName + Wired (Project), and semantic CSS rules", async () => {
+    const { plugin, solid, solidWeb, doc } = await loadGuiPluginInSandbox()
+    const stageACalls: RunStageAInitInput[] = []
+    const unregDir = "/tmp/brand-new-unregistered-repo"
+
+    const host = createFakeHost(solid, {
+      sessionId: "ses_unreg_1",
+      directory: unregDir,
+      initialDraftText: "Follow up after Authorization: Bearer sk_secret_live_9876543210 in /Users/bob/secret/app.ts",
+      hubHandler: async () =>
+        makeDefaultHub({
+          projects: [
+            {
+              project_id: "prj_alpha_12345678",
+              name: "alpha-repo",
+              canonical_root: "/workspace/alpha-repo",
+              default_branch: "main",
+              head_sha: "abc1234",
+              init_stage: "B_enriched",
+              active_runs_count: 0,
+              active_staleness: "Stale historical verdict",
+            },
+          ],
+          active_count: 0,
+          active_staleness: {
+            verdict: "PRECEDENT_INVALIDATED",
+            reason: "Historical alpha staleness",
+            newer_commits: 4,
+            freshness_pill: "Precedent invalidated · historical",
+            affected_run_ids: [],
+          },
+        }),
+      trajectoryHandler: async (input) => ({
+        ok: true,
+        daemonStatus: "running",
+        state: "blank",
+        project_id: "",
+        session_id: input.sessionId,
+        trajectory: null,
+        pulse: {
+          repoName: "brand-new-unregistered-repo",
+          branch: null,
+          headSha: null,
+          shortSha: null,
+          verificationLabel: "No receipt",
+          verificationTone: "neutral",
+          materialDirtyCount: 0,
+          activeRunCount: 0,
+        },
+        recent_sessions: [],
+        canvas: null,
+      }),
+      setupHandler: async () => ({
+        ok: true,
+        daemonStatus: "running",
+        daemon: { pid: 123, port: 45123 },
+        projects_count: 1,
+        project: { project_id: "prj_alpha_12345678", init_stage: "B_enriched", canonical_root: "/workspace/alpha-repo" },
+        harnesses: [
+          { harness: "opencode", config_path: "/Users/dev/.config/opencode/opencode.json", exists: true, installed: true, wired: true },
+          { harness: "cursor", config_path: `${unregDir}/.cursor/mcp.json`, exists: true, installed: true, wired: true },
+        ],
+        installed_harnesses: [
+          { harness: "opencode", config_path: "/Users/dev/.config/opencode/opencode.json", exists: true, installed: true, wired: true },
+          { harness: "cursor", config_path: `${unregDir}/.cursor/mcp.json`, exists: true, installed: true, wired: true },
+        ],
+        uninstalled_harnesses: [],
+        embedder: { active_model: "fallback:local-dense-384", with_vec: 0, total_chunks: 0, onnx_available: false },
+        acp_registry: { available: true, entry_count: 0, quarantined_count: 0, v1_verified_count: 0, entries: [] },
+        skills: null,
+        diagnostics: null,
+      }),
+      stageAHandler: async (input) => {
+        stageACalls.push(input)
+        return { ok: true, project_id: "prj_unreg_new", canonical_root: input.repoPath, name: "brand-new-unregistered-repo", modules: 1, commits_indexed: 1 }
+      },
+      ecosystemDiagnosticsHandler: async () => ({
+        ok: true,
+        healthy: false,
+        total_objects: 25,
+        checks: [{ objectName: "learned_pattern", code: "E4_MISSING_EDGE", detail: "Missing edge for learned_pattern" }],
+        summary: "1 issue found",
+        report: null,
+      }),
+      stageHandoffHandler: async () => {
+        throw new Error("daemon handoff unavailable; force local fallback manifest")
+      },
+    })
+
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      plugin.setup!(host.ctx)
+    })
+
+    const panelDef = host.getRegistrations("panel")[0] as { render: (p: { session: unknown; screen: unknown }) => MiniNode }
+    const panelRoot = new MiniElement("div")
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      solidWeb.render(
+        () => panelDef.render({ session: host.sessionObj, screen: host.screenObj }) as unknown as import("solid-js").JSX.Element,
+        panelRoot as unknown as Element,
+      )
+    })
+    await flushMicrotasks()
+
+    // 1. Unregistered dir must NOT trigger false ComposerPill staleness from unrelated prj_alpha
+    const pill = host.getRegistrations("composer-pill")[0] as {
+      show: (input: { session: unknown; screen: unknown }) => { label: string; tone: string } | undefined
+      menu: (input: { session: unknown; screen: unknown; close: () => void }) => MiniNode
+    }
+    expect(pill.show({ session: host.sessionObj, screen: host.screenObj })).toBeUndefined()
+
+    // 2. 3:Setup on unregistered dir -> [Refresh Atlas] targets session.directory (NOT /workspace/alpha-repo!), wiring scope distinguishes Global vs Project, and Doctor renders objectName
+    clickElement(doc, queryByTestId(panelRoot, "tab-btn-setup")!)
+    await flushMicrotasks()
+    clickElement(doc, queryByTestId(panelRoot, "btn-stage-a-init")!)
+    await flushMicrotasks()
+    expect(stageACalls.length).toBe(1)
+    expect(stageACalls[0]!.repoPath).toBe(unregDir)
+    expect(stageACalls[0]!.projectId).toBeUndefined()
+
+    expect(collectText(queryByTestId(panelRoot, "setup-harness-opencode")!)).toContain("Wired (Global)")
+    expect(collectText(queryByTestId(panelRoot, "setup-harness-cursor")!)).toContain("Wired (Project)")
+
+    clickElement(doc, queryByTestId(panelRoot, "setup-diagnostics-toggle")!)
+    await flushMicrotasks()
+    clickElement(doc, queryByTestId(panelRoot, "btn-ecosystem-diagnostics")!)
+    await flushMicrotasks()
+    expect(host.openedDialogs.length).toBe(1)
+    const diagRoot = new MiniElement("div")
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      solidWeb.render(
+        () => host.openedDialogs[0]!.render({ close: () => {} }) as unknown as import("solid-js").JSX.Element,
+        diagRoot as unknown as Element,
+      )
+    })
+    await flushMicrotasks()
+    const diagText = collectText(diagRoot)
+    expect(diagText).toContain("learned_pattern")
+    expect(diagText).not.toContain("E4_MISSING_EDGE")
+
+    // 3. MultiProjectHubDialog: idle repo (0 active) renders "Up to date" even if hub.active_staleness or proj.active_staleness is stale
+    const titlebar = host.getRegistrations("titlebar-item")[0] as () => { run: () => void }
+    titlebar().run()
+    expect(host.openedDialogs.length).toBe(2)
+    const hubDialogRoot = new MiniElement("div")
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      solidWeb.render(
+        () => host.openedDialogs[1]!.render({ close: () => {} }) as unknown as import("solid-js").JSX.Element,
+        hubDialogRoot as unknown as Element,
+      )
+    })
+    await flushMicrotasks()
+    const rowText = collectText(queryByTestId(hubDialogRoot, "dialog-project-prj_alpha_12345678")!)
+    expect(rowText).toContain("0 active")
+    expect(rowText).toContain("Up to date")
+    expect(rowText).not.toContain("Precedent invalidated")
+    expect(rowText).not.toContain("Stale historical verdict")
+
+    // 4. ComposerPill: Open Fresh Draft AND Split + Bundle Handoff (local fallback manifest) scrub secrets & user home paths
+    const menuRoot = new MiniElement("div")
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      solidWeb.render(
+        () => pill.menu({ session: host.sessionObj, screen: host.screenObj, close: () => {} }) as unknown as import("solid-js").JSX.Element,
+        menuRoot as unknown as Element,
+      )
+    })
+    clickElement(doc, queryByTestId(menuRoot, "pill-open-draft")!)
+    expect(host.openedDrafts.length).toBe(1)
+    expect(host.openedDrafts[0]!.prompt).not.toContain("sk_secret_live_9876543210")
+    expect(host.openedDrafts[0]!.prompt).not.toContain("/Users/bob")
+
+    clickElement(doc, queryByTestId(menuRoot, "pill-send-fresh")!)
+    await flushMicrotasks()
+    expect(host.sessionPrompts.length).toBe(1)
+    expect(host.sessionPrompts[0]!.text).not.toContain("sk_secret_live_9876543210")
+    expect(host.sessionPrompts[0]!.text).not.toContain("/Users/bob")
+
+    // 5. styles.css defines semantic CSS rules for hm-canvas-edge, hm-traj-header, and hm-traj-meta
+    const cssSrc = readFileSync(path.join(REPO_ROOT, "src/surfaces/lib/gui/styles.css"), "utf8")
+    expect(cssSrc).toContain(".hm-canvas-edge {")
+    expect(cssSrc).toContain(".hm-traj-header {")
+    expect(cssSrc).toContain(".hm-traj-meta {")
+
+    // 6. Nested repos: longest matching root prefix wins (prj_sub over prj_mono) in findProjectIdForDirectory / fetchHubDeduplicated
+    const requestedHubIds: Array<string | null | undefined> = []
+    const nestedHost = createFakeHost(solid, {
+      sessionId: "ses_nested_sub",
+      directory: "/workspace/mono/sub-repo/src",
+      hubHandler: async (input) => {
+        const pid = typeof input === "string" ? input : input && typeof input === "object" ? input.projectId : undefined
+        requestedHubIds.push(pid)
+        return makeDefaultHub({
+          projects: [
+            { project_id: "prj_mono", name: "mono", canonical_root: "/workspace/mono", default_branch: "main", head_sha: "1111111" },
+            { project_id: "prj_sub", name: "sub-repo", canonical_root: "/workspace/mono/sub-repo", default_branch: "main", head_sha: "2222222" },
+          ],
+          project:
+            pid === "prj_sub"
+              ? { project_id: "prj_sub", name: "sub-repo", canonical_root: "/workspace/mono/sub-repo", default_branch: "main", last_head_sha: "2222222" }
+              : { project_id: "prj_mono", name: "mono", canonical_root: "/workspace/mono", default_branch: "main", last_head_sha: "1111111" },
+        })
+      },
+      trajectoryHandler: async () =>
+        makeDefaultTrajectoryResponse({ project_id: "", state: "blank", trajectory: null }),
+    })
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      plugin.setup!(nestedHost.ctx)
+    })
+    await flushMicrotasks(6)
+    expect(requestedHubIds).toContain("prj_sub")
+    expect(requestedHubIds).not.toContain("prj_mono")
+  })
+
+  test("Final Polish #1: ComposerPill scrubs draftText BEFORE sending goal and draftText to ipc.stageHandoffPacket", async () => {
+    const { plugin, solid, solidWeb, doc } = await loadGuiPluginInSandbox()
+    const stagedPayloads: Array<Record<string, unknown>> = []
+    const leakedSecret = "sk-live-composerSecret1234567890"
+    const leakedHome = "/Users/charlie/secret-repo"
+    const host = createFakeHost(solid, {
+      sessionId: "ses_pill_scrub_1",
+      directory: "/workspace/alpha-repo",
+      initialDraftText: `Rotate ${leakedSecret} in ${leakedHome}/env.ts`,
+      stageHandoffHandler: async (input) => {
+        stagedPayloads.push(input as unknown as Record<string, unknown>)
+        return {
+          ok: true,
+          handoff_id: "hb_scrub_01",
+          packet: null,
+          bundle_path: null,
+          manifest_markdown: "# Scrubbed Handoff\n\nSafe body",
+          attachments: [],
+          successor_run_id: "run_ho_scrub01",
+        }
+      },
+    })
+
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      plugin.setup!(host.ctx)
+    })
+    await flushMicrotasks(6)
+
+    const pill = host.getRegistrations("composer-pill")[0] as {
+      menu: (input: { session: unknown; screen: unknown; close: () => void }) => MiniNode
+    }
+    const menuRoot = new MiniElement("div")
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      solidWeb.render(
+        () => pill.menu({ session: host.sessionObj, screen: host.screenObj, close: () => {} }) as unknown as import("solid-js").JSX.Element,
+        menuRoot as unknown as Element,
+      )
+    })
+    await flushMicrotasks(4)
+
+    clickElement(doc, queryByTestId(menuRoot, "pill-send-fresh")!)
+    await flushMicrotasks(6)
+
+    expect(stagedPayloads.length).toBe(1)
+    expect(String(stagedPayloads[0]!.goal ?? "")).not.toContain(leakedSecret)
+    expect(String(stagedPayloads[0]!.goal ?? "")).not.toContain("/Users/charlie")
+    expect(String(stagedPayloads[0]!.draftText ?? "")).not.toContain(leakedSecret)
+    expect(String(stagedPayloads[0]!.draftText ?? "")).not.toContain("/Users/charlie")
+  })
+
+  test("Final Polish #4: GUI passes { directory } on initial getHub call and honors symlink-resolved project without wiping hub", async () => {
+    const { plugin, solid } = await loadGuiPluginInSandbox()
+    const seenHubInputs: Array<ProjectRefInput> = []
+    const symlinkDir = "/tmp/symlink-to-alpha"
+    const host = createFakeHost(solid, {
+      sessionId: "ses_symlink_hub_1",
+      directory: symlinkDir,
+      hubHandler: async (input) => {
+        seenHubInputs.push(input)
+        return makeDefaultHub({
+          project: {
+            project_id: "prj_alpha_12345678",
+            name: "alpha-repo",
+            canonical_root: "/workspace/alpha-repo",
+            resolved_directory: symlinkDir,
+            default_branch: "main",
+            last_head_sha: "abc1234",
+          },
+          active_count: 1,
+          active_staleness: {
+            verdict: "PRECEDENT_INVALIDATED",
+            reason: "External commit invalidated active work",
+            newer_commits: 2,
+            freshness_pill: "Precedent invalidated",
+            affected_run_ids: ["run_opencode_active01"],
+          },
+        })
+      },
+    })
+
+    solid.createRoot((d) => {
+      cleanups.push(d)
+      plugin.setup!(host.ctx)
+    })
+    await flushMicrotasks(6)
+
+    expect(seenHubInputs.length).toBe(1)
+    expect(seenHubInputs[0]).toEqual({ directory: symlinkDir })
+    const pill = host.getRegistrations("composer-pill")[0] as {
+      show: (input: { session: unknown; screen: unknown }) => { label: string; tone: string } | undefined
+    }
+    expect(pill.show({ session: host.sessionObj, screen: host.screenObj })).toBeDefined()
   })
 })

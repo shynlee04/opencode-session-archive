@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite"
+import path from "node:path"
 import {
   clampLifecycleSpan,
   classifyHumanStatusTone,
@@ -26,6 +27,7 @@ import {
   collectRunFileMap,
   extractOpenCodeSessionId,
   extractSessionIdFromUri,
+  hasObservedSessionActivity,
   mineRelatedCrossHarnessRuns,
   parseJsonStringArray,
   queryInBatches,
@@ -51,6 +53,7 @@ export interface SessionTrajectoryQueryOptions {
   readonly canonicalRoot?: string
   readonly sessionId?: string | null
   readonly runId?: string | null
+  readonly homeDir?: string
   readonly recentLimit?: number
   readonly maxTurns?: number
   readonly maxRelated?: number
@@ -107,6 +110,10 @@ function buildNativeUriProbes(sessionId: string): ReadonlyArray<readonly [string
       const harness = sessionId.slice("acp://".length).split("/")[0]?.trim()
       if (harness) return [[harness, sessionId]]
     }
+    if (sessionId.startsWith("hm://trajectory/")) {
+      const harness = sessionId.slice("hm://trajectory/".length).split("/")[0]?.trim()
+      if (harness) return [[harness, sessionId]]
+    }
     const scheme = sessionId.split("://")[0]?.trim()
     return scheme ? [[scheme, sessionId]] : []
   }
@@ -116,6 +123,9 @@ function buildNativeUriProbes(sessionId: string): ReadonlyArray<readonly [string
     ["antigravity", `antigravity://trajectory/${sessionId}`],
     ["antigravity", `antigravity://conversation/${sessionId}`],
     ["t3code", `t3code://thread/${sessionId}`],
+    ["claude_code", `hm://trajectory/claude_code/${sessionId}`],
+    ["codex", `hm://trajectory/codex/${sessionId}`],
+    ["cursor", `hm://trajectory/cursor/${sessionId}`],
     ["devin", `acp://devin/${sessionId}`],
     ["claude-code", `acp://claude-code/${sessionId}`],
     ["codex", `acp://codex/${sessionId}`],
@@ -446,31 +456,6 @@ export function querySessionTrajectoryFromDb(
     return (primary ?? partner)!
   })
 
-  if (mergedTurns.length === 0) return makeBlank()
-
-  const loopIdsFromTurns = mergedTurns.map((t) => t.workflow_loop_id).filter((id): id is string => Boolean(id))
-  const wsIdsForLoops = [...new Set([primaryRaw.workstream_id, partnerRaw?.workstream_id].filter((id): id is string => Boolean(id)))]
-  const loopsByWs = queryInBatches<WorkflowLoopRecord>(
-    db,
-    wsIdsForLoops,
-    (ph) => `SELECT * FROM workflow_loop WHERE workstream_id IN (${ph})`,
-  ).filter((l) => l.primary_run_id !== null && anchorRunIds.includes(l.primary_run_id))
-  const directLoopIds = [
-    ...new Set([
-      ...loopIdsFromTurns,
-      ...(primaryRaw.workflow_loop_id ? [primaryRaw.workflow_loop_id] : []),
-      ...(partnerRaw?.workflow_loop_id ? [partnerRaw.workflow_loop_id] : []),
-    ]),
-  ]
-  const loopsByIds = queryInBatches<WorkflowLoopRecord>(
-    db,
-    directLoopIds,
-    (ph) => `SELECT * FROM workflow_loop WHERE workflow_loop_id IN (${ph})`,
-  )
-  const loopById = new Map<string, WorkflowLoopRecord>()
-  for (const l of [...loopsByWs, ...loopsByIds]) loopById.set(l.workflow_loop_id, l)
-  const allLoops = [...loopById.values()].sort((a, b) => a.depth - b.depth || a.iteration_seq - b.iteration_seq)
-
   const dispatches = queryInBatches<TaskDispatchRecord>(
     db,
     anchorRunIds,
@@ -502,14 +487,86 @@ export function querySessionTrajectoryFromDb(
     ]),
   ]
 
-  const childTurn1ByRun = new Map(
-    queryInBatches<TurnAnchorRecord>(db, allChildRunIds, (ph) => `SELECT * FROM turn_anchor WHERE run_id IN (${ph}) AND turn_seq = 1`).map((t) => [t.run_id, t]),
-  )
+  const dispatchedChildIds = new Set<string>()
+  for (const td of dispatches) {
+    if (td.child_run_id) dispatchedChildIds.add(td.child_run_id)
+  }
 
-  const firstVisibleTurn = mergedTurns[0]!
-  const lastVisibleTurn = mergedTurns[mergedTurns.length - 1]!
+  const allSessionRunIds = new Set<string>([...anchorRunIds, ...allChildRunIds])
+  const { filesByRun, commitsByRun } = collectRunFileMap(db, pid, project.canonical_root, [...allSessionRunIds])
+
+  let observedFileCount = 0
+  for (const set of filesByRun.values()) observedFileCount += set.size
+  let observedCommitCount = 0
+  for (const list of commitsByRun.values()) observedCommitCount += list.length
+  const observedSubagentCount =
+    dispatches.length + childRunsRaw.filter((r) => !dispatchedChildIds.has(r.run_id)).length
+  let hasRunReceipt = false
+  if (
+    mergedTurns.length === 0 &&
+    observedCommitCount === 0 &&
+    observedSubagentCount === 0 &&
+    observedFileCount === 0
+  ) {
+    hasRunReceipt =
+      queryInBatches<{ ok: number }>(
+        db,
+        [...allSessionRunIds],
+        (ph) => `SELECT 1 AS ok FROM verification_receipt WHERE project_id = ? AND run_id IN (${ph}) LIMIT 1`,
+        [pid],
+      ).length > 0
+  }
+  if (
+    !hasObservedSessionActivity({
+      turnCount: mergedTurns.length,
+      commitCount: observedCommitCount,
+      subagentCount: observedSubagentCount,
+      touchedFileCount: observedFileCount,
+      hasRunReceipt,
+    })
+  ) {
+    return makeBlank()
+  }
+
+  const loopIdsFromTurns = mergedTurns.map((t) => t.workflow_loop_id).filter((id): id is string => Boolean(id))
+  const wsIdsForLoops = [...new Set([primaryRaw.workstream_id, partnerRaw?.workstream_id].filter((id): id is string => Boolean(id)))]
+  const loopsByWs = queryInBatches<WorkflowLoopRecord>(
+    db,
+    wsIdsForLoops,
+    (ph) => `SELECT * FROM workflow_loop WHERE workstream_id IN (${ph})`,
+  ).filter((l) => l.primary_run_id !== null && anchorRunIds.includes(l.primary_run_id))
+  const directLoopIds = [
+    ...new Set([
+      ...loopIdsFromTurns,
+      ...(primaryRaw.workflow_loop_id ? [primaryRaw.workflow_loop_id] : []),
+      ...(partnerRaw?.workflow_loop_id ? [partnerRaw.workflow_loop_id] : []),
+    ]),
+  ]
+  const loopsByIds = queryInBatches<WorkflowLoopRecord>(
+    db,
+    directLoopIds,
+    (ph) => `SELECT * FROM workflow_loop WHERE workflow_loop_id IN (${ph})`,
+  )
+  const loopById = new Map<string, WorkflowLoopRecord>()
+  for (const l of [...loopsByWs, ...loopsByIds]) loopById.set(l.workflow_loop_id, l)
+  const allLoops = [...loopById.values()].sort((a, b) => a.depth - b.depth || a.iteration_seq - b.iteration_seq)
+
+  const firstVisibleTurn = mergedTurns[0] ?? null
+  const lastVisibleTurn = mergedTurns[mergedTurns.length - 1] ?? null
+  const childTurn1ByRun =
+    firstVisibleTurn && allChildRunIds.length > 0
+      ? new Map(
+          queryInBatches<TurnAnchorRecord>(
+            db,
+            allChildRunIds,
+            (ph) => `SELECT * FROM turn_anchor WHERE run_id IN (${ph}) AND turn_seq = 1`,
+          ).map((t) => [t.run_id, t]),
+        )
+      : new Map<string, TurnAnchorRecord>()
+
   const visibleTurnSeqSet = new Set(mergedTurns.map((t) => t.turn_seq))
   const resolveVisibleTurnSeq = (desiredSeq: number, startedAt: number): number | null => {
+    if (!firstVisibleTurn || !lastVisibleTurn) return null
     if (desiredSeq > 0) {
       if (visibleTurnSeqSet.has(desiredSeq)) return desiredSeq
       if (desiredSeq < firstVisibleTurn.turn_seq || desiredSeq > lastVisibleTurn.turn_seq) return null
@@ -523,7 +580,6 @@ export function querySessionTrajectoryFromDb(
     return best
   }
 
-  const dispatchedChildIds = new Set<string>()
   const visibleDispatches: Array<{
     readonly td: TaskDispatchRecord
     readonly childRaw: RawRunRow | undefined
@@ -531,24 +587,25 @@ export function querySessionTrajectoryFromDb(
     readonly span: { readonly startedAt: number; readonly endedAt: number | null; readonly durationMs: number }
     readonly bucketSeq: number
   }> = []
-  for (const td of dispatches) {
-    if (td.child_run_id) dispatchedChildIds.add(td.child_run_id)
-    const childRaw = td.child_run_id ? childRunById.get(td.child_run_id) : undefined
-    const span = clampLifecycleSpan({
-      startedAt: td.started_at || (childRaw?.active_started_at ?? childRaw?.created_at),
-      endedAt: td.ended_at ?? childRaw?.completed_at ?? null,
-      fallbackMs: primaryRaw.last_event_at || nowMs,
-      nowMs,
-    })
-    const bucketSeq = resolveVisibleTurnSeq(td.turn_seq, span.startedAt)
-    if (bucketSeq === null) continue
-    visibleDispatches.push({
-      td,
-      childRaw,
-      childTurn1: td.child_run_id ? childTurn1ByRun.get(td.child_run_id) : undefined,
-      span,
-      bucketSeq,
-    })
+  if (firstVisibleTurn) {
+    for (const td of dispatches) {
+      const childRaw = td.child_run_id ? childRunById.get(td.child_run_id) : undefined
+      const span = clampLifecycleSpan({
+        startedAt: td.started_at || (childRaw?.active_started_at ?? childRaw?.created_at),
+        endedAt: td.ended_at ?? childRaw?.completed_at ?? null,
+        fallbackMs: primaryRaw.last_event_at || nowMs,
+        nowMs,
+      })
+      const bucketSeq = resolveVisibleTurnSeq(td.turn_seq, span.startedAt)
+      if (bucketSeq === null) continue
+      visibleDispatches.push({
+        td,
+        childRaw,
+        childTurn1: td.child_run_id ? childTurn1ByRun.get(td.child_run_id) : undefined,
+        span,
+        bucketSeq,
+      })
+    }
   }
 
   const visibleExtraChildren: Array<{
@@ -557,27 +614,37 @@ export function querySessionTrajectoryFromDb(
     readonly span: { readonly startedAt: number; readonly endedAt: number | null; readonly durationMs: number }
     readonly bucketSeq: number
   }> = []
-  for (const childRaw of childRunsRaw) {
-    if (dispatchedChildIds.has(childRaw.run_id)) continue
-    const span = clampLifecycleSpan({
-      startedAt: childRaw.active_started_at || childRaw.created_at,
-      endedAt: childRaw.completed_at,
-      fallbackMs: childRaw.last_event_at || nowMs,
-      nowMs,
-    })
-    const bucketSeq = resolveVisibleTurnSeq(-1, span.startedAt)
-    if (bucketSeq === null) continue
-    visibleExtraChildren.push({
-      childRaw,
-      childTurn1: childTurn1ByRun.get(childRaw.run_id),
-      span,
-      bucketSeq,
-    })
+  if (firstVisibleTurn) {
+    for (const childRaw of childRunsRaw) {
+      if (dispatchedChildIds.has(childRaw.run_id)) continue
+      const span = clampLifecycleSpan({
+        startedAt: childRaw.active_started_at || childRaw.created_at,
+        endedAt: childRaw.completed_at,
+        fallbackMs: childRaw.last_event_at || nowMs,
+        nowMs,
+      })
+      const bucketSeq = resolveVisibleTurnSeq(-1, span.startedAt)
+      if (bucketSeq === null) continue
+      visibleExtraChildren.push({
+        childRaw,
+        childTurn1: childTurn1ByRun.get(childRaw.run_id),
+        span,
+        bucketSeq,
+      })
+    }
   }
 
+  const dbFilePath = typeof db.filename === "string" && db.filename && db.filename !== ":memory:" ? db.filename : null
+  const effectiveHomeDir = options.homeDir ?? (dbFilePath ? path.dirname(path.resolve(dbFilePath)) : undefined)
+  const deliverableSummaryByDispatch = new Map<string, string>()
   const ftsKeys: Array<{ readonly entityKind: string; readonly entityId: string }> = []
   for (const entry of visibleDispatches) {
-    if (entry.childTurn1?.assistant_outcome_summary?.trim() || entry.td.deliverable_card_path?.trim()) continue
+    if (entry.childTurn1?.assistant_outcome_summary?.trim()) continue
+    const cardSummary = safeReadDeliverableCardSummary(entry.td.deliverable_card_path, project, effectiveHomeDir)
+    if (cardSummary) {
+      deliverableSummaryByDispatch.set(entry.td.dispatch_id, cardSummary)
+      continue
+    }
     ftsKeys.push({ entityKind: "task_dispatch", entityId: entry.td.dispatch_id })
     if (entry.td.child_run_id) ftsKeys.push({ entityKind: "execution_run", entityId: entry.td.child_run_id })
   }
@@ -586,9 +653,6 @@ export function querySessionTrajectoryFromDb(
     ftsKeys.push({ entityKind: "execution_run", entityId: entry.childRaw.run_id })
   }
   const ftsMap: Map<string, FtsDrawerRow> = ftsKeys.length > 0 ? lookupFtsDrawersByEntity(db, ftsKeys) : new Map()
-
-  const allSessionRunIds = new Set<string>([...anchorRunIds, ...allChildRunIds])
-  const { filesByRun, commitsByRun } = collectRunFileMap(db, pid, project.canonical_root, [...allSessionRunIds])
 
   const allCommitsMap = new Map<string, CommitBatchRecord>()
   for (const list of commitsByRun.values()) for (const cb of list) allCommitsMap.set(cb.commit_sha, cb)
@@ -617,7 +681,7 @@ export function querySessionTrajectoryFromDb(
     const inputPrompt = trimPreview(childTurn1?.intent_summary || td.task_prompt_anchor || String(childRaw?.title ?? "") || td.task_title, 600)
     const outputSummary =
       trimPreview(childTurn1?.assistant_outcome_summary, 600) ||
-      safeReadDeliverableCardSummary(td.deliverable_card_path, project.canonical_root) ||
+      deliverableSummaryByDispatch.get(td.dispatch_id) ||
       (childFts?.body && childFts.body !== td.task_prompt_anchor ? trimPreview(childFts.body, 400) : "")
     const subFiles = new Set<string>(parseJsonStringArray(td.scope_paths_json).map((p) => normalizeRepoPath(p, project.canonical_root)).filter(Boolean))
     if (td.child_run_id) for (const f of filesByRun.get(td.child_run_id) ?? []) subFiles.add(f)
@@ -653,27 +717,29 @@ export function querySessionTrajectoryFromDb(
   }
 
   const commitsByTurnSeq = new Map<number, TrajectoryCommitNode[]>()
-  for (const cb of allCommits) {
-    let targetSeq: number
-    if (cb.committed_at < firstVisibleTurn.started_at) {
-      targetSeq = firstVisibleTurn.turn_seq
-    } else {
-      targetSeq = lastVisibleTurn.turn_seq
-      for (let i = 0; i < mergedTurns.length; i += 1) {
-        const t = mergedTurns[i]!
-        const nextStart = mergedTurns[i + 1]?.started_at ?? Number.POSITIVE_INFINITY
-        if (cb.committed_at >= t.started_at && cb.committed_at < nextStart) {
-          targetSeq = t.turn_seq
-          break
+  if (firstVisibleTurn && lastVisibleTurn) {
+    for (const cb of allCommits) {
+      let targetSeq: number
+      if (cb.committed_at < firstVisibleTurn.started_at) {
+        targetSeq = firstVisibleTurn.turn_seq
+      } else {
+        targetSeq = lastVisibleTurn.turn_seq
+        for (let i = 0; i < mergedTurns.length; i += 1) {
+          const t = mergedTurns[i]!
+          const nextStart = mergedTurns[i + 1]?.started_at ?? Number.POSITIVE_INFINITY
+          if (cb.committed_at >= t.started_at && cb.committed_at < nextStart) {
+            targetSeq = t.turn_seq
+            break
+          }
         }
       }
+      const list = commitsByTurnSeq.get(targetSeq) ?? []
+      list.push(toCommitNode(cb))
+      commitsByTurnSeq.set(targetSeq, list)
     }
-    const list = commitsByTurnSeq.get(targetSeq) ?? []
-    list.push(toCommitNode(cb))
-    commitsByTurnSeq.set(targetSeq, list)
   }
 
-  let totalSubagents = 0
+  let totalSubagents = mergedTurns.length === 0 ? observedSubagentCount : 0
   const effectiveHarness = bridgeRow && primaryRun.harness === "opencode" ? bridgeRow.foreign_harness : primaryRun.harness
   const turnNodes: TrajectoryTurnNode[] = mergedTurns.map((t, idx) => {
     const nextStart = mergedTurns[idx + 1]?.started_at ?? Number.POSITIVE_INFINITY

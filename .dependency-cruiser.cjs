@@ -25,7 +25,7 @@ module.exports = {
     {
       name: "entrypoint-boundary-from-app",
       comment:
-        "Code outside any depth-2 package (root files, flat src/*.ts files, scripts, root test/) may import only depth-2 entrypoints, never subfolders.",
+        "Code outside any depth-2 package (root files, flat src/*.ts files, scripts, bin, root test/) may import only depth-2 entrypoints, never subfolders.",
       severity: "error",
       from: { pathNot: `^${R}/[^/]+/` },
       to: { path: ACTIVE_INTERNALS_RE },
@@ -130,16 +130,24 @@ module.exports = {
       severity: "error",
       from: { path: `^${R}/surfaces/(opencode\\.ts|lib/opencode/)` },
       to: {
-        path: `(^bun:sqlite$|^${R}/(store|git-intel|observers|cli)/|^${R}/daemon/index\\.ts$|^${R}/core/crypto\\.ts$|^${R}/surfaces/(gui\\.tsx|lib/gui/))`,
+        path: `(^bun:sqlite$|^${R}/(store|git-intel|observers|cli)/|^${R}/daemon/index\\.ts$|^${R}/core/crypto\\.ts$|^${R}/surfaces/(?:gui[^/]*\\.tsx?|lib/gui/))`,
       },
     },
     {
       name: "surfaces-gui-narrow-deps",
       severity: "error",
-      from: { path: `^${R}/surfaces/(gui\\.tsx|lib/gui/)` },
+      from: { path: `^${R}/surfaces/(?:gui[^/]*\\.tsx?|lib/gui/)` },
       to: {
         path: `(^bun:sqlite$|^electron$|(?:^|/)@opentui/|^${R}/(store|git-intel|observers|daemon|cli)/|^${R}/core/crypto\\.ts$|^${R}/surfaces/(opencode\\.ts|lib/opencode/))`,
       },
+    },
+    {
+      name: "surfaces-gui-renderer-no-node-core",
+      comment:
+        "Browser GUI renderer files (all src/surfaces/gui*.ts(x) and src/surfaces/lib/gui/** except main-bridge.ts) forbid Node core modules (bare or node:*).",
+      severity: "error",
+      from: { path: `^${R}/surfaces/(?:gui[^/]*\\.tsx?|lib/gui/(?!main-bridge\\.ts$).*)` },
+      to: { dependencyTypes: ["core"] },
     },
     {
       name: "surfaces-opencode-type-only",

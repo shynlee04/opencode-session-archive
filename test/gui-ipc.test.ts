@@ -97,9 +97,9 @@ interface TestBridgeImpl {
     daemonStatus: string
     projects_count: number
     project?: { project_id?: string } | null
-    harnesses: Array<{ harness: string; installed: boolean; wired: boolean }>
-    installed_harnesses: Array<{ harness: string; installed: boolean; wired: boolean }>
-    uninstalled_harnesses: Array<{ harness: string; installed: boolean; wired: boolean }>
+    harnesses: Array<{ harness: string; config_path: string; installed: boolean; wired: boolean; scope?: "global" | "project" }>
+    installed_harnesses: Array<{ harness: string; config_path: string; installed: boolean; wired: boolean; scope?: "global" | "project" }>
+    uninstalled_harnesses: Array<{ harness: string; config_path: string; installed: boolean; wired: boolean; scope?: "global" | "project" }>
     embedder: { active_model: string; with_vec: number; total_chunks: number; onnx_available: boolean } | null
     skills: { scope: string; installed: boolean; up_to_date: boolean; skills_count: number; skills: Array<{ name: string; installed: boolean }> } | null
     diagnostics?: Record<string, unknown> | null
@@ -1106,6 +1106,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       const npxHome = makeTempHome()
       const npxPkgRoot = "/Users/dev/.npm/_npx/cache123/node_modules/hivemind-substrate"
       const npxDistDir = `${npxPkgRoot}/dist`
+      const npxPkgJson = `${npxPkgRoot}/package.json`
       const npxBinMjs = `${npxPkgRoot}/bin/hivemind.mjs`
       const npxCliTs = `${npxPkgRoot}/src/cli/index.ts`
       const npxCalls: Array<{ cmd: string; args: readonly string[] }> = []
@@ -1121,17 +1122,17 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
           os: { homedir: () => fakeUserHome },
           fs: {
             existsSync(targetPath) {
-              if (targetPath === bunBinPath || targetPath === npxBinMjs || targetPath === npxCliTs) return true
+              if (targetPath === bunBinPath || targetPath === npxPkgJson || targetPath === npxBinMjs || targetPath === npxCliTs) return true
               if (targetPath.startsWith(npxHome)) return existsSync(targetPath)
               return false
             },
             statSync(targetPath) {
-              if (targetPath === bunBinPath || targetPath === npxBinMjs || targetPath === npxCliTs) {
+              if (targetPath === bunBinPath || targetPath === npxPkgJson || targetPath === npxBinMjs || targetPath === npxCliTs) {
                 return { isFile: () => true }
               }
               return { isFile: () => existsSync(targetPath) }
             },
-            readFileSync: (p, e) => readFileSync(p, e),
+            readFileSync: (p, e) => (p === npxPkgJson ? JSON.stringify({ name: "hivemind-substrate" }) : readFileSync(p, e)),
             realpathSync: (p) => p,
           },
           childProcess: {
@@ -1800,7 +1801,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     const tempHome = makeTempHome()
     const hivemindHome = path.join(tempHome, ".hivemind")
     mkdirSync(hivemindHome, { recursive: true })
-    const cacheBinDir = path.join(
+    const cachePkgDir = path.join(
       tempHome,
       ".cache",
       "opencode",
@@ -1808,9 +1809,10 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       "hivemind-substrate@1.0.0",
       "node_modules",
       "hivemind-substrate",
-      "bin",
     )
+    const cacheBinDir = path.join(cachePkgDir, "bin")
     mkdirSync(cacheBinDir, { recursive: true })
+    writeFileSync(path.join(cachePkgDir, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
     const fakeBinMjs = path.join(cacheBinDir, "hivemind.mjs")
     writeFileSync(fakeBinMjs, "#!/usr/bin/env node\nprocess.exit(0)\n", "utf8")
 
@@ -2141,10 +2143,14 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     {
       let expected = ""
       const run = await runSpawnWithTempHome((userHome) => {
-        const v1 = path.join(userHome, ".cache/opencode/npm/hivemind-substrate@1.0.0/node_modules/hivemind-substrate/bin")
-        const v2 = path.join(userHome, ".cache/opencode/npm/hivemind-substrate@1.2.0/node_modules/hivemind-substrate/bin")
+        const v1Pkg = path.join(userHome, ".cache/opencode/npm/hivemind-substrate@1.0.0/node_modules/hivemind-substrate")
+        const v2Pkg = path.join(userHome, ".cache/opencode/npm/hivemind-substrate@1.2.0/node_modules/hivemind-substrate")
+        const v1 = path.join(v1Pkg, "bin")
+        const v2 = path.join(v2Pkg, "bin")
         mkdirSync(v1, { recursive: true })
         mkdirSync(v2, { recursive: true })
+        writeFileSync(path.join(v1Pkg, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
+        writeFileSync(path.join(v2Pkg, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
         writeFileSync(path.join(v1, "hivemind.mjs"), "// v1\n", "utf8")
         expected = path.join(v2, "hivemind.mjs")
         writeFileSync(expected, "// v2\n", "utf8")
@@ -2156,8 +2162,10 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     {
       let expected = ""
       const run = await runSpawnWithTempHome((userHome) => {
-        const binDir = path.join(userHome, ".config/opencode/node_modules/hivemind-substrate/bin")
+        const pkgDir = path.join(userHome, ".config/opencode/node_modules/hivemind-substrate")
+        const binDir = path.join(pkgDir, "bin")
         mkdirSync(binDir, { recursive: true })
+        writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
         expected = path.join(binDir, "hivemind.mjs")
         writeFileSync(expected, "// config\n", "utf8")
       })
@@ -2168,8 +2176,10 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     {
       let expected = ""
       const run = await runSpawnWithTempHome((userHome) => {
-        const binDir = path.join(userHome, ".opencode/node_modules/hivemind-substrate/bin")
+        const pkgDir = path.join(userHome, ".opencode/node_modules/hivemind-substrate")
+        const binDir = path.join(pkgDir, "bin")
         mkdirSync(binDir, { recursive: true })
+        writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
         expected = path.join(binDir, "hivemind.mjs")
         writeFileSync(expected, "// opencode\n", "utf8")
       })
@@ -2330,6 +2340,316 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
         }
       })
       expect(failClosedRun.cmd).toBe("hivemind")
+    }
+
+    // 10. Lens 2 M1 (RED -> GREEN): impostor dirs WITHOUT package.json under .local-builds/ or npm cache are REJECTED, and relative HIVEMIND_BIN is REJECTED
+    {
+      const noPkgLocalBuildRun = await runSpawnWithTempHome((_userHome, hmHome) => {
+        const impostorBinDir = path.join(hmHome, ".local-builds", "impostor-no-pkg", "bin")
+        mkdirSync(impostorBinDir, { recursive: true })
+        writeFileSync(path.join(impostorBinDir, "hivemind.mjs"), "// impostor without package.json\n", "utf8")
+      })
+      expect(noPkgLocalBuildRun.cmd).toBe("hivemind")
+      expect(noPkgLocalBuildRun.target).not.toContain("impostor-no-pkg")
+
+      const noPkgNpmCacheRun = await runSpawnWithTempHome((userHome) => {
+        const impostorBinDir = path.join(
+          userHome,
+          ".cache/opencode/npm/hivemind-substrate@9.9.9/node_modules/hivemind-substrate/bin",
+        )
+        mkdirSync(impostorBinDir, { recursive: true })
+        writeFileSync(path.join(impostorBinDir, "hivemind.mjs"), "// npm impostor without package.json\n", "utf8")
+      })
+      expect(noPkgNpmCacheRun.cmd).toBe("hivemind")
+      expect(noPkgNpmCacheRun.target).not.toContain("hivemind-substrate@9.9.9")
+
+      // Relative HIVEMIND_BIN must be rejected even if the relative path exists as a regular file
+      const relHome = makeTempHome()
+      const hmRelHome = path.join(relHome, ".hivemind")
+      mkdirSync(hmRelHome, { recursive: true })
+      const relCalls: Array<{ cmd: string; args: readonly string[] }> = []
+      const relFake = createFakeMainContext()
+      const relBridge = createDaemonMainBridge(relFake.ctx, {
+        homeDir: hmRelHome,
+        startTimeoutMs: 1500,
+        deps: {
+          moduleDir: "",
+          versions: { electron: "35.0.0", node: "22.0.0" },
+          execPath: electronExecPath,
+          env: { HOME: relHome, PATH: "", HIVEMIND_BIN: "./relative-evil-hivemind" },
+          os: { homedir: () => relHome },
+          fs: {
+            existsSync: (p) => p === "./relative-evil-hivemind" || existsSync(p),
+            statSync: (p) => (p === "./relative-evil-hivemind" ? { isFile: () => true } : { isFile: () => existsSync(p) }),
+            readFileSync: (p, enc) => readFileSync(p, enc),
+            realpathSync: (p) => p,
+          },
+          childProcess: {
+            spawn(cmd, args) {
+              relCalls.push({ cmd, args })
+              writeDaemonFiles(hmRelHome, port, "rel-tok")
+              return { unref() {} }
+            },
+          },
+        },
+      })
+      try {
+        const res = await relFake.getImpl().startDaemon(undefined, { window: 1, signal: new AbortController().signal })
+        expect(res.ok).toBe(true)
+        expect(relCalls.length).toBe(1)
+        expect(relCalls[0]!.cmd).toBe("hivemind")
+        expect(relCalls[0]!.cmd).not.toBe("./relative-evil-hivemind")
+      } finally {
+        relBridge.dispose()
+      }
+    }
+  })
+
+  test("Lane B (H1/M4/M5): unregistered directory never falls back to projects[0], nested repo picks longest prefix, and getSetupReadiness honors HOME + project harness scope", async () => {
+    const token = "lane-b-bridge-tok"
+    const tempUserHome = makeTempHome()
+    const monoRoot = makeTempHome()
+    const subRoot = path.join(monoRoot, "sub-repo")
+    const unregDir = makeTempHome()
+    mkdirSync(path.join(subRoot, "src"), { recursive: true })
+
+    // Install 4 bundled skills strictly under env.HOME (NOT os.homedir())
+    for (const skill of [
+      "hivemind-workflow-init",
+      "hivemind-project-init",
+      "hivemind-breakdown-and-spec",
+      "hivemind-loop-and-memory",
+    ]) {
+      const skillDir = path.join(tempUserHome, ".agents", "skills", skill)
+      mkdirSync(skillDir, { recursive: true })
+      writeFileSync(path.join(skillDir, "SKILL.md"), `# ${skill}\n`, "utf8")
+    }
+
+    // Wire Cursor strictly at project scope inside subRoot/.cursor/mcp.json
+    mkdirSync(path.join(subRoot, ".cursor"), { recursive: true })
+    writeFileSync(
+      path.join(subRoot, ".cursor", "mcp.json"),
+      JSON.stringify({ mcpServers: { hivemind: { command: "hivemind", args: ["mcp-stdio"] } } }),
+      "utf8",
+    )
+
+    const trajectoryCalls: string[] = []
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/health") {
+          return Response.json({ ok: true, pid: process.pid, version: "test", projects: 2, uptime_ms: 1 })
+        }
+        if (req.headers.get("authorization") !== `Bearer ${token}`) {
+          return new Response("Unauthorized", { status: 401 })
+        }
+        if (url.pathname === "/events") {
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(": connected\n\n"))
+            },
+          })
+          return new Response(stream, { headers: { "content-type": "text/event-stream" } })
+        }
+        if (url.pathname === "/api/projects") {
+          return Response.json({
+            projects: [
+              { project_id: "prj_mono", name: "mono", canonical_root: monoRoot, default_branch: "main", last_head_sha: "1111111" },
+              { project_id: "prj_sub", name: "sub-repo", canonical_root: subRoot, default_branch: "main", last_head_sha: "2222222" },
+            ],
+          })
+        }
+        if (url.pathname.endsWith("/trajectory")) {
+          trajectoryCalls.push(url.pathname)
+          const pid = url.pathname.split("/")[3] ?? ""
+          return Response.json({
+            state: "active",
+            project_id: pid,
+            session_id: "ses_nested_1",
+            trajectory: {
+              projectId: pid,
+              sessionId: "ses_nested_1",
+              runId: `run_${pid}`,
+              opencodeSessionId: "ses_nested_1",
+              workstreamId: null,
+              workstreamTitle: null,
+              assignmentState: "confirmed",
+              candidateWorkstreamIds: [],
+              title: `Trajectory for ${pid}`,
+              harness: "opencode",
+              modelRef: null,
+              branch: "main",
+              headSha: "2222222",
+              shortSha: "2222222",
+              status: "running",
+              statusLabel: "Running",
+              statusTone: "ok",
+              startedAt: 1700000000000,
+              endedAt: null,
+              durationMs: 1000,
+              turns: [],
+              relatedRuns: [],
+              touchedFiles: [],
+              commits: [],
+              totalSubagents: 0,
+            },
+            pulse: null,
+            recent_sessions: [],
+            canvas: null,
+          })
+        }
+        if (url.pathname === "/api/setup") {
+          return Response.json({
+            ok: true,
+            daemon: { ok: true, pid: process.pid, host: "127.0.0.1", port: 1 },
+            projects_count: 2,
+            harnesses: [
+              { harness: "opencode", config_path: path.join(tempUserHome, ".config/opencode/opencode.json"), exists: true, installed: true, wired: true },
+              { harness: "cursor", config_path: path.join(tempUserHome, ".cursor/mcp.json"), exists: false, installed: true, wired: false },
+            ],
+            installed_harnesses: [
+              { harness: "opencode", config_path: path.join(tempUserHome, ".config/opencode/opencode.json"), exists: true, installed: true, wired: true },
+              { harness: "cursor", config_path: path.join(tempUserHome, ".cursor/mcp.json"), exists: false, installed: true, wired: false },
+            ],
+            uninstalled_harnesses: [],
+            embedder: { active_model: "fallback:local-dense-384", with_vec: 0, total_chunks: 0, onnx_available: false },
+            acp_registry: { available: false, entry_count: 0, quarantined_count: 0, v1_verified_count: 0, entries: [] },
+          })
+        }
+        return new Response("Not found", { status: 404 })
+      },
+    })
+    activeServers.push(server)
+
+    const homeDir = makeTempHome()
+    writeDaemonFiles(homeDir, server.port!, token)
+    const fake = createFakeMainContext()
+    const bridge = createDaemonMainBridge(fake.ctx, {
+      homeDir,
+      deps: {
+        env: { HOME: tempUserHome, PATH: "/usr/bin:/bin" },
+        os: { homedir: () => "/nonexistent-os-homedir-must-not-be-used" },
+      },
+    })
+    try {
+      const caller = { window: 1, signal: new AbortController().signal }
+
+      // 1. Unregistered directory MUST return blank fallback with project_id === "" (NEVER prj_mono!)
+      const unregTraj = await fake.getImpl().getSessionTrajectory({ sessionId: "ses_unreg", directory: unregDir }, caller)
+      expect(unregTraj.ok).toBe(true)
+      expect(unregTraj.state).toBe("blank")
+      expect(unregTraj.project_id).toBe("")
+      expect(unregTraj.pulse?.repoName).toBe(path.basename(unregDir))
+      expect(trajectoryCalls).toEqual([])
+
+      const unregRecent = await fake.getImpl().getRecentHumanSessions({ directory: unregDir }, caller)
+      expect(unregRecent.ok).toBe(true)
+      expect(unregRecent.project_id).toBe("")
+      expect(unregRecent.sessions).toEqual([])
+
+      // 2. Nested repo subdirectory MUST pick longest root prefix (prj_sub over prj_mono)
+      const subTraj = await fake.getImpl().getSessionTrajectory(
+        { sessionId: "ses_nested_1", directory: path.join(subRoot, "src") },
+        caller,
+      )
+      expect(subTraj.ok).toBe(true)
+      expect(subTraj.project_id).toBe("prj_sub")
+      expect(trajectoryCalls).toEqual(["/api/projects/prj_sub/sessions/ses_nested_1/trajectory"])
+
+      // 3. getSetupReadiness uses resolveUserHome() (env.HOME) for local skills AND detects project-scoped cursor wiring
+      const setupRes = await fake.getImpl().getSetupReadiness({ projectId: "prj_sub" }, caller)
+      expect(setupRes.ok).toBe(true)
+      expect(setupRes.skills?.installed).toBe(true)
+      expect(setupRes.skills?.scope).toBe("global")
+      const cursorHarness = setupRes.installed_harnesses.find((h) => h.harness === "cursor")
+      expect(cursorHarness?.wired).toBe(true)
+      expect(cursorHarness?.scope).toBe("project")
+      expect(cursorHarness?.config_path).toBe(path.join(subRoot, ".cursor", "mcp.json"))
+    } finally {
+      bridge.dispose()
+    }
+  })
+
+  test("Final Polish #4: getHub(directory) avoids projects[0] roundtrips on unregistered dirs and honors realpathSync symlink matching", async () => {
+    const base = makeTempHome()
+    const realRepo = path.join(base, "real-repo")
+    const symlinkRepo = path.join(base, "link-repo")
+    const unregDir = path.join(base, "unregistered-dir")
+    mkdirSync(realRepo, { recursive: true })
+    mkdirSync(unregDir, { recursive: true })
+    symlinkSync(realRepo, symlinkRepo)
+    const canonicalRealRepo = realpathSync(realRepo)
+
+    const token = "polish-4-hub-token"
+    const hubRequests: string[] = []
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/health") return Response.json({ ok: true, pid: process.pid })
+        if (req.headers.get("authorization") !== `Bearer ${token}`) return new Response("Unauthorized", { status: 401 })
+        if (url.pathname === "/events") {
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(": connected\n\n"))
+            },
+          })
+          return new Response(stream, { headers: { "content-type": "text/event-stream" } })
+        }
+        if (url.pathname === "/api/projects") {
+          return Response.json({
+            projects: [
+              { project_id: "prj_first", name: "first", canonical_root: path.join(base, "first-repo"), default_branch: "main", last_head_sha: "1111111" },
+              { project_id: "prj_real", name: "real-repo", canonical_root: canonicalRealRepo, default_branch: "main", last_head_sha: "2222222" },
+            ],
+          })
+        }
+        if (url.pathname === "/api/setup") {
+          return Response.json({ ok: true, daemon: { ok: true, pid: process.pid, host: "127.0.0.1", port: 1 }, projects_count: 2, harnesses: [] })
+        }
+        if (url.pathname.endsWith("/hub")) {
+          hubRequests.push(url.pathname)
+          const pid = url.pathname.split("/")[3] ?? ""
+          return Response.json({
+            ok: true,
+            project: { project_id: pid, name: pid, canonical_root: pid === "prj_real" ? canonicalRealRepo : path.join(base, "first-repo"), default_branch: "main", last_head_sha: "2222222" },
+            worktrees: [],
+            material_deltas: [],
+            patterns: [],
+            active_staleness: { verdict: "VALID", reason: "Current", newer_commits: 0, freshness_pill: "Up to date", affected_run_ids: [] },
+            receipt_health: null,
+            active_count: 0,
+            closeout_gate: null,
+          })
+        }
+        return new Response("Not found", { status: 404 })
+      },
+    })
+    activeServers.push(server)
+
+    const homeDir = makeTempHome()
+    writeDaemonFiles(homeDir, server.port!, token)
+    const fake = createFakeMainContext()
+    const bridge = createDaemonMainBridge(fake.ctx, { homeDir })
+    try {
+      const caller = { window: 1, signal: new AbortController().signal }
+
+      // 1. Unregistered directory MUST NOT fetch /api/projects/prj_first/hub
+      const unregHub = await fake.getImpl().getHub({ directory: unregDir }, caller)
+      expect(unregHub.ok).toBe(true)
+      expect(unregHub.project).toBeNull()
+      expect(hubRequests).toEqual([])
+
+      // 2. Symlink directory MUST match prj_real via realpathSync and fetch /api/projects/prj_real/hub directly
+      const linkHub = await fake.getImpl().getHub({ directory: symlinkRepo }, caller)
+      expect(linkHub.ok).toBe(true)
+      expect(linkHub.project?.project_id).toBe("prj_real")
+      expect(hubRequests).toEqual(["/api/projects/prj_real/hub"])
+    } finally {
+      bridge.dispose()
     }
   })
 })

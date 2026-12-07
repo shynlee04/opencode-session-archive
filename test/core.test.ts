@@ -3526,3 +3526,118 @@ describe("E46-01 Consolidated Remediation Regressions (Review Round 1)", () => {
     expect(gradeDocFactVerdict(quotedAdr, new Set(["src/core/index.ts"]))).toBe("PARTIAL_DRIFT")
   })
 })
+
+describe("Lane A Remediation — core handoff scrubbing, trajectory filters & ecosystem audit", () => {
+  test("B4/B5: buildEvidenceFirstHandoffManifest and buildHandoffPacket scrub secrets/PII while preserving Markdown", () => {
+    const leakedKey = "sk-proj-abcdefghijklmnopqrstuvwxyz123456"
+    const leakedBearer = "Authorization: Bearer superSecretToken987654321"
+    const leakedEmail = "alice@example.com"
+    const leakedHome = "/Users/alice/private/repo"
+
+    const manifest = buildEvidenceFirstHandoffManifest({
+      repoName: "hivemind-substrate",
+      branch: "main",
+      headSha: "1".repeat(40),
+      stageFrom: "implement",
+      stageTo: "verify",
+      triggerSignal: "STAGE_TRANSITION",
+      intentPivots: [`Rotated token ${leakedKey} for ${leakedEmail}`],
+      blockers: [`Header ${leakedBearer} in ${leakedHome}/config.ts`],
+      pitfalls: [`Never embed ${leakedKey}`],
+      draftText: `## Next Step\n\nKeep \`src/core/index.ts\` clean and never paste ${leakedKey}.`,
+    })
+    expect(manifest.manifestMarkdown).toContain("## Intent Pivot & Rejected-Ideas Spine")
+    expect(manifest.manifestMarkdown).not.toContain(leakedKey)
+    expect(manifest.manifestMarkdown).not.toContain("superSecretToken987654321")
+    expect(manifest.manifestMarkdown).not.toContain(leakedEmail)
+    expect(manifest.manifestMarkdown).not.toContain("/Users/alice")
+    expect(manifest.fullPromptMarkdown).toContain("## Next Step")
+    expect(manifest.fullPromptMarkdown).not.toContain(leakedKey)
+
+    const packet = buildHandoffPacket({
+      targetHarnessId: "codex",
+      repoName: "hivemind-substrate",
+      goal: `Fix auth using ${leakedKey} at ${leakedHome}`,
+      blockers: [`Leaked ${leakedBearer}`],
+      pitfalls: [`Contact ${leakedEmail}`],
+    })
+    expect(packet.markdown).toContain("## Goal")
+    expect(packet.markdown).not.toContain(leakedKey)
+    expect(packet.markdown).not.toContain("superSecretToken987654321")
+    expect(packet.markdown).not.toContain(leakedEmail)
+    expect(packet.markdown).not.toContain("/Users/alice")
+  })
+
+  test("H2/M3: isHumanTopLevelSession excludes automated Stage B, Handoff Packet, Orient, and 'You are running as' prompts", () => {
+    for (const automated of [
+      "Run Hivemind Stage B on hivemind-substrate",
+      "# Handoff Packet -> codex (fresh native trajectory)",
+      "Orient on src/daemon/lib/poller.ts",
+      "You are running as a subagent invoked by parent",
+    ]) {
+      expect(isHumanTopLevelSession({ depth: 0, parent_run_id: null, title: automated })).toBe(false)
+      expect(isHumanTopLevelSession({ depth: 0, parent_run_id: null, title: "Valid title", promptText: automated })).toBe(false)
+    }
+    expect(isHumanTopLevelSession({ depth: 0, parent_run_id: null, title: "Debug vector drain latency" })).toBe(true)
+  })
+
+  test("Blast-Radius M1: evaluateEcosystemQualification downgrades empty learned_pattern (0 rows) to warning so doctor --strict passes on clean DBs", () => {
+    const objectStats = Object.fromEntries(
+      CANONICAL_E4_SCHEMA_OBJECTS.map((obj) => [
+        obj,
+        obj === "learned_pattern"
+          ? { rowCount: 0, producerObserved: false, consumerObserved: false }
+          : { rowCount: 2, producerObserved: true, consumerObserved: true },
+      ]),
+    )
+    const audit = evaluateEcosystemAuditReport(
+      {
+        controlPlaneObjects: [...CANONICAL_E4_CONTROL_PLANE_OBJECTS],
+        vectorObjects: [...CANONICAL_E4_VECTOR_OBJECTS],
+        userVersion: 4,
+        autoVacuumMode: 2,
+        foreignKeyViolations: [],
+        queryPlans: [],
+        objectStats,
+        tunnelCount: 1,
+      },
+      "full",
+    )
+    expect(audit.ok).toBe(true)
+    expect(audit.runtimeViolations).toEqual([])
+    expect(audit.warnings.some((w) => w.objectName === "learned_pattern" && w.code === "INACTIVE_PRODUCER")).toBe(true)
+    expect(audit.warnings.some((w) => w.objectName === "learned_pattern" && w.code === "INACTIVE_CONSUMER")).toBe(true)
+  })
+
+  test("Final Polish #2: buildGitContinuityPacket scrubs secrets and home paths across all prose fields and markdown", () => {
+    const leakedKey = "sk-live-secret1234567890abcdef"
+    const leakedBearer = "Authorization: Bearer superSecretToken987654321"
+    const leakedEmail = "alice@example.com"
+    const leakedHome = "/Users/alice/private-repo"
+
+    const continuity = buildGitContinuityPacket({
+      repoName: "hivemind-substrate",
+      branch: "main",
+      headSha: "1".repeat(40),
+      goal: `Rotate ${leakedKey} at ${leakedHome}`,
+      blockers: [`Header ${leakedBearer} blocking CI`],
+      pitfalls: [`Never mail ${leakedEmail} credentials`],
+      recentCommits: [`abc12345 chore: scrub ${leakedKey}`],
+      focusSpans: [`${leakedHome}/src/auth.ts:10-20 (${leakedKey})`],
+    })
+    for (const value of [
+      continuity.goal,
+      ...continuity.blockers,
+      ...continuity.pitfalls,
+      ...continuity.recentCommits,
+      ...continuity.focusSpans,
+      continuity.markdown,
+    ]) {
+      expect(value).not.toContain(leakedKey)
+      expect(value).not.toContain("superSecretToken987654321")
+      expect(value).not.toContain(leakedEmail)
+      expect(value).not.toContain("/Users/alice")
+    }
+    expect(continuity.markdown).toContain("## Goal")
+  })
+})

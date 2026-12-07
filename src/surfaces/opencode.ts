@@ -117,11 +117,14 @@ function connectionKey(conn: DaemonConnectionInfo | null): string | null {
   return conn ? `${conn.baseUrl}\0${conn.token}` : null
 }
 
-function toMcpRemoteConfig(conn: DaemonConnectionInfo): Mcp.ServerConfig {
+function toMcpRemoteConfig(conn: DaemonConnectionInfo, projectRoot: string): Mcp.ServerConfig {
   const config: HivemindMcpRemoteConfig = {
     type: "remote",
     url: `${conn.baseUrl}/mcp`,
-    headers: { Authorization: `Bearer ${conn.token}` },
+    headers: {
+      Authorization: `Bearer ${conn.token}`,
+      "X-Hivemind-Repo": projectRoot,
+    },
     oauth: false,
     codemode: false,
   }
@@ -189,7 +192,7 @@ export function createPlugin(deps: OpenCodePluginDeps = {}): Plugin.Plugin {
         mcpRegistration = await ctx.mcp.transform((editor) => {
           if (editor.get("hivemind")) return
           if (!activeConnection) return
-          editor.set("hivemind", toMcpRemoteConfig(activeConnection))
+          editor.set("hivemind", toMcpRemoteConfig(activeConnection, projectRoot))
         })
       }
 
