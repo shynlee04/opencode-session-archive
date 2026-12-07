@@ -58,10 +58,15 @@ function resolveBunExecutable() {
   for (const part of (process.env.PATH ?? "").split(path.delimiter)) {
     addDir(part)
   }
+  if (process.env.BUN_INSTALL?.trim()) {
+    addDir(path.join(process.env.BUN_INSTALL.trim(), "bin"))
+  }
   addDir(path.join(userHome, ".bun", "bin"))
   addDir(path.join(userHome, ".local", "bin"))
   addDir("/opt/homebrew/bin")
   addDir("/usr/local/bin")
+  addDir(path.join(userHome, ".mise", "shims"))
+  addDir(path.join(userHome, ".asdf", "shims"))
   addDir(path.join(userHome, ".volta", "bin"))
   addDir(path.join(userHome, ".npm-global", "bin"))
 

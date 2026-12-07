@@ -1,5 +1,21 @@
 import type { Cleanup, IpcProvider, MainContext } from "@opencode/plugin/gui/main"
 import {
+  classifyPassiveAutoInitOutcome,
+  computeDaemonProjectCounts,
+  DEFAULT_START_TIMEOUT_MS,
+  matchProjectWithRealpathDi,
+  MAX_OPEN_DIRECTORIES,
+  passiveAutoRegisterDirectories,
+  probeDaemonStatus,
+  raceWithAbortSignal,
+  requestDaemonJsonWithRetry,
+  startOrRecycleDaemonOnce,
+  type DaemonConnection,
+  type DaemonJsonResult,
+  type DaemonProbeResult,
+  type PassiveAutoInitOutcome,
+} from "./daemon-lifecycle.ts"
+import {
   DaemonIpc, type DaemonBridgeState, type DaemonStatus, type GetEcosystemDiagnosticsInput, type GetEcosystemDiagnosticsResponse,
   type GetRecentHumanSessionsInput, type GetSessionTrajectoryInput, type HubResponse, type InstallSkillsInput, type InstallSkillsResponse,
   type PrefetchModelsInput, type PrefetchModelsResponse, type ReassignWorkstreamInput, type ReassignWorkstreamResponse,
@@ -8,30 +24,41 @@ import {
   type StageHandoffPacketResponse, type StartDaemonResponse, type WireHarnessesInput, type WireHarnessesResponse,
 } from "./ipc-contract.ts"
 import {
-  dirNameOf, resolveDaemonSpawnSpec, spawnDaemonDetached, type ChildProcessLike, type DaemonMainBridgeDeps, type DaemonMainBridgeOptions,
-  type FsLike, type OsLike, type PathLike, type SpawnedProcessLike,
+  dirNameOf, resolveDaemonSpawnSpec, type ChildProcessLike, type DaemonMainBridgeDeps, type DaemonMainBridgeOptions,
+  type FsLike, type OsLike, type PathLike, type SpawnedProcessLike, type SpawnedStderrLike, type SpawnSyncResultLike,
 } from "./launcher.ts"
 import {
-  buildStageHandoffBody, execCliSubprocessJson, extractProjectDirectory, extractProjectId, inspectLocalSkillsReadiness,
-  inspectProjectHarnessOverrides, isAttentionReceiptBadge, isRecord, makeEmptyHub, makeOfflineSetup,
-  mapEcosystemDiagnosticsResponse, mapHandoffFromDaemon, mapHubResponse, mapInstallSkillsResponse,
+  buildStageHandoffBody, execCliSubprocessJson, extractOpenDirectories, extractProjectDirectory, extractProjectId,
+  inspectLocalSkillsReadiness, inspectProjectHarnessOverrides, isRecord, makeEmptyHub,
+  makeOfflineSetup, mapEcosystemDiagnosticsResponse, mapHandoffFromDaemon, mapHubResponse, mapInstallSkillsResponse,
   mapPrefetchModelsResponse, mapReassignWorkstreamResponse, mapRunTestsResponse, mapSetupReadinessResponse, mapStageAResponse,
-  mapWireHarnessesResponse, num, parseSseEventBlock, recs, sanitizeScrubbedError, str, type ExecFileChildProcessLike,
+  mapWireHarnessesResponse, parseSseEventBlock, recs, sanitizeScrubbedError, str, type ExecFileChildProcessLike,
 } from "./response-mappers.ts"
 import {
   buildRecentSessionsQueryString, makeBlankFallbackTrajectory, makeOfflineTrajectory,
-  mapRecentHumanSessionsResponse, mapSessionTrajectoryResponse, matchProjectByDirectory,
+  mapRecentHumanSessionsResponse, mapSessionTrajectoryResponse,
 } from "./trajectory-mappers.ts"
 
-export type { ChildProcessLike, DaemonMainBridgeDeps, DaemonMainBridgeOptions, FsLike, OsLike, PathLike, SpawnedProcessLike }
+export type {
+  ChildProcessLike,
+  DaemonMainBridgeDeps,
+  DaemonMainBridgeOptions,
+  FsLike,
+  OsLike,
+  PathLike,
+  SpawnedProcessLike,
+  SpawnedStderrLike,
+  SpawnSyncResultLike,
+}
 
 // Narrow module-scoped Electron Main globals so tsconfig.gui.json keeps `"types": []`
 // and browser renderer files never gain access to Node/Bun globals.
 interface MainProcessLike {
+  readonly pid: number
   readonly env: Readonly<Record<string, string | undefined>>
   readonly versions: Readonly<Record<string, string | undefined>>
   readonly execPath: string
-  kill(pid: number, signal?: number): boolean
+  kill(pid: number, signal?: number | string): boolean
 }
 
 interface MainRequireLike {
@@ -51,15 +78,6 @@ export interface DaemonMainBridgeHandle {
   dispose(): void
 }
 
-interface DaemonConnection {
-  readonly pid: number
-  readonly host: string
-  readonly port: number
-  readonly token: string
-  readonly baseUrl: string
-  readonly homeDir: string
-}
-
 function defaultIsPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
@@ -68,6 +86,10 @@ function defaultIsPidAlive(pid: number): boolean {
   } catch (err) {
     return isRecord(err) && err.code === "EPERM"
   }
+}
+
+function defaultKillPid(pid: number, signal?: number | string): void {
+  process.kill(pid, signal)
 }
 
 function resolveRuntimeModuleDir(pathMod: PathLike): string | undefined {
@@ -93,22 +115,33 @@ export function createDaemonMainBridge(
   const childProcMod: ExecFileChildProcessLike = options.deps?.childProcess ?? require("node:child_process")
   const fetchFn = options.deps?.fetch ?? globalThis.fetch
   const isPidAliveFn = options.deps?.isPidAlive ?? defaultIsPidAlive
+  const killPidFn = options.deps?.killPid ?? defaultKillPid
+  const currentPid = options.deps?.currentPid ?? process.pid
   const nowFn = options.deps?.now ?? Date.now
   const versionsObj: unknown = options.deps?.versions ?? process.versions
   const execPathStr = options.deps?.execPath ?? process.execPath
   const envObj = options.deps?.env ?? process.env
-  const moduleDir = options.deps?.moduleDir ?? resolveRuntimeModuleDir(pathMod)
+  const moduleDir =
+    options.deps && "moduleDir" in options.deps ? options.deps.moduleDir : resolveRuntimeModuleDir(pathMod)
 
   const healthTimeoutMs = Math.max(40, Math.trunc(options.healthTimeoutMs ?? 250))
-  const startTimeoutMs = Math.max(250, Math.trunc(options.startTimeoutMs ?? 5000))
+  const startTimeoutMs = Math.max(250, Math.trunc(options.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS))
   const baseDelayMs = Math.max(20, Math.trunc(options.reconnectDelayMs ?? 200))
   const maxDelayMs = Math.max(baseDelayMs, Math.trunc(options.maxReconnectDelayMs ?? 3000))
+  const autoStartOnBoot =
+    options.autoStartOnBoot !== undefined ? options.autoStartOnBoot : envObj.HIVEMIND_NO_AUTOSTART !== "1"
+  const allowAutoRegisterPrefixes = options.allowAutoRegisterPrefixes
 
   let disposed = false
+  const disposeAbort = new AbortController()
   let activeAbort: AbortController | null = null
   let waitTimer: ReturnType<typeof setTimeout> | null = null
   let waitResolver: (() => void) | null = null
   let lastConnection: DaemonConnection | null = null
+  let inFlightStart: Promise<StartDaemonResponse> | null = null
+  let passiveAutoInitSeq = 0
+  const attemptedAutoInitDirs = new Set<string>()
+  const inFlightAutoInit = new Map<string, Promise<PassiveAutoInitOutcome>>()
 
   let currentState: DaemonBridgeState = {
     status: "stopped",
@@ -127,58 +160,21 @@ export function createDaemonMainBridge(
     return raw ? pathMod.resolve(raw) : pathMod.join(resolveUserHome(), ".hivemind")
   }
 
-  const readDaemonConnection = (): DaemonConnection | null => {
-    const homeDir = resolveHomeDir()
-    const descPath = pathMod.join(homeDir, "daemon.json")
-    if (!fsMod.existsSync(descPath)) return null
-
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(fsMod.readFileSync(descPath, "utf8"))
-    } catch {
-      // intentional: corrupted or partially-written daemon.json treated as unavailable
-      return null
-    }
-    if (!isRecord(parsed)) return null
-
-    const pid = num(parsed, "pid") ?? -1
-    const host = str(parsed, "host") ?? ""
-    const port = num(parsed, "port") ?? -1
-    const tokenFile = str(parsed, "token_file") ?? pathMod.join(homeDir, "token")
-    if (host !== "127.0.0.1" || !Number.isInteger(port) || port <= 0 || !isPidAliveFn(pid)) return null
-    if (!fsMod.existsSync(tokenFile)) return null
-
-    let token = ""
-    try {
-      token = fsMod.readFileSync(tokenFile, "utf8").trim()
-    } catch {
-      // intentional: unreadable token file treated as unavailable daemon
-      return null
-    }
-    if (!token) return null
-    return { pid, host, port, token, baseUrl: `http://${host}:${port}`, homeDir }
-  }
+  const probeStatus = (): Promise<DaemonProbeResult> =>
+    probeDaemonStatus({
+      homeDir: resolveHomeDir(),
+      healthTimeoutMs,
+      fsMod,
+      pathMod,
+      fetchFn,
+      isPidAliveFn,
+    })
 
   const probeDaemon = async (): Promise<DaemonConnection | null> => {
-    const conn = readDaemonConnection()
-    if (!conn) return null
-    try {
-      const res = await fetchFn(`${conn.baseUrl}/health`, {
-        method: "GET",
-        headers: { Host: `${conn.host}:${conn.port}` },
-        signal: AbortSignal.timeout(healthTimeoutMs),
-      })
-      if (!res.ok) return null
-      const body: unknown = await res.json()
-      if (!isRecord(body) || body.ok !== true) return null
-      const remotePid = num(body, "pid")
-      if (remotePid !== undefined && remotePid !== conn.pid) return null
-      lastConnection = conn
-      return conn
-    } catch {
-      // intentional: unreachable /health endpoint indicates daemon is stopped or rotating
-      return null
-    }
+    const probe = await probeStatus()
+    if (probe.kind !== "ready") return null
+    lastConnection = probe.connection
+    return probe.connection
   }
 
   const updateState = (patch: Partial<DaemonBridgeState>, notify = true): void => {
@@ -226,110 +222,140 @@ export function createDaemonMainBridge(
     })
   }
 
-  const requestDaemonJson = async (
+  const requestDaemonJson = (
     pathname: string,
     opts: {
       readonly method?: "GET" | "POST"
       readonly body?: unknown
       readonly signal?: AbortSignal
     } = {},
-  ): Promise<{
-    readonly ok: boolean
-    readonly status: number
-    readonly data: Record<string, unknown> | null
-    readonly error: string | null
-    readonly daemonStatus: DaemonStatus
-  }> => {
-    const method = opts.method ?? "GET"
-    const send = async (conn: DaemonConnection): Promise<Response> => {
-      const hasBody = opts.body !== undefined && method !== "GET"
-      return await fetchFn(`${conn.baseUrl}${pathname}`, {
-        method,
-        headers: {
-          Host: `${conn.host}:${conn.port}`,
-          Authorization: `Bearer ${conn.token}`,
-          ...(hasBody ? { "content-type": "application/json" } : {}),
-        },
-        ...(hasBody ? { body: JSON.stringify(opts.body) } : {}),
-        signal: opts.signal,
-      })
-    }
-
-    let conn = lastConnection ?? (await probeDaemon())
-    if (!conn) {
-      updateState({ status: "stopped", daemonPort: null })
-      return { ok: false, status: 0, data: null, error: "Hivemind daemon is not running", daemonStatus: "stopped" }
-    }
-
-    let res: Response
-    try {
-      res = await send(conn)
-    } catch (err) {
-      if (opts.signal?.aborted) throw err
-      lastConnection = null
-      const refreshed = await probeDaemon()
-      if (!refreshed) {
-        const message = err instanceof Error ? err.message : String(err)
-        updateState({ status: "stopped", daemonPort: null, lastError: message })
-        return { ok: false, status: 0, data: null, error: message, daemonStatus: "stopped" }
-      }
-      conn = refreshed
-      res = await send(conn)
-    }
-
-    if (res.status === 401) {
-      lastConnection = null
-      const refreshed = await probeDaemon()
-      if (refreshed) {
-        conn = refreshed
-        res = await send(conn)
-      }
-    }
-
-    const text = await res.text()
-    let parsed: Record<string, unknown> | null = null
-    if (text.trim().length > 0) {
-      try {
-        const raw: unknown = JSON.parse(text)
-        if (isRecord(raw)) parsed = raw
-      } catch {
-        // intentional: non-JSON HTTP reply falls back to HTTP status message
-      }
-    }
-
-    if (!res.ok) {
-      const errObj = parsed && isRecord(parsed.error) ? parsed.error : null
-      const message =
-        (errObj ? str(errObj, "message") : undefined) ?? `Daemon ${method} ${pathname} failed (HTTP ${res.status})`
-      return {
-        ok: false,
-        status: res.status,
-        data: parsed,
-        error: message,
-        daemonStatus: res.status === 401 ? "reconnecting" : "running",
-      }
-    }
-
-    return { ok: true, status: res.status, data: parsed ?? {}, error: null, daemonStatus: "running" }
-  }
+  ): Promise<DaemonJsonResult> =>
+    requestDaemonJsonWithRetry({
+      pathname,
+      method: opts.method,
+      body: opts.body,
+      signal: opts.signal,
+      fetchFn,
+      getCachedConnection: () => lastConnection,
+      clearCachedConnection: () => {
+        lastConnection = null
+      },
+      probeReadyConnection: probeDaemon,
+      onStatePatch: (patch) => {
+        updateState(patch)
+      },
+    })
 
   const refreshCounts = async (): Promise<void> => {
     if (disposed) return
     const res = await requestDaemonJson("/api/projects")
     if (!res.ok || !res.data) return
-    const projects = recs(res.data, "projects")
-    let runningCount = 0
-    let attentionCount = 0
-    for (const proj of projects) {
-      runningCount += num(proj, "active_runs_count") ?? 0
-      const dirty = num(proj, "material_dirty_count") ?? 0
-      const badge = str(proj, "receipt_badge")
-      if (dirty > 0 || isAttentionReceiptBadge(badge)) {
-        attentionCount += 1
-      }
-    }
-    updateState({ status: "running", repoCount: projects.length, runningCount, attentionCount, lastError: null })
+    const counts = computeDaemonProjectCounts(recs(res.data, "projects"))
+    updateState({ status: "running", ...counts, lastError: null })
   }
+
+  const buildSpawnSpec = () =>
+    resolveDaemonSpawnSpec({
+      homeDir: resolveHomeDir(),
+      userHome: resolveUserHome(),
+      env: envObj,
+      versions: versionsObj,
+      execPath: execPathStr,
+      fsMod,
+      pathMod,
+      spawnCommand: options.spawnCommand,
+      moduleDir,
+    })
+
+  const ensureDaemonStarted = (signal?: AbortSignal): Promise<StartDaemonResponse> => {
+    if (disposed || signal?.aborted) {
+      return Promise.resolve({ ok: false, status: "stopped", port: null, pid: null, error: "Operation aborted" })
+    }
+    if (!inFlightStart) {
+      const run = startOrRecycleDaemonOnce({
+        homeDir: resolveHomeDir(),
+        userHome: resolveUserHome(),
+        currentPid,
+        healthTimeoutMs,
+        startTimeoutMs,
+        env: envObj,
+        fsMod,
+        pathMod,
+        childProcMod,
+        fetchFn,
+        isPidAliveFn,
+        killPidFn,
+        nowFn,
+        isDisposed: () => disposed,
+        buildSpawnSpec,
+        onConnectionReady: (conn) => {
+          lastConnection = conn
+        },
+        onConnectionCleared: () => {
+          lastConnection = null
+        },
+        onStatePatch: (patch) => {
+          updateState(patch)
+        },
+        onWakeAndRefresh: () => {
+          wakeSleep()
+          void refreshCounts()
+        },
+      }).finally(() => {
+        if (inFlightStart === run) inFlightStart = null
+      })
+      inFlightStart = run
+    }
+    return raceWithAbortSignal(inFlightStart, signal, {
+      ok: false,
+      status: "stopped",
+      port: null,
+      pid: null,
+      error: "Operation aborted",
+    })
+  }
+
+  const tryPassiveAutoRegister = (
+    rawCandidates: readonly string[],
+    projects: readonly Record<string, unknown>[],
+    signal?: AbortSignal,
+  ): Promise<boolean> =>
+    passiveAutoRegisterDirectories({
+      rawCandidates,
+      projects,
+      homeDir: resolveHomeDir(),
+      userHome: resolveUserHome(),
+      allowAutoRegisterPrefixes,
+      attemptedAutoInitDirs,
+      inFlightAutoInit,
+      fsMod,
+      pathMod,
+      isDisposed: () => disposed,
+      signal,
+      initRepo: async (gitRoot) => {
+        if (disposed || disposeAbort.signal.aborted) return "retryable"
+        const reqAbort = new AbortController()
+        const onDispose = () => reqAbort.abort()
+        disposeAbort.signal.addEventListener("abort", onDispose, { once: true })
+        const timer = setTimeout(() => reqAbort.abort(), Math.max(startTimeoutMs, 15_000))
+        try {
+          const initRes = await requestDaemonJson("/api/projects/bootstrap/init", {
+            method: "POST",
+            body: { repo_path: gitRoot, portable: false },
+            signal: reqAbort.signal,
+          })
+          const outcome = classifyPassiveAutoInitOutcome(initRes)
+          if (outcome === "registered") passiveAutoInitSeq += 1
+          return outcome
+        } catch {
+          // intentional: passive registration failure stays retryable so transient errors never poison future calls
+          return "retryable"
+        } finally {
+          clearTimeout(timer)
+          disposeAbort.signal.removeEventListener("abort", onDispose)
+        }
+      },
+    })
 
   const resolveProjectIdForRequest = async (
     explicitId: string | undefined,
@@ -354,16 +380,7 @@ export function createDaemonMainBridge(
     if (cleanExplicit) return { projectId: cleanExplicit, projects, error: null, daemonStatus: "running" }
     const cleanDir = directory?.trim() || undefined
     if (cleanDir) {
-      let byDir = matchProjectByDirectory(projects, cleanDir)
-      if (!byDir && typeof fsMod.realpathSync === "function") {
-        try {
-          const realDir = fsMod.realpathSync(cleanDir)
-          if (realDir && realDir !== cleanDir) byDir = matchProjectByDirectory(projects, realDir)
-        } catch {
-          // intentional: non-existent or unreadable session directory stays unmatched
-        }
-      }
-      return { projectId: byDir, projects, error: null, daemonStatus: "running" }
+      return { projectId: matchProjectWithRealpathDi(projects, cleanDir, fsMod), projects, error: null, daemonStatus: "running" }
     }
     const firstId = projects[0] ? (str(projects[0], "project_id") ?? null) : null
     return { projectId: firstId, projects, error: null, daemonStatus: "running" }
@@ -379,16 +396,31 @@ export function createDaemonMainBridge(
 
   const runSseLoop = async (): Promise<void> => {
     let attempt = 0
+    let bootAutoStartAttempted = false
     while (!disposed) {
-      const conn = await probeDaemon()
-      if (!conn) {
+      const probe = await probeStatus()
+      if (disposed) break
+      if (probe.kind !== "ready") {
         lastConnection = null
-        updateState({ status: "stopped", daemonPort: null })
+        if (autoStartOnBoot && !bootAutoStartAttempted) {
+          bootAutoStartAttempted = true
+          const bootRes = await ensureDaemonStarted(undefined)
+          if (disposed) break
+          if (bootRes.ok) {
+            provider.emit("hubUpdated", { kind: "daemon_started", ts: nowFn() })
+            continue
+          }
+          if (bootRes.status !== "error") updateState({ status: "stopped", daemonPort: null })
+        } else {
+          updateState({ status: "stopped", daemonPort: null })
+        }
         attempt += 1
         await sleepInterruptible(Math.min(maxDelayMs, baseDelayMs * Math.pow(2, Math.min(attempt - 1, 4))))
         continue
       }
 
+      const conn = probe.connection
+      lastConnection = conn
       const abort = new AbortController()
       activeAbort = abort
       try {
@@ -430,7 +462,14 @@ export function createDaemonMainBridge(
         }
       } catch (err) {
         if (!disposed && !abort.signal.aborted) {
-          updateState({ status: "reconnecting", lastError: err instanceof Error ? err.message : String(err) })
+          updateState({
+            status: "reconnecting",
+            lastError: sanitizeScrubbedError(
+              err instanceof Error ? err.message : String(err),
+              "SSE stream disconnected",
+              400,
+            ),
+          })
         }
       } finally {
         if (activeAbort === abort) activeAbort = null
@@ -444,19 +483,6 @@ export function createDaemonMainBridge(
       }
     }
   }
-
-  const buildSpawnSpec = () =>
-    resolveDaemonSpawnSpec({
-      homeDir: resolveHomeDir(),
-      userHome: resolveUserHome(),
-      env: envObj,
-      versions: versionsObj,
-      execPath: execPathStr,
-      fsMod,
-      pathMod,
-      spawnCommand: options.spawnCommand,
-      moduleDir,
-    })
 
   const runCliJson = async (
     cliArgs: readonly string[],
@@ -492,9 +518,23 @@ export function createDaemonMainBridge(
     state: () => currentState,
 
     async getHub(input, caller): Promise<HubResponse> {
+      const explicitId = extractProjectId(input)
       const reqDir = extractProjectDirectory(input)
-      const resolved = await resolveProjectIdForRequest(extractProjectId(input), reqDir, caller.signal)
+      const openDirs = extractOpenDirectories(input, MAX_OPEN_DIRECTORIES)
+      const seqBefore = passiveAutoInitSeq
+      let resolved = await resolveProjectIdForRequest(explicitId, reqDir, caller.signal)
       if (resolved.error) return makeEmptyHub(resolved.daemonStatus, resolved.error)
+
+      const candidates = [...(reqDir ? [reqDir] : []), ...openDirs]
+      if (candidates.length > 0) {
+        const didRegister = await tryPassiveAutoRegister(candidates, resolved.projects, caller.signal)
+        if (didRegister || passiveAutoInitSeq !== seqBefore) {
+          if (didRegister) void refreshCounts()
+          const refreshed = await resolveProjectIdForRequest(explicitId, reqDir, caller.signal)
+          if (!refreshed.error) resolved = refreshed
+        }
+      }
+
       if (!resolved.projectId) {
         const setupRes = await requestDaemonJson("/api/setup", { signal: caller.signal })
         return { ...makeEmptyHub("running", null), ok: true, projects: resolved.projects, setup: setupRes.ok ? setupRes.data : null }
@@ -506,8 +546,18 @@ export function createDaemonMainBridge(
     },
 
     async getSessionTrajectory(input: GetSessionTrajectoryInput, caller): Promise<SessionTrajectoryResponse> {
-      const resolved = await resolveProjectIdForRequest(input.projectId?.trim() || undefined, input.directory, caller.signal, false)
+      const explicitId = input.projectId?.trim() || undefined
+      const seqBefore = passiveAutoInitSeq
+      let resolved = await resolveProjectIdForRequest(explicitId, input.directory, caller.signal, false)
       if (resolved.error) return makeOfflineTrajectory(resolved.daemonStatus, input.sessionId, resolved.error)
+      if (!explicitId && !resolved.projectId && input.directory.trim()) {
+        const didRegister = await tryPassiveAutoRegister([input.directory], resolved.projects, caller.signal)
+        if (didRegister || passiveAutoInitSeq !== seqBefore) {
+          if (didRegister) void refreshCounts()
+          const refreshed = await resolveProjectIdForRequest(undefined, input.directory, caller.signal, false)
+          if (!refreshed.error) resolved = refreshed
+        }
+      }
       if (!resolved.projectId) return makeBlankFallbackTrajectory(input.sessionId, input.directory, pathMod)
       const sidSeg = input.sessionId.trim() || "_"
       const res = await requestDaemonJson(
@@ -519,7 +569,12 @@ export function createDaemonMainBridge(
     },
 
     async getRecentHumanSessions(input: GetRecentHumanSessionsInput, caller): Promise<RecentHumanSessionsResponse> {
-      const resolved = await resolveProjectIdForRequest(input.projectId?.trim() || undefined, input.directory, caller.signal, false)
+      const resolved = await resolveProjectIdForRequest(
+        input.projectId?.trim() || undefined,
+        input.directory ?? undefined,
+        caller.signal,
+        false,
+      )
       if (resolved.error || !resolved.projectId) {
         return {
           ok: !resolved.error,
@@ -562,58 +617,38 @@ export function createDaemonMainBridge(
     },
 
     async runStageAInit(input: RunStageAInitInput, caller): Promise<RunStageAInitResponse> {
+      const started = await ensureDaemonStarted(caller.signal)
+      if (!started.ok) {
+        return {
+          ok: false,
+          error: sanitizeScrubbedError(
+            started.error,
+            "Failed to start Hivemind daemon before initializing repository.",
+            4096,
+          ),
+        }
+      }
       const targetId = input.projectId?.trim() || "bootstrap"
       const res = await requestDaemonJson(`/api/projects/${encodeURIComponent(targetId)}/init`, {
         method: "POST",
         body: { repo_path: input.repoPath, portable: input.portable === true },
         signal: caller.signal,
       })
-      if (!res.ok || !res.data) return { ok: false, error: res.error ?? "Stage A deterministic init failed" }
+      if (!res.ok || !res.data) {
+        const errObj = res.data && isRecord(res.data.error) ? res.data.error : null
+        const errCode = errObj ? str(errObj, "code") : undefined
+        const rawErr =
+          errCode === "NOT_A_GIT_REPO"
+            ? "Not a Git repository: selected folder is not inside a Git repository. Choose a Git repository folder or subfolder."
+            : (res.error ?? "Stage A deterministic init failed")
+        return { ok: false, error: sanitizeScrubbedError(rawErr, "Stage A deterministic init failed", 400) }
+      }
       void refreshCounts()
       return mapStageAResponse(res.data)
     },
 
     async startDaemon(_input, caller): Promise<StartDaemonResponse> {
-      const existing = await probeDaemon()
-      if (existing) {
-        updateState({ status: "running", daemonPort: existing.port, lastError: null })
-        wakeSleep()
-        return { ok: true, status: "running", port: existing.port, pid: existing.pid }
-      }
-      const homeDir = resolveHomeDir()
-      const spec = buildSpawnSpec()
-
-      let spawned: { readonly getFailure: () => string | null }
-      try {
-        spawned = spawnDaemonDetached(childProcMod, spec)
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err)
-        updateState({ status: "error", lastError: message })
-        return { ok: false, status: "error", port: null, pid: null, error: message }
-      }
-
-      const deadline = nowFn() + startTimeoutMs
-      while (!disposed && !caller.signal.aborted && nowFn() < deadline) {
-        const live = await probeDaemon()
-        if (live) {
-          updateState({ status: "running", daemonPort: live.port, lastError: null })
-          wakeSleep()
-          void refreshCounts()
-          return { ok: true, status: "running", port: live.port, pid: live.pid }
-        }
-        const failure = spawned.getFailure()
-        if (failure) {
-          const cleanFail = sanitizeScrubbedError(failure, "Hivemind daemon failed to start.")
-          updateState({ status: "error", lastError: cleanFail })
-          return { ok: false, status: "error", port: null, pid: null, error: cleanFail }
-        }
-        await new Promise((resolve) => setTimeout(resolve, 40))
-      }
-
-      const rawTimeout = spawned.getFailure() ?? `Timed out waiting for Hivemind daemon in ${homeDir}`
-      const timeoutMsg = sanitizeScrubbedError(rawTimeout, "Timed out waiting for Hivemind daemon.")
-      updateState({ status: "stopped", daemonPort: null, lastError: timeoutMsg })
-      return { ok: false, status: "stopped", port: null, pid: null, error: timeoutMsg }
+      return await ensureDaemonStarted(caller.signal)
     },
 
     async getSetupReadiness(input, caller): Promise<SetupReadinessResponse> {
@@ -731,6 +766,7 @@ export function createDaemonMainBridge(
   const dispose: Cleanup = () => {
     if (disposed) return
     disposed = true
+    disposeAbort.abort()
     wakeSleep()
     if (activeAbort !== null) {
       activeAbort.abort()

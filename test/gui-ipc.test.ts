@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -26,6 +27,7 @@ interface TestBridgeImpl {
   getHub(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{
     ok: boolean
     daemonStatus: string
+    error?: string | null
     projects: Array<Record<string, unknown>>
     project?: { project_id?: string } | null
     worktrees: Array<Record<string, unknown>>
@@ -90,7 +92,7 @@ interface TestBridgeImpl {
     with_vec: number
     total_chunks: number
   }>
-  runStageAInit(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; project_id?: string }>
+  runStageAInit(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; project_id?: string; canonical_root?: string; error?: string | null }>
   startDaemon(input: undefined, caller: { window: number; signal: AbortSignal }): Promise<{ ok: boolean; status: string; port: number | null; pid: number | null; error?: string | null }>
   getSetupReadiness(input: unknown, caller: { window: number; signal: AbortSignal }): Promise<{
     ok: boolean
@@ -157,7 +159,7 @@ function makeTempHome(): string {
   return dir
 }
 
-function writeDaemonFiles(homeDir: string, port: number, token: string, pid = process.pid): void {
+function writeDaemonFiles(homeDir: string, port: number, token: string, pid = process.pid, apiVersion = 2): void {
   const tokenPath = path.join(homeDir, "token")
   writeFileSync(tokenPath, `${token}\n`, "utf8")
   writeFileSync(
@@ -168,10 +170,24 @@ function writeDaemonFiles(homeDir: string, port: number, token: string, pid = pr
       port,
       token_file: tokenPath,
       version: "0.2.0-test",
+      api_version: apiVersion,
+      capabilities: apiVersion >= 2 ? ["trajectory_v1", "recent_sessions_v1", "slim_hub_v2", "models_prefetch_v1", "setup_v2"] : [],
       started_at: Date.now(),
     }),
     "utf8",
   )
+}
+
+function createTempGitRepoForGui(parentDir: string, name: string): string {
+  const repoDir = path.join(parentDir, name)
+  mkdirSync(repoDir, { recursive: true })
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repoDir })
+  execFileSync("git", ["config", "user.name", "Hivemind Test"], { cwd: repoDir })
+  execFileSync("git", ["config", "user.email", "test@hivemind.local"], { cwd: repoDir })
+  writeFileSync(path.join(repoDir, "README.md"), `# ${name}\n`, "utf8")
+  execFileSync("git", ["add", "README.md"], { cwd: repoDir })
+  execFileSync("git", ["commit", "-q", "-m", "initial commit"], { cwd: repoDir })
+  return repoDir
 }
 
 interface FakeMainHarness {
@@ -190,23 +206,54 @@ function createFakeMainContext(): FakeMainHarness {
   let capturedImpl: TestBridgeImpl | null = null
   let disposed = false
 
+  const roundTripSchema = <T>(schema: unknown, value: unknown): T => {
+    const codec = schema as NonNullable<IpcSpec["state"]>
+    const encoded = Schema.encodeUnknownSync(codec)(value)
+    return Schema.decodeUnknownSync(codec)(encoded) as T
+  }
+
+  const wrapImplWithEffectSchema = (spec: IpcSpec, rawImpl: TestBridgeImpl): TestBridgeImpl => {
+    const wrapped: Record<string, unknown> = {
+      state(window: number): DaemonBridgeState {
+        const raw = rawImpl.state(window)
+        return spec.state ? roundTripSchema<DaemonBridgeState>(spec.state, raw) : raw
+      },
+    }
+    const rawMethods = rawImpl as unknown as Record<string, (input: unknown, caller: { window: number; signal: AbortSignal }) => Promise<unknown>>
+    for (const [name, methodSpec] of Object.entries(spec.methods)) {
+      const fn = rawMethods[name]
+      if (typeof fn !== "function") {
+        throw new Error(`Missing IPC method implementation for "${name}"`)
+      }
+      wrapped[name] = async (input: unknown, caller: { window: number; signal: AbortSignal }) => {
+        const decodedIn = methodSpec.input ? roundTripSchema(methodSpec.input, input) : undefined
+        const rawOut = await fn(decodedIn, caller)
+        return methodSpec.output ? roundTripSchema(methodSpec.output, rawOut) : undefined
+      }
+    }
+    return wrapped as unknown as TestBridgeImpl
+  }
+
   const ctx = {
     id: "hivemind-substrate",
     onCleanup(fn: Cleanup) {
       cleanups.push(fn)
     },
-    provide(token: unknown, impl: TestBridgeImpl): IpcProvider<IpcSpec> {
+    provide(token: { readonly id: string; readonly spec: IpcSpec }, impl: TestBridgeImpl): IpcProvider<IpcSpec> {
       expect(token).toBe(DaemonIpc)
-      capturedImpl = impl
+      const validated = wrapImplWithEffectSchema(token.spec, impl)
+      capturedImpl = validated
       return {
         changed() {
           if (!disposed) {
-            stateChanges.push(impl.state(1))
+            stateChanges.push(validated.state(1))
           }
         },
         emit(name: string, data: unknown) {
           if (!disposed && name === "hubUpdated") {
-            events.push(data as HubUpdatedEvent)
+            const evSchema = token.spec.events?.[name]
+            const decoded = evSchema ? roundTripSchema<HubUpdatedEvent>(evSchema, data) : (data as HubUpdatedEvent)
+            events.push(decoded)
           }
         },
         dispose() {
@@ -251,9 +298,9 @@ afterEach(() => {
 })
 
 describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge", () => {
-  test("DaemonIpc defines hivemind-substrate.daemon with exact 13 live Rev 2 methods using host-shared { Schema } from effect (zero queryGraph/evaluateAutoSplit/getOrientChip)", () => {
+  test("DaemonIpc defines hivemind-substrate.daemon.v2 with exact 13 live Rev 2 methods using host-shared { Schema } from effect (zero queryGraph/evaluateAutoSplit/getOrientChip)", () => {
     expect(DaemonIpc.kind).toBe("ipc")
-    expect(DaemonIpc.id).toBe("hivemind-substrate.daemon")
+    expect(DaemonIpc.id).toBe("hivemind-substrate.daemon.v2")
 
     const methodNames = Object.keys(DaemonIpc.spec.methods).sort()
     expect(methodNames).toEqual([
@@ -304,22 +351,42 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     }) as HubUpdatedEvent
     expect(decodedEvent.kind).toBe("receipt")
 
-    // Verify getHub and getSetupReadiness accept optional/string/object/undefined inputs
-    const refCodec = DaemonIpc.spec.methods.getSetupReadiness.input
+    // Verify getHub / getSetupReadiness accept optional/string/object/undefined inputs + additive openDirectories
+    const refCodec = DaemonIpc.spec.methods.getHub.input
     expect(Schema.decodeUnknownSync(refCodec)(undefined)).toBeUndefined()
     expect(Schema.decodeUnknownSync(refCodec)(null)).toBeNull()
     expect(Schema.decodeUnknownSync(refCodec)("prj_abc")).toBe("prj_abc")
     expect(Schema.decodeUnknownSync(refCodec)({ projectId: "prj_abc" })).toEqual({ projectId: "prj_abc" })
+    expect(Schema.decodeUnknownSync(refCodec)({ directory: "/repo/a", openDirectories: ["/repo/a", "/repo/b"] })).toEqual({
+      directory: "/repo/a",
+      openDirectories: ["/repo/a", "/repo/b"],
+    })
     expect(Schema.decodeUnknownSync(refCodec)({})).toEqual({})
+
+    // Verify RC-1b: getRecentHumanSessions accepts omitted directory and null directory
+    const recentInCodec = DaemonIpc.spec.methods.getRecentHumanSessions.input
+    expect(Schema.decodeUnknownSync(recentInCodec)({ projectId: "prj_abc", limit: 10 })).toEqual({
+      projectId: "prj_abc",
+      limit: 10,
+    })
+    expect(Schema.decodeUnknownSync(recentInCodec)({ projectId: "prj_abc", directory: null })).toEqual({
+      projectId: "prj_abc",
+      directory: null,
+    })
+    expect(Schema.decodeUnknownSync(recentInCodec)({ limit: 5 })).toEqual({ limit: 5 })
+    // Negative Schema enforcement: wrong type or missing required field MUST throw
+    expect(() => Schema.decodeUnknownSync(recentInCodec)({ limit: "not-a-number" })).toThrow()
+    expect(() => Schema.decodeUnknownSync(DaemonIpc.spec.methods.getSessionTrajectory.input)({ projectId: "prj_abc" })).toThrow()
   })
 
-  test("ipc-contract.ts, launcher.ts, main-bridge.ts, and gui-bridge.ts enforce zero effect/* subpaths, zero top-level node:*, zero dynamic import(), zero any/casts", () => {
+  test("ipc-contract.ts, launcher.ts, daemon-lifecycle.ts, response-mappers.ts, main-bridge.ts, and gui-bridge.ts enforce zero effect/* subpaths, zero top-level node:*, zero dynamic import(), zero any/casts", () => {
     const contractRel = "src/surfaces/lib/gui/ipc-contract.ts"
     const launcherRel = "src/surfaces/lib/gui/launcher.ts"
+    const lifecycleRel = "src/surfaces/lib/gui/daemon-lifecycle.ts"
     const mappersRel = "src/surfaces/lib/gui/response-mappers.ts"
     const bridgeRel = "src/surfaces/lib/gui/main-bridge.ts"
     const entryRel = "src/surfaces/gui-bridge.ts"
-    const filesToCheck = [contractRel, launcherRel, mappersRel, bridgeRel, entryRel].map((relPath) => ({
+    const filesToCheck = [contractRel, launcherRel, lifecycleRel, mappersRel, bridgeRel, entryRel].map((relPath) => ({
       relPath,
       content: readFileSync(path.join(REPO_ROOT, relPath), "utf8"),
     }))
@@ -385,7 +452,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       fetch(req) {
         const url = new URL(req.url)
         if (url.pathname === "/health") {
-          return Response.json({ ok: true, pid: process.pid, version: "test", projects: 1, uptime_ms: 10 })
+          return Response.json({ ok: true, pid: process.pid, version: "test", api_version: 2, projects: 1, uptime_ms: 10 })
         }
         if (req.headers.get("authorization") !== "Bearer token-one") {
           return Response.json({ ok: false, error: { code: "UNAUTHORIZED" } }, { status: 401 })
@@ -424,7 +491,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       fetch(req) {
         const url = new URL(req.url)
         if (url.pathname === "/health") {
-          return Response.json({ ok: true, pid: process.pid, version: "test", projects: 1, uptime_ms: 5 })
+          return Response.json({ ok: true, pid: process.pid, version: "test", api_version: 2, projects: 1, uptime_ms: 5 })
         }
         server2AuthSeen = req.headers.get("authorization") ?? ""
         if (server2AuthSeen !== "Bearer token-two") {
@@ -517,7 +584,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
         const sidHeader = req.headers.get("x-hivemind-session-id")
         if (sidHeader) sessionHeadersSeen.push(sidHeader)
         if (url.pathname === "/health") {
-          return Response.json({ ok: true, pid: process.pid, version: "test", projects: 1, uptime_ms: 42 })
+          return Response.json({ ok: true, pid: process.pid, version: "test", api_version: 2, projects: 1, uptime_ms: 42 })
         }
         if (req.headers.get("authorization") !== "Bearer demo-token") {
           return Response.json({ ok: false }, { status: 401 })
@@ -857,6 +924,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     const fake = createFakeMainContext()
     const bridge = createDaemonMainBridge(fake.ctx, {
       homeDir,
+      autoStartOnBoot: false,
       reconnectDelayMs: 50,
       startTimeoutMs: 2000,
       deps,
@@ -985,7 +1053,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       port: 0,
       fetch(req) {
         if (new URL(req.url).pathname === "/health") {
-          return Response.json({ ok: true, pid: process.pid, version: "test", projects: 0, uptime_ms: 1 })
+          return Response.json({ ok: true, pid: process.pid, version: "test", api_version: 2, projects: 0, uptime_ms: 1 })
         }
         return new Response("Not found", { status: 404 })
       },
@@ -1005,6 +1073,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       const fake = createFakeMainContext()
       const bridge = createDaemonMainBridge(fake.ctx, {
         homeDir,
+        autoStartOnBoot: false,
         startTimeoutMs: 1500,
         ...(opts.spawnCommand ? { spawnCommand: opts.spawnCommand } : {}),
         deps: {
@@ -1113,6 +1182,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       const npxFake = createFakeMainContext()
       const npxBridge = createDaemonMainBridge(npxFake.ctx, {
         homeDir: npxHome,
+        autoStartOnBoot: false,
         startTimeoutMs: 1500,
         deps: {
           versions: { electron: "35.0.0", node: "22.0.0" },
@@ -1169,6 +1239,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       const fake = createFakeMainContext()
       const bridge = createDaemonMainBridge(fake.ctx, {
         homeDir,
+        autoStartOnBoot: false,
         startTimeoutMs: 1500,
         deps: {
           versions: { bun: "1.3.11", node: "22.0.0" },
@@ -1246,6 +1317,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     const fakeCrash = createFakeMainContext()
     const crashBridge = createDaemonMainBridge(fakeCrash.ctx, {
       homeDir: crashHome,
+      autoStartOnBoot: false,
       startTimeoutMs: 5000,
       deps: {
         env: { PATH: "/usr/bin:/bin" },
@@ -1287,7 +1359,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       fetch(req) {
         const url = new URL(req.url)
         if (url.pathname === "/health") {
-          return Response.json({ ok: true, pid: process.pid, version: "test", projects: 4, uptime_ms: 10 })
+          return Response.json({ ok: true, pid: process.pid, version: "test", api_version: 2, projects: 4, uptime_ms: 10 })
         }
         if (url.pathname === "/api/projects") {
           if (mode === "clean_stage_a") {
@@ -1406,7 +1478,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       fetch(req) {
         const url = new URL(req.url)
         if (url.pathname === "/health") {
-          return Response.json({ ok: true, pid: process.pid, version: "test", projects: 1, uptime_ms: 10 })
+          return Response.json({ ok: true, pid: process.pid, version: "test", api_version: 2, projects: 1, uptime_ms: 10 })
         }
         if (url.pathname === "/events") {
           return new Response(": connected\n\n", { status: 200, headers: { "content-type": "text/event-stream" } })
@@ -1528,7 +1600,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       async fetch(req) {
         const url = new URL(req.url)
         if (url.pathname === "/health") {
-          return Response.json({ ok: true, pid: process.pid, version: "test", projects: 1, uptime_ms: 10 })
+          return Response.json({ ok: true, pid: process.pid, version: "test", api_version: 2, projects: 1, uptime_ms: 10 })
         }
         if (url.pathname === "/events") {
           return new Response(": connected\n\n", { status: 200, headers: { "content-type": "text/event-stream" } })
@@ -1633,7 +1705,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       async fetch(req): Promise<Response> {
         const url = new URL(req.url)
         if (url.pathname === "/health") {
-          return Response.json({ ok: true, pid: process.pid, version: "test", projects: 1, uptime_ms: 10 })
+          return Response.json({ ok: true, pid: process.pid, version: "test", api_version: 2, projects: 1, uptime_ms: 10 })
         }
         if (url.pathname === "/events") {
           return new Response(": connected\n\n", { status: 200, headers: { "content-type": "text/event-stream" } })
@@ -1821,7 +1893,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       port: 0,
       fetch(req) {
         if (new URL(req.url).pathname === "/health") {
-          return Response.json({ ok: true, pid: process.pid, version: "test", projects: 0, uptime_ms: 1 })
+          return Response.json({ ok: true, pid: process.pid, version: "test", api_version: 2, projects: 0, uptime_ms: 1 })
         }
         return new Response("Not found", { status: 404 })
       },
@@ -1877,11 +1949,13 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     const prevHivemindBin = process.env.HIVEMIND_BIN
     const prevHivemindHome = process.env.HIVEMIND_HOME
     const prevXdgCache = process.env.XDG_CACHE_HOME
+    const prevNoAutoStart = process.env.HIVEMIND_NO_AUTOSTART
     process.env.HOME = tempHome
     process.env.PATH = ""
     delete process.env.HIVEMIND_BIN
     process.env.HIVEMIND_HOME = hivemindHome
     delete process.env.XDG_CACHE_HOME
+    process.env.HIVEMIND_NO_AUTOSTART = "1"
 
     const prevWindowDesc = Object.getOwnPropertyDescriptor(globalThis, "window")
     const prevDocumentDesc = Object.getOwnPropertyDescriptor(globalThis, "document")
@@ -1954,6 +2028,8 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       else delete process.env.HIVEMIND_HOME
       if (prevXdgCache !== undefined) process.env.XDG_CACHE_HOME = prevXdgCache
       else delete process.env.XDG_CACHE_HOME
+      if (prevNoAutoStart !== undefined) process.env.HIVEMIND_NO_AUTOSTART = prevNoAutoStart
+      else delete process.env.HIVEMIND_NO_AUTOSTART
     }
   })
 
@@ -1967,7 +2043,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       fetch(req) {
         const url = new URL(req.url)
         if (url.pathname === "/health") {
-          return Response.json({ ok: true, pid: process.pid, version: "test", projects: 1, uptime_ms: 5 })
+          return Response.json({ ok: true, pid: process.pid, version: "test", api_version: 2, projects: 1, uptime_ms: 5 })
         }
         if (url.pathname === "/events") {
           return new Response(": connected\n\n", { status: 200, headers: { "content-type": "text/event-stream" } })
@@ -2067,6 +2143,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
     const fakeTimeout = createFakeMainContext()
     const timeoutBridge = createDaemonMainBridge(fakeTimeout.ctx, {
       homeDir: "/Users/carol/.hivemind-timeout-test",
+      autoStartOnBoot: false,
       startTimeoutMs: 260,
       deps: {
         env: { PATH: "/usr/bin:/bin" },
@@ -2092,7 +2169,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       port: 0,
       fetch(req) {
         if (new URL(req.url).pathname === "/health") {
-          return Response.json({ ok: true, pid: process.pid, version: "test", projects: 0, uptime_ms: 1 })
+          return Response.json({ ok: true, pid: process.pid, version: "test", api_version: 2, projects: 0, uptime_ms: 1 })
         }
         return new Response("Not found", { status: 404 })
       },
@@ -2111,6 +2188,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       const fake = createFakeMainContext()
       const bridge = createDaemonMainBridge(fake.ctx, {
         homeDir: hmHome,
+        autoStartOnBoot: false,
         startTimeoutMs: 1500,
         deps: {
           moduleDir: extra.moduleDir ?? "",
@@ -2371,6 +2449,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       const relFake = createFakeMainContext()
       const relBridge = createDaemonMainBridge(relFake.ctx, {
         homeDir: hmRelHome,
+        autoStartOnBoot: false,
         startTimeoutMs: 1500,
         deps: {
           moduleDir: "",
@@ -2440,7 +2519,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       fetch(req) {
         const url = new URL(req.url)
         if (url.pathname === "/health") {
-          return Response.json({ ok: true, pid: process.pid, version: "test", projects: 2, uptime_ms: 1 })
+          return Response.json({ ok: true, pid: process.pid, version: "test", api_version: 2, projects: 2, uptime_ms: 1 })
         }
         if (req.headers.get("authorization") !== `Bearer ${token}`) {
           return new Response("Unauthorized", { status: 401 })
@@ -2589,7 +2668,7 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       port: 0,
       fetch(req) {
         const url = new URL(req.url)
-        if (url.pathname === "/health") return Response.json({ ok: true, pid: process.pid })
+        if (url.pathname === "/health") return Response.json({ ok: true, pid: process.pid, api_version: 2 })
         if (req.headers.get("authorization") !== `Bearer ${token}`) return new Response("Unauthorized", { status: 401 })
         if (url.pathname === "/events") {
           const stream = new ReadableStream({
@@ -2650,6 +2729,1320 @@ describe("E33-01: GUI IPC Contract, Build Isolation & Electron main(ctx) Bridge"
       expect(hubRequests).toEqual(["/api/projects/prj_real/hub"])
     } finally {
       bridge.dispose()
+    }
+  })
+
+  test("GAP-02 (RC-1b + Effect 4 Schema): getRecentHumanSessions allows omitted/null directory and fake MainContext rejects malformed inputs via Effect 4 Schema", async () => {
+    const homeDir = makeTempHome()
+    const projectId = "prj_recent_opt_1234"
+    const recentQueries: string[] = []
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/health") return Response.json({ ok: true, pid: process.pid, api_version: 2, version: "test", projects: 1, uptime_ms: 5 })
+        if (url.pathname === "/events") return new Response(": connected\n\n", { status: 200, headers: { "content-type": "text/event-stream" } })
+        if (url.pathname === "/api/projects") return Response.json({ ok: true, projects: [{ project_id: projectId, canonical_root: "/tmp/recent-opt" }] })
+        if (url.pathname === `/api/projects/${projectId}/sessions/recent`) {
+          recentQueries.push(url.search)
+          return Response.json({ ok: true, project_id: projectId, sessions: [], total: 0 })
+        }
+        return new Response("Not found", { status: 404 })
+      },
+    })
+    activeServers.push(server)
+    writeDaemonFiles(homeDir, server.port!, "recent-opt-token")
+
+    const fake = createFakeMainContext()
+    const bridge = createDaemonMainBridge(fake.ctx, { homeDir, autoStartOnBoot: false })
+    const caller = { window: 1, signal: new AbortController().signal }
+    try {
+      const r1 = await fake.getImpl().getRecentHumanSessions({ projectId, limit: 10 }, caller)
+      expect(r1.ok).toBe(true)
+      expect(r1.project_id).toBe(projectId)
+
+      const r2 = await fake.getImpl().getRecentHumanSessions({ projectId, directory: null, limit: 5 }, caller)
+      expect(r2.ok).toBe(true)
+      expect(recentQueries).toEqual(["?limit=10", "?limit=5"])
+
+      // Real Effect 4 Schema enforcement rejects missing required fields on getSessionTrajectory
+      await expect(
+        fake.getImpl().getSessionTrajectory({ projectId } as unknown, caller),
+      ).rejects.toThrow()
+    } finally {
+      bridge.dispose()
+    }
+  })
+
+  test("GAP-02 (RC-2): stale api_version=1 daemon detection enforces fail-CLOSED PID verifier and recycles at most once", async () => {
+    const stalePid = 424242
+    const freshPid = 525252
+    let staleHealthPid: number | undefined = stalePid
+    const staleServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        if (new URL(req.url).pathname === "/health") {
+          return Response.json({ ok: true, ...(staleHealthPid !== undefined ? { pid: staleHealthPid } : {}), version: "0.2.0-old", api_version: 1, projects: 0, uptime_ms: 99 })
+        }
+        return new Response("Not found", { status: 404 })
+      },
+    })
+    activeServers.push(staleServer)
+
+    const freshServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/health") {
+          return Response.json({ ok: true, pid: freshPid, version: "0.2.0-v2", api_version: 2, projects: 0, uptime_ms: 3 })
+        }
+        if (url.pathname === "/events") return new Response(": connected\n\n", { status: 200, headers: { "content-type": "text/event-stream" } })
+        if (url.pathname === "/api/projects") return Response.json({ ok: true, projects: [] })
+        return new Response("Not found", { status: 404 })
+      },
+    })
+    activeServers.push(freshServer)
+
+    const runNegativeCase = async (opts: {
+      readonly currentPid?: number
+      readonly descPid?: number
+      readonly healthPid?: number | undefined
+      readonly psResult: { status: number | null; signal: string | null; stdout: string; error?: Error | null } | "throw"
+    }) => {
+      const homeDir = makeTempHome()
+      const descPid = opts.descPid ?? stalePid
+      staleHealthPid = opts.healthPid
+      writeDaemonFiles(homeDir, staleServer.port!, "stale-tok", descPid, 1)
+      const killed: Array<{ pid: number; signal: number | string | undefined }> = []
+      const spawned: number[] = []
+      const fake = createFakeMainContext()
+      const bridge = createDaemonMainBridge(fake.ctx, {
+        homeDir,
+        autoStartOnBoot: false,
+        startTimeoutMs: 300,
+        deps: {
+          currentPid: opts.currentPid ?? 999999,
+          isPidAlive: (pid) => pid === descPid,
+          killPid: (pid, sig) => {
+            killed.push({ pid, signal: sig })
+          },
+          childProcess: {
+            spawn() {
+              spawned.push(1)
+              return { unref() {} }
+            },
+            spawnSync() {
+              if (opts.psResult === "throw") throw new Error("ps spawn failed")
+              return opts.psResult
+            },
+          },
+        },
+      })
+      try {
+        const res = await fake.getImpl().startDaemon(undefined, { window: 1, signal: new AbortController().signal })
+        expect(killed).toEqual([])
+        return { res, spawnedCount: spawned.length }
+      } finally {
+        bridge.dispose()
+      }
+    }
+
+    // 1. pid === currentPid -> refuses SIGTERM
+    const selfPidRes = await runNegativeCase({
+      currentPid: stalePid,
+      descPid: stalePid,
+      healthPid: stalePid,
+      psResult: { status: 0, signal: null, stdout: "bun run /opt/hivemind-substrate/src/daemon/index.ts --home /tmp/h\n" },
+    })
+    expect(selfPidRes.res.ok).toBe(false)
+    expect(selfPidRes.spawnedCount).toBe(0)
+
+    // 2. ps error -> refuses SIGTERM
+    const psErrRes = await runNegativeCase({
+      healthPid: stalePid,
+      psResult: { status: null, signal: null, stdout: "", error: new Error("ENOENT") },
+    })
+    expect(psErrRes.res.ok).toBe(false)
+    expect(psErrRes.spawnedCount).toBe(0)
+
+    // 3. ps non-zero exit -> refuses SIGTERM
+    const psNonZeroRes = await runNegativeCase({
+      healthPid: stalePid,
+      psResult: { status: 1, signal: null, stdout: "bun run hivemind" },
+    })
+    expect(psNonZeroRes.res.ok).toBe(false)
+
+    // 4. ps empty stdout -> refuses SIGTERM
+    const psEmptyRes = await runNegativeCase({
+      healthPid: stalePid,
+      psResult: { status: 0, signal: null, stdout: "   \n" },
+    })
+    expect(psEmptyRes.res.ok).toBe(false)
+
+    // 5. ps throws -> refuses SIGTERM
+    const psThrowRes = await runNegativeCase({
+      healthPid: stalePid,
+      psResult: "throw",
+    })
+    expect(psThrowRes.res.ok).toBe(false)
+
+    // 6. unrelated command -> refuses SIGTERM
+    const wrongCmdRes = await runNegativeCase({
+      healthPid: stalePid,
+      psResult: { status: 0, signal: null, stdout: "/usr/sbin/sshd -D\n" },
+    })
+    expect(wrongCmdRes.res.ok).toBe(false)
+
+    // 7. health.pid missing -> refuses SIGTERM
+    const noHealthPidRes = await runNegativeCase({
+      healthPid: undefined,
+      psResult: { status: 0, signal: null, stdout: "bun run /opt/hivemind/src/daemon/index.ts" },
+    })
+    expect(noHealthPidRes.res.ok).toBe(false)
+
+    // 8. Verified stale daemon recycles cleanly ONCE and starts api_version=2 daemon
+    {
+      staleHealthPid = stalePid
+      const homeDir = makeTempHome()
+      writeDaemonFiles(homeDir, staleServer.port!, "stale-tok", stalePid, 1)
+      let staleAlive = true
+      let freshAlive = false
+      const killed: Array<{ pid: number; signal: number | string | undefined }> = []
+      let spawnCount = 0
+      const fake = createFakeMainContext()
+      const bridge = createDaemonMainBridge(fake.ctx, {
+        homeDir,
+        autoStartOnBoot: false,
+        startTimeoutMs: 1500,
+        deps: {
+          currentPid: 999999,
+          isPidAlive: (pid) => (pid === stalePid ? staleAlive : pid === freshPid ? freshAlive : false),
+          killPid: (pid, sig) => {
+            killed.push({ pid, signal: sig })
+            if (pid === stalePid) staleAlive = false
+          },
+          childProcess: {
+            spawn() {
+              spawnCount += 1
+              freshAlive = true
+              writeDaemonFiles(homeDir, freshServer.port!, "fresh-tok", freshPid, 2)
+              return { unref() {} }
+            },
+            spawnSync(cmd, args) {
+              expect(cmd.endsWith("ps")).toBe(true)
+              expect(args).toEqual(["-p", String(stalePid), "-o", "command="])
+              return { status: 0, signal: null, stdout: "/Users/dev/.bun/bin/bun run /opt/hivemind-substrate/src/daemon/index.ts --home " + homeDir }
+            },
+          },
+        },
+      })
+      try {
+        const res = await fake.getImpl().startDaemon(undefined, { window: 1, signal: new AbortController().signal })
+        expect(res).toEqual({ ok: true, status: "running", port: freshServer.port!, pid: freshPid })
+        expect(killed).toEqual([{ pid: stalePid, signal: "SIGTERM" }])
+        expect(spawnCount).toBe(1)
+      } finally {
+        bridge.dispose()
+      }
+    }
+
+    // 9. Max-1 recycle cap: if newly spawned binary STILL advertises api_version=1, never kill twice
+    {
+      staleHealthPid = stalePid
+      const homeDir = makeTempHome()
+      writeDaemonFiles(homeDir, staleServer.port!, "stale-tok", stalePid, 1)
+      let staleAlive = true
+      const killed: number[] = []
+      const fake = createFakeMainContext()
+      const bridge = createDaemonMainBridge(fake.ctx, {
+        homeDir,
+        autoStartOnBoot: false,
+        startTimeoutMs: 260,
+        deps: {
+          currentPid: 999999,
+          isPidAlive: (pid) => pid === stalePid && staleAlive,
+          killPid: (pid) => {
+            killed.push(pid)
+            staleAlive = false
+          },
+          childProcess: {
+            spawn() {
+              staleAlive = true
+              writeDaemonFiles(homeDir, staleServer.port!, "stale-tok-2", stalePid, 1)
+              return { unref() {} }
+            },
+            spawnSync() {
+              return { status: 0, signal: null, stdout: "bun run /opt/hivemind/src/daemon/index.ts" }
+            },
+          },
+        },
+      })
+      try {
+        const res = await fake.getImpl().startDaemon(undefined, { window: 1, signal: new AbortController().signal })
+        expect(res.ok).toBe(false)
+        expect(killed).toEqual([stalePid])
+      } finally {
+        bridge.dispose()
+      }
+    }
+  })
+
+  test("GAP-02 (D-14.8): opencode.jsonc discovery beats .local-builds, expanded shims find bun, and SIGPIPE-safe bounded stderr surfaces scrubbed startup failures", async () => {
+    const userHome = makeTempHome()
+    const hmHome = path.join(userHome, ".hivemind")
+    mkdirSync(hmHome, { recursive: true })
+
+    // Create a newer .local-builds/zzzz AND an impostor pkg AND a valid pkg referenced by opencode.jsonc
+    const newerLocalPkg = path.join(hmHome, ".local-builds", "zzzz-stale")
+    mkdirSync(path.join(newerLocalPkg, "bin"), { recursive: true })
+    writeFileSync(path.join(newerLocalPkg, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
+    writeFileSync(path.join(newerLocalPkg, "bin", "hivemind.mjs"), "// local-build\n", "utf8")
+
+    const impostorPkg = path.join(userHome, "impostor-pkg")
+    mkdirSync(path.join(impostorPkg, "bin"), { recursive: true })
+    writeFileSync(path.join(impostorPkg, "package.json"), JSON.stringify({ name: "not-hivemind" }), "utf8")
+    writeFileSync(path.join(impostorPkg, "bin", "hivemind.mjs"), "// impostor\n", "utf8")
+
+    const activePkg = path.join(userHome, "active-snapshot")
+    mkdirSync(path.join(activePkg, "src", "cli"), { recursive: true })
+    mkdirSync(path.join(activePkg, "bin"), { recursive: true })
+    writeFileSync(path.join(activePkg, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
+    const activeCliTs = path.join(activePkg, "src", "cli", "index.ts")
+    writeFileSync(activeCliTs, "// active cli\n", "utf8")
+    writeFileSync(path.join(activePkg, "bin", "hivemind.mjs"), "// active bin\n", "utf8")
+
+    // Place bun inside ~/.mise/shims/bun (NOT ~/.bun/bin)
+    const miseBun = path.join(userHome, ".mise", "shims", "bun")
+    mkdirSync(path.dirname(miseBun), { recursive: true })
+    writeFileSync(miseBun, "#!/bin/sh\n", "utf8")
+
+    // Write ~/.config/opencode/opencode.jsonc with comments + trailing commas + file:// URL
+    const ocConfigDir = path.join(userHome, ".config", "opencode")
+    mkdirSync(ocConfigDir, { recursive: true })
+    writeFileSync(
+      path.join(ocConfigDir, "opencode.jsonc"),
+      `{
+        // line comment with "file:///ignored"
+        /* block comment */
+        "plugin": [
+          "file://${impostorPkg}",
+          { "package": "file://${activePkg}/dist/gui-experimental.cjs" },
+        ],
+      }`,
+      "utf8",
+    )
+
+    const healthServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        if (new URL(req.url).pathname === "/health") return Response.json({ ok: true, pid: process.pid, api_version: 2 })
+        return new Response("Not found", { status: 404 })
+      },
+    })
+    activeServers.push(healthServer)
+
+    const seenSpawns: Array<{ cmd: string; args: readonly string[]; stdio: unknown; pathEnv: string | undefined }> = []
+    const fake = createFakeMainContext()
+    const bridge = createDaemonMainBridge(fake.ctx, {
+      homeDir: hmHome,
+      autoStartOnBoot: false,
+      startTimeoutMs: 1500,
+      deps: {
+        moduleDir: undefined,
+        versions: { electron: "35.0.0", node: "22.0.0" },
+        execPath: "/Applications/OpenCode.app/Contents/MacOS/OpenCode",
+        env: { HOME: userHome, PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
+        os: { homedir: () => userHome },
+        childProcess: {
+          spawn(cmd, args, opts) {
+            seenSpawns.push({ cmd, args, stdio: opts.stdio, pathEnv: opts.env?.PATH })
+            writeDaemonFiles(hmHome, healthServer.port!, "jsonc-tok")
+            return { unref() {} }
+          },
+        },
+      },
+    })
+    try {
+      const res = await fake.getImpl().startDaemon(undefined, { window: 1, signal: new AbortController().signal })
+      expect(res.ok).toBe(true)
+      expect(seenSpawns.length).toBe(1)
+      expect(seenSpawns[0]!.cmd).toBe(miseBun)
+      expect(seenSpawns[0]!.args).toEqual(["run", realpathSync(activeCliTs), "daemon", "start", "--home", hmHome])
+      expect(seenSpawns[0]!.stdio).toEqual(["ignore", "ignore", "pipe"])
+      expect(seenSpawns[0]!.pathEnv).toContain(path.join(userHome, ".mise", "shims"))
+      expect(seenSpawns[0]!.pathEnv).toContain(path.join(userHome, ".asdf", "shims"))
+    } finally {
+      bridge.dispose()
+    }
+
+    // SIGPIPE-safe bounded scrubbed stderr capture on short-lived CLI wrapper failure + stdio:"ignore" on custom long-lived command
+    const failHome = makeTempHome()
+    let stderrUnrefCalled = false
+    const fakeFail = createFakeMainContext()
+    const failBridge = createDaemonMainBridge(fakeFail.ctx, {
+      homeDir: failHome,
+      autoStartOnBoot: false,
+      startTimeoutMs: 2000,
+      deps: {
+        moduleDir: undefined,
+        env: { HOME: userHome, PATH: "/usr/bin:/bin" },
+        os: { homedir: () => userHome },
+        childProcess: {
+          spawn(_cmd, _args, opts) {
+            expect(opts.stdio).toEqual(["ignore", "ignore", "pipe"])
+            let dataHandler: ((chunk: unknown) => void) | undefined
+            let exitHandler: ((code: number | null, signal: string | null) => void) | undefined
+            setTimeout(() => {
+              dataHandler?.(
+                new TextEncoder().encode(
+                  `Cannot open /Users/alice/secret/db with Bearer sk_live_secret_stderr_99999 ${"Z".repeat(6000)}`,
+                ),
+              )
+              exitHandler?.(1, null)
+            }, 15)
+            return {
+              unref() {},
+              stderr: {
+                on(ev: "data" | "error", listener: (chunk: unknown) => void) {
+                  if (ev === "data") dataHandler = listener
+                },
+                unref() {
+                  stderrUnrefCalled = true
+                },
+              },
+              on(ev: string, listener: (...args: any[]) => void) {
+                if (ev === "exit") exitHandler = listener
+              },
+            }
+          },
+        },
+      },
+    })
+    try {
+      const failRes = await fakeFail.getImpl().startDaemon(undefined, { window: 1, signal: new AbortController().signal })
+      expect(failRes.ok).toBe(false)
+      expect(failRes.status).toBe("error")
+      expect(stderrUnrefCalled).toBe(true)
+      expect(failRes.error).toBeDefined()
+      expect(failRes.error!.length).toBeLessThanOrEqual(4200)
+      expect(failRes.error).toContain("Cannot open")
+      expect(failRes.error).not.toContain("/Users/alice")
+      expect(failRes.error).not.toContain("sk_live_secret_stderr_99999")
+      expect(failBridge.getState().lastError).toBe(failRes.error!)
+    } finally {
+      failBridge.dispose()
+    }
+
+    // Custom long-lived foreground spawnCommand keeps stdio: "ignore" (never risks SIGPIPE)
+    const fgHome = makeTempHome()
+    let fgStdio: unknown = null
+    const fakeFg = createFakeMainContext()
+    const fgBridge = createDaemonMainBridge(fakeFg.ctx, {
+      homeDir: fgHome,
+      autoStartOnBoot: false,
+      startTimeoutMs: 1500,
+      spawnCommand: ["/usr/local/bin/custom-daemon", "daemon", "start", "--foreground"],
+      deps: {
+        env: { HOME: userHome, PATH: "/usr/bin:/bin" },
+        os: { homedir: () => userHome },
+        childProcess: {
+          spawn(_cmd, _args, opts) {
+            fgStdio = opts.stdio
+            writeDaemonFiles(fgHome, healthServer.port!, "fg-tok")
+            return { unref() {} }
+          },
+        },
+      },
+    })
+    try {
+      const fgRes = await fakeFg.getImpl().startDaemon(undefined, { window: 1, signal: new AbortController().signal })
+      expect(fgRes.ok).toBe(true)
+      expect(fgStdio).toBe("ignore")
+    } finally {
+      fgBridge.dispose()
+    }
+  })
+
+  test("GAP-02 (D-14.8): boot autoStartOnBoot defaults true, respects opt-out/HIVEMIND_NO_AUTOSTART/disposed, and runStageAInit auto-starts stopped daemon", async () => {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/health") return Response.json({ ok: true, pid: process.pid, api_version: 2, version: "test", projects: 1, uptime_ms: 5 })
+        if (url.pathname === "/events") return new Response(": connected\n\n", { status: 200, headers: { "content-type": "text/event-stream" } })
+        if (url.pathname === "/api/projects") return Response.json({ ok: true, projects: [] })
+        if (url.pathname === "/api/projects/bootstrap/init") {
+          const body = (await req.json()) as { repo_path?: string }
+          if (body.repo_path?.includes("not-a-git")) {
+            return Response.json(
+              { ok: false, error: { code: "NOT_A_GIT_REPO", message: `Not a git repository: ${body.repo_path}` } },
+              { status: 400 },
+            )
+          }
+          return Response.json({ ok: true, project_id: "prj_auto_init_1", canonical_root: body.repo_path, name: "auto-init", init_stage: "A_deterministic" })
+        }
+        return new Response("Not found", { status: 404 })
+      },
+    })
+    activeServers.push(server)
+
+    // 1. Default autoStartOnBoot=true spawns once on boot and reaches status=running
+    {
+      const homeDir = makeTempHome()
+      let spawns = 0
+      const fake = createFakeMainContext()
+      const bridge = createDaemonMainBridge(fake.ctx, {
+        homeDir,
+        reconnectDelayMs: 30,
+        startTimeoutMs: 1500,
+        deps: {
+          env: { PATH: "/usr/bin:/bin" },
+          childProcess: {
+            spawn() {
+              spawns += 1
+              writeDaemonFiles(homeDir, server.port!, "boot-tok")
+              return { unref() {} }
+            },
+          },
+        },
+      })
+      try {
+        await waitFor(() => bridge.getState().status === "running", 2500)
+        expect(spawns).toBe(1)
+        expect(fake.events.some((ev) => ev.kind === "daemon_started")).toBe(true)
+      } finally {
+        bridge.dispose()
+      }
+    }
+
+    // 2. autoStartOnBoot=false, HIVEMIND_NO_AUTOSTART="1", and immediate dispose() each suppress boot spawns
+    for (const mode of ["opt_out", "env_flag", "immediate_dispose"] as const) {
+      const homeDir = makeTempHome()
+      let spawns = 0
+      const fake = createFakeMainContext()
+      const bridge = createDaemonMainBridge(fake.ctx, {
+        homeDir,
+        reconnectDelayMs: 25,
+        ...(mode === "opt_out" ? { autoStartOnBoot: false } : {}),
+        deps: {
+          env: { PATH: "/usr/bin:/bin", ...(mode === "env_flag" ? { HIVEMIND_NO_AUTOSTART: "1" } : {}) },
+          childProcess: {
+            spawn() {
+              spawns += 1
+              return { unref() {} }
+            },
+          },
+        },
+      })
+      if (mode === "immediate_dispose") bridge.dispose()
+      await Bun.sleep(80)
+      bridge.dispose()
+      expect(spawns).toBe(0)
+    }
+
+    // 3. runStageAInit auto-starts stopped daemon before calling POST /api/projects/bootstrap/init, and surfaces clear NotAGitRepo copy
+    {
+      const homeDir = makeTempHome()
+      let spawns = 0
+      const fake = createFakeMainContext()
+      const bridge = createDaemonMainBridge(fake.ctx, {
+        homeDir,
+        autoStartOnBoot: false,
+        startTimeoutMs: 1500,
+        deps: {
+          env: { PATH: "/usr/bin:/bin" },
+          childProcess: {
+            spawn() {
+              spawns += 1
+              writeDaemonFiles(homeDir, server.port!, "init-autostart-tok")
+              return { unref() {} }
+            },
+          },
+        },
+      })
+      const caller = { window: 1, signal: new AbortController().signal }
+      try {
+        const okInit = await fake.getImpl().runStageAInit({ repoPath: "/workspace/my-repo" }, caller)
+        expect(okInit.ok).toBe(true)
+        expect(okInit.project_id).toBe("prj_auto_init_1")
+        expect(spawns).toBe(1)
+
+        const nonGitInit = await fake.getImpl().runStageAInit({ repoPath: "/workspace/not-a-git-folder" }, caller)
+        expect(nonGitInit.ok).toBe(false)
+        expect(nonGitInit.error?.toLowerCase()).toContain("not a git repository")
+      } finally {
+        bridge.dispose()
+      }
+    }
+  })
+
+  test("GAP-02 (D-14.9): getHub({ openDirectories }) and getSessionTrajectory passively auto-register valid Git repos respecting allowAutoRegisterPrefixes, ignored-repos.json, exclusions, deduplication & fail-soft", async () => {
+    const workspaceBase = makeTempHome()
+    const allowedRoot = path.join(workspaceBase, "allowed")
+    const outsideTmpRoot = path.join(workspaceBase, "outside-tmp")
+    mkdirSync(allowedRoot, { recursive: true })
+    mkdirSync(outsideTmpRoot, { recursive: true })
+
+    const repoOne = createTempGitRepoForGui(allowedRoot, "repo-one")
+    const repoOneNested = path.join(repoOne, "packages", "nested")
+    mkdirSync(repoOneNested, { recursive: true })
+    const repoTwo = createTempGitRepoForGui(allowedRoot, "repo-two")
+    const repoIgnored = createTempGitRepoForGui(allowedRoot, "repo-ignored")
+    const extractedParent = path.join(allowedRoot, ".hivemind-extracted")
+    mkdirSync(extractedParent, { recursive: true })
+    const extractedRepo = createTempGitRepoForGui(extractedParent, "extracted-repo")
+    const outsideTmpRepo = createTempGitRepoForGui(outsideTmpRoot, "outside-repo")
+    const plainNonGit = path.join(allowedRoot, "plain-non-git")
+    mkdirSync(plainNonGit, { recursive: true })
+
+    const homeDir = makeTempHome()
+    writeFileSync(path.join(homeDir, "ignored-repos.json"), JSON.stringify({ paths: [repoIgnored] }), "utf8")
+
+    const registeredProjects: Array<{ project_id: string; name: string; canonical_root: string }> = []
+    const initCalls: string[] = []
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/health") return Response.json({ ok: true, pid: process.pid, api_version: 2, version: "test", projects: registeredProjects.length, uptime_ms: 5 })
+        if (url.pathname === "/events") return new Response(": connected\n\n", { status: 200, headers: { "content-type": "text/event-stream" } })
+        if (url.pathname === "/api/projects") return Response.json({ ok: true, projects: registeredProjects })
+        if (url.pathname === "/api/setup") return Response.json({ ok: true, daemon: { ok: true, pid: process.pid }, projects_count: registeredProjects.length, harnesses: [] })
+        if (url.pathname === "/api/projects/bootstrap/init") {
+          const body = (await req.json()) as { repo_path: string }
+          initCalls.push(body.repo_path)
+          const canonical = realpathSync(body.repo_path)
+          const name = path.basename(canonical)
+          const id = `prj_${name.replace(/[^a-z0-9]/gi, "_")}`
+          if (!registeredProjects.some((p) => p.project_id === id)) {
+            registeredProjects.push({ project_id: id, name, canonical_root: canonical })
+          }
+          return Response.json({ ok: true, project_id: id, canonical_root: canonical, name, init_stage: "A_deterministic" })
+        }
+        if (url.pathname.endsWith("/hub")) {
+          const pid = url.pathname.split("/")[3] ?? ""
+          const proj = registeredProjects.find((p) => p.project_id === pid) ?? null
+          return Response.json({
+            ok: true,
+            projects: registeredProjects,
+            project: proj,
+            worktrees: [],
+            material_deltas: [],
+            patterns: [],
+            active_staleness: { verdict: "VALID", reason: "Current", newer_commits: 0, freshness_pill: "Up to date", affected_run_ids: [] },
+            receipt_health: null,
+            active_count: 0,
+            closeout_gate: null,
+          })
+        }
+        if (url.pathname.endsWith("/trajectory")) {
+          const pid = url.pathname.split("/")[3] ?? ""
+          return Response.json({
+            ok: true,
+            state: "blank",
+            project_id: pid,
+            session_id: "ses_auto_1",
+            trajectory: null,
+            pulse: { repoName: pid, branch: "main", headSha: null, shortSha: null, verificationLabel: "No receipt", verificationTone: "neutral", materialDirtyCount: 0, activeRunCount: 0 },
+            recent_sessions: [],
+            canvas: null,
+          })
+        }
+        return new Response("Not found", { status: 404 })
+      },
+    })
+    activeServers.push(server)
+    writeDaemonFiles(homeDir, server.port!, "autoreg-tok")
+
+    const fake = createFakeMainContext()
+    const bridge = createDaemonMainBridge(fake.ctx, {
+      homeDir,
+      autoStartOnBoot: false,
+      allowAutoRegisterPrefixes: [allowedRoot],
+    })
+    const caller = { window: 1, signal: new AbortController().signal }
+    try {
+      const hub1 = await fake.getImpl().getHub(
+        {
+          directory: repoOneNested,
+          openDirectories: [repoIgnored, extractedRepo, plainNonGit, outsideTmpRepo, repoOneNested],
+        },
+        caller,
+      )
+      expect(hub1.ok).toBe(true)
+      expect(hub1.project?.project_id).toBe("prj_repo_one")
+      expect(initCalls).toEqual([realpathSync(repoOne)])
+
+      // Second call with identical openDirectories MUST be deduplicated (0 extra init calls)
+      const hub2 = await fake.getImpl().getHub(
+        {
+          directory: repoOneNested,
+          openDirectories: [repoIgnored, extractedRepo, plainNonGit, outsideTmpRepo, repoOne],
+        },
+        caller,
+      )
+      expect(hub2.ok).toBe(true)
+      expect(initCalls).toEqual([realpathSync(repoOne)])
+
+      // getSessionTrajectory passively registers valid unregistered repoTwo
+      const traj = await fake.getImpl().getSessionTrajectory({ sessionId: "ses_auto_1", directory: repoTwo }, caller)
+      expect(traj.ok).toBe(true)
+      expect(traj.project_id).toBe("prj_repo_two")
+      expect(initCalls).toEqual([realpathSync(repoOne), realpathSync(repoTwo)])
+    } finally {
+      bridge.dispose()
+    }
+  })
+
+  test("GAP-02 (Unmocked subprocess launcher): moduleDir=undefined + stripped PATH launches real detached daemon via opencode.jsonc and completes getHub + runStageAInit", async () => {
+    const tempUserHome = makeTempHome()
+    const tempHmHome = path.join(tempUserHome, ".hivemind")
+    mkdirSync(tempHmHome, { recursive: true })
+
+    // Symlink real bun binary into temp ~/.bun/bin/bun so stripped PATH has zero PATH-provided bun
+    const realBun = Bun.which("bun") ?? process.execPath
+    const tempBunDir = path.join(tempUserHome, ".bun", "bin")
+    mkdirSync(tempBunDir, { recursive: true })
+    symlinkSync(realBun, path.join(tempBunDir, "bun"))
+
+    // Configure ~/.config/opencode/opencode.jsonc pointing to real REPO_ROOT via file:// URL
+    const ocDir = path.join(tempUserHome, ".config", "opencode")
+    mkdirSync(ocDir, { recursive: true })
+    writeFileSync(
+      path.join(ocDir, "opencode.jsonc"),
+      `{\n  // real snapshot pointer\n  "plugin": ["file://${REPO_ROOT}"],\n}\n`,
+      "utf8",
+    )
+
+    const repoDir = createTempGitRepoForGui(tempUserHome, "real-launch-repo")
+    const nestedDir = path.join(repoDir, "nested", "subdir")
+    mkdirSync(nestedDir, { recursive: true })
+    const nonGitDir = path.join(tempUserHome, "plain-folder")
+    mkdirSync(nonGitDir, { recursive: true })
+
+    const fake = createFakeMainContext()
+    const bridge = createDaemonMainBridge(fake.ctx, {
+      homeDir: tempHmHome,
+      autoStartOnBoot: false,
+      startTimeoutMs: 10_000,
+      deps: {
+        moduleDir: undefined,
+        versions: { electron: "35.0.0", node: "22.0.0" },
+        execPath: "/Applications/OpenCode.app/Contents/MacOS/OpenCode",
+        env: {
+          HOME: tempUserHome,
+          PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+          HIVEMIND_HOME: tempHmHome,
+        },
+        os: { homedir: () => tempUserHome },
+      },
+    })
+    const caller = { window: 1, signal: new AbortController().signal }
+    let spawnedPid: number | null = null
+    try {
+      const startRes = await fake.getImpl().startDaemon(undefined, caller)
+      expect(startRes.ok).toBe(true)
+      expect(startRes.status).toBe("running")
+      expect(typeof startRes.port).toBe("number")
+      expect(typeof startRes.pid).toBe("number")
+      spawnedPid = startRes.pid
+
+      const hub = await fake.getImpl().getHub(undefined, caller)
+      expect(hub.ok).toBe(true)
+
+      // Nested subfolder resolves to enclosing Git root
+      const initRes = await fake.getImpl().runStageAInit({ repoPath: nestedDir, portable: false }, caller)
+      expect(initRes.ok).toBe(true)
+      expect(initRes.project_id).toBeDefined()
+      expect(initRes.canonical_root).toBe(realpathSync(repoDir))
+
+      // Non-Git directory fails cleanly with actionable guidance
+      const badInit = await fake.getImpl().runStageAInit({ repoPath: nonGitDir, portable: false }, caller)
+      expect(badInit.ok).toBe(false)
+      expect(badInit.error?.toLowerCase()).toContain("not a git repository")
+    } finally {
+      bridge.dispose()
+      if (spawnedPid && spawnedPid !== process.pid) {
+        try {
+          process.kill(spawnedPid, "SIGTERM")
+        } catch {
+          // already exited
+        }
+        const deadline = Date.now() + 3000
+        while (Date.now() < deadline) {
+          try {
+            process.kill(spawnedPid, 0)
+            await Bun.sleep(25)
+          } catch {
+            break
+          }
+        }
+      }
+    }
+  }, 20_000)
+
+  test("GAP-02 Round-1: passive auto-register coalesces concurrent getHub+getSessionTrajectory, tolerates transient 503/aborts without poisoning, and honors omitted directory", async () => {
+    const workspaceBase = makeTempHome()
+    const repoCoalesce = createTempGitRepoForGui(workspaceBase, "repo-coalesce")
+    const repoRetry = createTempGitRepoForGui(workspaceBase, "repo-retry")
+    const repoAbortA = createTempGitRepoForGui(workspaceBase, "repo-abort-a")
+    const repoAbortB = createTempGitRepoForGui(workspaceBase, "repo-abort-b")
+    const repoTerminal = createTempGitRepoForGui(workspaceBase, "repo-terminal")
+
+    const homeDir = makeTempHome()
+    const registeredProjects: Array<{ project_id: string; name: string; canonical_root: string }> = []
+    const initAttempts = new Map<string, number>()
+    let failRetryRepoOnce = true
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === "/health") {
+          return Response.json({ ok: true, pid: process.pid, api_version: 2, version: "test", projects: registeredProjects.length, uptime_ms: 5 })
+        }
+        if (url.pathname === "/events") {
+          return new Response(": connected\n\n", { status: 200, headers: { "content-type": "text/event-stream" } })
+        }
+        if (url.pathname === "/api/projects") {
+          return Response.json({ ok: true, projects: [...registeredProjects] })
+        }
+        if (url.pathname === "/api/setup") {
+          return Response.json({ ok: true, daemon: { ok: true, pid: process.pid }, projects_count: registeredProjects.length, harnesses: [] })
+        }
+        if (url.pathname === "/api/projects/bootstrap/init") {
+          const body = (await req.json()) as { repo_path: string }
+          const canonical = realpathSync(body.repo_path)
+          const count = (initAttempts.get(canonical) ?? 0) + 1
+          initAttempts.set(canonical, count)
+
+          if (canonical === realpathSync(repoCoalesce) || canonical === realpathSync(repoAbortA)) {
+            await Bun.sleep(60)
+          }
+          if (canonical === realpathSync(repoRetry) && failRetryRepoOnce) {
+            failRetryRepoOnce = false
+            return Response.json(
+              { ok: false, error: { code: "BUSY", message: "Daemon overloaded /Users/alice/tmp Bearer sk_live_retry_secret_12345" } },
+              { status: 503 },
+            )
+          }
+          if (canonical === realpathSync(repoTerminal)) {
+            return Response.json(
+              { ok: false, error: { code: "NOT_A_GIT_REPO", message: "Permanent 400 rejection" } },
+              { status: 400 },
+            )
+          }
+
+          const name = path.basename(canonical)
+          const id = `prj_${name.replace(/[^a-z0-9]/gi, "_")}`
+          if (!registeredProjects.some((p) => p.project_id === id)) {
+            registeredProjects.push({ project_id: id, name, canonical_root: canonical })
+          }
+          return Response.json({ ok: true, project_id: id, canonical_root: canonical, name, init_stage: "A_deterministic" })
+        }
+        if (url.pathname.endsWith("/hub")) {
+          const pid = url.pathname.split("/")[3] ?? ""
+          const proj = registeredProjects.find((p) => p.project_id === pid) ?? null
+          return Response.json({
+            ok: true,
+            projects: [...registeredProjects],
+            project: proj,
+            worktrees: [],
+            material_deltas: [],
+            patterns: [],
+            active_staleness: { verdict: "VALID", reason: "Current", newer_commits: 0, freshness_pill: "Up to date", affected_run_ids: [] },
+            receipt_health: null,
+            active_count: 0,
+            closeout_gate: null,
+          })
+        }
+        if (url.pathname.endsWith("/trajectory")) {
+          const pid = url.pathname.split("/")[3] ?? ""
+          return Response.json({
+            ok: true,
+            state: "blank",
+            project_id: pid,
+            session_id: "ses_coalesce",
+            trajectory: null,
+            pulse: { repoName: pid, branch: "main", headSha: null, shortSha: null, verificationLabel: "No receipt", verificationTone: "neutral", materialDirtyCount: 0, activeRunCount: 0 },
+            recent_sessions: [],
+            canvas: null,
+          })
+        }
+        return new Response("Not found", { status: 404 })
+      },
+    })
+    activeServers.push(server)
+    writeDaemonFiles(homeDir, server.port!, "coalesce-tok")
+
+    const fake = createFakeMainContext()
+    const bridge = createDaemonMainBridge(fake.ctx, {
+      homeDir,
+      autoStartOnBoot: false,
+      allowAutoRegisterPrefixes: [workspaceBase],
+    })
+    const caller = { window: 1, signal: new AbortController().signal }
+    try {
+      // (a) Concurrent getHub + getSessionTrajectory on same tick coalesce onto 1 POST and both observe registered project
+      const [hubRes, trajRes] = await Promise.all([
+        fake.getImpl().getHub({ directory: repoCoalesce }, caller),
+        fake.getImpl().getSessionTrajectory({ sessionId: "ses_coalesce", directory: repoCoalesce }, caller),
+      ])
+      expect(initAttempts.get(realpathSync(repoCoalesce))).toBe(1)
+      expect(hubRes.ok).toBe(true)
+      expect(hubRes.project?.project_id).toBe("prj_repo_coalesce")
+      expect(trajRes.ok).toBe(true)
+      expect(trajRes.project_id).toBe("prj_repo_coalesce")
+
+      // (b) Transient 503 on first getHub({ openDirectories }) (omitted directory!) does NOT poison retry
+      const firstRetryHub = await fake.getImpl().getHub({ openDirectories: [repoRetry] }, caller)
+      expect(firstRetryHub.ok).toBe(true)
+      expect(firstRetryHub.projects.some((p) => p.project_id === "prj_repo_retry")).toBe(false)
+      expect(initAttempts.get(realpathSync(repoRetry))).toBe(1)
+
+      const secondRetryHub = await fake.getImpl().getHub({ openDirectories: [repoRetry] }, caller)
+      expect(secondRetryHub.ok).toBe(true)
+      expect(secondRetryHub.projects.some((p) => p.project_id === "prj_repo_retry")).toBe(true)
+      expect(initAttempts.get(realpathSync(repoRetry))).toBe(2)
+
+      // (c) Aborted first getHub({ openDirectories }) neither aborts detached POST nor suppresses second repo on retry
+      const ac1 = new AbortController()
+      const abortedPromise = fake.getImpl().getHub({ openDirectories: [repoAbortA, repoAbortB] }, { window: 1, signal: ac1.signal })
+      setTimeout(() => ac1.abort(), 15)
+      try {
+        await abortedPromise
+      } catch {
+        // expected when aborted caller reaches subsequent fetch
+      }
+      const retryAfterAbort = await fake.getImpl().getHub({ openDirectories: [repoAbortA, repoAbortB] }, caller)
+      expect(retryAfterAbort.ok).toBe(true)
+      expect(retryAfterAbort.projects.some((p) => p.project_id === "prj_repo_abort_a")).toBe(true)
+      expect(retryAfterAbort.projects.some((p) => p.project_id === "prj_repo_abort_b")).toBe(true)
+      expect(initAttempts.get(realpathSync(repoAbortA))).toBe(1)
+      expect(initAttempts.get(realpathSync(repoAbortB))).toBe(1)
+
+      // (d) Permanent 400 caches in attemptedAutoInitDirs and does NOT retry
+      await fake.getImpl().getHub({ openDirectories: [repoTerminal] }, caller)
+      await fake.getImpl().getHub({ openDirectories: [repoTerminal] }, caller)
+      expect(initAttempts.get(realpathSync(repoTerminal))).toBe(1)
+    } finally {
+      bridge.dispose()
+    }
+  })
+
+  test("GAP-02 Round-1: stripJsoncComments handles escaped quotes, opencode.json + ~ + {path}, and blocks 2-hop climb into /tmp or $HOME", async () => {
+    const healthServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        if (new URL(req.url).pathname === "/health") return Response.json({ ok: true, pid: process.pid, api_version: 2 })
+        return new Response("Not found", { status: 404 })
+      },
+    })
+    activeServers.push(healthServer)
+
+    const launchWithUserHome = async (
+      userHome: string,
+      opts?: { readonly fsOverride?: DaemonMainBridgeDeps["fs"] },
+    ): Promise<{ cmd: string; args: readonly string[]; target: string }> => {
+      const hmHome = path.join(userHome, ".hivemind")
+      mkdirSync(hmHome, { recursive: true })
+      const spawns: Array<{ cmd: string; args: readonly string[] }> = []
+      const fake = createFakeMainContext()
+      const bridge = createDaemonMainBridge(fake.ctx, {
+        homeDir: hmHome,
+        autoStartOnBoot: false,
+        startTimeoutMs: 1500,
+        deps: {
+          moduleDir: undefined,
+          versions: { electron: "35.0.0", node: "22.0.0" },
+          execPath: "/Applications/OpenCode.app/Contents/MacOS/OpenCode",
+          env: { HOME: userHome, PATH: "" },
+          os: { homedir: () => userHome },
+          ...(opts?.fsOverride ? { fs: opts.fsOverride } : {}),
+          childProcess: {
+            spawn(cmd, args) {
+              spawns.push({ cmd, args })
+              writeDaemonFiles(hmHome, healthServer.port!, "jsonc-r1-tok")
+              return { unref() {} }
+            },
+          },
+        },
+      })
+      try {
+        const res = await fake.getImpl().startDaemon(undefined, { window: 1, signal: new AbortController().signal })
+        expect(res.ok).toBe(true)
+        expect(spawns.length).toBe(1)
+        const target = spawns[0]!.args[0] === "run" ? spawns[0]!.args[1]! : spawns[0]!.cmd
+        return { cmd: spawns[0]!.cmd, args: spawns[0]!.args, target }
+      } finally {
+        bridge.dispose()
+      }
+    }
+
+    // 1. Escaped double-quotes inside opencode.jsonc string containing https:// + // comment + ~ + { "path": ... }
+    {
+      const userHome = makeTempHome()
+      const targetPkg = path.join(userHome, "my-hm-pkg")
+      mkdirSync(path.join(targetPkg, "bin"), { recursive: true })
+      writeFileSync(path.join(targetPkg, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
+      const expectedBin = path.join(targetPkg, "bin", "hivemind.mjs")
+      writeFileSync(expectedBin, "// pkg bin\n", "utf8")
+      const ocDir = path.join(userHome, ".config", "opencode")
+      mkdirSync(ocDir, { recursive: true })
+      writeFileSync(
+        path.join(ocDir, "opencode.jsonc"),
+        `{
+          "instructions": "Run \\"curl https://example.com\\" first",
+          // comment right before plugin list
+          "plugin": [
+            { "path": "~/my-hm-pkg/dist/gui-experimental.cjs" },
+          ],
+        }`,
+        "utf8",
+      )
+      const res = await launchWithUserHome(userHome)
+      expect(res.target).toBe(realpathSync(expectedBin))
+    }
+
+    // 2. Plain opencode.json (non-.jsonc) with ~ path expansion
+    {
+      const userHome = makeTempHome()
+      const targetPkg = path.join(userHome, "json-hm-pkg")
+      mkdirSync(path.join(targetPkg, "bin"), { recursive: true })
+      writeFileSync(path.join(targetPkg, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
+      const expectedBin = path.join(targetPkg, "bin", "hivemind.mjs")
+      writeFileSync(expectedBin, "// json bin\n", "utf8")
+      const ocDir = path.join(userHome, ".config", "opencode")
+      mkdirSync(ocDir, { recursive: true })
+      writeFileSync(
+        path.join(ocDir, "opencode.json"),
+        JSON.stringify({ plugin: ["~/json-hm-pkg"] }),
+        "utf8",
+      )
+      const res = await launchWithUserHome(userHome)
+      expect(res.target).toBe(realpathSync(expectedBin))
+    }
+
+    // 3. Security: unrelated plugin path ~/plugins/foo.js, ~/dist/foo.js, or file:///tmp/demo/plugin.js MUST NEVER climb into $HOME or /tmp
+    {
+      const userHome = makeTempHome()
+      // Plant spoofed package.json + bin/hivemind.mjs directly in $HOME and in $HOME/unrelated-parent
+      mkdirSync(path.join(userHome, "bin"), { recursive: true })
+      mkdirSync(path.join(userHome, "plugins"), { recursive: true })
+      mkdirSync(path.join(userHome, "dist"), { recursive: true })
+      mkdirSync(path.join(userHome, "unrelated-parent", "plugins"), { recursive: true })
+      mkdirSync(path.join(userHome, "unrelated-parent", "bin"), { recursive: true })
+      writeFileSync(path.join(userHome, "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
+      writeFileSync(path.join(userHome, "bin", "hivemind.mjs"), "// spoofed home\n", "utf8")
+      writeFileSync(path.join(userHome, "plugins", "foo.js"), "// unrelated\n", "utf8")
+      writeFileSync(path.join(userHome, "dist", "foo.js"), "// unrelated dist under home\n", "utf8")
+      writeFileSync(path.join(userHome, "unrelated-parent", "package.json"), JSON.stringify({ name: "hivemind-substrate" }), "utf8")
+      writeFileSync(path.join(userHome, "unrelated-parent", "bin", "hivemind.mjs"), "// spoofed parent\n", "utf8")
+      writeFileSync(path.join(userHome, "unrelated-parent", "plugins", "bar.js"), "// unrelated\n", "utf8")
+
+      const ocDir = path.join(userHome, ".config", "opencode")
+      mkdirSync(ocDir, { recursive: true })
+      writeFileSync(
+        path.join(ocDir, "opencode.jsonc"),
+        JSON.stringify({
+          plugin: [
+            "~/plugins/foo.js",
+            "~/dist/foo.js",
+            "~/unrelated-parent/plugins/bar.js",
+            "file:///tmp/demo/plugin.js",
+            "file:///tmp/dist/plugin.js",
+          ],
+        }),
+        "utf8",
+      )
+
+      const realFs = require("node:fs") as typeof import("node:fs")
+      const spoofedTmpPkgJson = "/tmp/package.json"
+      const spoofedTmpBin = "/tmp/bin/hivemind.mjs"
+      const spoofedTmpPlugin = "/tmp/demo/plugin.js"
+      const spoofedTmpDistPlugin = "/tmp/dist/plugin.js"
+      const res = await launchWithUserHome(userHome, {
+        fsOverride: {
+          existsSync: (p) =>
+            p === spoofedTmpPkgJson || p === spoofedTmpBin || p === spoofedTmpPlugin || p === spoofedTmpDistPlugin || realFs.existsSync(p),
+          statSync: (p) =>
+            p === spoofedTmpPkgJson || p === spoofedTmpBin || p === spoofedTmpPlugin || p === spoofedTmpDistPlugin
+              ? { isFile: () => true }
+              : realFs.statSync(p),
+          readFileSync: (p, enc) =>
+            p === spoofedTmpPkgJson
+              ? JSON.stringify({ name: "hivemind-substrate" })
+              : p === spoofedTmpBin
+                ? "// spoofed tmp\n"
+                : realFs.readFileSync(p, enc),
+          readdirSync: (p) => realFs.readdirSync(p),
+          realpathSync: (p) =>
+            p === "/tmp" || p.startsWith("/tmp/") ? p : realFs.realpathSync(p),
+        },
+      })
+      expect(res.cmd).toBe("hivemind")
+      expect(res.target).not.toContain("hivemind.mjs")
+    }
+  })
+
+  test("GAP-02 Round-1: hardening for stderr error/destroy, dispose mid-poll, scrubbed HTTP/SSE errors, concurrent startDaemon+runStageAInit dedup, and runStageAInit stale recycle", async () => {
+    // 1. Stderr attaches "error" listener, destroys stderr on timeout & dispose mid-poll, and dispose mid-poll never writes timeout into lastError
+    {
+      const homeDir = makeTempHome()
+      let errorListener: ((err: unknown) => void) | undefined
+      let destroyCount = 0
+      const fake = createFakeMainContext()
+      const bridge = createDaemonMainBridge(fake.ctx, {
+        homeDir,
+        autoStartOnBoot: false,
+        startTimeoutMs: 2500,
+        deps: {
+          env: { PATH: "/usr/bin:/bin" },
+          fs: { existsSync: () => false, readFileSync: (p, e) => readFileSync(p, e) },
+          childProcess: {
+            spawn() {
+              return {
+                unref() {},
+                stderr: {
+                  on(ev: "data" | "error", listener: (chunk: unknown) => void) {
+                    if (ev === "error") errorListener = listener
+                  },
+                  unref() {},
+                  destroy() {
+                    destroyCount += 1
+                  },
+                },
+              }
+            },
+          },
+        },
+      })
+      const startPromise = fake.getImpl().startDaemon(undefined, { window: 1, signal: new AbortController().signal })
+      await Bun.sleep(40)
+      expect(typeof errorListener).toBe("function")
+      // Invoking stderr error listener must not throw
+      expect(() => errorListener?.(new Error("EPIPE"))).not.toThrow()
+      // Disposing mid-poll must abort cleanly without overwriting lastError with a timeout message
+      bridge.dispose()
+      const abortedRes = await startPromise
+      expect(abortedRes.ok).toBe(false)
+      expect(abortedRes.error).toBe("Operation aborted")
+      expect(bridge.getState().lastError).toBeNull()
+      expect(destroyCount).toBe(1)
+
+      // Timeout path also destroys stderr cleanly
+      const timeoutHome = makeTempHome()
+      let timeoutDestroyCount = 0
+      const fakeTimeout = createFakeMainContext()
+      const timeoutBridge = createDaemonMainBridge(fakeTimeout.ctx, {
+        homeDir: timeoutHome,
+        autoStartOnBoot: false,
+        startTimeoutMs: 260,
+        deps: {
+          env: { PATH: "/usr/bin:/bin" },
+          fs: { existsSync: () => false, readFileSync: (p, e) => readFileSync(p, e) },
+          childProcess: {
+            spawn() {
+              return {
+                unref() {},
+                stderr: {
+                  on() {},
+                  unref() {},
+                  destroy() {
+                    timeoutDestroyCount += 1
+                  },
+                },
+              }
+            },
+          },
+        },
+      })
+      try {
+        const timeoutRes = await fakeTimeout.getImpl().startDaemon(undefined, { window: 1, signal: new AbortController().signal })
+        expect(timeoutRes.ok).toBe(false)
+        expect(timeoutDestroyCount).toBe(1)
+      } finally {
+        timeoutBridge.dispose()
+      }
+    }
+
+    // 2. Scrubbed HTTP/network/SSE error strings
+    {
+      const homeDir = makeTempHome()
+      let sseDrops = 0
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req) {
+          const url = new URL(req.url)
+          if (url.pathname === "/health") return Response.json({ ok: true, pid: process.pid, api_version: 2 })
+          if (url.pathname === "/events") {
+            sseDrops += 1
+            return new Response(": connected\n\n", { status: 200, headers: { "content-type": "text/event-stream" } })
+          }
+          if (url.pathname === "/api/projects") {
+            return Response.json(
+              { ok: false, error: { message: "Crash at /Users/alice/private/db Bearer sk_live_http_secret_12345" } },
+              { status: 500 },
+            )
+          }
+          return new Response("Not found", { status: 404 })
+        },
+      })
+      activeServers.push(server)
+      writeDaemonFiles(homeDir, server.port!, "scrub-tok")
+
+      const fake = createFakeMainContext()
+      const bridge = createDaemonMainBridge(fake.ctx, {
+        homeDir,
+        autoStartOnBoot: false,
+        reconnectDelayMs: 40,
+        deps: {
+          fetch: Object.assign(
+            async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+              const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+              if (urlStr.endsWith("/events")) {
+                throw new Error("SSE socket failed at /Users/bob/secret Bearer sk_live_sse_secret_67890")
+              }
+              return await globalThis.fetch(input, init)
+            },
+            { preconnect: globalThis.fetch.preconnect },
+          ),
+        },
+      })
+      try {
+        const hubErr = await fake.getImpl().getHub(undefined, { window: 1, signal: new AbortController().signal })
+        expect(hubErr.ok).toBe(false)
+        expect(hubErr.error).toBeDefined()
+        expect(hubErr.error).not.toContain("/Users/alice")
+        expect(hubErr.error).not.toContain("sk_live_http_secret_12345")
+
+        await waitFor(() => bridge.getState().lastError !== null, 2000)
+        expect(bridge.getState().lastError).not.toContain("/Users/bob")
+        expect(bridge.getState().lastError).not.toContain("sk_live_sse_secret_67890")
+        expect(sseDrops).toBe(0)
+      } finally {
+        bridge.dispose()
+      }
+    }
+
+    // 3. Concurrent startDaemon + runStageAInit deduplication (1 spawn) + runStageAInit stale api_version=1 recycle + launcher failure error surfacing
+    {
+      const stalePid = 616161
+      const freshPid = 717171
+      const staleServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req) {
+          if (new URL(req.url).pathname === "/health") {
+            return Response.json({ ok: true, pid: stalePid, version: "0.2.0-old", api_version: 1 })
+          }
+          return new Response("Not found", { status: 404 })
+        },
+      })
+      activeServers.push(staleServer)
+
+      const freshServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(req) {
+          const url = new URL(req.url)
+          if (url.pathname === "/health") return Response.json({ ok: true, pid: freshPid, version: "0.2.0-v2", api_version: 2 })
+          if (url.pathname === "/events") return new Response(": connected\n\n", { status: 200, headers: { "content-type": "text/event-stream" } })
+          if (url.pathname === "/api/projects") return Response.json({ ok: true, projects: [] })
+          if (url.pathname === "/api/projects/bootstrap/init") {
+            const body = (await req.json()) as { repo_path: string }
+            return Response.json({ ok: true, project_id: "prj_recycled_init", canonical_root: body.repo_path, name: "recycled", init_stage: "A_deterministic" })
+          }
+          return new Response("Not found", { status: 404 })
+        },
+      })
+      activeServers.push(freshServer)
+
+      const homeDir = makeTempHome()
+      writeDaemonFiles(homeDir, staleServer.port!, "stale-tok", stalePid, 1)
+      let staleAlive = true
+      let freshAlive = false
+      let spawnCount = 0
+      const killed: number[] = []
+      const fake = createFakeMainContext()
+      const bridge = createDaemonMainBridge(fake.ctx, {
+        homeDir,
+        autoStartOnBoot: false,
+        startTimeoutMs: 1500,
+        deps: {
+          currentPid: 999999,
+          isPidAlive: (pid) => (pid === stalePid ? staleAlive : pid === freshPid ? freshAlive : false),
+          killPid: (pid) => {
+            killed.push(pid)
+            if (pid === stalePid) staleAlive = false
+          },
+          childProcess: {
+            spawn() {
+              spawnCount += 1
+              setTimeout(() => {
+                freshAlive = true
+                writeDaemonFiles(homeDir, freshServer.port!, "fresh-tok", freshPid, 2)
+              }, 30)
+              return { unref() {} }
+            },
+            spawnSync() {
+              return { status: 0, signal: null, stdout: "bun run /opt/hivemind-substrate/src/daemon/index.ts" }
+            },
+          },
+        },
+      })
+      const caller = { window: 1, signal: new AbortController().signal }
+      try {
+        const [startRes, initRes] = await Promise.all([
+          fake.getImpl().startDaemon(undefined, caller),
+          fake.getImpl().runStageAInit({ repoPath: "/workspace/recycled" }, caller),
+        ])
+        expect(startRes.ok).toBe(true)
+        expect(startRes.pid).toBe(freshPid)
+        expect(initRes.ok).toBe(true)
+        expect(initRes.project_id).toBe("prj_recycled_init")
+        expect(killed).toEqual([stalePid])
+        expect(spawnCount).toBe(1)
+      } finally {
+        bridge.dispose()
+      }
+
+      // runStageAInit surfaces scrubbed launcher failure when daemon cannot start
+      const failHome = makeTempHome()
+      const fakeFail = createFakeMainContext()
+      const failBridge = createDaemonMainBridge(fakeFail.ctx, {
+        homeDir: failHome,
+        autoStartOnBoot: false,
+        startTimeoutMs: 1500,
+        deps: {
+          env: { PATH: "/usr/bin:/bin" },
+          fs: { existsSync: () => false, readFileSync: (p, e) => readFileSync(p, e) },
+          childProcess: {
+            spawn() {
+              throw new Error("spawn ENOENT /Users/alice/missing-bin Bearer sk_live_spawn_secret_55555")
+            },
+          },
+        },
+      })
+      try {
+        const failInit = await fakeFail.getImpl().runStageAInit({ repoPath: "/workspace/any" }, caller)
+        expect(failInit.ok).toBe(false)
+        expect(failInit.error).toBeDefined()
+        expect(failInit.error).toContain("ENOENT")
+        expect(failInit.error).not.toContain("/Users/alice")
+        expect(failInit.error).not.toContain("sk_live_spawn_secret_55555")
+      } finally {
+        failBridge.dispose()
+      }
     }
   })
 })

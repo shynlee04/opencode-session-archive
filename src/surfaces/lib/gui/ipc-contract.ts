@@ -28,6 +28,7 @@ export const ProjectRefInputSchema = Schema.Union([
   Schema.Struct({
     projectId: Schema.optional(Schema.NullOr(Schema.String)),
     directory: Schema.optional(Schema.NullOr(Schema.String)),
+    openDirectories: Schema.optional(Schema.Array(Schema.String)),
   }),
   Schema.NullOr(Schema.String),
   Schema.Undefined,
@@ -342,7 +343,7 @@ export type SessionTrajectoryResponse = typeof SessionTrajectoryResponseSchema.T
 
 export const GetRecentHumanSessionsInputSchema = Schema.Struct({
   projectId: Schema.optional(Schema.NullOr(Schema.String)),
-  directory: Schema.String,
+  directory: Schema.optional(Schema.NullOr(Schema.String)),
   query: Schema.optional(Schema.NullOr(Schema.String)),
   branch: Schema.optional(Schema.NullOr(Schema.String)),
   moduleId: Schema.optional(Schema.NullOr(Schema.String)),
@@ -616,7 +617,7 @@ export const GetEcosystemDiagnosticsResponseSchema = Schema.Struct({
 export type GetEcosystemDiagnosticsResponse = typeof GetEcosystemDiagnosticsResponseSchema.Type
 
 export const DaemonIpc = Ipc.define({
-  id: "hivemind-substrate.daemon",
+  id: "hivemind-substrate.daemon.v2",
   state: DaemonBridgeStateSchema,
   methods: {
     getHub: { input: ProjectRefInputSchema, output: HubResponseSchema },

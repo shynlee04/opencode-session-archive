@@ -56,4 +56,6 @@ export {
   type OsLike,
   type PathLike,
   type SpawnedProcessLike,
+  type SpawnedStderrLike,
+  type SpawnSyncResultLike,
 } from "./lib/gui/main-bridge.ts"

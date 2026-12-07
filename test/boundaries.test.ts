@@ -1239,9 +1239,11 @@ describe("E33-03 boundaries: live repository structural enforcement", () => {
     // Verify lazy require("node:*") runs ONLY when def.main(mockMainCtx) executes
     const tempHome = mkdtempSync(path.join(tmpdir(), "hm-sandbox-main-"))
     const prevHome = process.env.HIVEMIND_HOME
+    const prevNoAutoStart = process.env.HIVEMIND_NO_AUTOSTART
     const cleanups: Array<() => unknown> = []
     try {
       process.env.HIVEMIND_HOME = tempHome
+      process.env.HIVEMIND_NO_AUTOSTART = "1"
       inMain = true
       const mockMainCtx = {
         id: "hivemind-substrate",
@@ -1263,6 +1265,8 @@ describe("E33-03 boundaries: live repository structural enforcement", () => {
       for (const fn of cleanups.reverse()) await fn()
       if (prevHome === undefined) delete process.env.HIVEMIND_HOME
       else process.env.HIVEMIND_HOME = prevHome
+      if (prevNoAutoStart === undefined) delete process.env.HIVEMIND_NO_AUTOSTART
+      else process.env.HIVEMIND_NO_AUTOSTART = prevNoAutoStart
       rmSync(tempHome, { recursive: true, force: true })
     }
   })

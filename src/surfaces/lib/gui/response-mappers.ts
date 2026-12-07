@@ -75,6 +75,21 @@ export function extractProjectDirectory(input: ProjectRefInput): string | undefi
   return undefined
 }
 
+export function extractOpenDirectories(input: ProjectRefInput, maxDirs = 16): string[] {
+  if (!isRecord(input) || !Array.isArray(input.openDirectories)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of input.openDirectories) {
+    if (typeof item !== "string") continue
+    const trimmed = item.trim()
+    if (!trimmed || trimmed === "/" || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+    if (out.length >= maxDirs) break
+  }
+  return out
+}
+
 const VERDICT_MAP: Readonly<Record<string, MultiFactorStalenessVerdict>> = {
   VALID: "VALID",
   BEHIND_CLEAN: "BEHIND_CLEAN",

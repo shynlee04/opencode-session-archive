@@ -18,8 +18,22 @@ export interface PathLike {
   readonly delimiter?: string
 }
 
+export interface SpawnSyncResultLike {
+  readonly status: number | null
+  readonly signal: string | null
+  readonly stdout: unknown
+  readonly error?: Error | null
+}
+
+export interface SpawnedStderrLike {
+  on?(event: "data" | "error", listener: (chunk: unknown) => void): void
+  unref?(): void
+  destroy?(): void
+}
+
 export interface SpawnedProcessLike {
   unref(): void
+  readonly stderr?: SpawnedStderrLike | null
   on?(event: "error", listener: (error: Error) => void): void
   on?(event: "exit", listener: (code: number | null, signal: string | null) => void): void
 }
@@ -28,8 +42,21 @@ export interface ChildProcessLike {
   spawn(
     command: string,
     args: readonly string[],
-    options: { detached?: boolean; stdio?: "ignore"; env?: Record<string, string | undefined> },
+    options: {
+      detached?: boolean
+      stdio?: "ignore" | readonly ["ignore", "ignore", "pipe"]
+      env?: Record<string, string | undefined>
+    },
   ): SpawnedProcessLike
+  spawnSync?(
+    command: string,
+    args: readonly string[],
+    options?: {
+      readonly encoding?: "utf8"
+      readonly timeout?: number
+      readonly env?: Readonly<Record<string, string | undefined>>
+    },
+  ): SpawnSyncResultLike
 }
 
 export interface DaemonMainBridgeDeps {
@@ -39,6 +66,8 @@ export interface DaemonMainBridgeDeps {
   readonly childProcess?: ChildProcessLike
   readonly fetch?: typeof globalThis.fetch
   readonly isPidAlive?: (pid: number) => boolean
+  readonly killPid?: (pid: number, signal?: number | string) => void
+  readonly currentPid?: number
   readonly now?: () => number
   readonly versions?: Readonly<Record<string, string | undefined>>
   readonly execPath?: string
@@ -52,6 +81,8 @@ export interface DaemonMainBridgeOptions {
   readonly startTimeoutMs?: number
   readonly reconnectDelayMs?: number
   readonly maxReconnectDelayMs?: number
+  readonly autoStartOnBoot?: boolean
+  readonly allowAutoRegisterPrefixes?: readonly string[]
   readonly spawnCommand?: readonly string[]
   readonly deps?: DaemonMainBridgeDeps
 }
@@ -85,29 +116,36 @@ function isAbsoluteDir(dir: string): boolean {
   return dir.startsWith("/") || /^[A-Za-z]:[\\/]/.test(dir)
 }
 
-function trustedHivemindDirs(userHome: string, pathMod: PathLike): readonly string[] {
-  return [
+function sharedTrustedDirs(
+  userHome: string,
+  env: Readonly<Record<string, string | undefined>> | undefined,
+  pathMod: PathLike,
+  includeNpmGlobal: boolean,
+): string[] {
+  const dirs: string[] = []
+  const bunInstall = env?.BUN_INSTALL?.trim() ?? ""
+  if (bunInstall && isAbsoluteDir(bunInstall)) {
+    dirs.push(pathMod.join(bunInstall, "bin"))
+  }
+  dirs.push(
     pathMod.join(userHome, ".bun", "bin"),
     pathMod.join(userHome, ".local", "bin"),
     "/opt/homebrew/bin",
     "/usr/local/bin",
-    pathMod.join(userHome, ".npm-global", "bin"),
+    pathMod.join(userHome, ".mise", "shims"),
+    pathMod.join(userHome, ".asdf", "shims"),
     pathMod.join(userHome, ".volta", "bin"),
-  ]
-}
-
-function trustedBunDirs(userHome: string, pathMod: PathLike): readonly string[] {
-  return [
-    pathMod.join(userHome, ".bun", "bin"),
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-  ]
+  )
+  if (includeNpmGlobal) dirs.push(pathMod.join(userHome, ".npm-global", "bin"))
+  return dirs
 }
 
 export function buildAugmentedPath(
   existingPath: string | undefined,
   userHome: string,
   pathMod: PathLike,
+  fsMod?: FsLike,
+  env?: Readonly<Record<string, string | undefined>>,
 ): string {
   const delimiter = pathMod.delimiter || ":"
   const seen = new Set<string>()
@@ -119,24 +157,18 @@ export function buildAugmentedPath(
     dirs.push(trimmed)
   }
 
-  for (const part of (existingPath ?? "").split(delimiter)) {
-    addDir(part)
+  for (const part of (existingPath ?? "").split(delimiter)) addDir(part)
+  for (const dir of sharedTrustedDirs(userHome, env, pathMod, true)) addDir(dir)
+  if (fsMod) {
+    for (const dir of [
+      pathMod.join(userHome, ".fnm", "aliases", "default", "bin"),
+      pathMod.join(userHome, ".local", "share", "fnm", "aliases", "default", "bin"),
+      pathMod.join(userHome, ".nvm", "current", "bin"),
+    ]) {
+      if (fsMod.existsSync(dir)) addDir(dir)
+    }
   }
-  const extraDirs = [
-    pathMod.join(userHome, ".bun", "bin"),
-    pathMod.join(userHome, ".local", "bin"),
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    pathMod.join(userHome, ".volta", "bin"),
-    pathMod.join(userHome, ".npm-global", "bin"),
-    "/usr/bin",
-    "/bin",
-    "/usr/sbin",
-    "/sbin",
-  ]
-  for (const dir of extraDirs) {
-    addDir(dir)
-  }
+  for (const sysDir of ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]) addDir(sysDir)
   return dirs.join(delimiter)
 }
 
@@ -218,6 +250,7 @@ export function isBunBinaryPath(candidate: string, fsMod: FsLike, pathMod?: Path
 
 export function resolveBunExecutable(params: {
   readonly userHome: string
+  readonly env?: Readonly<Record<string, string | undefined>>
   readonly envPath: string | undefined
   readonly versions: unknown
   readonly execPath: string
@@ -230,7 +263,7 @@ export function resolveBunExecutable(params: {
   }
   return findBinaryInDirs(
     "bun",
-    trustedBunDirs(params.userHome, params.pathMod),
+    sharedTrustedDirs(params.userHome, params.env, params.pathMod, false),
     params.envPath,
     params.fsMod,
     params.pathMod,
@@ -240,6 +273,15 @@ export function resolveBunExecutable(params: {
 export interface PackagedCliCandidate {
   readonly binScript: string | null
   readonly cliEntry: string | null
+}
+
+const EXACT_SYSTEM_TEMP_ROOTS = new Set([
+  "/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/var/tmp", "/private/var/tmp",
+])
+const KNOWN_PACKAGE_ENTRY_DIRS = new Set(["dist", "bin", "src"])
+
+export function isExactSystemTempRoot(normPath: string): boolean {
+  return EXACT_SYSTEM_TEMP_ROOTS.has(normPath)
 }
 
 function normalizePathForContain(raw: string): string {
@@ -312,10 +354,7 @@ function probePackageRoot(
       ? resolveRealPathStrict(cliTs, fsMod)
       : null
   if (!realBin && !realCli) return null
-  return {
-    binScript: realBin,
-    cliEntry: realCli,
-  }
+  return { binScript: realBin, cliEntry: realCli }
 }
 
 function safeReadDirEntries(dirPath: string, fsMod: FsLike): readonly string[] {
@@ -362,6 +401,200 @@ function compareCacheEntryDesc(a: string, b: string): number {
   return b.localeCompare(a)
 }
 
+function stripJsoncComments(raw: string): string {
+  let noComments = ""
+  let inStr = false
+  let esc = false
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!
+    const next = raw[i + 1]
+    if (inStr) {
+      noComments += ch
+      if (esc) esc = false
+      else if (ch === "\\") esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') {
+      inStr = true
+      noComments += ch
+    } else if (ch === "/" && next === "/") {
+      i += 1
+      while (i + 1 < raw.length && raw[i + 1] !== "\n" && raw[i + 1] !== "\r") i += 1
+    } else if (ch === "/" && next === "*") {
+      i += 2
+      while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) {
+        if (raw[i] === "\n") noComments += "\n"
+        i += 1
+      }
+      i += 1
+    } else {
+      noComments += ch
+    }
+  }
+  let cleaned = ""
+  inStr = false
+  esc = false
+  for (let i = 0; i < noComments.length; i += 1) {
+    const ch = noComments[i]!
+    if (inStr) {
+      cleaned += ch
+      if (esc) esc = false
+      else if (ch === "\\") esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') inStr = true
+    if (ch === ",") {
+      let k = i + 1
+      while (k < noComments.length && /\s/.test(noComments[k]!)) k += 1
+      if (noComments[k] === "}" || noComments[k] === "]") continue
+    }
+    cleaned += ch
+  }
+  return cleaned
+}
+
+function extractOpenCodePluginSpecifiers(parsed: unknown): string[] {
+  if (!isRecord(parsed)) return []
+  const out: string[] = []
+  for (const list of [parsed.plugin, parsed.plugins]) {
+    if (!Array.isArray(list)) continue
+    for (const item of list) {
+      if (typeof item === "string" && item.trim()) {
+        out.push(item.trim())
+      } else if (isRecord(item)) {
+        for (const key of ["package", "path", "url"]) {
+          const val = item[key]
+          if (typeof val === "string" && val.trim()) {
+            out.push(val.trim())
+            break
+          }
+        }
+      }
+    }
+  }
+  return out
+}
+
+function parseFileUrlToPath(specifier: string): string | null {
+  if (!specifier.startsWith("file://")) return null
+  try {
+    const u = new URL(specifier)
+    if (u.protocol !== "file:") return null
+    if (u.hostname && u.hostname !== "localhost") return null
+    const decoded = decodeURIComponent(u.pathname)
+    if (/^\/[A-Za-z]:\//.test(decoded)) return decoded.slice(1)
+    return decoded || null
+  } catch {
+    // intentional: malformed file:// plugin URL is ignored during OpenCode config discovery
+    return null
+  }
+}
+
+function resolvePluginEntryPath(
+  specifier: string,
+  configDir: string | undefined,
+  userHome: string,
+  pathMod: PathLike,
+): string | null {
+  const trimmed = specifier.trim()
+  if (!trimmed) return null
+  if (trimmed.startsWith("file://")) return parseFileUrlToPath(trimmed)
+  if (trimmed === "~") return userHome
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return pathMod.join(userHome, trimmed.slice(2))
+  }
+  if (isAbsoluteDir(trimmed)) return trimmed
+  if (configDir && (trimmed.startsWith("./") || trimmed.startsWith("../"))) {
+    return pathMod.resolve(configDir, trimmed)
+  }
+  return null
+}
+
+function discoverFromOpenCodeConfig(params: {
+  readonly userHome: string
+  readonly env: Readonly<Record<string, string | undefined>>
+  readonly fsMod: FsLike
+  readonly pathMod: PathLike
+}): PackagedCliCandidate | null {
+  const { userHome, env, fsMod, pathMod } = params
+  const configFiles: string[] = []
+  const seenConfigs = new Set<string>()
+  const pushConfig = (filePath: string): void => {
+    const resolved = pathMod.resolve(filePath)
+    if (!resolved || seenConfigs.has(resolved)) return
+    seenConfigs.add(resolved)
+    configFiles.push(resolved)
+  }
+
+  const xdgConfig = env.XDG_CONFIG_HOME?.trim() ?? ""
+  if (xdgConfig && isAbsoluteDir(xdgConfig)) {
+    pushConfig(pathMod.join(xdgConfig, "opencode", "opencode.jsonc"))
+    pushConfig(pathMod.join(xdgConfig, "opencode", "opencode.json"))
+  }
+  pushConfig(pathMod.join(userHome, ".config", "opencode", "opencode.jsonc"))
+  pushConfig(pathMod.join(userHome, ".config", "opencode", "opencode.json"))
+
+  const forbiddenRoots = new Set<string>(["/", "/Users", "/home"])
+  const addForbiddenRoot = (raw: string | undefined): void => {
+    const trimmed = raw?.trim() ?? ""
+    if (!trimmed || !isAbsoluteDir(trimmed)) return
+    const resolved = pathMod.resolve(trimmed)
+    forbiddenRoots.add(normalizePathForContain(resolved))
+    const real = resolveRealPathStrict(resolved, fsMod)
+    if (real) forbiddenRoots.add(normalizePathForContain(real))
+  }
+  addForbiddenRoot(userHome)
+  addForbiddenRoot(env.TMPDIR)
+
+  const probedDirs = new Set<string>()
+  for (const cfgPath of configFiles) {
+    if (!isRegularFile(cfgPath, fsMod)) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(stripJsoncComments(fsMod.readFileSync(cfgPath, "utf8")))
+    } catch {
+      // intentional: malformed opencode.json(c) fails soft to next candidate
+      continue
+    }
+    const cfgDir = dirNameOf(cfgPath, pathMod)
+    for (const spec of extractOpenCodePluginSpecifiers(parsed)) {
+      const target = resolvePluginEntryPath(spec, cfgDir, userHome, pathMod)
+      if (!target) continue
+      const realTarget = resolveRealPathStrict(target, fsMod)
+      const bases = realTarget && realTarget !== target ? [target, realTarget] : [target]
+      const candidates: string[] = []
+      for (const base of bases) {
+        candidates.push(base)
+        const parent1 = dirNameOf(base, pathMod)
+        if (parent1 && (isRegularFile(base, fsMod) || KNOWN_PACKAGE_ENTRY_DIRS.has(baseNameOf(base, pathMod)))) {
+          candidates.push(parent1)
+        }
+        if (parent1 && KNOWN_PACKAGE_ENTRY_DIRS.has(baseNameOf(parent1, pathMod))) {
+          const parent2 = dirNameOf(parent1, pathMod)
+          if (parent2) candidates.push(parent2)
+        }
+      }
+      for (const dir of candidates) {
+        if (!dir || probedDirs.has(dir)) continue
+        probedDirs.add(dir)
+        const resolvedDir = pathMod.resolve(dir)
+        const normDir = normalizePathForContain(resolvedDir)
+        const realDir = resolveRealPathStrict(resolvedDir, fsMod)
+        const normReal = realDir ? normalizePathForContain(realDir) : ""
+        const isDisallowed =
+          !normDir || !normReal || forbiddenRoots.has(normDir) || forbiddenRoots.has(normReal) ||
+          isExactSystemTempRoot(normDir) || isExactSystemTempRoot(normReal)
+        if (isDisallowed) continue
+        const hit = probePackageRoot(dir, null, fsMod, pathMod)
+        if (hit) return hit
+      }
+    }
+  }
+  return null
+}
+
 export function resolveInstalledCliCandidate(params: {
   readonly homeDir: string
   readonly userHome: string
@@ -371,6 +604,10 @@ export function resolveInstalledCliCandidate(params: {
 }): PackagedCliCandidate {
   const { homeDir, userHome, env, fsMod, pathMod } = params
 
+  // 0. Validated active OpenCode user config (~/.config/opencode/opencode.json{,c}) BEFORE caches or stale .local-builds
+  const fromConfig = discoverFromOpenCodeConfig({ userHome, env, fsMod, pathMod })
+  if (fromConfig) return fromConfig
+
   const seenDirs = new Set<string>()
   const addUnique = (list: string[], candidate: string | undefined): void => {
     const clean = candidate?.trim() ?? ""
@@ -378,6 +615,10 @@ export function resolveInstalledCliCandidate(params: {
     seenDirs.add(clean)
     list.push(clean)
   }
+
+  const probeContainedEntry = (baseDir: string, entry: string): PackagedCliCandidate | null =>
+    probePackageRoot(pathMod.join(baseDir, entry, "node_modules", "hivemind-substrate"), [baseDir], fsMod, pathMod) ??
+    probePackageRoot(pathMod.join(baseDir, entry), [baseDir], fsMod, pathMod)
 
   // 1. OpenCode npm plugin caches (~/.cache/opencode/npm/hivemind-substrate@*)
   const npmCacheDirs: string[] = []
@@ -388,15 +629,8 @@ export function resolveInstalledCliCandidate(params: {
       .filter((e) => isSafeChildEntry(e, false) && (e === "hivemind-substrate" || e.startsWith("hivemind-substrate@")))
       .sort(compareCacheEntryDesc)
     for (const entry of entries) {
-      const nested = probePackageRoot(
-        pathMod.join(npmDir, entry, "node_modules", "hivemind-substrate"),
-        [npmDir],
-        fsMod,
-        pathMod,
-      )
-      if (nested) return nested
-      const direct = probePackageRoot(pathMod.join(npmDir, entry), [npmDir], fsMod, pathMod)
-      if (direct) return direct
+      const hit = probeContainedEntry(npmDir, entry)
+      if (hit) return hit
     }
   }
 
@@ -430,15 +664,8 @@ export function resolveInstalledCliCandidate(params: {
       .map((entry) => ({ entry, mtimeMs: readEntryMtimeMs(pathMod.join(lbDir, entry), fsMod) }))
       .sort((a, b) => (b.mtimeMs !== a.mtimeMs ? b.mtimeMs - a.mtimeMs : b.entry.localeCompare(a.entry)))
     for (const { entry } of entries) {
-      const nested = probePackageRoot(
-        pathMod.join(lbDir, entry, "node_modules", "hivemind-substrate"),
-        [lbDir],
-        fsMod,
-        pathMod,
-      )
-      if (nested) return nested
-      const direct = probePackageRoot(pathMod.join(lbDir, entry), [lbDir], fsMod, pathMod)
-      if (direct) return direct
+      const hit = probeContainedEntry(lbDir, entry)
+      if (hit) return hit
     }
   }
 
@@ -472,7 +699,7 @@ export function resolvePackagedCliCandidate(
 
 export function resolveDaemonSpawnSpec(params: ResolveDaemonSpawnParams): DaemonSpawnSpec {
   const { homeDir, userHome, env, versions, execPath, fsMod, pathMod, spawnCommand, moduleDir } = params
-  const augmentedPath = buildAugmentedPath(env.PATH, userHome, pathMod)
+  const augmentedPath = buildAugmentedPath(env.PATH, userHome, pathMod, fsMod, env)
   const spawnEnv: Record<string, string | undefined> = {
     ...env,
     PATH: augmentedPath,
@@ -481,30 +708,24 @@ export function resolveDaemonSpawnSpec(params: ResolveDaemonSpawnParams): Daemon
 
   // 1. Explicit host/test override
   if (spawnCommand && spawnCommand.length > 0) {
-    return {
-      cmd: spawnCommand[0]!,
-      args: spawnCommand.slice(1),
-      env: spawnEnv,
-    }
+    return { cmd: spawnCommand[0]!, args: spawnCommand.slice(1), env: spawnEnv }
   }
 
-  const bunAbs = resolveBunExecutable({
-    userHome,
-    envPath: env.PATH,
-    versions,
-    execPath,
-    fsMod,
-    pathMod,
-  })
+  const daemonArgs = ["daemon", "start", "--home", homeDir]
+  const bunAbs = resolveBunExecutable({ userHome, env, envPath: env.PATH, versions, execPath, fsMod, pathMod })
+  const buildExecSpec = (binPath: string): DaemonSpawnSpec => {
+    // Resolve symlinks; spawn bun directly for JS/TS scripts so launchd minimal PATH never fails on `#!/usr/bin/env bun`.
+    const realTarget = resolveRealPathSafe(binPath, fsMod)
+    if (bunAbs && SCRIPT_EXT_RE.test(realTarget)) {
+      return { cmd: bunAbs, args: ["run", realTarget, ...daemonArgs], env: spawnEnv }
+    }
+    return { cmd: binPath, args: daemonArgs, env: spawnEnv }
+  }
 
   // 2. Explicit HIVEMIND_BIN
   const envBin = typeof env.HIVEMIND_BIN === "string" ? env.HIVEMIND_BIN.trim() : ""
   if (envBin && isAbsoluteDir(envBin) && isRegularFile(envBin, fsMod)) {
-    const realEnvBin = resolveRealPathSafe(envBin, fsMod)
-    if (bunAbs && SCRIPT_EXT_RE.test(realEnvBin)) {
-      return { cmd: bunAbs, args: ["run", realEnvBin, "daemon", "start", "--home", homeDir], env: spawnEnv }
-    }
-    return { cmd: envBin, args: ["daemon", "start", "--home", homeDir], env: spawnEnv }
+    return buildExecSpec(envBin)
   }
 
   // 3. Packaged local CLI binary relative to moduleDir OR OpenCode plugin install caches BEFORE global PATH fallback
@@ -514,68 +735,76 @@ export function resolveDaemonSpawnSpec(params: ResolveDaemonSpawnParams): Daemon
       ? fromModule
       : resolveInstalledCliCandidate({ homeDir, userHome, env, fsMod, pathMod })
   if (packaged.cliEntry && bunAbs) {
-    return {
-      cmd: bunAbs,
-      args: ["run", resolveRealPathSafe(packaged.cliEntry, fsMod), "daemon", "start", "--home", homeDir],
-      env: spawnEnv,
-    }
+    return { cmd: bunAbs, args: ["run", resolveRealPathSafe(packaged.cliEntry, fsMod), ...daemonArgs], env: spawnEnv }
   }
-  if (packaged.binScript) {
-    const realBinScript = resolveRealPathSafe(packaged.binScript, fsMod)
-    if (bunAbs && SCRIPT_EXT_RE.test(realBinScript)) {
-      return { cmd: bunAbs, args: ["run", realBinScript, "daemon", "start", "--home", homeDir], env: spawnEnv }
-    }
-    return { cmd: packaged.binScript, args: ["daemon", "start", "--home", homeDir], env: spawnEnv }
-  }
+  if (packaged.binScript) return buildExecSpec(packaged.binScript)
 
   // 4. Trusted user/system absolute search + PATH -> fallback "hivemind"
-  const resolvedBin = findBinaryInDirs("hivemind", trustedHivemindDirs(userHome, pathMod), env.PATH, fsMod, pathMod)
-  if (!resolvedBin) {
-    return {
-      cmd: "hivemind",
-      args: ["daemon", "start", "--home", homeDir],
-      env: spawnEnv,
-    }
-  }
+  const resolvedBin = findBinaryInDirs("hivemind", sharedTrustedDirs(userHome, env, pathMod, true), env.PATH, fsMod, pathMod)
+  return resolvedBin ? buildExecSpec(resolvedBin) : { cmd: "hivemind", args: daemonArgs, env: spawnEnv }
+}
 
-  // Resolve symlinks; if target is a JS/TS script and an absolute bun binary exists, spawn bun directly
-  // so macOS launchd minimal PATH never fails on `#!/usr/bin/env bun`.
-  const realScriptPath = resolveRealPathSafe(resolvedBin, fsMod)
-  if (bunAbs && SCRIPT_EXT_RE.test(realScriptPath)) {
-    return {
-      cmd: bunAbs,
-      args: ["run", realScriptPath, "daemon", "start", "--home", homeDir],
-      env: spawnEnv,
-    }
-  }
+const MAX_CAPTURED_STDERR_BYTES = 4096
 
-  return {
-    cmd: resolvedBin,
-    args: ["daemon", "start", "--home", homeDir],
-    env: spawnEnv,
-  }
+function isShortLivedCliWrapper(args: readonly string[]): boolean {
+  return args.includes("daemon") && args.includes("start") && !args.includes("--foreground")
+}
+
+function decodeStderrChunk(chunk: unknown): string {
+  if (typeof chunk === "string") return chunk
+  if (chunk instanceof Uint8Array) return new TextDecoder().decode(chunk)
+  return typeof chunk === "number" || typeof chunk === "boolean" ? String(chunk) : ""
 }
 
 export function spawnDaemonDetached(
   childProcMod: ChildProcessLike,
   spec: DaemonSpawnSpec,
-): { readonly getFailure: () => string | null } {
-  let failure: string | null = null
+): { readonly getFailure: () => string | null; readonly getStderrExcerpt: () => string; readonly closeStderr: () => void } {
+  let spawnError: string | null = null
+  let exitFailureBase: string | null = null
+  let stderrBuf = ""
+  const captureStderr = isShortLivedCliWrapper(spec.args)
   const child = childProcMod.spawn(spec.cmd, spec.args, {
     detached: true,
-    stdio: "ignore",
+    stdio: captureStderr ? ["ignore", "ignore", "pipe"] : "ignore",
     env: spec.env,
   })
+  const stderrStream = captureStderr ? (child.stderr ?? null) : null
+  if (stderrStream) {
+    stderrStream.on?.("error", () => {
+      // intentional: swallow stderr pipe errors so Electron Main never receives uncaught stream errors
+    })
+    stderrStream.on?.("data", (chunk) => {
+      if (stderrBuf.length >= MAX_CAPTURED_STDERR_BYTES) return
+      const text = decodeStderrChunk(chunk)
+      if (!text) return
+      stderrBuf = (stderrBuf + text).slice(0, MAX_CAPTURED_STDERR_BYTES)
+    })
+    stderrStream.unref?.()
+  }
   child.on?.("error", (err) => {
-    failure = err.message
+    spawnError = err.message
   })
   child.on?.("exit", (code, signal) => {
     if (code !== 0) {
-      failure = `Hivemind daemon failed to start (exit=${code === null ? "null" : String(code)}, signal=${signal ?? "null"}, cmd=${spec.cmd})`
+      exitFailureBase = `Hivemind daemon failed to start (exit=${code === null ? "null" : String(code)}, signal=${signal ?? "null"}, cmd=${spec.cmd})`
     }
   })
   child.unref()
   return {
-    getFailure: () => failure,
+    getFailure: () => {
+      if (spawnError) return spawnError
+      if (!exitFailureBase) return null
+      const excerpt = stderrBuf.trim()
+      return excerpt ? `${exitFailureBase}: ${excerpt}` : exitFailureBase
+    },
+    getStderrExcerpt: () => stderrBuf.trim(),
+    closeStderr: () => {
+      try {
+        stderrStream?.destroy?.()
+      } catch {
+        // intentional: best-effort stderr pipe cleanup on timeout or dispose
+      }
+    },
   }
 }
